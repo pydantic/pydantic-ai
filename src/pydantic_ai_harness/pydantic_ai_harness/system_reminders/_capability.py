@@ -823,7 +823,7 @@ def _sent_text(reminder: str | _StaticText | GeneratedReminder) -> str:
     if not isinstance(reminder, GeneratedReminder):
         return str(reminder)
     texts: list[str] = []
-    for part in render_capability_part(_generated_reminder_part(reminder)).parts:
+    for part in render_capability_part(_generated_reminder_part(reminder), inline_system=False).parts:
         content = part.content
         texts.append(
             content if isinstance(content, str) else ''.join(i.content for i in content if isinstance(i, TextContent))

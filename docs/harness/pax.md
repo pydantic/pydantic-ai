@@ -141,8 +141,8 @@ A few keys to know:
 
 | Key | What it does |
 |---|---|
-| <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> queues your message for after the current turn. |
-| <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Steer: send your message to the turn that is running now. |
+| <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> steers your message into the running turn at its next model request. |
+| <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Follow-up: while Pax works, queue your message as a separate turn after the current one. |
 | <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays, and queued messages run next, in order. |
 | <kbd>Up</kbd> | Edit a queued message. <kbd>Esc</kbd> stops editing; clear it to remove it. |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
@@ -153,20 +153,21 @@ A few keys to know:
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Queued messages and steering the model has not read yet are not saved: Pax lists them as it quits. |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Pax lists unsaved queued messages as it quits. It reports undelivered steering when the turn ends. |
 
 Run `/input` to configure send, steer, newline, question, and queue keys and choose Mac, PC, or neutral
 labels. `/input test` safely shows the keys your connection actually reports; Ctrl+G
 closes the test. Labels cannot recover modifiers lost over SSH. The defaults above
 stay unchanged unless you remap them. Mac hints use Return and Option.
 
-F4 (configurable in `/input`) then `m` switches new busy prompts between **after turn** (the default) and
-**next checkpoint**, after current tool work and before the next feasible model
-request. With older queued entries or a saved edit, choose **Steer/promote** at the
-next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
-falls back; commands keep their own routing. After an interrupted turn, consecutive
-plain queued prompts go into one turn as separate user parts, stopping at a command,
-`!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation. Held edits say
+While a turn runs, Enter steers your message into it at the **next checkpoint**, after current
+tool work and before the next feasible model request; older queued entries keep their own timing.
+Alt+Enter (the steer key) queues the message as a follow-up **after the turn** instead. If the run
+can no longer take steering, the message is queued after the turn and the footer says why;
+nothing is dropped and no menu opens. Commands and `!` lines keep their own routing.
+After an interrupted turn, consecutive plain queued prompts go into one turn as separate user
+parts, stopping at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation.
+F4 (configurable in `/input`) then `m` swaps the two keys' timing persistently. Held edits say
 **Editing - won't send while you edit it** and do not count as pending.
 See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
 for queue ordering, Save/requeue, and Stop editing.
@@ -175,14 +176,17 @@ Type `/` to see every command, or `/help` for the full list.
 
 Pax reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
-the folder (or a parent) has a `.env` file, Pax loads it at startup.
+the folder has a `.env` file and you trust the folder, Pax loads it as its own configuration, such as API keys for its models (see
+[API keys and environment variables](#api-keys-and-environment-variables)).
 
 The first time you start Pax in a folder, it asks whether you trust the files in it, and lists
 the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
 projects. **No**, the default, keeps the folder untrusted: the agent still reads, edits, and runs
 code there, and instruction files and skills reach the model as the repository's, not yours
-(agent folders are not loaded at all). Pax remembers the answer for the
-whole repository, and `/trust` shows or changes it. The status row says `trusted` or `untrusted`. See
+(your own files in your home, such as `~/AGENTS.md`, `~/AGENTS.override.md` and your
+`~/.agents/skills`, stay yours; the folder's own agent folders are not loaded at all). Pax remembers
+the answer for the whole repository, and `/trust` shows or changes it. The status row says `trusted`
+or `untrusted`. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
 in the reference. Even in a trusted folder, Pax gives dependency folders such as `node_modules` and `vendor`, and git
 submodules, no authority; `workspace.untrusted_paths` adds your own
@@ -412,7 +416,7 @@ prefixes and folder names without opening a session or starting a turn.
 `pax sessions send TARGET TEXT` messages one as a peer, never as you.
 `pax sessions prune --older-than DAYS` deletes the step data of runs that finished more than DAYS ago,
 keeping every saved conversation resumable; conversation search then no longer finds messages compaction
-dropped from those runs. `pax sessions compact` stores the checkpoints saved before 0.58 once, as newer ones are. See
+dropped from those runs. `pax sessions compact` stores the repeated parts of checkpoints saved before 0.81 once, as newer ones do. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
 ### Forking a conversation: `/fork`
@@ -547,9 +551,17 @@ A task Pax delegates to another model falls back the same way. Chains are built 
 
 For providers that use an API key, set the usual environment variable before you start
 Pax, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. You can also put them in a `.env`
-file. Pax loads the nearest `.env` from the folder you start in, or one of its parents.
-Variables already set in your shell win. In a folder you do not trust, start Pax with
-`PYTHON_DOTENV_DISABLED=1` so it skips `.env` files.
+file in the folder you start Pax in: it is Pax's own configuration, and Pax loads it only when that folder is
+trusted (for a repository, its main checkout), whatever the session's workspace is: at startup for a folder saved
+as trusted, or right after you answer **Yes** at the trust question for an undecided one (which lists the `.env`'s
+variable names, never their values). Otherwise it is not loaded, with a notice.
+Trust in your home folder or the filesystem root is never saved, so a `.env` there loads only after a **Yes** in a
+terminal session started there; set its variables in your environment to have them in every run.
+Only that folder's own `.env` is read, never a parent's, nor one in a folder `--worktree` or `--resume` moves to; to
+use another `.env`, source it before starting Pax. Variables already set in your shell win, and a `.env` cannot
+move Pax's own folders, pick its browser or set its telemetry endpoint, so its `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+`HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and `LOGFIRE_BASE_URL` are ignored.
+`PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
 
 Shell commands the agent runs do not see your provider API keys.
 

@@ -238,6 +238,7 @@ Support for file URLs varies depending on type and provider:
 | [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] | `ImageUrl` | `AudioUrl` (audio models only), `DocumentUrl` | `VideoUrl`. `DocumentUrl` [not supported with `AzureProvider`](models/azure.md#using-azure-with-the-responses-api) or [`AlibabaProvider`](models/compatible-apis.md#alibaba-cloud-model-studio-dashscope) |
 | [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] | `ImageUrl`, `DocumentUrl` | `AudioUrl` (audio models only) | `VideoUrl` |
 | [`AnthropicModel`][pydantic_ai.models.anthropic.AnthropicModel] | `ImageUrl`, `DocumentUrl` (PDF) | `DocumentUrl` (`text/plain`) | `AudioUrl`, `VideoUrl` |
+| [`ClaudeAgentModel`][pydantic_ai.models.claude_agent.ClaudeAgentModel] | `ImageUrl`, `DocumentUrl` (PDF) in a user prompt | `DocumentUrl` (`text/plain`), and `ImageUrl` with `force_download=True` in a [tool's result](models/claude-agent.md#limitations) | `AudioUrl`, `VideoUrl`, `DocumentUrl`, and `ImageUrl` without `force_download` in a tool's result |
 | [`GoogleModel`][pydantic_ai.models.google.GoogleModel] (Google Cloud) | All URL types | — | — |
 | [`GoogleModel`][pydantic_ai.models.google.GoogleModel] (Gemini API) | [YouTube](models/google.md#document-image-audio-and-video-input), [Files API](models/google.md#document-image-audio-and-video-input) | All other URLs | — |
 | [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] (both transports) | URLs accepted by the Interactions API | — | — |
@@ -280,7 +281,7 @@ ImageUrl(url='https://example.com/receipt-123', media_type='image/png', force_do
 
     The [UI adapters](ui/overview.md) apply this sanitization automatically to client-submitted messages via [`UIAdapter.allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes], [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download] and [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files], which also covers file URLs that name a file in the provider's storage. If you accept serialized `message_history` through a custom client API, use [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] before passing that history to the agent.
 
-    A [function tool](tools.md) argument typed as a file URL, at any depth, comes from the model like any other argument, so its `force_download` is reset to `False` when the arguments are validated. A tool that should download the file sets `force_download` on a file URL it builds in its body.
+    A [function tool](tools.md) argument, an [output function](output.md#output-functions) argument, or a [structured output](output.md#structured-output) value typed as a file URL, at any depth, comes from the model like any other value, so its `force_download` is reset to `False` when it is validated. A tool that should download the file sets `force_download` on a file URL it builds in its body.
 
 ### Blocked addresses
 

@@ -412,6 +412,15 @@ COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
 The record changes the token estimate of a history reloaded after it, so a run recorded before it replays without one.
 """
 
+DEFERRED_WRAPPER_GATE_PATCH = 'pydantic_ai:deferred_wrapper_gate'
+"""Patch ID marking durable histories in which a deferred capability's wrapper toolset is gated on its load.
+
+A history recorded before offered the tools such a wrapper adds before the load, and applied a wrapper that only
+relocates the agent's tools (code mode, a tool bridge), so its recorded tool calls and model requests follow from
+those tools. A run recorded before replays with the wrapper applied as is. Asked once a run's capabilities are
+resolved, and only when one of them is a deferred capability that can wrap the toolset.
+"""
+
 REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
 """Patch ID marking durable histories in which an output tool call is refused while work runs or content is queued.
 
@@ -1588,7 +1597,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         """Validate what `override(capabilities=...)` keeps of the agent's own capabilities.
 
-        `capabilities` are the leaves of the list's items taken unchanged from `root_capability.capabilities`.
+        `capabilities` are the leaves of the list's items taken unchanged from `effective_root_capability.capabilities`.
         A durability capability refuses a list that doesn't pass its bound copy through: dropping it would run
         the agent without durability, and reaching it any other way, as a copy you constructed or inside
         another capability, would bind it again and register this engine's durable units a second time.
@@ -1603,10 +1612,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         name = type(self).__name__
         raise UserError(
             "`override(capabilities=...)` replaces the agent's capabilities, so the list must keep, unchanged, "
-            f'the item of `agent.root_capability.capabilities` that holds the bound `{name}` the agent registered '
+            f'the item of `agent.effective_root_capability.capabilities` that holds the bound `{name}` the agent registered '
             f'its durable {self.durable_unit_plural} with. A `{name}` you construct, or the bound one inside '
-            'another capability, would be bound again. Build the list from `agent.root_capability.capabilities`, '
-            'for example `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.'
+            'another capability, would be bound again. Build the list from `agent.effective_root_capability.capabilities`, '
+            'for example `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.'
         )
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:

@@ -193,8 +193,9 @@ Without a `description`, the catalog line is `Tools from the NAME MCP server.`, 
 it stays the same when the server connects or fails: the catalog is part of the
 agent's instructions, so it never carries the server's own instructions or title.
 Write a `description`: the agent decides whether to load the server from it.
-A server below `"operator"` authority is listed as `Tools from the NAME MCP server.`
-instead, whatever its `description` (see below). `/mcp tools NAME` lists the tools either way.
+A server below `"operator"` authority is not in the catalog: its entry goes out as a block
+of framed data at the server's authority, reading `Tools from the NAME MCP server.` whatever
+its `description` (see below). `/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -264,10 +265,14 @@ Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
 authority what the server adds mid-conversation, such as its instructions, has with
 the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
-instructions. An on-demand server below `"operator"` is listed in the catalog as
-`Tools from the NAME MCP server.`, not by its `description` or its own instructions.
-An unrecognized value is an error. Its tool names and descriptions
-still reach the model as the server wrote them.
+instructions. An on-demand server below `"operator"` is left out of the catalog: its entry goes out as
+framed data at its authority, reading `Tools from the NAME MCP server.` rather than its
+`description` or its own instructions, and the model still loads it by its id.
+An unrecognized value is an error. Below `"operator"` (at `"user"` or `"none"`), the server's tool
+names and descriptions don't reach the model as tool definitions either: it gets
+one `call_mcp_<hash>_tool` gate tool (named by a hash of the server id, which stays out of tool definitions) and the server's tools as a catalog sent as data.
+Because the model calls them through that gate tool, the server's tools are no longer
+callable from code mode's `run_code` or through `ToolBridge`.
 
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
@@ -1405,7 +1410,8 @@ history ends before the load. Reloading it appends what changed; disabling it ap
 note, which doesn't remove the earlier text from the history. Only a capability that contributes
 instructions alone joins the group; one returned as a function, deferred itself, with tools,
 declaring a class authority below operator, or overriding any hook stays bound as before, since a
-group member's hooks apply only while the group is loaded. An instance lowered via `with_authority`
+group member's hooks apply only while the group is loaded. A `Capability`'s `@capability.state`
+keys join the group with it too, and are stated once the group loads. An instance lowered via `with_authority`
 can join, but its instructions still arrive as framed data. Unloading or reloading a plugin loaded
 before the conversation began still changes the instructions. With `--agent`, an agent that has no
 on-demand capability gains the `load_capability` tool when the first such group is bound, which
