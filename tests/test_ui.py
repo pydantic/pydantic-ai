@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from pydantic_ai import Agent, RunContext, ToolOutput, _utils
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ReinjectSystemPrompt
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ProcessHistory, ReinjectSystemPrompt
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
@@ -1902,6 +1902,29 @@ async def test_run_stream_native_metadata_forwarded():
     assert run_result_event.result.metadata == {'ui': 'native'}
 
 
+async def test_run_stream_explicit_name_not_overwritten():
+    """An explicit `name` is kept by `run_stream`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    agent = Agent(model=TestModel(custom_output_text='explicit name'), name='explicit')
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    adapter = DummyUIAdapter(agent, request)
+
+    events = [event async for event in adapter.run_stream()]
+
+    assert agent.name == 'explicit'
+    assert events
+
+
+async def test_run_stream_native_explicit_name_not_overwritten():
+    """An explicit `name` is kept by `run_stream_native`. Not a VCR test: `TestModel` drives the run in-process, with no provider API to record."""
+    agent = Agent(model=TestModel(custom_output_text='explicit native name'), name='explicit')
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')]))
+
+    events = [event async for event in adapter.run_stream_native()]
+
+    assert agent.name == 'explicit'
+    assert events
+
+
 async def test_adapter_dispatch_request(monkeypatch: pytest.MonkeyPatch):
     # The agent carries a capability that recognizes the ref: a `WorkspaceRef` no capability can
     # supply is a `UserError`, and this test is about the forwarding, not that failure.
@@ -2650,6 +2673,54 @@ async def test_adapter_server_mode_replaces_server_context_in_standing_prompt():
     )
 
 
+async def test_adapter_server_mode_replaces_a_rewritten_standing_prompt_and_spares_a_part_sharing_its_timestamp():
+    """A history processor's copy of the stale standing prompt is replaced, by the timestamp it keeps.
+
+    A server system prompt further on that has the same timestamp, as under a coarse clock, is still kept. Not a VCR
+    test: the history rewriting and prompt reinjection it checks happen locally, with no provider response involved.
+    """
+    stale = SystemPromptPart('  Stale prompt  ')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[stale, UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+        ModelRequest(parts=[UserPromptPart('Again'), SystemPromptPart('Server note', timestamp=stale.timestamp)]),
+        ModelResponse(parts=[TextPart('Hello again')]),
+    ]
+
+    def strip_standing_prompt(messages: list[ModelMessage]) -> list[ModelMessage]:
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        parts = [replace(stale, content=stale.content.strip()) if part is stale else part for part in first.parts]
+        return [replace(first, parts=parts), *messages[1:]]
+
+    requests: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'ok'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function),
+        system_prompt='Server prompt',
+        capabilities=[ProcessHistory(strip_standing_prompt)],
+    )
+    adapter = DummyUIAdapter(agent, DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Go')]))
+
+    await _run(adapter, history)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'system-prompt: Server prompt',
+            'user-prompt: Hi',
+            'text: Hello',
+            'user-prompt: Again',
+            'user-prompt: <system>Server note</system>',
+            'text: Hello again',
+            'user-prompt: Go',
+        ]
+    )
+
+
 def test_allowed_file_url_schemes_visible_in_base_adapter_signatures():
     from_request_parameters = inspect.signature(DummyUIAdapter.from_request).parameters
     dispatch_request_parameters = inspect.signature(DummyUIAdapter.dispatch_request).parameters
@@ -2924,6 +2995,94 @@ async def test_server_message_history_resubmission_keeps_the_stored_tool_results
             'return server-call: noon',
             'return frontend-call: Paris',
             'user-prompt: thanks, and the weather?',
+        ]
+    )
+
+
+async def test_server_message_history_plain_continuation_does_not_warn_for_already_answered_tool_results():
+    """A client that echoes the stored history back resends results the history already holds.
+
+    The server tool's result arrives in the stored history itself, so the history's last response is no
+    longer waiting on the call, but an honest client still sends its copy back with the next turn; it's
+    dropped quietly, and the stored copy stays what the model sees.
+    """
+    agent, requests = _recording_agent()
+    server_call = ModelResponse(parts=[ToolCallPart('get_time', {}, tool_call_id='server-call')])
+    server_result = _with_ui_id(
+        ModelRequest(parts=[ToolReturnPart('get_time', 'noon', tool_call_id='server-call')]), 't1'
+    )
+    stored = [
+        _with_ui_id(ModelRequest.user_text_prompt('what time is it?'), 'u1'),
+        server_call,
+        server_result,
+    ]
+    client_result = _with_ui_id(
+        ModelRequest(parts=[ToolReturnPart('get_time', 'noon-client', tool_call_id='server-call')]), 't1'
+    )
+    client = [
+        _with_ui_id(ModelRequest.user_text_prompt('what time is it?'), 'u1'),
+        server_call,
+        client_result,
+        _with_ui_id(ModelRequest.user_text_prompt('thanks!'), 'u2'),
+    ]
+    adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await _run(adapter, stored)
+
+    assert conversation_view(requests[0]) == snapshot(
+        ['user-prompt: what time is it?', 'call server-call', 'return server-call: noon', 'user-prompt: thanks!']
+    )
+    assert conversation_view(result.all_messages()) == snapshot(
+        [
+            'user-prompt: what time is it?',
+            'call server-call',
+            'return server-call: noon',
+            'user-prompt: thanks!',
+            'text: ok',
+        ]
+    )
+
+
+async def test_server_message_history_mixed_server_and_frontend_continuation_does_not_warn():
+    """A server tool and a frontend tool called together: the client answers the frontend call and echoes the server's.
+
+    The stored history already answers the server call, so its echoed copy drops quietly, while the frontend
+    call, which the history still waits on, takes the client's result.
+    """
+    agent, requests = _recording_agent()
+    stored = [
+        ModelRequest.user_text_prompt('pick a file'),
+        ModelResponse(
+            parts=[
+                ToolCallPart('lookup', {}, tool_call_id='srv-1'),
+                ToolCallPart('pick_file', {}, tool_call_id='front-1'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'server value', tool_call_id='srv-1')]),
+    ]
+    client: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart('lookup', 'client copy', tool_call_id='srv-1'),
+                ToolReturnPart('pick_file', 'a.txt', tool_call_id='front-1'),
+            ]
+        )
+    ]
+    adapter = DummyUIAdapter(agent=agent, run_input=DummyUIRunInput(messages=client), manage_message_history='server')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        await _run(adapter, stored)
+
+    assert conversation_view(requests[0]) == snapshot(
+        [
+            'user-prompt: pick a file',
+            'call srv-1',
+            'call front-1',
+            'return srv-1: server value',
+            'return front-1: a.txt',
         ]
     )
 

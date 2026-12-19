@@ -592,7 +592,8 @@ left as it was), recorded on a `compact_messages` span with `compaction.skipped=
 and applied on a `'manual'` compaction. A `'context_overflow'` is always left to it, as is a turn
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
-made when it would leave no request after the one it precedes (`'request_limit'`). A record a
+made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. A record a
 `FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
 against its usage limits, as core counts a rejected response, though not as a request. A compaction
 emits a `compact_messages` span with the record request's input, cache-read and output tokens.
@@ -814,7 +815,7 @@ To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
 
 `restate` adds the state of the task after the notice: an async function of the `RunContext` that
 returns text, a `CurrentStatePart`, or `None` or an empty string to add nothing. It reaches the model
-in a `<current_state>` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
+in a `<pyai:data kind="reset_compaction.state">` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
 `restate` durable operation of the stable default `id='reset_compaction'`, so a replay reuses the
 recorded result. An exception it raises fails the request, as any hook error does, also as a `TieredCompaction` tier; as a `FallbackCompaction` entry, one of its `fallback_on` errors moves on to the next entry.
 
@@ -861,7 +862,8 @@ When compaction is requested, `SlidingWindowCompaction` discards the oldest whol
 the last `keep_messages`; pass `keep_tokens` instead to retain a minimum amount of original text
 rather than a message count. In their place, right after the standing system prompt, it leaves a
 `CompactionPart` saying "N earlier messages (~T tokens) were left out.", which models receive in the
-same frame as a summary. `preserve_first_user_message=True` (the default) keeps what the user wrote
+same frame as a summary, followed by a note saying that earlier messages were left out and the frame
+records that. `preserve_first_user_message=True` (the default) keeps what the user wrote
 in the first user turn, right after the note, even outside the window, so the agent keeps the
 original task. `keep_messages=0` still keeps the newest message, the request being answered.
 
@@ -1064,8 +1066,8 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 - **Identifiers and metadata:** `openai_user`, `openai_safety_identifier`, `openai_moderation`,
   `xai_user`, `anthropic_metadata`, `google_labels`, `bedrock_request_metadata`
 - **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`,
-  `bedrock_inference_profile`, `google_safety_settings`, `google_model_armor_config`,
-  `google_interactions_safety_settings`
+  `bedrock_inference_profile`, `claude_agent_config_dir`, `google_safety_settings`,
+  `google_model_armor_config`, `google_interactions_safety_settings`
 - **Request headers:** `extra_headers`
 
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
@@ -1140,8 +1142,9 @@ the user's original request and standing constraints. With
 [`keep_user_messages=True`](#keeping-user-messages-keep_user_messages), the newest user turns follow
 the summary verbatim, then any receipt and the kept tail. Passing the removed
 `preserve_first_user_message` raises a `TypeError`. Provider models
-receive it as user-voice text inside `<pyai:conversation_summary>`, saying a separate summarization model
-wrote it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
+receive it as data from the summarization model, in a `<pyai:conversation_summary>` frame
+followed by a note saying the earlier conversation was compacted and the summary stands in for it
+(a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
 wrote it from history that can include tool output. As a compaction part it is a compaction
 boundary, which would reset tool discoveries and on-demand capability loads before it, so Pydantic
 AI records them again after it (see "Tool search discoveries across compaction" and "On-demand
@@ -1508,8 +1511,8 @@ loaded, not a `load_capability` call the model never made. The capability stays 
 stay in the request, and Pydantic AI restates its current instructions in the system voice.
 Summaries leave out every load record, the model's own exchanges included: the re-recorded records,
 never the summary, say what is loaded. Only capabilities the run registers as on-demand are
-recorded. Provider compaction inside a model request is covered for responses that carry `run_id`:
-a history rebuilt without it, such as by a UI adapter, still resets loads and discoveries.
+recorded. Provider compaction inside a model request is covered too, also in a history rebuilt
+without `run_id`, such as by a UI adapter.
 
 `ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its
 load records, so loads survive them.

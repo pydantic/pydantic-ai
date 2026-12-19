@@ -21,7 +21,7 @@ from .abstract import (
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _repeated_id_message,  # pyright: ignore[reportPrivateUsage]
 )
-from .combined import CombinedCapability
+from .combined import CombinedCapability, deactivate_departed
 from .wrapper import WrapperCapability
 
 if TYPE_CHECKING:
@@ -228,6 +228,9 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
             _check_per_step_capability(resolved)
         # Registered on their own, so they carry the source's authority themselves, as the factory's one capability
         # does through the wrapper that stands in for it once per run.
+        if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
+            # The previous step's copies are gone, so an instance both steps resolved has one live copy again.
+            run_state.retire(self.wrapped)
         self.wrapped = self.source._keep_authority(
             CombinedCapability[AgentDepsT]([resolved] if resolved is not None else [])
         )
@@ -491,6 +494,10 @@ async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
         for capability, state in zip(per_step, saved):
             capability._restore(state)  # pyright: ignore[reportPrivateUsage]
         raise
+    if refreshed:
+        # The step no longer has a capability a factory stopped returning: one that was active stops being active here,
+        # before the step's toolsets are prepared without it.
+        await deactivate_departed(ctx)
 
 
 def has_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> bool:

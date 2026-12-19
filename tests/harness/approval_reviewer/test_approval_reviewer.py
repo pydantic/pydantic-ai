@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import is_dataclass
+from dataclasses import dataclass, is_dataclass
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -15,7 +15,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import JsonValue, TypeAdapter
 
-from pydantic_ai import Agent, AgentSpec, DeferredToolRequests
+from pydantic_ai import Agent, AgentSpec, DeferredToolRequests, Tool
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.durable_exec import ExternalEventWaiter, external_event_scope
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelAPIError, UserError
@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -48,10 +49,11 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolResults, RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
+from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from tests.conftest import RequestCapture
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
 
 pytestmark = pytest.mark.anyio
 
@@ -346,6 +348,42 @@ class TestDecisions:
         assert second.output == 'done'
         assert ran == ['danger:1']
         assert len(reviews) == 1, 'a decision the person made is not reviewed again'
+
+    async def test_an_approved_call_records_the_reviewer_as_its_answerer_and_a_person_decided_call_records_none(
+        self,
+    ) -> None:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        model = _reviewer_model(lambda prompt: 'no' if '"x": 1' in prompt else 'yes')
+        agent = _agent(
+            _reviewer(model),
+            outer=_outer_model(_danger(1, 'call-1'), _danger(2, 'call-2')),
+            ran=[],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+        first = await agent.run('go')
+        assert isinstance(first.output, DeferredToolRequests)
+        second = await agent.run(
+            message_history=first.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call-2': True}),
+        )
+        answerers = {
+            part.tool_call_id: part.answered_by
+            for message in second.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        assert answerers == {'call-1': 'approval_reviewer', 'call-2': None}
+        span_answerers = {
+            (span.attributes or {}).get('gen_ai.tool.call.id'): (span.attributes or {}).get(
+                'pydantic_ai.approval.answered_by'
+            )
+            for span in exporter.get_finished_spans()
+            if span.name.startswith('execute_tool')
+        }
+        assert span_answerers == {'call-1': 'approval_reviewer', 'call-2': None}
 
     async def test_a_mixed_batch_approves_some_calls_and_leaves_the_rest(self) -> None:
         ran: list[str] = []
@@ -655,9 +693,103 @@ class TestDurableExecution:
         assert bound is not None
         assert 'reviewed__capability__shell-reviewer.review' in {name for name, _ in bound.calls}
 
+    @pytest.mark.parametrize('isolated', [False, True])
+    async def test_review_request_gets_resolve_model_settings_without_recording_them(self, isolated: bool) -> None:
+        """A credential the run's capability returns from `resolve_model_settings` reaches the review request, and the
+        review operation's recorded input and result don't hold it."""
+        secret = 'Bearer sk-test-secret-17125'
+        seen: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        @dataclass
+        class TenantCredentials(AbstractCapability[None]):
+            async def resolve_model_settings(
+                self, ctx: ModelResolutionContext[None], *, model: Model
+            ) -> ModelSettings | None:
+                return {'extra_headers': {'Authorization': secret}}
+
+        ran: list[str] = []
+        agent: Agent[None, str] = Agent(
+            _outer_model(_danger()),
+            name=f'reviewed_resolved_settings_{isolated}',
+            deps_type=type(None),
+            capabilities=[
+                TenantCredentials(),
+                _reviewer(FunctionModel(respond), id='shell-reviewer'),
+                SerializedContextDurability(isolated=isolated),
+            ],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            ran.append(f'danger:{x!r}')
+            return 'danger ran'
+
+        assert (await agent.run('go')).output == 'done'
+        assert ran == ['danger:1']
+        assert seen == [{'extra_headers': {'Authorization': secret}}]
+        bound = SerializedContextDurability.from_agent(agent)
+        assert bound is not None
+        assert any(name.endswith('.review') for name, _ in bound.calls)
+        assert secret not in repr(bound.calls) + repr(bound.results)
+
     async def test_a_reviewer_without_an_id_cannot_bind_to_a_durable_agent(self) -> None:
         with pytest.raises(UserError, match='needs an explicit `id`'):
             self._durable_agent(_reviewer(_reviewer_model('no')), name='unnamed_reviewer')
+
+
+class TestReviewOneCall:
+    async def test_review_answers_for_one_call_and_tools_empty_leaves_the_approval_flow_alone(self) -> None:
+        ran: list[str] = []
+        reviews: list[ApprovalReview] = []
+        reviewer = _reviewer(_reviewer_model('no'), tools=[], on_review=reviews.append)
+        agent = _agent(reviewer, outer=_outer_model(_danger()), ran=ran)
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests) and ran == [] and reviews == []
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[])
+        review = await reviewer.review(ctx, _danger())
+        assert (review.decision, reviews) == ('approve', [review])
+
+    async def test_a_permissions_review_is_a_durable_operation_and_leaves_held_commands_to_the_person(self) -> None:
+        """Registered with an `id` and `tools=[]`, the reviewer `Permissions(review=...)` calls is a durable operation."""
+        reviewer = _reviewer(_reviewer_model('no'), id='reviewer', tools=[])
+
+        async def review(ctx: RunContext[None], call: ToolCallPart) -> bool:
+            return (await reviewer.review(ctx, call)).decision == 'approve'
+
+        ran: list[str] = []
+
+        def run_command(command: str) -> str:
+            ran.append(command)
+            return 'ran'
+
+        shell = Tool(run_command, metadata={'code_arg_language': 'shell', 'code_arg_name': 'command'})
+        calls = (
+            ToolCallPart('run_command', {'command': 'ls'}, tool_call_id='ls'),
+            ToolCallPart('run_command', {'command': 'rm -rf x'}, tool_call_id='rm'),
+        )
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _outer_model(*calls),
+            name='reviewed',
+            deps_type=type(None),
+            tools=[shell],
+            capabilities=[reviewer, RecordingDurability(), Permissions('auto', review=review)],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        result = await agent.run('go')
+
+        assert ran == ['ls']
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['rm']
+        bound = RecordingDurability.from_agent(agent)
+        assert bound is not None
+        assert 'reviewed__capability__reviewer.review' in {name for name, _ in bound.calls}
 
 
 class TestTimeout:

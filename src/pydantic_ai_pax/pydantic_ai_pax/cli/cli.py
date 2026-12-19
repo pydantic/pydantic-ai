@@ -14,19 +14,24 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
+from pydantic_ai_pax.cli import config_env
+from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loading_after_trust, untrusted_notice
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Generator, Sequence
+
+    from pydantic import JsonValue
 
     from pydantic_ai.agent import AbstractAgent
     from pydantic_ai_pax.cli.self_update import Relaunch, WebHandoff
-    from pydantic_ai_pax.config import Settings, UpdateChannel
-    from pydantic_ai_pax.config.project_settings import ProjectSettings
+    from pydantic_ai_pax.config import UpdateChannel
+    from pydantic_ai_pax.config.managed import LaunchSettings
     from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.imported_sessions import ImportSource
+    from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
     from pydantic_ai_pax.runtime.worktrees import Worktree
 
 OutputFormat: TypeAlias = Literal['text', 'json']
@@ -146,7 +151,15 @@ def _send_to_live_session(arguments: list[str]) -> None:
     )
     parser.add_argument('target', help='A session ID prefix, as `pax sessions` lists it, or its conversation ID')
     parser.add_argument('text', help='The message; - reads it from stdin')
-    parser.add_argument('--steer', action='store_true', help='Deliver it to a running turn at its next model request')
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument(
+        '--steer', action='store_true', help='Deliver it to a running turn at its next model request (the default)'
+    )
+    timing.add_argument(
+        '--when-idle',
+        action='store_true',
+        help='Deliver it only when the running turn would end, not at its next request',
+    )
     parser.add_argument(
         '--as',
         dest='sender',
@@ -161,7 +174,7 @@ def _send_to_live_session(arguments: list[str]) -> None:
 
     async def send() -> str:
         socket, target = await _live_target(args.target)
-        frame = SendRequest(session=target, text=text, sender=args.sender, steer=args.steer)
+        frame = SendRequest(session=target, text=text, sender=args.sender, steer=not args.when_idle)
         reply = await request(socket, frame)
         return reply.delivered if reply.waiting_for is None else f'{reply.delivered}, waiting for {reply.waiting_for}'
 
@@ -202,6 +215,39 @@ def _days(value: str) -> int:
     return int(value)
 
 
+def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
+    """`pax sessions compact`: store the repeated parts of step checkpoints saved before Pax 0.81 once, as newer ones do.
+
+    The sessions are the ones beside the `settings` database, where Pax opens them.
+    """
+    import sqlite3
+
+    from pydantic_ai_harness.step_persistence import SqliteStepStore
+    from pydantic_ai_pax.config.settings_store import SettingsStore
+    from pydantic_ai_pax.runtime.sessions_db import is_lock_error
+
+    parser = argparse.ArgumentParser(
+        prog='pax sessions compact',
+        description='Shrink the step checkpoints Pax saved in sessions.db before 0.81. Sessions keep running meanwhile.',
+    )
+    parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
+    database = SettingsStore(parser.parse_args(arguments).database).path.with_name('sessions.db')
+    store = SqliteStepStore(database=database, media_store=None)
+    try:
+        compacted = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
+    except sqlite3.OperationalError as exc:
+        if not is_lock_error(exc):
+            raise
+        raise SystemExit(f'{database} stayed locked by another Pax; run it again to compact the rest.') from exc
+    if not compacted:
+        print('Nothing to compact.')
+        return
+    print(
+        f'Stored checkpoints and messages compacted: {compacted}. To return the freed space to the disk, close every Pax '
+        f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}."
+    )
+
+
 def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     """The shortest prefix of each ID, from eight characters up, that no other ID shares."""
     prefixes: dict[str, str] = {}
@@ -215,7 +261,7 @@ def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     return prefixes
 
 
-def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+def run(*, splash: Splash | None = None) -> None:
     """Parse explicit overrides without replacing persisted preferences."""
     parser = argparse.ArgumentParser(description='Pax: streaming Pydantic AI terminal')
     _add_resume_flags(parser)
@@ -345,12 +391,14 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
     if args.command == 'sessions':
         if args.arguments[:1] == ['prune']:
             _prune_sessions(args.arguments[1:], settings=args.database)
+        elif args.arguments[:1] == ['compact']:
+            _compact_sessions(args.arguments[1:], settings=args.database)
         elif args.arguments:
             _send_to_live_session(args.arguments[1:])
         else:
             _list_live_sessions()
         return
-    _launch(args, parser, splash, launcher_env=launcher_env)
+    _launch(args, parser, splash)
 
 
 def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> frozenset[str] | None:
@@ -386,22 +434,7 @@ def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, obje
     return imported.agent, imported.deps, imported.spec_model
 
 
-def _restore_acp_config_dir_env(args: argparse.Namespace, launcher_env: dict[str, str | None] | None) -> None:
-    """Restore launcher config-directory variables before `pax acp` builds its settings store."""
-    if args.command != 'acp' or launcher_env is None:
-        return
-    from pydantic_ai_pax.cli import config_env
-
-    config_env.restore_config_dir_env(launcher_env)
-
-
-def _launch(
-    args: argparse.Namespace,
-    parser: argparse.ArgumentParser,
-    splash: Splash | None,
-    *,
-    launcher_env: dict[str, str | None] | None = None,
-) -> None:
+def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
     """Run the parsed command, or start the session it asks for."""
     try:
         with _frozen_imports(enabled=splash is not None):
@@ -411,11 +444,11 @@ def _launch(
             from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
+            from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
             from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
     finally:
         if splash is not None:
             splash.stop()
-    _restore_acp_config_dir_env(args, launcher_env)
     _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     # Popped so tools and later launches never see them, and the model never reads the web token.
@@ -428,6 +461,9 @@ def _launch(
     try:
         store = SettingsStore(args.database, typed_paths=args.database_as_typed)
         store.path = store.path.resolve()
+        # Read before the `.env` loads, so nothing in it can change which decision is read.
+        launch_trust = WorkspaceTrust.saved(store, Path.cwd())
+        dotenv_after_trust = _load_launch_dotenv(args, Path.cwd(), launch_trust)
         if _ran_without_a_session(args, store):
             return
         if args.command:
@@ -504,7 +540,7 @@ def _launch(
             )
             return
         # `chat` relays stderr itself; this also covers the `git` calls around it.
-        with relay_stderr():
+        with relay_stderr(), loading_after_trust(dotenv_after_trust):
             # Before the session, so commits made during it count as changes on exit.
             launched = worktree or _launched_worktree(relaunched=relaunched)
             try:
@@ -630,6 +666,38 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
         gc.enable()
 
 
+def _load_launch_dotenv(args: argparse.Namespace, launch: Path, trust: 'WorkspaceTrust') -> Path | None:
+    """Load the launch folder's `.env` when the folder is trusted; `launch` when a Yes at this session's question may.
+
+    It loads at startup, before anything reads the environment, for a folder saved as trusted, whatever the command
+    and wherever the workspace is. The terminal session asks about an undecided folder, and `app._decide_trust` loads
+    its `.env` on Yes when that question is about the launch folder's trust scope. Nowhere else is anyone asked, so
+    there, and for a folder you said you don't trust, the `.env` stays unloaded, with a notice. A restart after
+    `/update` runs where the session moved to, with the environment the first start loaded, so it loads nothing.
+    """
+    if _RELAUNCH_LAUNCH_FOLDER in os.environ:
+        return None
+    if trust.trusted:
+        # An editor starts `pax acp` in whatever checkout is open, so even a trusted `.env` doesn't set these for it.
+        launcher_env = config_env.launcher_env_vars() if args.command == 'acp' else None
+        load_launch_dotenv(launch)
+        if launcher_env is not None and (skipped := config_env.restore_launcher_env(launcher_env)):
+            print(
+                f'Ignoring `.env` values `pax acp` takes only from its launcher: {", ".join(skipped)}', file=sys.stderr
+            )
+        return None
+    sessionless = args.login is not None or args.command or args.update
+    asked = (
+        not trust.decided
+        and not (sessionless or args.prompt is not None or args.web)
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
+    if not asked and (notice := untrusted_notice(launch, undecided=not trust.decided)) is not None:
+        print(notice, file=sys.stderr)
+    return launch if asked else None
+
+
 def _resolve_paths(args: argparse.Namespace) -> None:
     """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
     relaunched_as_typed = os.environ.pop(_RELAUNCH_DATABASE_AS_TYPED, '')
@@ -708,15 +776,18 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
 
 def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     """Run `pax config` or `pax plugins` with its arguments, returning what to print."""
-    from pydantic_ai_pax.commands import config_command, plugins_command, refuse_widening
+    from pydantic_ai_pax.commands import config_command, plugins_command, refuse_locked, refuse_widening
     from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
+    from pydantic_ai_pax.config.managed import load_managed_settings
     from pydantic_ai_pax.config.project_settings import load_project_settings
 
     if args.command == 'plugins':
         project = load_project_settings(Path.cwd(), store=store)
         return plugins_command(store, args.arguments, builtin=STOCK_PLUGINS, project=project.plugins)
+    managed = load_managed_settings()
+    refuse_locked(managed, args.arguments)
     refuse_widening(store, args.arguments)
-    return config_command(store, args.arguments)
+    return config_command(store, args.arguments, managed=managed)
 
 
 def _relaunch(
@@ -888,25 +959,27 @@ def _settings_for(
     request_limit: int | None,
     agent: bool = False,
     agent_model: bool = False,
-) -> 'Callable[[ProjectSettings], Settings]':
+) -> 'LaunchSettings':
     """The settings Pax starts with beside a project file: saved ones, then the project's, then the launch flags.
 
-    With `agent`, launched with `--agent`: code mode off. With `agent_model`, no model: the agent's own one is used.
+    The managed settings file, when there is one, sits under the saved settings (its `defaults`) and over every
+    layer (its `locked` keys); a launch flag naming a locked key raises. With `agent`, launched with `--agent`:
+    code mode off. With `agent_model`, no model: the agent's own one is used.
     """
-    from pydantic_ai_pax.config import resolve_settings
+    from pydantic_ai_pax.config.managed import LaunchSettings, load_managed_settings
 
-    def settings_for(project: 'ProjectSettings') -> 'Settings':
-        overrides = store.overrides() | project.overrides
-        if model:
-            overrides['model'] = model
-        if request_limit is not None:
-            overrides['run.request_limit'] = request_limit
-        if agent:
-            overrides |= {'run.code_mode': False, 'run.speculative_code_mode': False}
-        settings = resolve_settings(overrides, stored=True)
-        return settings.model_copy(update={'model': None}) if agent_model else settings
-
-    return settings_for
+    flags: dict[str, JsonValue] = {}
+    if model:
+        flags['model'] = model
+    if request_limit is not None:
+        flags['run.request_limit'] = request_limit
+    return LaunchSettings(
+        store=store,
+        flags=flags,
+        implied={'run.code_mode': False, 'run.speculative_code_mode': False} if agent else {},
+        managed=load_managed_settings(),
+        agent_model=agent_model,
+    )
 
 
 def _enter_worktree(*, name: str, headless: bool, store: 'SettingsStore') -> 'Worktree':
@@ -1140,7 +1213,9 @@ _LOGIN_ALONE = (
     '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
     ' --database: it signs in and exits'
 )
-_SESSIONS_ALONE = '`sessions` takes only `send`, or `prune` with `--database`, and no chat or settings options'
+_SESSIONS_ALONE = (
+    '`sessions` takes only `send`, or `prune` or `compact` with `--database`, and no chat or settings options'
+)
 _UPDATE_ALONE = (
     '--update cannot be combined with config, plugins, sessions, --prompt, --web, --resume, --continue, '
     '--session-id, --agent, --worktree, --model, --request-limit, or --plugin'
@@ -1155,7 +1230,7 @@ def _given(args: argparse.Namespace, names: 'Sequence[str]') -> bool:
 def _refusals(args: argparse.Namespace) -> 'list[tuple[bool, Sequence[str], str]]':
     """Each mode and the options it refuses (none: the mode alone is refused), in the order their errors win."""
     acp = args.command == 'acp'
-    prune = args.arguments[:1] == ['prune']
+    takes_database = args.arguments[:1] in (['prune'], ['compact'])
     return [
         # `--login` alone, or after `acp`, whose options it ignores, as a client may append it.
         (
@@ -1172,10 +1247,22 @@ def _refusals(args: argparse.Namespace) -> 'list[tuple[bool, Sequence[str], str]
             '--fork-session, --worktree, --agent, or --minimal',
         ),
         (args.stock, ('plugin',), '--plugin cannot be combined with --stock'),
-        (args.command == 'sessions' and args.arguments[:1] not in ([], ['send'], ['prune']), (), _SESSIONS_ALONE),
+        (
+            args.command == 'sessions' and args.arguments[:1] not in ([], ['send'], ['prune'], ['compact']),
+            (),
+            _SESSIONS_ALONE,
+        ),
         (
             args.command == 'sessions',
-            ('model', 'prompt', 'request_limit', *(() if prune else ('database',)), 'web', 'port', 'token_file'),
+            (
+                'model',
+                'prompt',
+                'request_limit',
+                *(() if takes_database else ('database',)),
+                'web',
+                'port',
+                'token_file',
+            ),
             _SESSIONS_ALONE,
         ),
         (

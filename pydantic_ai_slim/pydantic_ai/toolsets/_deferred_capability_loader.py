@@ -4,10 +4,13 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+import anyio
 from pydantic import TypeAdapter
 
+from pydantic_ai._capability_activation import activate_capabilities, roll_back_activation
+from pydantic_ai._capability_state import outside_tool_call_scope
 from pydantic_ai._deferred_capabilities import (
     CAPABILITY_LOAD_KIND,
     LoadCapabilityArgs,
@@ -18,6 +21,7 @@ from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMe
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai._utils import BaseExceptionGroup
+from pydantic_ai.capabilities._deactivation import suspends_run
 from pydantic_ai.capabilities.abstract import durable_container_spec
 from pydantic_ai.exceptions import AgentRunError, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
@@ -163,70 +167,129 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         # they treat as authoritative over user and tool-output pressure. They're never in both places, which
         # made models treat them as tool output again. A realtime session has no channel for those parts, so
         # the instructions still ride the return there.
-        prepared = await self._enter_toolsets(capability, capability_id, ctx)
+        with outside_tool_call_scope():
+            prepared = await self._enter_toolsets(capability, capability_id, ctx)
         message = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id)
         result: LoadCapabilityReturn = {'message': message}
         if ctx.realtime:
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
-        tools = capability_tool_names(prepared, capability_id)
+        tools = revealed_tool_names(prepared, capability_id, ctx)
         return ToolReturn(return_value=result, tools=tools or None)
 
     async def _enter_toolsets(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
     ) -> dict[str, ToolDefinition]:
-        """Enter the toolsets `capability` owns, which waited for the load, listing their tools so that setup fails here.
+        """Enter the toolsets `capability` owns, which waited for the load, listing their tools so that setup fails here, and activate it.
 
         Returns the tools the loaded capability will have after the run's `prepare_tools` filters, which the load is named
         from: a tool they remove isn't revealed, even by name. That listing, which can reach the network again, is
         inside the same boundary as the first, so its failure is handled the same way.
 
-        If that fails, whatever was entered exits and the capability stays unloaded: the model reads why. The failure is
-        a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later load tries again until
-        they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the retries. Where a replay of
-        the durable container could set up the toolsets successfully after this failure, the error propagates instead, so
-        the invocation fails and retries. An error the durable engine raises to suspend the run or fail a diverged
-        replay always propagates, unchanged.
+        Its `on_activate` hooks run once the toolsets are entered, so they can use them. If any of that fails,
+        whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
+        why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later
+        load tries again until they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the
+        retries. Where a replay of the durable container could set up the toolsets successfully after this failure, the
+        error propagates instead, so the invocation fails and retries. An error the durable engine raises to suspend the
+        run or fail a diverged replay always propagates, unchanged.
         """
         owned = owned_toolsets(self, capability)
+        activated: list[AbstractCapability[AgentDepsT]] = []
         spec = durable_container_spec(list(ctx.capabilities.values()))
         engine_errors = (*spec.control_flow_error_types, *spec.nondeterminism_error_types) if spec is not None else ()
         try:
             for toolset in owned:
                 await toolset.activate_and_list_tools(ctx)
+            activated = await activate_capabilities(ctx, loading=capability_id)
             loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
-            return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
-        except engine_errors:
-            # The engine suspending the run, or failing a replay that diverged: the run must end here, as it does when
-            # a direct tool call raises one. What was entered exits with the run.
-            raise
-        except Exception as error:
-            for toolset in owned:
-                # A failing exit is secondary to the load error, which is chained below, and its message can hold
-                # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
-                with suppress(Exception):
-                    await toolset.deactivate()
-            if _replay_may_not_fail_alike(spec):
-                # Nothing records this failure, so on a replay the setup may succeed where this one failed, and the run
-                # would take the success branch against the recorded failure's response. Failing the invocation
-                # retries it, as a connect failure at run start does. What the engine
-                # records is the message, naming the error's type alone, as for the model: the error's own message can
-                # hold a URL with credentials in its query. Our own errors (a misconfiguration, a limit, a model API
-                # error) are raised as they are, so the engine treats them as it does elsewhere instead of as a failure
-                # worth retrying.
-                if isinstance(error, UserError | AgentRunError):
-                    raise
-                raise RuntimeError(
-                    LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
-                        capability_id=capability_id, error=_describe_error(error)
-                    )
-                ) from error
-            if ctx.retry < ctx.max_retries:
-                template, exception = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE, ModelRetry
-            else:
-                template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
-            raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
+            tool_defs = {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
+            _refuse_gated_tools_in_session(tool_defs, capability_id, ctx)
+            return tool_defs
+        except BaseException as error:
+            # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
+            # activated either way, and the cleanup is shielded so the cancellation can't skip it. Its activation is
+            # kept when a durable engine suspends the run, which isn't over: the resumed run deactivates it at its end.
+            rollback_errors = await _roll_back_load(ctx, error, activated, owned)
+            # A cancellation, the error a durable engine suspends the container with (an `on_activate` that
+            # waits durably on Absurd or pgtask), or the one it fails a diverged replay with passes through
+            # unchanged: turning it into a failed load would let the task run on past a wait it never recorded.
+            if isinstance(error, _GatedInSession) and rollback_errors:
+                # The refusal stands, and doesn't consume retries; a failed rollback is chained onto it for logs.
+                raise error from ExceptionGroup('Rolling back the refused load failed', rollback_errors)
+            if not isinstance(error, Exception) or isinstance(error, (*engine_errors, _GatedInSession)):
+                raise
+            if rollback_errors:
+                error = ExceptionGroup(
+                    'Loading the capability failed, and so did rolling back its activation', [error, *rollback_errors]
+                )
+            _raise_load_failure(ctx, capability_id, error, spec)
+
+
+async def _roll_back_load(
+    ctx: RunContext[AgentDepsT],
+    error: BaseException,
+    activated: list[AbstractCapability[AgentDepsT]],
+    owned: list[CapabilityOwnedToolset[AgentDepsT]],
+) -> list[Exception]:
+    """Undo a failed load, shielded from cancellation, returning what rolling back its activation raised."""
+    rollback_errors: list[Exception] = []
+    with anyio.CancelScope(shield=True):
+        if not suspends_run(ctx, error):
+            rollback_errors = await roll_back_activation(ctx, activated)
+        for toolset in owned:
+            # A failing exit is secondary to the load error, which is chained, and its message can hold
+            # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
+            with suppress(Exception):
+                await toolset.deactivate()
+    return rollback_errors
+
+
+class _GatedInSession(ToolFailed):
+    """A load a realtime session refuses, once entering the capability's toolsets showed its tools need a gate tool."""
+
+
+def _refuse_gated_tools_in_session(
+    tool_defs: Mapping[str, ToolDefinition], capability_id: str, ctx: RunContext[Any]
+) -> None:
+    """Refuse loading `capability_id` in a realtime session if its tools, now listed, have definitions below operator.
+
+    The session refuses such tools when it opens if it can tell then: tools already listed, a
+    `DefinitionAuthorityToolset` below `'operator'` beneath a deferred capability, or a toolset that lists without
+    being entered. Definitions only lowered once the capability's toolsets are entered show here, and a session can't
+    offer them (see `_reject_realtime_gated_tools`), so the load fails rather than reporting tools the model can't use.
+    """
+    from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
+
+    if ctx.realtime and any(_gets_gate(tool_defs[name]) for name in capability_tool_names(tool_defs, capability_id)):
+        raise _GatedInSession(
+            f"Capability {capability_id!r} can't be loaded in this session: its tools have definitions written below "
+            "operator authority, which a realtime session can't offer. Continue without it."
+        )
+
+
+def _raise_load_failure(
+    ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
+) -> NoReturn:
+    """Raise what a failed load of `capability_id` becomes, once nothing of it is left entered or activated."""
+    if _replay_may_not_fail_alike(spec):
+        # Nothing records this failure, so on a replay the setup may succeed where this one failed, and the run
+        # would take the success branch against the recorded failure's response. Failing the invocation retries
+        # it, as a connect failure at run start does. What the engine records is the message, naming the error's
+        # type alone, as for the model: the error's own message can hold a URL with credentials in its query. Our
+        # own errors (a misconfiguration, a limit, a model API error) are raised as they are, so the engine treats
+        # them as it does elsewhere instead of as a failure worth retrying.
+        if isinstance(error, UserError | AgentRunError):
+            raise error
+        raise RuntimeError(
+            LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(capability_id=capability_id, error=_describe_error(error))
+        ) from error
+    if ctx.retry < ctx.max_retries:
+        template, exception = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE, ModelRetry
+    else:
+        template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
+    raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
 
 
 def _replay_may_not_fail_alike(spec: DurabilityEngineSpec | None) -> bool:
@@ -302,6 +365,15 @@ async def resolve_capability_block_instructions(
         # Attributed to the capability, as `CapabilityOwnedToolset.get_instructions` would: what the toolset enqueues
         # while resolving them is held to the capability's authority.
         parts.extend(await collect_toolset_instructions(ts.live, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
+
+    # What a gate tool of the capability's calls, below `'operator'`: its catalog, with the rest of a block that is
+    # itself below `'operator'`. An operator block never carries it: the catalog is stated at its own authority.
+    if capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
+        from ._definition_gate import gate_catalogs
+
+        for group, catalog, _ in await gate_catalogs(toolset, ctx):
+            if group.owner is capability:
+                parts.append(catalog)
 
     source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]
@@ -480,6 +552,19 @@ def _load_calls_in(response: ModelResponse, capability_id: str) -> list[LoadCapa
 def capability_tool_names(tool_defs: Mapping[str, ToolDefinition], capability_id: str) -> list[str]:
     """The tools a load of `capability_id` reveals, the same for a model's load and a load from code."""
     return sorted(name for name, tool_def in tool_defs.items() if tool_def.capability_id == capability_id)
+
+
+def revealed_tool_names(
+    tool_defs: Mapping[str, ToolDefinition], capability_id: str, ctx: RunContext[AgentDepsT]
+) -> list[str]:
+    """The tools a load of `capability_id` reveals, listed under the gate, as the model sees them.
+
+    A tool whose definition is below `'operator'` is revealed as its gate tool, once.
+    """
+    from ._definition_gate import visible_tool_names
+
+    names = capability_tool_names(tool_defs, capability_id)
+    return visible_tool_names([tool_defs[name] for name in names], ctx)
 
 
 def registered_beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:

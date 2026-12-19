@@ -3,7 +3,7 @@
 Harness capabilities that touch files or run commands (`Coder`, `FileSystem`, `Shell`, `RepoContext`,
 `Macroscope`) act in the run's **workspace**, never on a path they pick themselves. Attach the
 workspace as its own capability: `LocalWorkspace` for this machine, or `ModalSandbox` / `E2BSandbox` /
-`RenderSandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
+`RenderSandbox` / `Agent37Sandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
 precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 `building-pydantic-ai-agents` skill's WORKSPACES.md reference; this file covers the harness side.
 
@@ -14,7 +14,7 @@ precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 | General coding agent: investigate, edit, test, delegate | `Coder()` + a workspace |
 | Narrower agent: file tools and/or commands with policy (allowlists, patterns, read-only) | `FileSystem()` and/or `Shell()` + a workspace |
 | Files and commands start in a specific directory | `FileSystem` / `Shell` / `Coder(working_dir='./repo')`, `LocalWorkspace('./repo')` (for `env`, `read_only`, `authority`), or `working_dir=` on a sandbox |
-| Untrusted model or repo, or no access to this machine | Swap `LocalWorkspace` for `ModalSandbox()` / `E2BSandbox()` / `RenderSandbox()` / `SpritesSandbox()` / `DaytonaSandbox()` / `BoxdSandbox()` / `BedrockAgentCoreSandbox()`; tool capabilities stay the same. For a repo the operator didn't write, add `authority='none'` (every sandbox and `SSHWorkspace` takes `authority` and `path_authority`, like `LocalWorkspace`) |
+| Untrusted model or repo, or no access to this machine | Swap `LocalWorkspace` for `ModalSandbox()` / `E2BSandbox()` / `RenderSandbox()` / `SpritesSandbox()` / `DaytonaSandbox()` / `BoxdSandbox()` / `BedrockAgentCoreSandbox()`; tool capabilities stay the same. For a repo the operator didn't write, add `authority='none'` (every sandbox and `SSHWorkspace` takes `authority`, a level or a mapping of paths to levels, like `LocalWorkspace`) |
 | Isolation without a cloud account | `SmolSandbox()`: a smolvm microVM on this machine (macOS Apple silicon, Linux x86_64/aarch64 with KVM) |
 | Local microVM with an egress allow-list, or host mounts/ports/secrets | `BoxLiteSandbox(allow_internet_access=True, allowed_hosts=[...])`: a BoxLite micro-VM; `box_options` passes other `boxlite.BoxOptions` |
 | A disposable environment on this machine with Docker or Podman, not a security boundary | `DockerContainer(image='python:3.13-slim')`: a local container on your kernel |
@@ -121,7 +121,8 @@ the type is `Autonomy`),
 files as the agent reads, inlining up to 32,000 characters of them per conversation before switching to pointers; pass a
 `RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `skills=True` (`Skills` over
 the workspace's `.agents/skills` then `.claude/skills`; personal `~/` folders are not read, and a skill below `'operator'`
-authority is offered as data through `list_skills`/`load_skill`; pass a `Skills` to use it in place of the bundled one, or
+authority is offered as data through `list_skills`/`load_skill`, and one at `'user'` is also listed in the conversation
+with its instructions arriving as framed data; pass a `Skills` to use it in place of the bundled one, or
 `False` to leave it out; an explicit `Skills` with the same ID takes precedence), `sub_agents=True` (pass a
 `SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`
@@ -394,7 +395,7 @@ watcher = ShellJobWatcher(
 
 ## AnnounceWorkingDirectory
 
-`AnnounceWorkingDirectory()` adds one instruction line naming the workspace's working directory (The working directory is `/repo`.), so the model uses relative paths. `Shell` and `FileSystem` bring it themselves (not when `defer_loading=True`), and copies merge by its fixed `id`, so the line appears once. Add it yourself when your own tools work in `ctx.workspace`. Asking the workspace starts a sandbox that isn't running before the first request; without a workspace, or with one that is gone, the line is left out.
+`AnnounceWorkingDirectory()` adds one instruction line naming the workspace's working directory (The working directory is `/repo`.), so the model uses relative paths. `Shell` and `FileSystem` bring it themselves (not when `defer_loading=True`: a deferred one names the directory in its own loaded instructions, starting the workspace at the load (at the run's start under durable execution), and leaves the line out when an always-on announcer is active), and copies merge by its fixed `id`, so the line appears once. Add it yourself when your own tools work in `ctx.workspace`. Asking the workspace starts a sandbox that isn't running before the first request; without a workspace, or with one that is gone, the line is left out.
 
 ```python
 from pydantic_ai import Agent
@@ -548,6 +549,16 @@ async def end_conversation(conv: Conversation) -> None:  # or on a TTL sweep
 - `SpritesSandbox(desktop=True)` gives the Sprite a 1280x800 screen for `ComputerUse()`, with a window manager, a
   panel and a terminal, whose programs the first use installs with `apt-get`. A cold wake closes the agent's windows. Within the same run, the display restarts on the next screenshot or action, and
   until then a program started from the shell can't open a window; a later run's first command starts it.
+
+### Agent37Sandbox
+
+Use [`Agent37Sandbox`](https://pydantic.dev/docs/ai/harness/agent37-sandbox/) with
+`AGENT37_API_KEY` or `api_key=`. It creates an `agent37-base` instance on first use.
+Save the ref to reattach and call `destroy(ref)` when finished. Set `metadata` at creation
+to label application-owned instances. See [Agent37 auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep)
+and [auto-delete](https://www.agent37.com/docs/agents-api/instance-auto-delete)
+before setting `auto_sleep` or `auto_delete_seconds`. Inspect timed-out commands
+before rerunning them. See [Agent37 exec timeout behavior](https://www.agent37.com/docs/agents-api/exec#response).
 
 ### KubernetesSandbox
 
@@ -778,7 +789,7 @@ files beneath it. See
 [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks)
 for resolution, labels, and backend requirements.
 Below `'operator'` workspace authority, each walk-up or extra-source file is read at `authority_of(path)` (an
-ancestor or out-of-workspace extra source: its `path_authority` entry's level, else the workspace's), and only
+ancestor or out-of-workspace extra source: its `authority` mapping entry's level, else the workspace's), and only
 `'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
 file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
 (again when it changes).
@@ -793,7 +804,8 @@ whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each d
 conversation, and again on a run's first traversal after the file a note inlined changed
 (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
 prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
-(`<context_file_path>`) or `ContextFilePart` (`<context_file path="...">`), from
+(`<pyai:data kind="repo_context.context_file_path">`) or `ContextFilePart`
+(`<pyai:data kind="repo_context.context_file" path="...">`), from
 `pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.

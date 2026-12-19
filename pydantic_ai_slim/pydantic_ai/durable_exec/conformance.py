@@ -294,7 +294,8 @@ class DurableEngineSuite:
       the same, and makes no counted request again. With `can_fork_mid_run`, recovery from the middle of the record
       returns and observes the same, and keeps the units before the cut. When `expected_units` names the units, the
       run records exactly those.
-    - `limited`: the same, and the cell's `check` asserts the limit.
+    - `limited`: the same, except that the cell's `check` asserts the limit, and owns the count of the model
+      requests `expected_units` pins.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching `match`, before the
       refused operation records anything: at build or run start, or mid-run. A refused operation that runs in a unit
       leaves that one unit failed, with no result recorded for it. The units recorded before it are unaffected, so
@@ -503,7 +504,9 @@ class DurableEngineSuite:
             return unit == model_request or unit.startswith(f'{model_request}:')
 
         requests = sum(map(is_request, run.units))
-        if requests != len(calls.made) + calls.follow_ups + 1:
+        cell = self.support.get(name)
+        counted = cell is None or cell.level != 'limited'
+        if counted and requests != len(calls.made) + calls.follow_ups + 1:
             breaks.append(
                 f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
                 'one to answer'

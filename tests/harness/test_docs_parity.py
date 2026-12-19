@@ -157,6 +157,9 @@ _CAPABILITY_PAGE_META = {
     'absurd.md': ('absurd', 'Absurd Durability'),
     'pgtask.md': ('pgtask', 'pgtask Durability'),
     'azure-durable-task.md': ('azure_durable_task', 'Azure Durable Task'),
+    'temporal.md': ('temporal', 'Temporal Durability'),
+    'dbos.md': ('dbos', 'DBOS Durability'),
+    'prefect.md': ('prefect', 'Prefect Durability'),
     'background-tools.md': ('background_tools', 'Background Tools'),
     'code-mode.md': ('code_mode', 'Code Mode'),
     'ipython-code-mode.md': ('ipython_code_mode', 'IPython Code Mode'),
@@ -170,6 +173,7 @@ _CAPABILITY_PAGE_META = {
     'memory.md': ('memory', 'Memory'),
     'pixeltable.md': ('pixeltable', 'Pixeltable'),
     'modal-sandbox.md': ('modal_sandbox', 'Modal Sandbox'),
+    'agent37-sandbox.md': ('agent37_sandbox', 'Agent37 Sandbox'),
     'docker-container.md': ('docker_container', 'Docker Container'),
     'opensandbox-sandbox.md': ('opensandbox_sandbox', 'OpenSandbox'),
     'e2b-sandbox.md': ('e2b_sandbox', 'E2B Sandbox'),
@@ -451,16 +455,12 @@ _TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
 # PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces: it fails
 # as soon as either document gains the section, so both surfaces are documented in the same change.
 _TELEMETRY_PENDING = {
-    'ask_user': '#13153',
     'code_mode': '#13154',
     'compaction': '#13585',
     'approval_reviewer': '#13585',
     'dynamic_workflow': '#13154',
-    'guardrails': '#14249',
     'playwright': '#13585',
-    'spend_limits': '#14250',
     'tool_call_judge': '#13585',
-    'tool_output_limits': '#13151',
 }
 
 _PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}
@@ -470,10 +470,9 @@ def _telemetry_documents(package: Path) -> dict[str, Path]:
     """The README and docs page of `package`, keyed by their path relative to the repository."""
     readme = package / 'README.md'
     documents = {str(readme.relative_to(_ROOT)): readme}
-    page_name = _PAGE_OF_PACKAGE.get(package.relative_to(_PACKAGE).as_posix())
-    # The durability engines that re-export core's integrations (`dbos`, `prefect`, `temporal`) have no docs page here.
-    if page_name is not None:
-        documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
+    # Every package with telemetry has a docs page, including the durable engines since their pages moved here.
+    page_name = _PAGE_OF_PACKAGE[package.relative_to(_PACKAGE).as_posix()]
+    documents[f'docs/harness/{page_name}'] = _DOCS_DIR / page_name
     return documents
 
 

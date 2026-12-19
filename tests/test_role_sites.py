@@ -95,9 +95,10 @@ ROLE_SITES: dict[Site, str] = {
         '`model_request_parameters.instruction_parts`, the same prefix the request already sends, which holds only '
         "'operator' instructions, since a capability's instructions below 'operator' go into history as framed data"
     ),
-    (CORE + 'models/__init__.py', '_announce_tool_availability_delta_messages', SYSTEM_PART): (
-        'KNOWN: #15747: the announcement names newly available tools in system voice and only framing tags are '
-        'kept out of a name, so a tool name that reads as an instruction is restated there verbatim'
+    (CORE + 'models/__init__.py', '_tool_availability_announcement', SYSTEM_PART): (
+        "the framework's fixed announcement for one tool-availability delta: only names matching "
+        '`[A-Za-z0-9_-]{1,64}` (#15747) are stated, and any other revealed tool is counted, so no '
+        'toolset- or server-chosen text beyond an identifier reaches system voice'
     ),
     (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_PART): (
         "system voice only when `_retry_feedback_speaks_for_the_harness`: `'no_output'` feedback whose content is one "
@@ -150,6 +151,11 @@ ROLE_SITES: dict[Site, str] = {
         'tags a `SystemPromptPart` the operator sent or enqueued; a capability part was rendered by authority first '
         '(`render_capability_parts_for_live_channel`), so a part below operator is user text'
     ),
+    (CORE + 'realtime/_session.py', '_wire_user_content', SYSTEM_FRAME): (
+        'tags the note `render_capability_parts_for_live_channel` puts before a capability part below operator, '
+        "fixed framework wording naming the author by an id the operator configured; the part's content stays in the "
+        'framed user body'
+    ),
     (CORE + 'realtime/_utils.py', 'SystemPromptText.__new__', SYSTEM_FRAME): (
         'tags the system-prompt text `_pending_message_text` and `_refresh_instructions` produce'
     ),
@@ -172,6 +178,10 @@ ROLE_SITES: dict[Site, str] = {
     ),
     (CORE + 'realtime/_openai_protocol.py', '_message_item', ROLE_LITERAL): (
         "`role` is typed `Literal['user', 'assistant']`: never a system or developer message"
+    ),
+    (CORE + 'providers/_claude_agent_sessions.py', '_frame', ROLE_LITERAL): (
+        "`role` is typed `Literal['user', 'assistant']`: it relays the user and assistant messages of the request "
+        '`AnthropicModel` built, never a system or developer message'
     ),
     (CORE + 'realtime/google.py', '_seed_turns', ROLE_LITERAL): (
         "`'user'` for a request and `'model'` for a response: seeded system prompts are wrapped as framed user text "

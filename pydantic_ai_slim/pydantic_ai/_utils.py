@@ -1285,7 +1285,7 @@ _MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```
 _MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
-def strip_markdown_fences(text: str) -> str:
+def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
     if text.startswith('{'):
         return text
 
@@ -1297,6 +1297,12 @@ def strip_markdown_fences(text: str) -> str:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:
             return match.group(1)
+        # While a still-open fenced response is streaming there is no closing fence yet, so with `allow_partial`
+        # return the partial JSON so consumers can validate it incrementally. Only a single opening counts as a
+        # stream in progress: with more than one, the partial JSON would also capture text after the object, so
+        # leave such text alone.
+        if allow_partial and not _MARKDOWN_FENCE_OPENING_PATTERN.search(text, opening.end()):
+            return text[opening.end() - 1 :]
 
     return text
 
@@ -1343,6 +1349,29 @@ def get_event_loop() -> asyncio.AbstractEventLoop:
         event_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(event_loop)
     return event_loop
+
+
+def json_nesting_exceeds(text: str, limit: int) -> bool:
+    """Whether the JSON in `text` nests objects and arrays deeper than `limit`, read without parsing it."""
+    depth = 0
+    in_string = escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in '[{':
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in ']}':
+            depth -= 1
+    return False
 
 
 def is_str_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
