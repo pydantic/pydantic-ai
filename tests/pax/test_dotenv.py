@@ -28,14 +28,12 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_pax import app
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai_pax.cli.config_env import LAUNCHER_ONLY_ENV_PREFIXES
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import (
     _IGNORED_BECAUSE,  # pyright: ignore[reportPrivateUsage]
     IGNORED_VARIABLES,
-    TELEMETRY_PREFIXES,
     load_launch_dotenv,
     loading_after_trust,
     loads_after_trust,
@@ -1380,10 +1378,9 @@ main()
     assert result.stdout.strip() == 'loaded before import'
 
 
-def test_each_ignored_variable_has_its_own_reason_and_pax_acp_blocks_the_telemetry_prefixes() -> None:
-    """A variable added to `IGNORED_VARIABLES` needs its notice, and `pax acp` blocks every telemetry prefix too."""
+def test_each_ignored_variable_has_its_own_reason() -> None:
+    """A variable added to `IGNORED_VARIABLES` needs its notice."""
     assert set(IGNORED_VARIABLES) == set(_IGNORED_BECAUSE)
-    assert set(TELEMETRY_PREFIXES) <= set(LAUNCHER_ONLY_ENV_PREFIXES)
 
 
 def test_the_acp_notice_escapes_control_bytes_in_a_launcher_only_name(

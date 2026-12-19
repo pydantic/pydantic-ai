@@ -285,7 +285,7 @@ def _multi_modal_content_identifier(identifier: str | bytes) -> str:
 _validating_tool_args: ContextVar[bool] = ContextVar('_validating_tool_args', default=False)
 """Whether a function tool's arguments from the model are being validated, so a `FileUrl` in them is untrusted.
 
-Only the validators `function_schema` builds for a tool set it: see `_function_schema._ToolArgsValidator`.
+Only the validators `function_schema` builds for a tool set it: see `_function_schema._ModelChosenValueValidator`.
 """
 
 
