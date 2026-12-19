@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.compaction import ResetNoticePart, SlidingWindowCompaction
 
+from ..append_only import OneCallPerResponse, drain_events
 from .c4_transforms_runlevel import is_receipt, is_reset_notice, rebuilt, run_with_processor
 from .capability_runs import PROBES, build_lowered, run_native
 from .test_history_transformations import (
@@ -88,10 +89,13 @@ async def test_summarizing_replaces_history_with_a_summary(tmp_path: Path) -> No
 async def test_the_sliding_window_keeps_the_opening_prompt_and_the_newest_message(tmp_path: Path) -> None:
     """The tool call and its result make way for a receipt naming what was dropped; the first prompt stays."""
     calls = PROBES[_PROBE]
-    native = await run_native(calls, tmp_path / 'native')
-    # Compacted by an agent with the probe's capabilities, in the workspace the history ran in: one without the probe's
-    # tool would record it as withdrawn on a request of its own, which the window of one message would keep instead.
-    capabilities, _ = await build_lowered(calls, tmp_path / 'native')
+    capabilities, observer = await build_lowered(calls, tmp_path / 'native')
+    run = await Agent(
+        OneCallPerResponse(calls.made).model, deps_type=type(None), capabilities=[*capabilities, observer]
+    ).run('go', event_stream_handler=drain_events)
+    native = NativeRun(run.all_messages(), [], observer.params[-1], name=_PROBE, calls=calls)
+    # Compacted by an agent with the probe's own capabilities: one without the probe's tool would record it as
+    # withdrawn on a request of its own, which the window of one message would keep instead.
     agent = Agent(
         TestModel(),
         deps_type=type(None),
