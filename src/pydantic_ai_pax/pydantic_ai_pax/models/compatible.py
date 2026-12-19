@@ -28,11 +28,13 @@ from pydantic_ai.providers.openai import OpenAIAPIKey
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key
+from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key
 from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS, connections
 from pydantic_ai_pax.models.connections import TokenConnection, save_token_connection
-from pydantic_ai_pax.models.profiles import parse_model
+from pydantic_ai_pax.models.profiles import key_name, parse_model
+from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+from pydantic_ai_pax.ui.menus.key_picker import TypedKey, ask_new_key
 
 if TYPE_CHECKING:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -216,14 +218,22 @@ async def connect(context: CommandContext, provider: str) -> str:
     )
 
 
-async def prompt_connection(provider: str = OPENAI) -> Connection | None:
-    """Collect connection details without recording them in history."""
+async def prompt_connection(provider: str = OPENAI, *, account: str | None = None) -> Connection | None:
+    """Collect the URL without recording it in history, then an optional token from `/keys` or typed.
+
+    A typed token is kept for `save_token_connection`, which saves it under `account`'s key name (`provider`'s by
+    default).
+    """
     prompt: PromptSession[str] = PromptSession()
     try:
         url = api_url(await prompt.prompt_async(f'{provider} server URL: '))
-        token = await prompt_api_key(prompt=prompt, label='Token (optional, Enter for none): ', optional=True)
     except (EOFError, KeyboardInterrupt):
         return None
-    if token is None:
+    key = await ask_new_key(
+        name=key_name(account or provider), label='Token (optional)', dialogs=command_dialogs(), optional=True
+    )
+    if key is None:
         return None
-    return Connection(url=url, token=token if isinstance(token, KeyReference) else SecretStr(token))
+    if isinstance(key, TypedKey):
+        return Connection(url=url, token=key.value, pending_key=key)
+    return Connection(url=url, token=key) if key else Connection(url=url)
