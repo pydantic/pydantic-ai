@@ -282,17 +282,12 @@ async def test_a_connection_profiles_typed_key_is_saved_under_its_own_name(
     monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
     """A profile's typed key is saved as `PROVIDER_PROFILE`. Not a VCR test: no provider request runs; the claim is local key naming and storage."""
-    script_command_dialogs(monkeypatch, [Type(text='lab-key')])
     if provider == 'openrouter':
+        script_command_dialogs(monkeypatch, [Type(text='lab-key')])
         method = iter(['down', 'enter'])
         monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
     else:
-
-        class Prompt:
-            async def prompt_async(self, label: str) -> str:
-                return 'http://lab:8000/v1'
-
-        monkeypatch.setattr(compatible, 'PromptSession', Prompt)
+        script_command_dialogs(monkeypatch, [Type(text='http://lab:8000/v1'), Type(text='lab-key')])
     message = await login_command([f'{provider}@lab'], codex=CodexAuth(Console(file=io.StringIO())))
     assert message.startswith(f'{provider}@lab connected')
     name = f'{provider.replace("-", "_").upper()}_LAB'
