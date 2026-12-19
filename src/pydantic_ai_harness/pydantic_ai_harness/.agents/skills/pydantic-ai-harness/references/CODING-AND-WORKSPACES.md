@@ -121,7 +121,8 @@ the type is `Autonomy`),
 files as the agent reads, inlining up to 32,000 characters of them per conversation before switching to pointers; pass a
 `RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `skills=True` (`Skills` over
 the workspace's `.agents/skills` then `.claude/skills`; personal `~/` folders are not read, and a skill below `'operator'`
-authority is offered as data through `list_skills`/`load_skill`; pass a `Skills` to use it in place of the bundled one, or
+authority is offered as data through `list_skills`/`load_skill`, and one at `'user'` is also listed in the conversation
+with its instructions arriving as framed data; pass a `Skills` to use it in place of the bundled one, or
 `False` to leave it out; an explicit `Skills` with the same ID takes precedence), `sub_agents=True` (pass a
 `SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`

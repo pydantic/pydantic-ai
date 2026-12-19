@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, Self, get_args, overload
@@ -15,16 +15,17 @@ from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DurableTraits, Toolset
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
-from pydantic_ai.messages import Authority
+from pydantic_ai.messages import WorkspaceSource
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.workspaces import (
-    AuthorityWorkspace,
     SupportsCommands,
     SupportsRealpath,
     Workspace,
     WorkspaceBackend,
 )
+from pydantic_ai_harness._kept_parts import KeptParts
 from pydantic_ai_harness._workspace import innermost_backend, require_workspace, secondary_workspace
 from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning._scanner import record_flagged
@@ -40,8 +41,10 @@ from pydantic_ai_harness.skills._loader import (
     load_skill_libraries,
     normalize_skill_name,
     same_skill,
-    skip_duplicate_name,
+    settle_name_clash,
+    skill_source,
 )
+from pydantic_ai_harness.skills._parts import SkillListingPart
 from pydantic_ai_harness.skills._toolset import UntrustedSkills, UntrustedSkillsToolset
 
 _MAX_DESCRIPTION_LENGTH = 1024
@@ -58,6 +61,8 @@ _UNTRUSTED_SKILLS_NOTE = (
 
 
 _BUNDLED_PATCH = 'pydantic_ai_harness.coder.bundled_skills'
+_OPERATOR_WINS_PATCH = 'pydantic_ai_harness.skills.operator_wins_name_clash'
+"""Settling a name clash by authority, so a durable run recorded before it replays without asking authority."""
 
 
 @dataclass(frozen=True)
@@ -129,6 +134,9 @@ class Skills(AbstractCapability[AgentDepsT]):
     workspace its library is read from, such as one in a repository the operator doesn't control, is not in the
     catalog, since the model reads the catalog as the operator's instructions: the model calls `list_skills` for
     such skills' names and descriptions, and `load_skill` for one's instructions, which it receives as tool output.
+    A skill at `'user'` authority, such as one in the user's own workspace, is also listed in the conversation, and
+    `load_skill` adds its instructions after its result: framed data attributed to the user's file, never in the
+    instructions, a tool definition or a tool result.
 
     `load` reads the same skills outside a run, for a host that lets a person invoke a skill
     itself; render one with `SkillDefinition.render`.
@@ -196,6 +204,15 @@ class Skills(AbstractCapability[AgentDepsT]):
     _lowered_names: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
     """The skills below `'operator'` authority this run's copy offers, as `for_run` found them; `None` outside a run."""
 
+    _user_skills: tuple[tuple[str, str, WorkspaceSource], ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+    """Each skill at `'user'` authority this run's copy lists, as its name, listing content and source."""
+
+    _listings: KeptParts[SkillListingPart] | None = field(default=None, init=False, repr=False, compare=False)
+    """The listings of `_user_skills`, kept in the conversation. Built at the run's first request rather than in
+    `for_run`, so the parts' timestamps come from a durable engine's clock."""
+
     _runs: WeakValueDictionary[str, Skills[AgentDepsT]] = field(init=False, repr=False, compare=False)
     """Each live run's copy by run ID, shared with the copies, so the shared toolset finds the run's lowered names."""
 
@@ -257,6 +274,7 @@ class Skills(AbstractCapability[AgentDepsT]):
             duplicate_names: `'error'` (the default) fails the run when two different `SKILL.md` files
                 share a name. `'keep_first'` keeps the one from the earlier directory and skips the
                 other with a warning, the way coding agents layer project skills over personal ones.
+                Either way, a skill at `'operator'` authority wins over one below it, in any order, with a warning.
             unknown_names: `'error'` (the default) fails the run when an `include` or `exclude` name
                 matches no skill. `'skip'` ignores that name, for a selection shared by projects that
                 do not all have every skill it names.
@@ -396,8 +414,9 @@ class Skills(AbstractCapability[AgentDepsT]):
 
         The field-by-field default would keep only the last configuration's directories, dropping the
         other libraries. A skill name selected by two configurations must name the same `SKILL.md`, or
-        a byte-identical copy, unless the later configuration has `duplicate_names='keep_first'`. Bundled
-        discovery, as `Coder` adds, is dropped when an explicit configuration is among them.
+        a byte-identical copy, unless the later configuration has `duplicate_names='keep_first'` or only one of
+        the two is at `'operator'` authority, which then wins. Bundled discovery, as `Coder` adds, is dropped when an
+        explicit configuration is among them.
         """
         first = capabilities[0]
         assert isinstance(first, cls)
@@ -414,8 +433,13 @@ class Skills(AbstractCapability[AgentDepsT]):
         return merged
 
     def durable_traits(self) -> DurableTraits:
-        """Bundled discovery's patch, so a durable run recorded before `Coder` bundled skills replays without them."""
-        return DurableTraits(replay_patches=(_BUNDLED_PATCH,)) if self.is_bundled_default() else DurableTraits()
+        """The replay patches `for_run` asks: bundled discovery's, if this is it, and the name clash rule's.
+
+        So a durable run recorded before `Coder` bundled skills replays without them, and one recorded before an
+        `'operator'` skill won a name clash replays without asking authority.
+        """
+        bundled = (_BUNDLED_PATCH,) if self.is_bundled_default() else ()
+        return DurableTraits(replay_patches=(*bundled, _OPERATOR_WINS_PATCH))
 
     def is_bundled_default(self) -> bool:
         """Bundled workspace discovery, which an explicit `Skills` from an earlier layer overrides."""
@@ -456,7 +480,7 @@ class Skills(AbstractCapability[AgentDepsT]):
             offset: The character to start at, to continue a file longer than one read returns.
         """
         try:
-            entries, _ = await self._read(ctx.workspace)
+            entries, _ = await self._read(ctx.workspace, operator_wins=await _operator_wins(ctx))
         except ValueError as error:
             raise ToolFailed(f'The skill libraries cannot be read: {error}') from None
         entry = entries.get(skill)
@@ -498,14 +522,28 @@ class Skills(AbstractCapability[AgentDepsT]):
             if self.is_bundled_default() and not ctx.workspace.attached:
                 return CombinedCapability([])  # Leave workspace validation to Coder.
             require_workspace(ctx.workspace, 'Skills', ctx.messages)
-        entries, skipped = await self._read(ctx.workspace)
+        operator_wins = await _operator_wins(ctx)
+        entries, skipped = await self._read(ctx.workspace, operator_wins=operator_wins)
         self._report_skipped(ctx, entries, skipped)
-        return self._offer(entries, await _lowered(entries), ctx.run_id)
+        lowered = await _lowered(entries)
+        # A durable run recorded before `'user'` skills were listed replays without the listing, so its steps match.
+        listed = (
+            {name: source for name, source in lowered.items() if source.authority == 'user'} if operator_wins else {}
+        )
+        return self._offer(entries, lowered, ctx.run_id, listed=listed)
 
     def _offer(
-        self, entries: dict[str, _Entry], lowered: frozenset[str], run_id: str | None
+        self,
+        entries: dict[str, _Entry],
+        lowered: Mapping[str, WorkspaceSource],
+        run_id: str | None,
+        *,
+        listed: Mapping[str, WorkspaceSource],
     ) -> AbstractCapability[AgentDepsT]:
-        """One deferred capability per `'operator'` skill, plus this capability's run copy for the `lowered` ones."""
+        """One deferred capability per `'operator'` skill, plus this capability's run copy for the `lowered` ones.
+
+        The run copy lists the `listed` skills in the conversation.
+        """
         invocable = [entry for entry in entries.values() if entry.skill.model_invocable]
         trusted = [entry for entry in invocable if entry.skill.name not in lowered]
         offered: list[AbstractCapability[AgentDepsT]] = [_Skill[AgentDepsT](entry.skill) for entry in trusted]
@@ -517,6 +555,11 @@ class Skills(AbstractCapability[AgentDepsT]):
         run = replace_no_init(self)
         run._offers_untrusted = True
         run._lowered_names = frozenset(entry.skill.name for entry in invocable if entry.skill.name in lowered)
+        run._user_skills = tuple(
+            (entry.skill.name, f'{entry.skill.name}: {catalog_description(entry.skill)}', listed[entry.skill.name])
+            for entry in invocable
+            if entry.skill.name in listed
+        )
         if run_id is not None:
             self._runs[run_id] = run
         # Its own id, the one its toolset has: a wrapper such as `PrefixTools` carries this capability's id, and
@@ -554,6 +597,32 @@ class Skills(AbstractCapability[AgentDepsT]):
         """Point at `list_skills` in a run that has skills below `'operator'` authority."""
         return _UNTRUSTED_SKILLS_NOTE if self._offers_untrusted else None
 
+    def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
+        # Only user listings need before_model_request. Still warn for hooks added by subclasses.
+        if self._user_skills:
+            return super()._realtime_uncalled_hooks()
+        return self._realtime_uncalled_hooks_overriding(Skills)
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """List the skills at `'user'` authority in the conversation, unless the history the model sees has them.
+
+        A conversation lists a skill once, again when its listing changed, and again after a compaction dropped it.
+        """
+        # `for_run` returns this capability only as the run's copy, so no other copy gets this hook.
+        assert self._offers_untrusted, 'only the copy `for_run` makes takes part in a run'
+        if self._listings is None:
+            self._listings = KeptParts(
+                [
+                    SkillListingPart(content=content, source=source, skill=name)
+                    for name, content, source in self._user_skills
+                ],
+                key=lambda part: part.skill,
+            )
+        self._listings.enqueue_missing(ctx)
+        return request_context
+
     async def _untrusted_skills(self, ctx: RunContext[AgentDepsT]) -> UntrustedSkills:
         """The lowered skills, read again for a `list_skills` or `load_skill` call, and what that read skipped.
 
@@ -562,11 +631,20 @@ class Skills(AbstractCapability[AgentDepsT]):
         warnings are errors. Where the run's copy isn't reachable, such as in a durable engine's activity, every
         library is read, and only the skills still below `'operator'` are offered.
         """
-        entries, skipped = await self._read(ctx.workspace, only=self._run_lowered_names(ctx))
+        operator_wins = await _operator_wins(ctx)
+        entries, skipped = await self._read(
+            ctx.workspace, only=self._run_lowered_names(ctx), operator_wins=operator_wins
+        )
         lowered = await _lowered(entries)
         return UntrustedSkills(
             skills=[entry.skill for name, entry in entries.items() if name in lowered and entry.skill.model_invocable],
             skipped=[entry.message for entry in skipped],
+            # A durable run recorded before `'user'` skills were loaded as framed data replays its tool results as they
+            # were. This holds only where `load_skill` runs in workflow code: in a durable unit, such as a Temporal
+            # activity, the patch reads `True`, so a call made after the upgrade uses the new rule.
+            user_sources={name: source for name, source in lowered.items() if source.authority == 'user'}
+            if operator_wins
+            else {},
         )
 
     def _run_lowered_names(self, ctx: RunContext[AgentDepsT]) -> frozenset[str] | None:
@@ -597,10 +675,13 @@ class Skills(AbstractCapability[AgentDepsT]):
         return SkillCatalog(skills=skills, skipped=skipped, advice=tuple(self._advice(skills)))
 
     async def _read(
-        self, run_workspace: Workspace | None, *, only: frozenset[str] | None = None
+        self, run_workspace: Workspace | None, *, only: frozenset[str] | None = None, operator_wins: bool = True
     ) -> tuple[dict[str, _Entry], tuple[SkippedSkill, ...]]:
-        """The selected skills by name, and what was skipped; with `only`, just those of the selected skills."""
-        # Where each name's first `SKILL.md` is, whether it was kept or flagged.
+        """The selected skills by name, and what was skipped; with `only`, just those of the selected skills.
+
+        `operator_wins` settles a name clash by authority; see `settle_name_clash`.
+        """
+        # Where the `SKILL.md` holding each name is, whether it was kept or flagged.
         claimed: dict[str, tuple[Workspace, str]] = {}
         by_name: dict[str, _Entry] = {}
         messages: list[SkippedSkill] = []
@@ -618,17 +699,12 @@ class Skills(AbstractCapability[AgentDepsT]):
                 unknown_names=source.unknown_names if only is None else 'skip',
                 confine_to_working_dir=source.confine_to_working_dir,
                 budget=source.budget,
+                operator_wins=operator_wins,
             )
             messages.extend(skipped)
             for skill in skills:
-                previous = claimed.get(skill.name)
-                if previous is not None:
-                    if not await same_skill(previous, (workspace, skill.path)):
-                        messages.append(
-                            skip_duplicate_name(skill.name, previous[1], skill.path, source.duplicate_names)
-                        )
+                if not await _takes_name(skill, workspace, source, claimed, by_name, messages, operator_wins):
                     continue
-                # A flagged skill keeps its name, so a copy in a library that is not scanned cannot take its place.
                 claimed[skill.name] = (workspace, skill.path)
                 if (flagged := _flagged(source.scanner, skill)) is not None:
                     messages.append(flagged)
@@ -660,6 +736,42 @@ class Skills(AbstractCapability[AgentDepsT]):
         if ignored:
             advice.append('Ignoring unsupported Agent Skill behavioral frontmatter fields: ' + '; '.join(ignored))
         return advice
+
+
+async def _operator_wins(ctx: RunContext[object]) -> bool:
+    """Whether this run settles a name clash by authority: not a durable run's replay recorded before that rule.
+
+    `Skills.durable_traits` declares the patch, so the run first asks it before any `for_run`.
+    """
+    return await replay_patched(ctx, _OPERATOR_WINS_PATCH)
+
+
+async def _takes_name(
+    skill: SkillDefinition,
+    workspace: Workspace,
+    source: _SkillSource,
+    claimed: dict[str, tuple[Workspace, str]],
+    by_name: dict[str, _Entry],
+    messages: list[SkippedSkill],
+    operator_wins: bool,
+) -> bool:
+    """Whether `skill`, read from `workspace`, takes its name from the `SKILL.md` that `claimed` it first, if any.
+
+    A flagged skill keeps its name, so a copy in a library that is not scanned cannot take its place, unless that copy
+    is at `'operator'` authority and the flagged one isn't. An `'operator'` skill that takes the name drops the lower
+    one from `by_name`; a lower one that was flagged is already reported, so it isn't reported again as shadowed.
+    """
+    previous = claimed.get(skill.name)
+    if previous is None:
+        return True
+    if await same_skill(previous, (workspace, skill.path)):
+        return False
+    replaces, left_out = await settle_name_clash(
+        skill.name, previous, (workspace, skill.path), source.duplicate_names, operator_wins=operator_wins
+    )
+    if not replaces or by_name.pop(skill.name, None) is not None:
+        messages.append(left_out)
+    return replaces
 
 
 async def _read_text(entry: _Entry, path: str) -> str:
@@ -728,26 +840,7 @@ def _selection(
     return only - exclude if include is None else include & only
 
 
-async def _lowered(entries: dict[str, _Entry]) -> frozenset[str]:
-    """The names of the skills whose `SKILL.md` is below `'operator'` in the workspace each was read from."""
-    return frozenset(
-        [
-            name
-            for name, entry in entries.items()
-            if await _skill_authority(entry.workspace, entry.skill.path) != 'operator'
-        ]
-    )
-
-
-async def _skill_authority(workspace: Workspace, skill_file: str) -> Authority:
-    """The level of the skill whose `SKILL.md` is `skill_file`, with its directory counted as part of `workspace`.
-
-    `authority_of` puts a path outside the working directory at `'none'` unless an `authority` mapping entry covers it,
-    but a library is configured by the operator, and a skill directory in it may link elsewhere, such as to skills
-    shared between projects. Naming the skill's directory at `'operator'` in a wrapper gives it the level of the entry
-    covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's location.
-    The wrapper never raises a level, so a plain workspace offers its skills as before and a lowered one lowers them.
-    """
-    directory = workspace.paths.dirname(await workspace.resolve(skill_file))
-    view = AuthorityWorkspace(workspace, authority={directory: 'operator'})
-    return await view.authority_of(skill_file)
+async def _lowered(entries: dict[str, _Entry]) -> dict[str, WorkspaceSource]:
+    """The source of each skill whose `SKILL.md` is below `'operator'` in the workspace it was read from, by name."""
+    sources = {name: await skill_source(entry.workspace, entry.skill.path) for name, entry in entries.items()}
+    return {name: source for name, source in sources.items() if source.authority != 'operator'}

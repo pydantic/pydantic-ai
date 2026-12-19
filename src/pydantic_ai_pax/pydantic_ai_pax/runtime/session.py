@@ -3190,7 +3190,7 @@ class Session(Generic[DepsT, OutputT]):
                     await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted])
                     raise
                 except Exception as exc:
-                    await self._save_failed_turn(exc, messages)
+                    await self._save_failed_turn(exc, messages, run_id=run_id)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
@@ -3212,14 +3212,20 @@ class Session(Generic[DepsT, OutputT]):
             cancelled.add_note(f'Could not save cancelled turn: {exc}')
             logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
 
-    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage]) -> None:
-        """Report a failed turn's setup errors and save it as `failed` when the session persists conversations."""
+    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage], *, run_id: str) -> None:
+        """Report a failed turn's setup errors, keep what it produced, and save it as `failed` in a stored session."""
         self._close_steering()
         self._report_setup_errors(exc)
         await self._checkpoint.clear()
-        if self.conversations is not None:
+        # A stored session keeps every failed turn. Without a store, keep one only once the model answered
+        # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
+        # not resent with the next prompt.
+        if self.conversations is not None or any(
+            isinstance(message, ModelResponse) and message.parts and message.run_id == run_id for message in messages
+        ):
             self._messages = messages or self._messages
             self._mark_interrupted()
+        if self.conversations is not None:
             await self._save_turn(outcome='failed')
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:
