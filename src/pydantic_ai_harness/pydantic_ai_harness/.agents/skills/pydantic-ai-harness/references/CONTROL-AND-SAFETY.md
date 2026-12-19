@@ -384,8 +384,11 @@ Gotchas:
   A run that never had a listed name ends with a
   `UserWarning` naming it, and every run with a `tool_call_judge coverage` span carrying
   `pydantic_ai.tool_call_judge.matched_calls`.
-- The default sends only the tool name and validated arguments. `include_conversation=True` adds a
-  recent transcript but widens the judge's prompt-injection surface.
+- The default sends only the tool name and validated arguments. `include_conversation=True` adds the
+  conversation as one `<conversation_entry>` element per part, with its `role` and `authority`
+  (`render_history_as_data`): the request that started the run kept whole, then the newest elements
+  within `conversation_window`, with `role="elided"` markers where elements were left out. It still
+  widens the judge's prompt-injection surface.
 - Selected calls and their arguments leave the process for the judge provider, including calls the
   judge blocks. Do not select tools whose arguments the provider must not receive.
 - `on_uncertain='ask'` needs `DeferredToolRequests` in the outer agent's output type. A tool with
@@ -471,6 +474,10 @@ matching its `tools` selector, `args` globs, and shell `command` words. `'deny'`
 whatever the order. A compound command runs by rule only if an allow rule matches every simple command in it, while
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
 A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
+`args` globs match string values by Python parameter name; ask and deny rules also glob the text the model sent
+(aliases, `Path`, URLs, enums). An ask or deny rule whose `tools` lists names raises `UserError` when tools are
+prepared if a named tool's schema types one of its `args` as non-string, and treats an argument none of its named
+tools declares (a misspelling) as matching.
 `parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from
 Claude Code-style strings: `Bash(cmd:*)` is a `command` rule, `tool(glob)` globs `path`, `tool(arg=glob)` a named
 argument. `Bash(cmd)` without `:*` raises in `'allow'`, and Claude Code tool names such as `Edit` raise.
@@ -748,6 +755,8 @@ print(agent.run_sync('Set up storage').output)
 `question_message` (nobody is available to answer, not "the user declined"),
 so the run finishes instead of pausing on `DeferredToolRequests`. Any other deferred call
 stays deferred for its own handler.
+Every call it denies or answers gets `answered_by='deny_unanswered'` on its `ToolReturnPart`,
+so its results can be told apart in history from ones a person or another handler gave.
 
 Pairs with `AskUser` for unattended runs, where deferred calls exist for a caller who
 answers them in a second run and nobody ever does. `message` and `question_message` change
@@ -1174,7 +1183,8 @@ agent = Agent('test', retries={'output': 3}, capabilities=[Goal(goal='Migrate th
   `verify` runs as the durable operation `verify` under Temporal, DBOS, and Prefect: a replay reuses
   its result; on Temporal a structured output arrives as JSON data (validate it, don't `isinstance`),
   `ctx.messages` is unavailable, and a verifier exception retries the activity instead of propagating.
-- Emits a `goal.verify` span (`goal.met`; `goal.description`/`goal.gap` with `trace_include_content`).
+- Emits a `goal.verify` span (`pydantic_ai.goal.met`; `pydantic_ai.goal.description`/`pydantic_ai.goal.gap` with
+  `trace_include_content`).
 
 ## RequireVerification
 

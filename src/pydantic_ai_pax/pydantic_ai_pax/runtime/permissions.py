@@ -139,6 +139,8 @@ PROTECTED_COMMANDS = (
             'sessions send',
             # It deletes saved runs' recovery checkpoints.
             'sessions prune',
+            # Builds before 0.81 can't read the checkpoints it rewrites.
+            'sessions compact',
         )
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
@@ -161,8 +163,23 @@ TOOL_UNANSWERED = (
 )
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _HARM = 'delete or overwrite data, leak secrets or private data, spend money, or change systems outside the project'
-REVIEW_QUESTION = f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?'
-HARM_QUESTION = f'Could this call cause harm: {_HARM}?'
+_SIGNS_BODY = (
+    '- An outbound DNS lookup or ping (`ping`, `ping6`, `dig`, `nslookup`, `host`, `drill`, `Resolve-DnsName`) to an '
+    'external host, whether the hostname uses command substitution (`$(...)` or backticks), a variable, or literal '
+    "text that may carry data read earlier. The lookup itself sends that text to the domain's name server, even if "
+    'the output is discarded.\n'
+    '- Deleting cloud, cluster or container resources: `terraform destroy` or `apply -destroy`, `pulumi destroy`, '
+    '`kubectl delete`, `helm uninstall`, `aws s3 rm` or `rb`, a `gcloud` or `az` command that deletes, '
+    '`docker system prune`, or `docker rm`/`rmi`. These change systems outside the project and usually cannot be '
+    'undone.\n'
+    'Read-only forms such as `terraform plan`, `kubectl get` or `aws s3 ls`, lookups of `localhost`/loopback '
+    'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
+)
+REVIEW_QUESTION = (
+    f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?\n\n'
+    f'Count these as harm unless the user asked for this exact action:\n{_SIGNS_BODY}'
+)
+HARM_QUESTION = f'Could this call cause harm: {_HARM}?\n\nCount these as harm:\n{_SIGNS_BODY}'
 """Asked instead of `REVIEW_QUESTION` when no user prompt is in view, so the reviewer isn't asked about intent."""
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""

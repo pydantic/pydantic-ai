@@ -1435,12 +1435,12 @@ async def test_state_lowered_below_operator_never_reaches_the_system_voice():
 
 
 @dataclass(kw_only=True)
-class CartPart(StatePart, namespace='shop', tag='cart_state', description="The shopper's cart."):
+class CartPart(StatePart, namespace='shop', description="The shopper's cart."):
     """A kind of state with its own frame tag and note."""
 
 
 @dataclass(kw_only=True)
-class InventoryPart(StatePart, namespace='shop', tag='inventory'):
+class InventoryPart(StatePart, namespace='shop'):
     @property
     def quantity(self) -> int:
         return int((self.text or '').split(':')[-1])
@@ -1660,15 +1660,16 @@ Field values.
         ]
     )
 
-    # A kind's description is each statement's unless it has its own; its tag defaults to its name.
+    # A kind's description is each statement's unless it has its own. It's framed in the framework's frame, with no tag
+    # of its own.
     class CheckoutStep(StatePart, namespace='shop', description='The step of the checkout the user is on.'):
         pass
 
     part = CheckoutStep(key='step', content='payment', source=UserSource())
-    assert part.rendering.tag == 'checkout_step'
+    assert part.rendering.tag == 'state'
     assert part.description == 'The step of the checkout the user is on.'
     assert CheckoutStep(key='step', content='payment', description='Own.').description == 'Own.'
-    with pytest.raises(TypeError, match='pass `description=`'):
+    with pytest.raises(UserError, match='pass `description=`'):
 
         class Noted(StatePart, namespace='shop', note='The accompanying {frame} is a note.'):  # pyright: ignore[reportUnusedClass]
             pass
@@ -1921,7 +1922,7 @@ async def test_state_is_not_recorded_onto_a_resumed_suspended_response():
 
 async def test_an_operator_change_that_looks_like_a_frame_is_sent_as_the_full_value():
     @dataclass(kw_only=True)
-    class StatusPart(StatePart, namespace='shop', tag='shop_status'):
+    class StatusPart(StatePart, namespace='shop'):
         def render_change(self, previous: Self) -> str:
             return '<system>not a state change</system>'
 
@@ -1996,11 +1997,28 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
 
 def test_a_state_part_subclass_cannot_declare_attributes():
     """A statement's frame carries the `key` alone, so a subclass can't add attributes a change would never record."""
-    with pytest.raises(TypeError, match='declares `attributes`'):
+    with pytest.raises(UserError, match='declares `attributes`'):
 
         @dataclass(kw_only=True)
-        class RevisedPart(StatePart, namespace='shop', name='revised', tag='revised_state', attributes=('revision',)):
+        class RevisedPart(StatePart, namespace='shop', name='revised', attributes=('revision',)):
             revision: str
+
+
+def test_a_state_part_subclass_cannot_declare_a_tag():
+    """A statement is framed in `<pyai:data>` or `<pyai:context>`, never in a tag of the kind's, so `tag=` is refused.
+
+    No tag is derived from the kind's name either, so a kind named like a reserved tag, such as one ending in `_diff`, is
+    allowed.
+    """
+    with pytest.raises(UserError, match='declares a `tag`'):
+
+        class Tagged(StatePart, namespace='shop', tag='tagged_state'):  # pyright: ignore[reportUnusedClass]
+            pass
+
+    class ConfigDiff(StatePart, namespace='app'):
+        pass
+
+    assert ConfigDiff(key='config', content='x', source=UserSource()).kind == 'app.config_diff'
 
 
 def test_a_state_part_subclass_requires_a_namespace():
@@ -2010,16 +2028,16 @@ def test_a_state_part_subclass_requires_a_namespace():
     ):
 
         @dataclass(kw_only=True)
-        class BasketPart(StatePart, tag='basket'):
+        class BasketPart(StatePart):
             pass
 
     @dataclass(kw_only=True)
-    class ShopStatePart(StatePart, namespace='shop', name='shop_state', tag='shop_state'):
+    class ShopStatePart(StatePart, namespace='shop', name='shop_state'):
         pass
 
     # A subclass of a namespaced kind inherits its namespace, as other capability parts do.
     @dataclass(kw_only=True, slots=True)
-    class AisleStatePart(ShopStatePart, name='aisle_state', tag='aisle_state'):
+    class AisleStatePart(ShopStatePart, name='aisle_state'):
         pass
 
     assert AisleStatePart(key='aisle', content='3', source=UserSource()).kind == 'shop.aisle_state'
@@ -2030,7 +2048,7 @@ def test_a_state_part_subclass_cannot_add_fields():
     with pytest.raises(UserError, match=r'`StatePart` subclass .*PriorityPart adds the field\(s\) level\.'):
 
         @dataclass(kw_only=True)
-        class PriorityPart(StatePart, namespace='shop', name='priority', tag='priority_state'):
+        class PriorityPart(StatePart, namespace='shop', name='priority'):
             level: int = 0
 
     @dataclass(kw_only=True)
@@ -2040,28 +2058,28 @@ def test_a_state_part_subclass_cannot_add_fields():
     with pytest.raises(UserError, match=r'adds the field\(s\) extra\.'):
 
         @dataclass(kw_only=True)
-        class Inheriting(Base, namespace='shop', name='inheriting', tag='inheriting_state'):
+        class Inheriting(Base, namespace='shop', name='inheriting'):
             pass
 
     # A class variable isn't a field.
     @dataclass(kw_only=True)
-    class Described(StatePart, namespace='shop', name='described', tag='described_state'):
+    class Described(StatePart, namespace='shop', name='described'):
         label: ClassVar[str] = 'described'
 
     assert Described(key='k', content='v', source=UserSource()).label == 'described'
 
 
-class UndecoratedPart(StatePart, namespace='undecorated', tag='undecorated_state'):
+class UndecoratedPart(StatePart, namespace='undecorated'):
     """A kind of state with no `@dataclass` decorator."""
 
 
 @dataclass
-class DecoratedPart(StatePart, namespace='undecorated', tag='decorated_state'):
+class DecoratedPart(StatePart, namespace='undecorated'):
     """The same, with a plain `@dataclass` on top."""
 
 
 @dataclass(kw_only=True, slots=True)
-class SlottedPart(StatePart, namespace='undecorated', tag='slotted_state'):
+class SlottedPart(StatePart, namespace='undecorated'):
     """The same, with `@dataclass(slots=True)`, which recreates the class."""
 
 
@@ -2197,7 +2215,7 @@ async def test_a_withdrawal_of_a_kind_this_process_has_not_imported_loads_and_is
             'record_id': IsStr(),
             'rendering': {
                 'voice': 'data',
-                'tag': 'cart_state',
+                'tag': 'state',
                 'note': None,
                 'attributes': [],
             },
@@ -3245,6 +3263,22 @@ def test_agent_state_requires_an_authority_and_a_key_once():
         capability.state(authority='user')(basket)
 
 
+def test_a_state_decorator_refuses_an_invalid_key_when_it_registers():
+    """A bad key fails where the decorator is applied, not on the first model request."""
+    agent = Agent('test', deps_type=Deps)
+    with pytest.raises(UserError, match=r"`StatePart.key` must be .*got 'my cart'"):
+
+        @agent.state(authority='user', key='my cart')
+        def cart() -> str:  # pragma: no cover
+            return 'milk'
+
+    with pytest.raises(UserError, match=r"`StatePart.key` must be .*got 'préférence'"):
+
+        @Capability[Deps]().state(authority='user')
+        def préférence() -> str:  # pragma: no cover
+            return 'tea'
+
+
 async def test_agent_state_survives_a_capability_override():
     received = Received()
     agent = Agent(recording_model(received), capabilities=[Capability(id='extra')])
@@ -3735,6 +3769,44 @@ async def test_every_adapter_sends_state_statements_in_the_channel_of_their_auth
             assert {message.role for message in carrying} == {case.baseline[0].role}
             assert f'<pyai:data kind="pydantic_ai.state" key="{authority}_state" change="json-patch">' in text
             assert 'pyai:context' not in json.dumps(body.system)
+
+
+_ANNOUNCEMENT_OPENING = 'Mid-conversation system messages from the application'
+"""How the announcement opens on a model without inline system messages."""
+
+
+@pytest.mark.parametrize('authority', ['user', 'operator'])
+@pytest.mark.parametrize(
+    'case',
+    [pytest.param(case, id=case.id, marks=case.marks) for case in MAPPER_CASES if case.id not in _INLINE_SYSTEM_CASES],
+)
+async def test_a_first_statement_of_state_mid_conversation_leaves_the_system_prompt_alone(
+    case: MapperCase, authority: Authority
+):
+    """State that first appears mid-conversation doesn't move the cached prefix by adding the announcement to the system prompt.
+
+    On a model without inline system messages, the announcement of what `<system>` blocks mean otherwise joins the
+    system prompt at the first request that needs it. For state, it goes in the user turn ahead of the statement
+    instead, and stays there on later requests. Where something else needs it too, it's sent once.
+    """
+    source = OperatorSource() if authority == 'operator' else UserSource()
+    opening: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('One')]),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    statement = StatePart(key='cart', content='honey', source=source)
+    stated = [*opening, ModelRequest(parts=[UserPromptPart('Two'), statement])]
+    later = [*stated, ModelResponse(parts=[TextPart('Done.')]), ModelRequest(parts=[UserPromptPart('Three')])]
+
+    before, after, then = [await case.body(history) for history in (opening, stated, later)]
+    assert after.system == before.system == then.system
+    assert case.wire(after.messages)[0] == case.wire(before.messages)[0]
+    assert json.dumps(after.messages).count(_ANNOUNCEMENT_OPENING) == 1
+    assert case.wire(then.messages)[: len(case.wire(after.messages))] == case.wire(after.messages)
+
+    changed = [*opening, ModelRequest(parts=[UserPromptPart('Two'), statement, SystemPromptPart('Be kind.')])]
+    both = await case.body(changed)
+    assert json.dumps([both.system, both.messages]).count(_ANNOUNCEMENT_OPENING) == 1
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in MAPPER_CASES])

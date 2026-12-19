@@ -559,7 +559,7 @@ class RequestState:
     """Track which outgoing statements may be repeated if a later hook trims their request."""
 
     def __init__(self, shown: Sequence[ModelMessage]):
-        self.latest = StateFold.of(shown, window=False).parts
+        self.latest = StateFold.of(shown, window=False).parts if may_hold_state(shown) else {}
         self.shown = (
             [replace(m, parts=list(m.parts)) for m in shown if isinstance(m, ModelRequest)] if self.latest else []
         )
@@ -572,6 +572,8 @@ class RequestState:
                 self.latest.pop(key, None)
 
     def dropped(self, messages: Sequence[ModelMessage]) -> dict[StateKey, StatePart]:
+        if not self.latest:
+            return {}
         self.observe(messages)
         kept = _statements_by_record(messages)
         return {key: part for key, part in self.latest.items() if part.record_id not in kept}
@@ -668,7 +670,7 @@ def record_state_after_compaction(
     at all, and on `committed`'s from `history`. Separate a shared tail before recording either view when their
     state differs, so the model never sees the persisted value through an alias.
     """
-    if not _may_state(history) and not _may_state(shown):
+    if not may_hold_state(history) and not may_hold_state(shown):
         return  # No key was ever stated, so there's none to restate: skip comparing and copying the views.
     # A compacted history ends with the request being answered, and what's sent keeps it.
     sent_tail = sent[-1]
@@ -804,7 +806,7 @@ def has_state_parts(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
-def _may_state(messages: Sequence[ModelMessage]) -> bool:
+def may_hold_state(messages: Sequence[ModelMessage]) -> bool:
     """Whether `messages` may hold a statement: a `StatePart`, or an unknown capability part that may be one.
 
     An unknown part may be a statement of a kind this process hasn't imported, which `_revive_unknown_state` reads back.
@@ -856,6 +858,8 @@ def drop_state_a_hook_ended(messages: list[ModelMessage], history: Sequence[Mode
     `record_id`, are left out with it, from copies of the requests holding them; `history` stays as it is. When the hook
     dropped the latest statement with the request holding it, `restate_state_hooks_dropped` states it again after this.
     """
+    if not may_hold_state(history):
+        return messages
     stored = _statement_parts(history)
     if not stored:
         return messages

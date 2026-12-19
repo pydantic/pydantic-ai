@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +74,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     LocalWorkspace,
+    WindowsWorkspace,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -216,9 +218,27 @@ def redacted_setup(include_content: bool = False) -> tuple[InstrumentationSettin
     return InstrumentationSettings(include_content=include_content, tracer_provider=provider), exporter
 
 
-async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) -> None:
+posix_only = pytest.mark.skipif(os.name != 'posix', reason='`LocalWorkspaceBackend` only supports POSIX platforms')
+
+
+@pytest.mark.parametrize(
+    'workspace_provider, workspace_type',
+    [
+        pytest.param('windows', WindowsWorkspace),
+        pytest.param('local', LocalWorkspace, marks=posix_only),
+    ],
+)
+async def test_workspace_identity_is_recorded_without_content(
+    workspace_provider: str,
+    workspace_type: type[WindowsWorkspace] | type[LocalWorkspace],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if workspace_type is WindowsWorkspace:
+        monkeypatch.setattr('pydantic_ai.workspaces.windows._on_windows', lambda: True)
     settings, exporter = redacted_setup(include_content=False)
-    agent = Agent(TestModel(), capabilities=[LocalWorkspace(tmp_path), Instrumentation(settings=settings)])
+    workspace = workspace_type(tmp_path)
+    agent = Agent(TestModel(), capabilities=[workspace, Instrumentation(settings=settings)])
     await agent.run('go')
     run_spans = [
         span
@@ -228,7 +248,7 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert len(run_spans) == 1
     attributes = run_spans[0].attributes
     assert attributes is not None
-    assert attributes['pydantic_ai.workspace.provider'] == 'local'
+    assert attributes['pydantic_ai.workspace.provider'] == workspace_provider
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
 
 
