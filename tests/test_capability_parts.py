@@ -4120,7 +4120,7 @@ _InstructionSettingsChange = Literal['visibility_cleared', 'visibility_moved', '
 class _ChangesTheInstructionSettings(AbstractCapability[Any]):
     """Changes a request parameter that decides what the system prompt says, from a model request hook."""
 
-    hook: Literal['before_model_request', 'prepare_model_request']
+    hook: Literal['before_model_request', 'prepare_model_request', 'wrap_model_request']
     change: _InstructionSettingsChange
     removed: list[str] = field(default_factory=list[str])
 
@@ -4166,6 +4166,17 @@ class _ChangesTheInstructionSettings(AbstractCapability[Any]):
     ) -> ModelRequestContext:
         return self._changed(request_context) if self.hook == 'prepare_model_request' else request_context
 
+    async def wrap_model_request(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: ModelRequestContext,
+        handler: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        if self.hook == 'wrap_model_request':
+            request_context = self._changed(request_context)
+        return await handler(request_context)
+
 
 @pytest.mark.parametrize('authority', ['none', 'user'])
 @pytest.mark.parametrize(
@@ -4177,11 +4188,14 @@ class _ChangesTheInstructionSettings(AbstractCapability[Any]):
         ('before_model_request', 'output_template'),
         # Where each instruction goes is settled before `prepare_model_request` runs; the template is still read.
         ('prepare_model_request', 'output_template'),
+        # A wrapper's handler is held to the same: what it's called with is compared with what the wrapper got.
+        ('wrap_model_request', 'visibility_cleared'),
+        ('wrap_model_request', 'output_template'),
     ],
 )
 def test_a_capability_below_operator_cannot_change_how_the_instructions_are_sent(
     authority: Literal['none', 'user'],
-    hook: Literal['before_model_request', 'prepare_model_request'],
+    hook: Literal['before_model_request', 'prepare_model_request', 'wrap_model_request'],
     change: _InstructionSettingsChange,
 ) -> None:
     """Where each instruction goes and the output instructions' template decide what the system prompt says."""
