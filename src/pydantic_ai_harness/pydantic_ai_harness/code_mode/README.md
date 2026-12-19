@@ -420,7 +420,26 @@ Variables, imports, and function definitions persist between `run_code` calls in
 
 ### Keep the REPL across runs
 
-Each agent run starts a fresh REPL. To keep it across a conversation's runs, pass a `repl_store` with async `load` and `save` methods (`pydantic_ai_harness.code_mode.CodeModeReplStore`): a run that calls `run_code` loads the stored state (Monty's opaque REPL dump) before its first snippet and saves the REPL when it ends. Key it by `ctx.conversation_id`, which stays the same across runs when you pass `conversation_id` or the previous run's `message_history`:
+Each agent run starts a fresh REPL. To keep it across a conversation's runs, pass a `repl_store`: a run that calls `run_code` loads the stored state (Monty's opaque REPL dump) before its first snippet and saves the REPL when it ends. The state is keyed by `ctx.conversation_id`, which stays the same across runs when you pass `conversation_id` or the previous run's `message_history`.
+
+`pydantic_ai_harness.code_mode.FileReplStore` keeps each conversation's state in its own file in the directory you give it, so it also survives a restart of the process:
+
+```python {run_agent="agent"}
+from pydantic_ai import Agent
+from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness.code_mode import FileReplStore
+
+repl_store = FileReplStore('repl_states')
+agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(repl_store=repl_store)])
+```
+
+- The file is named after the conversation ID, so only IDs made of lowercase letters, digits, `-` and `_` are kept, which includes the UUIDs Pydantic AI generates. A run under any other ID keeps its REPL to the run. A run given no `conversation_id` and no history gets a new UUID, so each such one-shot run that calls `run_code` leaves a file of up to `max_bytes`: the store removes nothing on its own, so `delete` conversations you're done with.
+- Monty does not authenticate a saved state, so the directory is refused, with a warning, when it is a symbolic link or another user owns it: nothing in it is read, written, copied or removed, and the run starts fresh. One that others can read or write is made owner-only. A state file itself loads only when it's a regular file and, on POSIX, one this user owns and no one else can write, as the store's own saves leave it, since tightening a directory can't say who wrote a file already in it.
+- Each save replaces the file atomically, readable only by its owner. A state over `max_bytes` (32 MiB by default) isn't saved, and the conversation's previous state is removed.
+- Call `repl_store.copy(source=..., target=...)` when you fork a conversation, so the fork starts from the same REPL, and `repl_store.delete(conversation_id)` when you delete one.
+- A missing state file starts a fresh REPL. One that can't be read or is refused makes `load` raise, so `CodeMode` logs a warning and starts fresh without saving over it. Other file errors are logged as warnings, not raised.
+
+To keep the state somewhere else, such as a database, pass any object with async `load` and `save` methods (`pydantic_ai_harness.code_mode.CodeModeReplStore`). This one keeps it in memory:
 
 ```python
 from pydantic_ai import Agent, RunContext
@@ -1218,7 +1237,7 @@ CodeMode(
     eager=False,  # run statements while run_code streams
     speculate=None,  # read-only tool names, or 'declared'
     monty_sandbox=None,  # http(s):// server root URL, or a pool factory
-    repl_store=None,  # keep the REPL across runs (CodeModeReplStore)
+    repl_store=None,  # keep the REPL across runs (CodeModeReplStore, such as FileReplStore)
     allow_final_output=False,  # let the code submit the run's final output
     dynamic_catalog=True,
 )

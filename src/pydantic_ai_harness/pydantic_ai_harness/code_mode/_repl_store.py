@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+import os
+import re
+import stat
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Generic, Protocol
 
 import anyio
+from anyio.to_thread import run_sync
 from pydantic import TypeAdapter, ValidationError
 from pydantic_monty import MontyError, ResourceLimits
 
 from pydantic_ai import RunContext
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._monty_exec import MontyRunState, call_monty
+from pydantic_ai_harness._private_dir import check_private_dir
 
 _logger = logging.getLogger(__name__)
 
@@ -68,6 +75,188 @@ class CodeModeReplStore(Protocol[AgentDepsT]):
     async def save(self, ctx: RunContext[AgentDepsT], state: bytes | None) -> None:
         """Keep `state` for the next run; `None` means `restart: true` cleared the REPL, so forget it."""
         ...
+
+
+_FILE_NAME_ID = re.compile(r'[0-9a-z_-]+')
+"""Conversation IDs a `FileReplStore` keeps: safe as file names, and lowercase so a case-insensitive file
+system cannot merge two of them."""
+
+
+@dataclass(frozen=True)
+class FileReplStore:
+    """A `CodeModeReplStore` that keeps each conversation's REPL in its own file in `directory`.
+
+    The file is named after `ctx.conversation_id`. A conversation whose ID is not lowercase letters,
+    digits, `-` and `_` keeps its REPL to the run. Every save replaces the file atomically, owner-only.
+    A missing file starts a fresh REPL. One that can't be read or is refused makes `load` raise, so `CodeMode`
+    logs it and starts fresh without saving over it. Other file errors are logged as warnings, not raised.
+
+    A run given no `conversation_id` and no history gets a new UUID from the agent, which names a file
+    too, so each such one-shot run that calls `run_code` leaves a file of up to `max_bytes` behind. The
+    store removes nothing on its own: `delete` a conversation you are done with, or subclass and skip
+    saving for runs you don't continue. Use `copy` when you fork a conversation.
+    """
+
+    directory: str | Path
+    """Where the states are kept, created owner-only on the first save.
+
+    Monty does not authenticate a saved state, so the directory is the only check on who wrote it: one that
+    is a symbolic link or that another user owns is refused, with a warning: nothing in it is read, written,
+    copied or removed, and the run starts fresh. One that others can read or write is made owner-only.
+    """
+    max_bytes: int = field(default=32 * 1024 * 1024, kw_only=True)
+    """A larger state is not saved, and the conversation's previous one is removed, so a REPL holding a
+    runaway value does not fill the disk. The default is 32 MiB."""
+    _deletions: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
+    """How often each ID was deleted, so a write already abandoned to its thread cannot bring a deleted REPL back."""
+
+    def path(self, conversation_id: str) -> Path | None:
+        """Where `conversation_id`'s REPL is kept, or `None` when its ID cannot name a file."""
+        return Path(self.directory) / f'{conversation_id}.bin' if _FILE_NAME_ID.fullmatch(conversation_id) else None
+
+    async def load(self, ctx: RunContext[object]) -> bytes | None:
+        """The REPL saved for this conversation, or `None` when there is none.
+
+        A file that can't be read or is refused raises `OSError` rather than returning `None`, so the run
+        that could not read it does not replace it.
+        """
+        path = self._run_path(ctx)
+        if path is None:
+            return None
+        try:
+            return await run_sync(_read_private, path, abandon_on_cancel=True)
+        except FileNotFoundError:
+            return None
+
+    async def save(self, ctx: RunContext[object], state: bytes | None) -> None:
+        """Replace this conversation's REPL, or forget it when `state` is `None` or over `max_bytes`."""
+        path = self._run_path(ctx)
+        if path is None:
+            return
+        if state is not None and len(state) > self.max_bytes:
+            _logger.warning('Not saving the REPL state: %d bytes is over the %d byte limit', len(state), self.max_bytes)
+            state = None
+        try:
+            if state is None:
+                await run_sync(_unlink, path, abandon_on_cancel=True)
+            else:
+                # Abandoned rather than awaited when `CodeMode` gives up on the save; the write is atomic.
+                deletions = self._deletions.get(path.stem, 0)
+                await run_sync(self._write_unless_deleted, path, state, deletions, abandon_on_cancel=True)
+        except OSError as exc:
+            _logger.warning('Could not save the REPL state %s: %s', path, exc)
+
+    async def copy(self, *, source: str, target: str) -> None:
+        """Give conversation `target` the REPL `source` has now, for a fork.
+
+        A hard link costs nothing and is a true copy, since every save replaces the file rather than
+        writing into it. Where linking fails, such as on a file system without hard links, `target`
+        starts with a fresh REPL.
+        """
+        source_path, target_path = self.path(source), self.path(target)
+        if source_path is None or target_path is None:
+            return
+        try:
+            await run_sync(_link, source_path, target_path)
+        except OSError as exc:
+            _logger.warning('Could not copy the REPL state to %s: %s', target_path, exc)
+
+    async def delete(self, conversation_id: str) -> None:
+        """Remove `conversation_id`'s REPL, including one a save still in flight would leave."""
+        path = self.path(conversation_id)
+        if path is None:
+            return
+        # Counted on the event loop before the unlink starts, so a write in flight sees it once it lands.
+        self._deletions[conversation_id] = self._deletions.get(conversation_id, 0) + 1
+        try:
+            await run_sync(_unlink, path)
+        except OSError as exc:
+            _logger.warning('Could not delete the REPL state %s: %s', path, exc)
+
+    def _run_path(self, ctx: RunContext[object]) -> Path | None:
+        conversation_id = ctx.conversation_id
+        return None if conversation_id is None else self.path(conversation_id)
+
+    def _write_unless_deleted(self, path: Path, state: bytes, deletions: int) -> None:
+        """Write `state`, then remove it again if `delete` ran meanwhile.
+
+        Either `delete` counted before the check below, which then removes the file, or it unlinks
+        after this replaced the file; both orders leave no REPL behind.
+        """
+        _write_atomically(path, state)
+        if self._deletions.get(path.stem, 0) != deletions:
+            path.unlink(missing_ok=True)
+
+
+def _read_private(path: Path) -> bytes:
+    """Read `path` once its directory passes `check_private_dir` and the file is one this user wrote.
+
+    Tightening the directory cannot say who wrote a file already in it, so the file itself must be a regular
+    file this user owns that no one else can write, as the store's own saves leave it; any other is refused.
+    A missing directory or file raises `FileNotFoundError`.
+    """
+    check_private_dir(path.parent, 'REPL state directory', 'read the REPL state from it')
+    # `O_NONBLOCK` so a FIFO planted in the directory is refused below instead of blocking the open.
+    # `O_BINARY` so Windows doesn't open a text-mode descriptor, which would rewrite `\r\n` and stop at `0x1A`.
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    descriptor = os.open(path, flags)
+    with os.fdopen(descriptor, 'rb') as stream:
+        _check_written_by_store(os.fstat(descriptor), path, 'load')
+        return stream.read()
+
+
+def _check_written_by_store(st: os.stat_result, path: Path, action: str) -> None:
+    """Refuse a state file that is not a regular file this user owns and no one else can write."""
+    geteuid = getattr(os, 'geteuid', None)
+    # Off POSIX (Windows) there is no owner to compare, and the mode bits only say whether the file is read-only.
+    if not stat.S_ISREG(st.st_mode) or (
+        geteuid is not None and (st.st_uid != geteuid() or stat.S_IMODE(st.st_mode) & 0o022)
+    ):
+        raise PermissionError(f'REPL state {str(path)!r} was not written by this store; refusing to {action} it.')
+
+
+def _private_dir_exists(directory: Path, purpose: str) -> bool:
+    """Whether `directory` exists, once it passes `check_private_dir`; a missing one leaves nothing to change."""
+    try:
+        check_private_dir(directory, 'REPL state directory', purpose)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _unlink(path: Path) -> None:
+    if _private_dir_exists(path.parent, 'remove the REPL state from it'):
+        path.unlink(missing_ok=True)
+
+
+def _link(source: Path, target: Path) -> None:
+    if not _private_dir_exists(target.parent, 'copy the REPL state there'):
+        return
+    # Cleared even when `source` has no REPL, so a file left under `target` cannot reach the fork.
+    target.unlink(missing_ok=True)
+    try:
+        st = os.lstat(source)
+    except FileNotFoundError:
+        return
+    # Checked as `load` checks it, since the link under `target` would pass `load`'s checks whatever `source` was.
+    _check_written_by_store(st, source, 'copy')
+    # Link `source` itself, not what a symlink swapped in meanwhile points at, where the platform lets us choose.
+    os.link(source, target, follow_symlinks=os.link not in os.supports_follow_symlinks)
+
+
+def _write_atomically(path: Path, state: bytes) -> None:
+    """Replace `path` atomically, so a reader or a hard-linked fork never sees a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    check_private_dir(path.parent, 'REPL state directory', 'save the REPL state there')
+    # `mkstemp` creates the file owner-only: the state holds whatever the REPL did.
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(state)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 @dataclass
