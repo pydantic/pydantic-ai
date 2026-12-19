@@ -790,6 +790,26 @@ class TestStoredMessages:
         await _write(tmp_path / 'sessions.db', "UPDATE conversation_search_runs SET format_version = 'other'")
         assert 'No matches' in await _search(_toolset(sqlite), 'mango')
 
+    async def test_conversation_ids_keep_the_history_a_fork_shares_with_one_left_out(self, tmp_path: Path) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db')
+        question, answer = _user('the shared HERON question'), _reply('an answer')
+        await _seed_run(store, 'source', [question, answer], conversation_id='archived', minute=1)
+        await _seed_run(store, 'fork', [question, answer, _user('a follow-up')], conversation_id='fork', minute=2)
+        source = SqliteIndexedHistorySource(store)
+
+        everything = await source.search('heron', conversation_id=None, run_id=None, limit=10, context_lines=0)
+        fork_only = await source.search(
+            'heron', conversation_id=None, run_id=None, limit=10, context_lines=0, conversation_ids=['fork']
+        )
+        nothing = await source.search(
+            'heron', conversation_id=None, run_id=None, limit=10, context_lines=0, conversation_ids=[]
+        )
+
+        # Across every conversation the fork's copy is inherited history; without its source, it is the fork's own.
+        assert [match.run_id for match in everything] == ['source']
+        assert [(match.run_id, match.conversation_id) for match in fork_only] == [('fork', 'fork')]
+        assert nothing == []
+
     async def test_a_conversation_search_derives_only_its_own_messages(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
