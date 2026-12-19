@@ -415,11 +415,18 @@ class _CapabilityAuthority:
     content you don't fully control, such as one built from a plugin or another team's code: as a class attribute of
     a subclass, or as a field of the capability's own. To lower one instance, use
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]. The ceiling covers what the
-    capability sends mid-conversation, including its tools' `ToolReturn.content`, and its instructions, which below
+    capability sends mid-conversation, including its tools' `ToolReturn.content`, its instructions, which below
     `'operator'` reach the model as [framed data](../capabilities/custom.md#lowered-instructions) instead of as
-    instructions. Below `'operator'` its model request hooks can't write the model's turn either: a response they make
-    up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It doesn't
-    cap its tool names and descriptions or its tools' return values: review or leave those out yourself.
+    instructions, and the tool definitions it supplies through `get_toolset`. Below `'operator'`, those tools share
+    one gate tool and their catalog is stated as data. Tools added through `get_wrapper_toolset` stay native.
+    Below `'operator'` its model request hooks can't write the model's turn either: a response
+    they make up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It
+    doesn't cap its tools' return values: review or leave those out yourself.
+
+    A value that isn't an `Authority`, such as an identity provider's login URL in a field of the capability's own
+    named `authority`, counts as `'none'`: what the capability enqueues and its instructions are framed as data, and
+    its `get_toolset` tools are only offered through a gate tool. Give such a field another name to keep the
+    capability at `'operator'`.
 
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
     default authority of the workspace's files. It can map paths to levels there, and then what the capability
@@ -925,7 +932,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Prepare an emitted event synchronously before immediate listeners or stream delivery."""
 
     def with_authority(self, authority: Authority) -> Self:
-        """Return a copy of this capability whose enqueued parts and instructions carry no more than `authority`.
+        """Return a copy whose enqueued parts, instructions and tool definitions carry no more than `authority`.
 
         Lowers this one instance, where the [`authority`][pydantic_ai.capabilities.AbstractCapability]
         class attribute lowers every instance of a class: for example, one plugin's capability at `'none'` while
@@ -933,11 +940,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         capability already has leaves it where it is. Like the class attribute, it covers what the capability sends
         mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
         prefix: they're stated in history as framed data at that authority, never in the application's voice. It
-        doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability below
-        `'operator'`, whose server's tools are called through one gate tool, with their catalog sent as data
-        (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)). On a container or
-        wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own authority and
-        `authority`, so an `MCP` inside a wrapper lowered below `'operator'` goes through the gate tool too.
+        also covers definitions from `get_toolset`: below `'operator'`, those tools share one gate tool, and their
+        names, descriptions and input schemas are stated in its block as data at that authority (see
+        [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
+        Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
+        Tools added through `get_wrapper_toolset` stay native. The ceiling doesn't cover tool return values.
+        To keep all of a capability's tools native, leave it at `'operator'`.
+        On a container or wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own
+        authority and `authority`.
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))
 
@@ -947,7 +957,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         A capability may have an `authority` of its own that means something else, such as a login URL. That says
         nothing about what it can say, so it carries no authority, rather than failing a capability that never
-        enqueues a capability part.
+        enqueues a capability part. That lowers its instructions and the tool definitions from its `get_toolset`
+        too, as for `'none'`.
         """
         # A subclass can declare `authority` as a mapping of paths to levels, which the base's type doesn't say.
         own = cast('Authority | Mapping[str, Authority]', self.authority)

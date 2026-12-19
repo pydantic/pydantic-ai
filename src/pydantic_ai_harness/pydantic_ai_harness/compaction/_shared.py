@@ -30,6 +30,7 @@ from pydantic_ai._token_estimate import (
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     DataCapabilityPart,
+    InstructionDeltaPart,
     LoadCapabilityCallPart,
     ModelMessage,
     ModelRequest,
@@ -349,8 +350,16 @@ def _replies_to(message: ModelMessage, call_ids: set[str]) -> bool:
 
 
 def _ends_with_empty_request(messages: Sequence[ModelMessage]) -> bool:
-    """Whether *messages* ends with a request with no parts, as core's `compact_history` adds for the next turn."""
-    return len(messages) > 1 and isinstance(last := messages[-1], ModelRequest) and not last.parts
+    """Whether *messages* ends with the request core's `compact_history` adds for the next turn.
+
+    It has no parts, or only the instruction deltas the next turn starts with, such as the withdrawal of a lowered
+    capability's catalog when the compacting agent doesn't have that capability.
+    """
+    return (
+        len(messages) > 1
+        and isinstance(last := messages[-1], ModelRequest)
+        and all(isinstance(part, InstructionDeltaPart) for part in last.parts)
+    )
 
 
 def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:

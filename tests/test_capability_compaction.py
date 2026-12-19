@@ -7,6 +7,7 @@ provider, and the event types and run-context guards, which make no provider req
 from __future__ import annotations
 
 import copy
+import json
 import pickle
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -99,6 +100,7 @@ from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .conftest import IsDatetime, IsInstance, IsStr, conversation_view, try_import
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+from .gated_calls import gate_tool
 
 with try_import() as ui_adapters_available:
     from pydantic_ai.ui.ag_ui import AGUIAdapter
@@ -2238,6 +2240,26 @@ async def test_capability_loads_recorded_again_state_their_instructions_on_the_c
     ] == [(1, 'Weather runbook.')]
 
 
+LOWERED_WEATHER_BLOCK = 'Weather runbook.\n\n' + json.dumps(
+    {
+        'gate_tool': gate_tool('weather'),
+        'toolset': 'weather',
+        'tools': [
+            {
+                'name': 'get_forecast',
+                'input_schema': {
+                    'additionalProperties': False,
+                    'properties': {'city': {'type': 'string'}},
+                    'required': ['city'],
+                    'type': 'object',
+                },
+            }
+        ],
+    }
+)
+"""The block of the `weather` capability below operator authority: its instructions, then its tools' gate catalog."""
+
+
 async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compacted_request():
     """A capability below operator authority keeps its instructions on the compacted request, in the user channel.
 
@@ -2267,13 +2289,13 @@ async def test_lowered_instructions_a_compaction_drops_are_stated_on_the_compact
     assert result.output == 'done'
     assert len(result.compactions) == 1
     # Request 1 is the compacted one. The block is rendered as user-channel data, never as instructions.
-    assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [1, 1, 1]
+    assert [user_channel_statements(messages, LOWERED_WEATHER_BLOCK) for messages in sent] == [1, 1, 1]
     assert [
         (index, part.content, part.authority)
         for index, message in enumerate(result.all_messages())
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
-    ] == [(1, 'Weather runbook.', 'user')]
+    ] == [(1, LOWERED_WEATHER_BLOCK, 'user')]
 
 
 def user_channel_statements(messages: Sequence[ModelMessage], text: str) -> int:
@@ -2323,7 +2345,7 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
     assert result.output == 'done'
     assert len(result.compactions) == 1
     # Request 2 is the compacted one.
-    assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [0, 1, 1, 1]
+    assert [user_channel_statements(messages, LOWERED_WEATHER_BLOCK) for messages in sent] == [0, 1, 1, 1]
     # Its catalog entry is a lowered block of its own, stated once per request, and restated once too.
     assert [user_channel_statements(messages, 'weather: Weather forecasts.') for messages in sent] == [1, 1, 1, 1]
     assert [
@@ -2331,7 +2353,7 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
         for index, message in enumerate(result.all_messages())
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
-    ] == [(1, 'weather: Weather forecasts.', 'user'), (2, 'Weather runbook.', 'user')]
+    ] == [(1, 'weather: Weather forecasts.', 'user'), (2, LOWERED_WEATHER_BLOCK, 'user')]
 
 
 async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
