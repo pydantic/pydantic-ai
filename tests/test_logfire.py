@@ -7106,3 +7106,43 @@ async def test_agent_run_excludes_message_history(capfire: CaptureLogfire):
     )
     run_span = next(span for span in spans if span['name'] == 'invoke_agent agent')
     assert len(run_span['attributes']['pydantic_ai.all_messages']) == 6
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogfire) -> None:
+    """It's identity, not content, so `include_content=False` keeps it.
+
+    This is not a VCR test: it checks which attributes the spans carry, which no provider response changes.
+    """
+    settings = InstrumentationSettings(include_content=False)
+    inner = Agent(TestModel(), name='inner', capabilities=[Instrumentation(settings=settings)])
+    outer = Agent(TestModel(), name='outer', capabilities=[Instrumentation(settings=settings)])
+
+    @outer.tool_plain
+    async def inherit() -> str:
+        return (await inner.run('hi')).output
+
+    @outer.tool_plain
+    async def override() -> str:
+        return (await inner.run('hi', user_id='inner-user')).output
+
+    await outer.run('go', user_id='outer-user')
+
+    # The outer run and the sub-agent that inherits its `user_id` share it; the one with its own keeps its own.
+    spans = capfire.exporter.exported_spans_as_dict()
+    user_ids = sorted(
+        (span['attributes']['gen_ai.operation.name'], span['attributes'].get('user.id')) for span in spans
+    )
+    assert user_ids == snapshot(
+        [
+            ('chat', 'inner-user'),
+            ('chat', 'outer-user'),
+            ('chat', 'outer-user'),
+            ('chat', 'outer-user'),
+            ('execute_tool', 'outer-user'),
+            ('execute_tool', 'outer-user'),
+            ('invoke_agent', 'inner-user'),
+            ('invoke_agent', 'outer-user'),
+            ('invoke_agent', 'outer-user'),
+        ]
+    )

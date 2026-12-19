@@ -166,7 +166,6 @@ SECRETS = {
     'external_tool_result': 'SENTINEL-external-tool-result',
     'model_settings': 'SENTINEL-model-settings',
     'deps': 'SENTINEL-deps',
-    'user_id': 'SENTINEL-user-id',
     'validation_context': 'SENTINEL-validation-context',
     # A user's class names, recorded as `user_class` on the agent run span, and the id a run assigns a
     # capability without one, which is built from the lowercased class name.
@@ -317,6 +316,26 @@ async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> 
     assert [name for name, attributes in spans if 'pydantic_ai.run.metadata.other' in attributes] == []
     assert [name for name, attributes in spans if 'SENTINEL-unnamed-metadata' in str(attributes)] == snapshot(
         ['invoke_agent agent']
+    )
+
+
+async def test_a_realtime_sessions_user_id_is_recorded_without_content() -> None:
+    settings, exporter = redacted_setup(include_content=False)
+    agent = Agent(capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'ok'
+
+    connection = FakeRealtimeConnection(
+        [ToolCall(tool_call_id='call-1', tool_name='lookup', args='{}'), ResponseDone()]
+    )
+    async with agent.realtime(FakeRealtimeModel(connection), user_id='u-1').session() as session:
+        _ = [event async for event in session]
+
+    spans = exporter.get_finished_spans()
+    assert sorted((span.name, (span.attributes or {}).get('user.id')) for span in spans) == snapshot(
+        [('chat fake-realtime', 'u-1'), ('execute_tool lookup', 'u-1'), ('invoke_agent agent', 'u-1')]
     )
 
 
@@ -2076,24 +2095,6 @@ async def _probe_run_deps(settings: InstrumentationSettings) -> None:
     assert read == [SECRETS['deps']]
 
 
-async def _probe_run_user_id(settings: InstrumentationSettings) -> None:
-    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('read_user_id', {})])
-        return ModelResponse(parts=[TextPart('done')])
-
-    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
-    read: list[str | None] = []
-
-    @agent.tool
-    def read_user_id(ctx: RunContext[object]) -> str:
-        read.append(ctx.user_id)
-        return 'read'
-
-    await agent.run('go', user_id=SECRETS['user_id'])
-    assert read == [SECRETS['user_id']]
-
-
 async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     agent = Agent(deps_type=str, capabilities=[Instrumentation(settings=settings)])
     read: list[str] = []
@@ -2109,23 +2110,6 @@ async def _probe_realtime_deps(settings: InstrumentationSettings) -> None:
     async with agent.realtime(FakeRealtimeModel(connection), deps=SECRETS['deps']).session() as session:
         _ = [event async for event in session]
     assert read == [SECRETS['deps']]
-
-
-async def _probe_realtime_user_id(settings: InstrumentationSettings) -> None:
-    agent = Agent(capabilities=[Instrumentation(settings=settings)])
-    read: list[str | None] = []
-
-    @agent.tool
-    def read_user_id(ctx: RunContext[object]) -> str:
-        read.append(ctx.user_id)
-        return 'read'
-
-    connection = FakeRealtimeConnection(
-        [ToolCall(tool_call_id='call-1', tool_name='read_user_id', args='{}'), ResponseDone()]
-    )
-    async with agent.realtime(FakeRealtimeModel(connection), user_id=SECRETS['user_id']).session() as session:
-        _ = [event async for event in session]
-    assert read == [SECRETS['user_id']]
 
 
 EntryPointGroup = Literal['run', 'realtime']
@@ -2243,10 +2227,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         'Handed to tools, instructions and hooks, which no span records it from; a `TemplateStr` `description` '
         'rendered from it is the description, exported by design. The probe has a tool read the sentinel.',
     ),
-    ('run', 'user_id'): NotExported(
-        _probe_run_user_id,
-        'The end user a run is for, handed to tools and hooks as `ctx.user_id`, which no span records it from. The '
-        'probe has a tool read the sentinel.',
+    ('run', 'user_id'): ExportedByDesign(
+        "Identity, not content: the standard `user.id` on the run's spans, per "
+        '`tests/test_logfire.py::test_user_id_is_recorded_on_every_span_of_the_run`.'
     ),
     ('run', 'usage_limits'): NotContent('Request and token counts.'),
     ('run', 'cancellation_token'): NotContent('A handle to cancel the run.'),
@@ -2289,10 +2272,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         reason="A capability's instructions, and a seeded statement of state, in "
         '`test_no_content_reaches_telemetry_from_a_realtime_session`.',
     ),
-    ('realtime', 'user_id'): NotExported(
-        _probe_realtime_user_id,
-        'The end user a session is for, handed to tools as `ctx.user_id`, which no span records it from. The probe '
-        'has a tool read the sentinel.',
+    ('realtime', 'user_id'): ExportedByDesign(
+        "Identity, not content: the standard `user.id` on the session's spans, per "
+        '`test_a_realtime_sessions_user_id_is_recorded_without_content`.'
     ),
     ('realtime', 'usage'): NotContent('Token and request counts to start from.'),
     ('realtime', 'usage_limits'): NotContent('Request and token counts.'),
