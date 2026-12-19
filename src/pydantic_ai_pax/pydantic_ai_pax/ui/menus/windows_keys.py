@@ -28,9 +28,11 @@ def _never_stop() -> bool:
 
 
 def _decode_escape(tail: str) -> str | None:
-    # When two Escape presses arrive back-to-back, the second `\x1b` is read as `tail`;
-    # return Escape instead of letting `parse_key('\x1b', '\x1b')` swallow both.
-    if tail == '\x1b':
+    # Back-to-back Escape presses (`\x1b\x1b` or held Escape) leave only `\x1b` in `tail`;
+    # return Escape instead of swallowing them. ESC-prefixed sequences such as `\x1b\x1b[B`
+    # (Alt+Down) have non-ESC bytes in `tail` and are swallowed cleanly by `parse_key` so
+    # their CSI/SS3 suffix is never left behind in the console buffer.
+    if tail and set(tail) == {'\x1b'}:
         return Key.ESCAPE
     return parse_key('\x1b', tail)
 
@@ -80,7 +82,13 @@ def _read_escape_tail(
     first = _next_escape_char(escape_timeout=escape_timeout, kbhit=kbhit, getwch=getwch, clock=clock, sleep=sleep)
     if not first:
         return ''
-    tail = first
+    tail = ''
+    while first == '\x1b' and len(tail) < _MAX_ESCAPE_TAIL:
+        tail += first
+        first = _next_escape_char(escape_timeout=escape_timeout, kbhit=kbhit, getwch=getwch, clock=clock, sleep=sleep)
+        if not first:
+            return tail
+    tail += first
     if first == 'O':
         tail += _next_escape_char(escape_timeout=escape_timeout, kbhit=kbhit, getwch=getwch, clock=clock, sleep=sleep)
         return tail

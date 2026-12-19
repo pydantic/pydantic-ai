@@ -110,8 +110,8 @@ def test_read_windows_key_waits_for_split_vt_escape_burst() -> None:
 
 
 def test_read_windows_key_swallows_unknown_sequences_and_continues() -> None:
-    # Focus-in, SGR mouse, Alt+x, unknown scan code, capped CSI, and C0 unit-sep.
-    garbage = '\x1b[I\x1b[<0;12;34M\x1bx\xe0\x01\x1b[' + ('1' * 31) + '\x1f'
+    # Focus-in, SGR mouse, Alt+x, ESC-prefixed CSI/SS3 (`\x1b\x1b[B`, `\x1b\x1bOB`), unknown scan code, capped CSI, C0.
+    garbage = '\x1b[I\x1b[<0;12;34M\x1bx\x1b\x1b[B\x1b\x1bOB\xe0\x01\x1b[' + ('1' * 31) + '\x1f'
     console = _FakeConsole(garbage + '\x1b[B')
     assert console.read(timeout=None) == Key.DOWN
     assert not console.kbhit()
