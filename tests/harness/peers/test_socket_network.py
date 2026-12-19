@@ -24,6 +24,8 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import anyio
+import anyio.from_thread
+import anyio.to_thread
 import pytest
 from anyio.abc import SocketListener, SocketStream
 from pydantic import TypeAdapter
@@ -42,6 +44,7 @@ from pydantic_ai_harness.peers import (
     PeerSender,
     read_peer_message,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='Unix sockets and POSIX modes')
@@ -452,7 +455,110 @@ class TestLocalSocketPeerNetwork:
         with pytest.raises(UserError, match=r'above peer directory'):
             async with LocalSocketPeerNetwork(link / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
-        assert not (shared / 'peers').exists()
+
+    async def test_a_parent_another_user_wins_the_race_to_create_is_refused(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mkdir = Path.mkdir
+
+        def mkdir_then_open_up(path: Path, mode: int = 0o777) -> None:
+            mkdir(path, mode)
+            if path.name == 'x':
+                path.chmod(0o777)  # What a directory another user created first looks like.
+
+        monkeypatch.setattr(Path, 'mkdir', mkdir_then_open_up)
+        with pytest.raises(UserError, match=r'above peer directory'):
+            async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root owns every symlink the check would refuse')
+    async def test_a_symlink_another_user_owns_in_the_path_is_refused(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = group / 'trusted'
+        target.mkdir()
+        (group / 'link').symlink_to(target)
+        monkeypatch.setattr(os, 'geteuid', lambda: os.stat(group).st_uid + 1)  # The link is now another user's.
+        with pytest.raises(UserError, match='symlink another user owns'):
+            async with LocalSocketPeerNetwork(group / 'link' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert names(target) == []
+
+    async def test_a_socket_swapped_after_the_check_is_not_chmodded(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        victim = group / 'victim'
+        victim.touch()
+        victim.chmod(0o644)
+        chmod = os.chmod
+
+        def swap_then_chmod(path: str | Path, mode: int, **kwargs: bool) -> None:
+            for socket_path in group.glob('*.sock'):
+                socket_path.unlink()
+                socket_path.symlink_to(victim)
+            chmod(path, mode, **kwargs)
+
+        monkeypatch.setattr(os, 'chmod', swap_then_chmod)
+        async with LocalSocketPeerNetwork(group).join(handle='alice'):
+            pass
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+
+    async def test_a_join_cancelled_between_bind_and_chmod_leaves_nothing(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bind = socket.socket.bind
+
+        def bind_then_cancel(sock: socket.socket, address: str) -> None:
+            bind(sock, address)
+            scope.cancel()
+
+        monkeypatch.setattr(socket.socket, 'bind', bind_then_cancel)
+        with anyio.CancelScope() as scope:
+            async with LocalSocketPeerNetwork(group).join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert names(group) == []
+
+    async def test_a_join_cancelled_after_the_claim_leaves_nothing(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        link = os.link
+
+        def link_then_cancel(source: Path, target: Path) -> None:
+            link(source, target)
+            anyio.from_thread.run_sync(scope.cancel)
+
+        monkeypatch.setattr(os, 'link', link_then_cancel)
+        with anyio.CancelScope() as scope:
+            async with LocalSocketPeerNetwork(group).join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert names(group) == []
+
+    async def test_stalled_registrations_do_not_starve_the_threads_of_the_process(
+        self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        release = threading.Event()
+        stalled = threading.Event()
+        open_file = os.open
+
+        def stalled_open(path: str | Path, *args: int, **kwargs: int | None) -> int:
+            if str(path).endswith('.json'):
+                stalled.set()
+                release.wait(READINESS_WAIT_TIMEOUT)
+            return open_file(path, *args, **kwargs)
+
+        for index in range(48):
+            write_record(group, f'{index:016x}')
+        async with network.join(handle='alice') as alice, anyio.create_task_group() as tasks:
+            monkeypatch.setattr(os, 'open', stalled_open)
+            tasks.start_soon(alice.peers)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await anyio.to_thread.run_sync(stalled.wait)
+                    await anyio.wait_all_tasks_blocked()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    assert await anyio.to_thread.run_sync(int, '7') == 7
+            finally:
+                release.set()
 
     async def test_a_socket_swapped_for_a_symlink_is_not_chmodded(
         self, group: Path, monkeypatch: pytest.MonkeyPatch
@@ -743,6 +849,26 @@ class TestServer:
         async with serve_raw(group, DEAD_ID, b'garbage'), self.member(network, group) as (path, _, bob_id):
             reply = json.loads(await request(path, send_frame(peer_message(bob_id, DEAD_ID))))
             assert reply['delivery']['reason'] == 'unknown sender'
+
+    async def test_a_sender_is_named_by_its_registration_not_by_its_reply(
+        self, network: LocalSocketPeerNetwork, group: Path
+    ) -> None:
+        reply_frame = json.dumps(
+            {
+                'op': 'hello_reply',
+                'instance': 'registered',
+                'info': {'id': DEAD_ID, 'handle': 'alice', 'workspace': '/spoofed'},
+            }
+        )
+        async with (
+            serve_raw(group, DEAD_ID, reply_frame.encode()),
+            self.member(network, group) as (path, inbox, bob_id),
+        ):
+            write_record(group, DEAD_ID, instance='registered')
+            reply = json.loads(await request(path, send_frame(peer_message(bob_id, DEAD_ID))))
+            assert reply['delivery']['status'] == 'queued'
+            (message,) = await inbox.pending()
+            assert message.sender.handle == 'ghost' and message.sender.workspace == ''
 
     async def test_a_sender_answering_as_another_instance_is_refused(
         self, network: LocalSocketPeerNetwork, group: Path

@@ -22,6 +22,7 @@ from uuid import NAMESPACE_URL, uuid5
 from anyio import (
     BrokenResourceError,
     CancelScope,
+    CapacityLimiter,
     DelimiterNotFound,
     IncompleteRead,
     connect_unix,
@@ -205,14 +206,14 @@ def read_registration(record_path: Path, directory: Path) -> tuple[Record, int, 
     return record, record_info.st_ino, socket_info.st_ino
 
 
-async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloReply | None:
+async def probe_record(record_path: Path, directory: Path, ping: Ping, limiter: CapacityLimiter) -> HelloReply | None:
     """The reply of the live member a record registers, removing a stale record and its socket.
 
     A record is stale when its socket refuses connections or is gone. A record whose socket answers as another
     instance belongs to a reused PID: its record and handle claim are removed, and the socket stays. A record or socket that is not private to this
     user is skipped and left in place.
     """
-    registration = await run_sync(read_registration, record_path, directory)
+    registration = await run_sync(read_registration, record_path, directory, limiter=limiter)
     if registration is None:
         return None
     record, record_inode, socket_inode = registration
@@ -220,26 +221,51 @@ async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloR
     try:
         reply = await ping(socket_path)
     except (ConnectionRefusedError, FileNotFoundError):
-        await run_sync(unlink_if_unchanged, socket_path, socket_inode)
-        await run_sync(unlink_if_unchanged, record_path, record_inode)
-        await run_sync(unlink_if_unchanged, claim_path(directory, record.handle), record_inode)
+        await run_sync(unlink_if_unchanged, socket_path, socket_inode, limiter=limiter)
+        await run_sync(unlink_if_unchanged, record_path, record_inode, limiter=limiter)
+        await run_sync(unlink_if_unchanged, claim_path(directory, record.handle), record_inode, limiter=limiter)
         return None
     except TRANSPORT_ERRORS:
         return None
     if reply.instance != record.instance or reply.info.id != record.id:
-        await run_sync(unlink_if_unchanged, record_path, record_inode)
-        await run_sync(unlink_if_unchanged, claim_path(directory, record.handle), record_inode)
+        await run_sync(unlink_if_unchanged, record_path, record_inode, limiter=limiter)
+        await run_sync(unlink_if_unchanged, claim_path(directory, record.handle), record_inode, limiter=limiter)
         return None
-    return reply
+    # The registration, not the socket's reply, decides how a peer is named.
+    return replace(
+        reply, info=replace(reply.info, handle=record.handle, workspace=record.workspace, title=record.title)
+    )
 
 
 def secure_socket(path: Path) -> int:
-    """Restrict the socket at `path` to this user; its inode. A path that is not a socket of this user is refused."""
-    info = path.lstat()
-    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
-        raise UserError(f'Peer socket {path} is not a socket of this user.')
-    path.chmod(0o600)
+    """Restrict the socket at `path` to this user; its inode. A path that is not a socket of this user is refused.
+
+    The mode changes through the checked inode, never through the path, so a swap after the check cannot redirect it.
+    """
+    if sys.platform == 'darwin':  # pragma: no cover
+        info = path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+            raise UserError(f'Peer socket {path} is not a socket of this user.')
+        path.chmod(0o600, follow_symlinks=False)
+        return info.st_ino
+    descriptor = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+            raise UserError(f'Peer socket {path} is not a socket of this user.')
+        os.chmod(f'/proc/self/fd/{descriptor}', 0o600)
+    finally:
+        os.close(descriptor)
     return info.st_ino
+
+
+def refuse_foreign_symlinks(directory: Path) -> None:
+    """`Path.resolve` follows a symlink another user planted in a sticky directory, so none may be in the path."""
+    for component in (directory, *directory.parents):
+        with suppress(FileNotFoundError):
+            link = component.lstat()
+            if stat.S_ISLNK(link.st_mode) and link.st_uid not in (os.geteuid(), 0):
+                raise UserError(f'{component}, in peer directory {directory}, is a symlink another user owns.')
 
 
 def prepare_directory(directory: Path) -> Path:
@@ -249,24 +275,24 @@ def prepare_directory(directory: Path) -> Path:
     """
     if not directory.is_absolute():
         raise UserError(f'Peer directory {directory} must be an absolute path.')
+    uid = os.geteuid()
+    refuse_foreign_symlinks(directory)
     resolved = directory.resolve()
-    for parent in resolved.parents:
-        if not parent.exists():
-            continue
-        above = parent.stat()
-        sticky_root = above.st_uid == 0 and above.st_mode & stat.S_ISVTX
-        if above.st_uid not in (os.geteuid(), 0) or (above.st_mode & 0o022 and not sticky_root):
-            raise UserError(
-                f'{parent}, above peer directory {directory}, can be changed by another user or group: '
-                'use a directory under one only you can change.'
-            )
     for missing in reversed([resolved, *resolved.parents]):
         if not missing.exists():
             with suppress(FileExistsError):  # Not a directory: the check below reports it.
                 missing.mkdir(mode=0o700)
+    for parent in resolved.parents:
+        above = parent.stat()
+        sticky_root = above.st_uid == 0 and above.st_mode & stat.S_ISVTX
+        if above.st_uid not in (uid, 0) or (above.st_mode & 0o022 and not sticky_root):
+            raise UserError(
+                f'{parent}, above peer directory {directory}, can be changed by another user or group: '
+                'use a directory under one only you can change.'
+            )
     info = resolved.lstat()
     mode = stat.S_IMODE(info.st_mode) & ~stat.S_ISGID  # Linux hands a setgid parent's bit to a new directory.
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or mode != 0o700:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or mode != 0o700:
         raise UserError(f'Peer directory {directory} must be a directory only this user can access (mode 0700).')
     return resolved
 
@@ -283,7 +309,13 @@ def stage_record(directory: Path, record: Record) -> tuple[Path, int]:
 def remove_member(directory: Path, record: Record, claim_path: Path, inode: int, socket_inode: int) -> None:
     unlink_if_unchanged(directory / f'{record.id}.json', inode)
     unlink_if_unchanged(claim_path, inode)
-    unlink_if_unchanged(directory / f'{record.id}.sock', socket_inode)
+    socket_path = directory / f'{record.id}.sock'
+    if socket_inode:
+        unlink_if_unchanged(socket_path, socket_inode)
+    else:  # Cancelled between `bind` and `secure_socket`: the id is random, so a socket at the path is ours.
+        with suppress(FileNotFoundError):
+            if stat.S_ISSOCK(socket_path.lstat().st_mode):
+                socket_path.unlink()
     for leftover in directory.glob(f'.{record.id}.*.tmp'):
         leftover.unlink(missing_ok=True)
 
@@ -349,7 +381,12 @@ class _Member:
             return Error(error='unsupported', message='Unsupported request.')
         message = frame.message
         sender = (
-            await probe_record(self.directory / f'{message.sender.id}.json', self.directory, self.transport.ping)
+            await probe_record(
+                self.directory / f'{message.sender.id}.json',
+                self.directory,
+                self.transport.ping,
+                self.transport.limiter,
+            )
             if _ID.fullmatch(message.sender.id)
             else None
         )
@@ -385,10 +422,10 @@ class _Connection(PeerConnection):
 
     async def peers(self) -> Sequence[PeerInfo]:
         transport = self.member.transport
-        records = await run_sync(list, self.member.directory.glob('*.json'))
+        records = await run_sync(list, self.member.directory.glob('*.json'), limiter=transport.limiter)
         replies = await gather(
             *(
-                probe_record(path, self.member.directory, transport.ping)
+                probe_record(path, self.member.directory, transport.ping, transport.limiter)
                 for path in records
                 if _ID.fullmatch(path.stem) and path.stem != self.member.record.id
             )
@@ -401,7 +438,7 @@ class _Connection(PeerConnection):
             raise LookupError(f'No peer {recipient!r}.')
         path = self.member.directory / f'{recipient}.sock'
         try:
-            socket_info = await run_sync(path.lstat)
+            socket_info = await run_sync(path.lstat, limiter=transport.limiter)
         except OSError:
             socket_info = None
         if (
@@ -444,6 +481,8 @@ class _Transport:
     max_message_bytes: int
     timeout: float
     max_frame_bytes: int
+    limiter: CapacityLimiter
+    """Threads for the file reads of probing and sending, so a stalled file cannot starve the process's other threads."""
 
     async def exchange(self, path: Path, frame: Frame) -> Frame:
         """One request and its reply; the connection errors of a missing or unresponsive peer propagate."""
@@ -481,16 +520,21 @@ class _Transport:
     async def register(self, record: Record, claim: Path) -> int:
         """Publish `record` under its handle's claim; the inode of the record file."""
         staged, inode = await run_sync(stage_record, self.directory, record)
-        for _ in range(2):  # The second claim follows the removal of a stale holder's.
-            try:
-                await run_sync(os.link, staged, claim)
-            except FileExistsError:
-                if await probe_record(claim, self.directory, self.ping) is not None:
-                    break
-            else:
-                await run_sync(os.replace, staged, self.directory / f'{record.id}.json')
-                return inode
-        raise UserError(f'Peer handle {record.handle!r} is already in use.')
+        try:
+            for _ in range(2):  # The second claim follows the removal of a stale holder's.
+                try:
+                    await run_sync(os.link, staged, claim)
+                except FileExistsError:
+                    if await probe_record(claim, self.directory, self.ping, self.limiter) is not None:
+                        break
+                else:
+                    await run_sync(os.replace, staged, self.directory / f'{record.id}.json')
+                    return inode
+            raise UserError(f'Peer handle {record.handle!r} is already in use.')
+        except BaseException:
+            with CancelScope(shield=True):  # A cancelled join must not leave its claim behind.
+                await run_sync(unlink_if_unchanged, claim, inode)
+            raise
 
 
 class LocalSocketPeerNetwork:
@@ -521,6 +565,7 @@ class LocalSocketPeerNetwork:
             max_message_bytes=max_message_bytes,
             timeout=timeout,
             max_frame_bytes=max(65_536, 6 * max_message_bytes + 4_096),
+            limiter=CapacityLimiter(16),
         )
 
     @property
