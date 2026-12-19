@@ -42,6 +42,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness import DynamicOutput, GuardrailResult, ToolGuardrail
 from pydantic_ai_harness.dynamic_output import OutputModelError, OutputModelStore
 from tests.conftest import try_import
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 
 with try_import() as imports_successful:
     import datamodel_code_generator
@@ -1922,3 +1923,56 @@ class TestDynamicOutput:
         ]
         expected_content = replacement.return_value if isinstance(replacement, ToolReturn) else replacement
         assert returns == [expected_content]
+
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_pinned_schema_survives_a_durable_recovery(self, tmp_path: Path) -> None:
+        """A recovery replays the journaled author call, and the hook pins its schema again from the recorded result.
+
+        The schema is deactivated on disk before the run recovers, so the output tool the recovered run still offers
+        comes from the record the replayed hook pinned to the run, not from `manifest.json`.
+        """
+        store_dir = tmp_path / 'models'
+        journal: dict[tuple[str, int], object] = {}
+        seen_output_tools: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_output_tools.append([t.name for t in info.output_tools])
+            if sum(isinstance(m, ModelResponse) for m in messages) == 0:
+                return ModelResponse(
+                    parts=[ToolCallPart('author_output_schema', {'name': 'Grading', 'json_schema': _GRADING_SCHEMA})]
+                )
+            return ModelResponse(parts=[ToolCallPart('final_result', {'student_name': 'Alice', 'grade': 9})])
+
+        async def run() -> str | BaseModel:
+            dynamic_output = DynamicOutput[None](directory=store_dir)
+            agent = Agent(
+                FunctionModel(respond),
+                name='durable_dynamic_output',
+                deps_type=type(None),
+                capabilities=[LocalWorkspace[None](tmp_path), dynamic_output, JournalDurability(journal)],
+                output_type=[str, dynamic_output.placeholder_output_type()],
+            )
+            return (await agent.run('Grade Alice')).output
+
+        first = await run()
+        assert isinstance(first, BaseModel)
+        assert first.model_dump() == {'student_name': 'Alice', 'grade': 9}
+        assert seen_output_tools == [[], ['final_result']]
+
+        # Lose everything journaled after the author call, as a worker that crashed right after it would, and
+        # deactivate the schema on disk meanwhile.
+        keys = list(journal)
+        [author_call] = [key for key in keys if key[0].endswith('call_tool:author_output_schema')]
+        for key in keys[keys.index(author_call) + 1 :]:
+            del journal[key]
+        store = OutputModelStore(store_dir)
+        assert await anyio.to_thread.run_sync(store.deactivate, 'grading')
+
+        seen_output_tools.clear()
+        recovered = await run()
+        assert isinstance(recovered, BaseModel)
+        assert recovered.model_dump() == {'student_name': 'Alice', 'grade': 9}
+        assert seen_output_tools == [['final_result']]
+        # The author call came from the journal: the store has the one version, still inactive.
+        records = await anyio.to_thread.run_sync(store.list_all)
+        assert [(r.name, r.version, r.status) for r in records] == [('grading', 1, 'inactive')]
