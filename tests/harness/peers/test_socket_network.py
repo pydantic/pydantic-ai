@@ -471,6 +471,47 @@ class TestLocalSocketPeerNetwork:
             async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
 
+    async def test_a_symlink_swapped_in_while_a_parent_is_created_is_refused(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        trusted = group / 'trusted'
+        trusted.mkdir()
+        mkdir = Path.mkdir
+
+        def mkdir_then_swap(path: Path, mode: int = 0o777) -> None:
+            mkdir(path, mode)
+            if path.name == 'x':  # What another user racing the creation of `x` leaves behind.
+                path.rmdir()
+                path.symlink_to(trusted)
+
+        monkeypatch.setattr(Path, 'mkdir', mkdir_then_swap)
+        with pytest.raises(UserError, match=r'above peer directory'):
+            async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+
+    async def test_a_symlink_another_user_owns_behind_one_of_ours_is_refused(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        trusted = group / 'trusted'
+        trusted.mkdir()
+        (group / 'trap').symlink_to(trusted)
+        (group / 'mine').symlink_to(group / 'trap')
+        lstat = Path.lstat
+
+        def lstat_as_another_user(path: Path) -> os.stat_result:
+            info = lstat(path)
+            if path.name != 'trap':
+                return info
+            fields = list(info)
+            fields[4] = info.st_uid + 1  # `st_uid`
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(Path, 'lstat', lstat_as_another_user)
+        with pytest.raises(UserError, match='symlink another user owns'):
+            async with LocalSocketPeerNetwork(group / 'mine' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert names(trusted) == []
+
     @pytest.mark.skipif(os.geteuid() == 0, reason='root owns every symlink the check would refuse')
     async def test_a_symlink_another_user_owns_in_the_path_is_refused(
         self, group: Path, monkeypatch: pytest.MonkeyPatch

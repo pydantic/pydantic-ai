@@ -259,13 +259,21 @@ def secure_socket(path: Path) -> int:
     return info.st_ino
 
 
-def refuse_foreign_symlinks(directory: Path) -> None:
-    """`Path.resolve` follows a symlink another user planted in a sticky directory, so none may be in the path."""
+def refuse_foreign_symlinks(directory: Path, depth: int = 0) -> None:
+    """`Path.resolve` follows a symlink another user planted in a sticky directory, so none may be in the path.
+
+    The targets of the user's own symlinks are checked the same way, up to the kernel's limit of 40 links.
+    """
+    if depth > 40:
+        raise UserError(f'Peer directory {directory} passes through too many symlinks.')
     for component in (directory, *directory.parents):
         with suppress(FileNotFoundError):
             link = component.lstat()
-            if stat.S_ISLNK(link.st_mode) and link.st_uid not in (os.geteuid(), 0):
+            if not stat.S_ISLNK(link.st_mode):
+                continue
+            if link.st_uid not in (os.geteuid(), 0):
                 raise UserError(f'{component}, in peer directory {directory}, is a symlink another user owns.')
+            refuse_foreign_symlinks(component.parent / os.readlink(component), depth + 1)
 
 
 def prepare_directory(directory: Path) -> Path:
@@ -283,9 +291,13 @@ def prepare_directory(directory: Path) -> Path:
             with suppress(FileExistsError):  # Not a directory: the check below reports it.
                 missing.mkdir(mode=0o700)
     for parent in resolved.parents:
-        above = parent.stat()
+        above = parent.lstat()  # A symlink swapped in after `resolve` is not a directory.
         sticky_root = above.st_uid == 0 and above.st_mode & stat.S_ISVTX
-        if above.st_uid not in (uid, 0) or (above.st_mode & 0o022 and not sticky_root):
+        if (
+            not stat.S_ISDIR(above.st_mode)
+            or above.st_uid not in (uid, 0)
+            or (above.st_mode & 0o022 and not sticky_root)
+        ):
             raise UserError(
                 f'{parent}, above peer directory {directory}, can be changed by another user or group: '
                 'use a directory under one only you can change.'
