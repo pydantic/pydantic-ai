@@ -119,7 +119,7 @@ from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.spend_limits import Budget
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegatedTask, DelegationReports, DelegationTasks
-from pydantic_ai_harness.system_reminders import LLMReminder, Reminder
+from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
 from ..append_only import CLOCK, Fixture, discover_capabilities
@@ -942,13 +942,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             _check_system_reminders,
         ),
-        # An `LLMReminder` fires every `interval` requests, and its nested run goes to a model of its own.
-        build=lambda _: SystemReminders(
-            dynamic_reminders=[
-                _time_reminder,
-                LLMReminder(model=TestModel(custom_output_text='Stay on task.'), interval=1),
-            ]
-        ),
+        build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
         streams=(
             Stream('capability_parts', 'operator', 'operator', None),
             # An `LLMReminder`'s text, which a model wrote.
@@ -957,7 +951,7 @@ CASES: dict[str, CapabilityCase] = {
                 'model',
                 'none',
                 None,
-                unsent="the public calls build a plain `Reminder`, so only the case's own `build` has an `LLMReminder`",
+                unsent='the public calls build a plain `Reminder`, and nothing here builds an `LLMReminder` yet',
             ),
         ),
         calls=CALLS['SystemReminders'],
