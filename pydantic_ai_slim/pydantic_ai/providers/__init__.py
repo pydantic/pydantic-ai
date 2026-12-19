@@ -310,14 +310,16 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
     # Gateway URL route value (e.g. `google-vertex`) is a separate concern
     # handled by `_gateway_route` in `providers/gateway.py`.
     if provider.startswith('gateway/'):
-        from .gateway import normalize_gateway_provider
+        from .gateway import (
+            _openai_provider_cls,  # pyright: ignore[reportPrivateUsage]
+            normalize_gateway_provider,
+        )
 
-        if provider.removeprefix('gateway/') == 'doubleword':
-            # `doubleword` collapses to `openai-chat` under normalization, which would lose its own profiles.
-            from .gateway import _openai_provider_cls  # pyright: ignore[reportPrivateUsage]
-
-            return _openai_provider_cls(provider)
+        route = provider
         provider = normalize_gateway_provider(provider)
+        if provider == 'openai-chat':
+            # An OpenAI Chat route can have its own provider class, like `doubleword` with its model profiles.
+            return _openai_provider_cls(route)
 
     match provider:
         case 'openai' | 'openai-chat' | 'openai-responses' | 'openai-decisions':

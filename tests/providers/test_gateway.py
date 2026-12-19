@@ -12,7 +12,7 @@ import httpx
 import httpx2
 import pytest
 from genai_prices import calc_price
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue
 
 from pydantic_ai import (
     Agent,
@@ -33,7 +33,7 @@ from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import raises, snapshot
-from ..conftest import TestEnv, try_import
+from ..conftest import RequestCapture, TestEnv, try_import
 
 with try_import() as imports_successful:
     from google.genai import Client
@@ -725,18 +725,15 @@ def test_infer_model_gateway_route_without_own_provider():
     assert model.base_url == f'{GATEWAY_BASE_URL}/doubleword/'
 
 
-_DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'chat_template_kwargs', 'extra_body')
+_DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'thinking_token_budget', 'chat_template_kwargs', 'extra_body')
 
 
-_REQUEST_BODY = TypeAdapter(dict[str, JsonValue])
-
-
-async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | None) -> dict[str, JsonValue]:
+async def _doubleword_request_body(
+    model_name: str, thinking: ThinkingLevel | None, capture: RequestCapture
+) -> dict[str, JsonValue]:
     """The thinking-related fields of the request body `gateway/doubleword:<model_name>` sends for `thinking`."""
-    bodies: list[dict[str, JsonValue]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(_REQUEST_BODY.validate_json(request.content))
         return httpx2.Response(
             200,
             json={
@@ -748,12 +745,13 @@ async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | No
             },
         )
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
-        provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
-        model = OpenAIChatModel(model_name, provider=provider)
-        settings: ModelSettings = {} if thinking is None else {'thinking': thinking}
-        await Agent(model, model_settings=settings).run('hi')
-    return {key: bodies[0][key] for key in _DOUBLEWORD_BODY_KEYS if key in bodies[0]}
+    http_client = capture.http_client(transport=httpx2.MockTransport(handler))
+    provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    model = OpenAIChatModel(model_name, provider=provider)
+    settings: ModelSettings = {} if thinking is None else {'thinking': thinking}
+    await Agent(model, model_settings=settings).run('hi')
+    body = capture.body()
+    return {key: body[key] for key in _DOUBLEWORD_BODY_KEYS if key in body}
 
 
 @pytest.mark.vcr(ignore_hosts=['*'])
@@ -763,6 +761,8 @@ async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | No
         ('deepseek-ai/DeepSeek-V4.1-Flash', None, {}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', False, {'reasoning_effort': 'none'}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', True, {'reasoning_effort': 'medium'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'minimal', {'reasoning_effort': 'minimal'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'low', {'reasoning_effort': 'low'}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'high', {'reasoning_effort': 'high'}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'xhigh', {'reasoning_effort': 'xhigh'}),
         ('deepseek-ai/DeepSeek-V4.1-Flash', 'max', {'reasoning_effort': 'max'}),
@@ -775,7 +775,11 @@ async def _doubleword_request_body(model_name: str, thinking: ThinkingLevel | No
     ],
 )
 async def test_gateway_doubleword_thinking(
-    allow_model_requests: None, model_name: str, thinking: ThinkingLevel | None, expected: dict[str, JsonValue]
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    model_name: str,
+    thinking: ThinkingLevel | None,
+    expected: dict[str, JsonValue],
 ):
     """Unit (not VCR): the claim is the request body we build, and there is no Doubleword cassette.
 
@@ -783,7 +787,7 @@ async def test_gateway_doubleword_thinking(
     always-on models) and none of the provider-specific fields Doubleword rejects; a model the family profile
     doesn't mark as thinking gets nothing.
     """
-    assert await _doubleword_request_body(model_name, thinking) == expected
+    assert await _doubleword_request_body(model_name, thinking, request_capture) == expected
 
 
 def test_gateway_doubleword_profile_with_gateway_prefix():
