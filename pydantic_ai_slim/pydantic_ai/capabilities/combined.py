@@ -368,6 +368,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 return False
         return True
 
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        for capability in self._dispatch:
+            if not await capability._refuses_calls_to_withdrawn_tools(ctx):
+                return False
+        return True
+
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         for capability in self._dispatch:
             if not await capability._refuses_output_while_pending(ctx):
