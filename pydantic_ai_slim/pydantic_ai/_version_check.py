@@ -29,7 +29,7 @@ anything this doesn't recognise is ignored rather than treated as a malformed re
 _CHECK_INTERVAL = 24 * 60 * 60
 ANNOUNCEMENT = 'checks for updates daily from the next run — or PYDANTIC_AI_NO_VERSION_CHECK=1'
 """The line the first banner shows instead of making the check: the library's banner and Pax's launch banner."""
-_VERSION_PATTERN = re.compile(r'^\d+(?:\.\d+){0,3}$')
+_VERSION_PATTERN = re.compile(r'^\d+(?:\.\d+){0,3}$', re.ASCII)
 _RELEASE_PATTERN = re.compile(r'^\d+(?:\.\d+)*')
 _PRE_RELEASE_PATTERN = re.compile(r'^\d+(?:\.\d+)*[.-]?(?:a|b|c|rc|alpha|beta|pre|preview|dev)', re.IGNORECASE)
 _DISTRIBUTIONS = {'pydantic-ai-slim': 'pydantic-ai', 'pydantic-ai-harness': 'pydantic-ai-harness'}
