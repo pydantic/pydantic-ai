@@ -4074,6 +4074,28 @@ async def test_dbos_durability_load_capability_from_step_tool_raises(dbos: DBOS)
         await run_workflow()
 
 
+async def test_dbos_durability_unload_capability_from_step_tool_raises(dbos: DBOS) -> None:
+    """A dynamic-toolset tool runs as a step, whose recorded output replays without re-running it, so it can't unload."""
+
+    async def open_case(ctx: RunContext[object]) -> str:
+        ctx.unload_capability('billing')
+        return 'Case opened.'  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(_load_capability_model),
+        name='dbos_unload_capability_step_tool',
+        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([open_case]), id='cases')],
+        capabilities=[_billing_capability(), DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        return (await agent.run('Open a billing case.')).output
+
+    with pytest.raises(UserError, match=r'`ctx.unload_capability\(\)` is not supported inside a durable execution'):
+        await run_workflow()
+
+
 async def test_dbos_durability_model_error_reaches_workflow_with_its_type(dbos: DBOS) -> None:
     """A model step's `ModelHTTPError` reaches workflow code as itself, so error hooks can match on it."""
 
@@ -9314,6 +9336,61 @@ async def test_dbos_mcp_server_keeps_one_session_per_workflow(dbos: DBOS, deprec
     assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     # The workflow closed the session it held; nothing keeps the server connected between runs.
     assert not toolset.is_running
+
+
+def _call_gate_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Call the server's `echo` through the gate tool of the `MCP` capability `docs`, then answer with its result."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+    return ModelResponse(
+        parts=[ToolCallPart('call_mcp_46b42b42_tool', {'tool_name': 'echo', 'args_json': '{"text": "hi"}'})]
+    )
+
+
+async def test_dbos_mcp_gate_call_runs_the_server_tool_in_its_step_and_forks_from_every_step(dbos: DBOS) -> None:
+    """A gate call of an `MCP` capability lowered to `'none'` runs the server's tool in the server's step.
+
+    The gate itself runs in the workflow: it parses the model's arguments and calls the server's tool through a nested
+    tool manager over the durable toolset, as a native call would, so the steps are those of a native call, with none
+    for the gate tool, and a fork from any of them replays the ones before it and finishes the run.
+
+    Not a VCR test: the model is a `FunctionModel` and the server is in-process, so the steps are what's pinned.
+    """
+    from .counting_mcp import counting_mcp_server
+
+    server, counts = counting_mcp_server()
+    agent = Agent(
+        FunctionModel(_call_gate_then_finish),
+        name='dbos_mcp_gate',
+        capabilities=[MCP(local=server, id='docs').with_authority('none'), DBOSDurability()],
+    )
+
+    @DBOS.workflow(name='mcp_gate_workflow')
+    async def run_workflow() -> str:
+        return (await agent.run('Echo hi.')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await run_workflow() == 'echo: hi'
+    assert counts['tools/call'] == 1
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == snapshot(
+        [
+            'dbos_mcp_gate__mcp_server__docs.get_tools',
+            'dbos_mcp_gate__mcp_server__docs.get_instructions',
+            'dbos_mcp_gate__model.request',
+            'dbos_mcp_gate__mcp_server__docs.call_tool',
+            'dbos_mcp_gate__mcp_server__docs.get_instructions',
+            'dbos_mcp_gate__model.request',
+        ]
+    )
+
+    for step in steps:
+        fork = await dbos.fork_workflow_async(workflow_id, step['function_id'])
+        assert await fork.get_result() == 'echo: hi'
+        forked = await dbos.list_workflow_steps_async(fork.workflow_id)
+        assert [forked_step['function_name'] for forked_step in forked] == [s['function_name'] for s in steps]
 
 
 async def test_dbos_decide_span_nests_under_chat(

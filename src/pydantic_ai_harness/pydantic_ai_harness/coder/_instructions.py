@@ -54,9 +54,9 @@ _REPO_FILES_SOME_LOADED = (
     'Per-path authority in this workspace can keep {files} from being loaded as instructions; '
     'only those that were loaded are in your context as instructions.'
 )
-"""Appended when per-path authority differs from the workspace's: at `'operator'` with a lower `path_authority` zone,
-which may withhold a file or send it as data, or below `'operator'` with a zone raised to `'operator'`, which may
-load a file as instructions."""
+"""Appended when per-path authority differs from the workspace's: at `'operator'` with a lower `authority` mapping
+entry, which may withhold a file or send it as data, or below `'operator'` with an entry raised to `'operator'`, which
+may load a file as instructions."""
 
 _DELEGATION = (
     "Don't spawn sub-agents with `{tool_name}` unless the user or AGENTS.md asks, "
@@ -230,7 +230,7 @@ def repo_context_notes(repo_context: RepoContext[AgentDepsT] | None) -> tuple[st
     """What qualifies `repo_context_sentences` for a run whose workspace authority keeps instruction files out.
 
     The note for a run below `'operator'` authority, and the one for a run where per-path authority differs from
-    the workspace's: at `'operator'` with a `path_authority` zone below it, or below it with a zone raised to
+    the workspace's: at `'operator'` with an `authority` mapping entry below it, or below it with an entry raised to
     `'operator'`. `None` when there are no sentences to qualify. The sentences stay in the cached prefix as they
     are, and `Coder` appends the note that applies, so a change of authority between runs adds to the history
     instead of rewriting the instructions.

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, overload
+from functools import partial
+from typing import Any, Literal, overload
 
 from pydantic.json_schema import GenerateJsonSchema
 
@@ -15,16 +16,32 @@ from pydantic_ai._instructions import (
     validate_instruction_name,
 )
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityDescription
+from pydantic_ai._utils import await_maybe
+from pydantic_ai.capabilities._context_state import (
+    ContextState,
+    StateDecorator,
+    StateFuncT,
+    add_state_function,
+)
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    CapabilityDescription,
+    _state_context,  # pyright: ignore[reportPrivateUsage]
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
+    merged_state,
+)
 from pydantic_ai.messages import (
+    Authority,
     CapabilityInstructionSource,
     InstructionChangePolicy,
     InstructionId,
     InstructionPart,
+    StructuredContent,
     ToolKind,
     ToolKindLike,
     ToolPartKind,
     ToolUIVisibility,
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _tool_kind_id,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tools import (
@@ -56,7 +73,8 @@ class Capability(AbstractCapability[AgentDepsT]):
     a capability identity. Instructions passed via `instructions=` are available through
     `get_instructions()`;
     [`instructions`][pydantic_ai.capabilities.Capability.instructions] is the decorator
-    for registering instruction functions. The constructor accepts static or callable
+    for registering instruction functions, and [`state`][pydantic_ai.capabilities.Capability.state]
+    the one for registering state functions. The constructor accepts static or callable
     `description=` values. For model settings, lifecycle hooks, native tools, wrapper
     toolsets, or custom per-run logic, subclass
     [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability].
@@ -80,6 +98,7 @@ class Capability(AbstractCapability[AgentDepsT]):
     _function_toolset: FunctionToolset[AgentDepsT] = field(init=False, repr=False)
     _instructions: list[SourcedInstruction[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: [])
     _description: CapabilityDescription[AgentDepsT] | None = field(init=False, repr=False, default=None)
+    _state: dict[str, ContextState[AgentDepsT]] = field(init=False, repr=False, default_factory=lambda: {})
 
     def __init__(
         self,
@@ -128,6 +147,7 @@ class Capability(AbstractCapability[AgentDepsT]):
         self._instructions = [
             self._attribute_instruction(instruction) for instruction in normalize_instructions(instructions)
         ]
+        self._state = {}
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -515,3 +535,119 @@ class Capability(AbstractCapability[AgentDepsT]):
             return func_
 
         return decorator if func is None else decorator(func)
+
+    def state(
+        self,
+        *,
+        authority: Authority,
+        key: str | None = None,
+        description: str | None = None,
+        render: Callable[[Any], StructuredContent] | None = None,
+        on_change: Literal['append', 'rewrite'] = 'append',
+    ) -> StateDecorator[AgentDepsT]:
+        """Decorator to register a function that generates the current value of a piece of state the model sees.
+
+        Mirrors [`Agent.state`][pydantic_ai.agent.Agent.state]: the state is generated from the run context when each
+        model request is made, such as by looking something up, reading a cache or reading `deps`, and isn't where this
+        capability keeps its own run state, which is never sent to the model. A value your code reads at run time rather
+        than writes itself belongs in state, not in instructions, even when it doesn't change. The function may take
+        [`RunContext`][pydantic_ai.tools.RunContext] (or no arguments) and may be sync or async, and the key defaults to
+        its name. The state is stated as this capability's, at no more than its
+        [`authority`][pydantic_ai.capabilities.AbstractCapability.authority], once it's loaded if it
+        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading]. Under
+        [durable execution](../durable_execution/overview.md) the function runs in workflow code, and again on every
+        replay, so it must be deterministic: read values from the run's `deps`, or fetch them through a
+        [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
+        I/O directly.
+
+        Example:
+        ```python
+        from pydantic_ai import RunContext
+        from pydantic_ai.capabilities import Capability
+
+        cap = Capability[dict[str, int]](id='cart')
+
+        @cap.state(authority='user')
+        def cart(ctx: RunContext[dict[str, int]]) -> dict[str, int]:
+            return ctx.deps
+        ```
+
+        Args:
+            authority: The [authority][pydantic_ai.messages.Authority] the state is stated with: `'user'` for
+                anything the user wrote or controls, `'none'` for what a server or tool reported, `'operator'` only for
+                state your own code decides. Required: who the state comes from is the one thing the framework can't
+                tell.
+            key: The key the state is stated under, shown to the model. Defaults to the function's name.
+            description: What the value is, such as `'The items in the user's cart.'`, which the model is told in
+                the application's voice with each full value. Stored as the statement's
+                [`description`][pydantic_ai.messages.StatePart.description], not in the value; a `StatePart` the
+                function returns keeps a description of its own.
+            render: How to render the value as text, in place of compact JSON: a function from the value to a
+                [`StructuredContent`][pydantic_ai.messages.StructuredContent]. A change to a value rendered this way is
+                sent as a unified diff of its text rather than as a JSON Patch.
+            on_change: How the history keeps a changed value: see
+                [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change].
+
+        Raises:
+            UserError: If the key isn't a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key], or a state
+                function for the same key is already registered on this capability.
+        """
+
+        def decorator(func: StateFuncT) -> StateFuncT:
+            add_state_function(
+                self._state,
+                func,
+                key=key,
+                authority=authority,
+                description=description,
+                render=render,
+                on_change=on_change,
+            )
+            return func
+
+        return decorator
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
+        """The state the functions registered with [`state`][pydantic_ai.capabilities.Capability.state] generate, by key.
+
+        Each function is called with `ctx`, and its value rendered with its `render=`. A function that returns `None`
+        maps its key to `None`, which withdraws it. A subclass or a wrapper that overrides `get_state()` can call this
+        to state these keys with its own. It's an awaitable of that mapping when any of the functions is async.
+        """
+        return merged_state([partial(function.get_state, ctx) for function in self._state.values()])
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        if not self._states_now(ctx):
+            return []
+        if type(self).get_state is not Capability.get_state:
+            # A subclass that overrides `get_state` decides what this capability says, as a wrapper's override does.
+            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            return [_StateSource(self, state or {}, self._state_authority)]
+        # Stated as this capability's, so the history names it as their producer, at no more than its authority.
+        attributed = _state_context(ctx, self)
+        sources: list[_StateSource[AgentDepsT]] = []
+        for state in self._state.values():
+            sources.append(
+                _StateSource(
+                    self,
+                    await state._resolve(attributed) or {},  # pyright: ignore[reportPrivateUsage]
+                    _lower_authority(state.authority, self._effective_authority),
+                    on_change=state.on_change,
+                )
+            )
+        return sources
+
+    def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
+        # The inherited `get_state` only relays the `@capability.state` functions, so it's a hook only when there are
+        # some; a subclass's own `get_state` always is.
+        hooks = super()._realtime_uncalled_hooks()
+        if self._state or type(self).get_state is not Capability.get_state:
+            return hooks
+        return tuple(hook for hook in hooks if hook != 'get_state')
+
+    @property
+    def _state_authority(self) -> Authority:
+        authority = self._effective_authority
+        for state in self._state.values():
+            authority = _lower_authority(authority, state.authority)
+        return authority

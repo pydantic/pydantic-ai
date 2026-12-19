@@ -167,8 +167,8 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
    `Coder`'s guidance keeps its sentences about instruction files at every workspace authority. When the workspace's
-   authority keeps instruction files out of the instructions (below `'operator'`, or with a `path_authority` zone at
-   another level), a note follows the guidance saying so, as the block `capability:coder_instructions:instruction_files`.
+   authority keeps instruction files out of the instructions (below `'operator'`, or with an `authority` mapping entry
+   at another level), a note follows the guidance saying so, as the block `capability:coder_instructions:instruction_files`.
    A change of authority between runs of one conversation appends the new note, or its withdrawal, to the history as an
    `InstructionDeltaPart` instead of rewriting the instructions. [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/)
    describes which files each authority loads.
