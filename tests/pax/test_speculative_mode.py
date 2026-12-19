@@ -89,6 +89,8 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     ShowSandboxCalls,
     SpeculativeExecution,
     WorkspaceCodeMode,
+    _WINDOWS_VIRTUAL_PATH,
+    _workspace_mount,
     guarded_tools,
     guidance,
     speculative_capabilities,
@@ -1342,6 +1344,43 @@ def claimed(*, ready: bool, elapsed_ms: float, launch_id: str = 'l') -> Speculat
         ready_at_claim=ready,
         elapsed_ms=elapsed_ms,
     )
+
+
+    @pytest.mark.parametrize(
+        ('native_path', 'expected_virtual'),
+        [
+            # POSIX paths are used unchanged as virtual_path.
+            ('/home/user/project', '/home/user/project'),
+            ('/tmp/workdir', '/tmp/workdir'),
+            # Windows-style paths are not POSIX-absolute; use _WINDOWS_VIRTUAL_PATH.
+            # Regression for: https://github.com/pydantic/pydantic-ai/issues/18726
+            (r'C:\Users\user\.code_puppy', _WINDOWS_VIRTUAL_PATH),
+            (r'D:\Work\project', _WINDOWS_VIRTUAL_PATH),
+        ],
+        ids=['posix_home', 'posix_tmp', 'windows_c_drive', 'windows_d_drive'],
+    )
+    async def test_workspace_mount_virtual_path_is_posix_absolute(
+        self, native_path: str, expected_virtual: str
+    ) -> None:
+        """_workspace_mount must supply a POSIX-absolute virtual_path regardless of host OS.
+
+        Regression for: https://github.com/pydantic/pydantic-ai/issues/18726
+        On Windows, the native working directory is passed verbatim as virtual_path, which
+        pydantic_monty's MountDir rejects with TypeError because it requires a POSIX-absolute path.
+        """
+        from unittest.mock import AsyncMock
+
+        from pydantic_ai.workspaces import Workspace
+
+        workspace = AsyncMock(spec=Workspace)
+        workspace.working_dir.return_value = native_path
+        workspace.read_only = False
+        workspace.ref = type('Ref', (), {'provider': 'windows' if '\\' in native_path else 'local'})()
+
+        mount = await _workspace_mount(workspace, 'read-write')
+        assert mount is not None
+        assert mount.virtual_path == expected_virtual
+        assert mount.host_path == native_path
 
 
 def context() -> RunContext[None]:

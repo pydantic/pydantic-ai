@@ -19,14 +19,16 @@ execution.
 
 The sandbox gets Monty's `OSAccess` (isolated environment, host clock, in-memory scratch files)
 and, when the run's `FileSystem` allows it (`_mount_mode`) and the run's workspace is this machine,
-a mount of the workspace's working directory at its real path (`_workspace_mount`). A sandbox
-plugin's workspace is not mounted: the host directory is not the filesystem its tools act on.
+a mount of the workspace's working directory (`_workspace_mount`; on POSIX at its native path,
+on Windows at ``_WINDOWS_VIRTUAL_PATH``). A sandbox plugin's workspace is not mounted: the host
+directory is not the filesystem its tools act on.
 There is no network in the sandbox; anything remote goes through a wrapped tool such as `shell`.
 
 With `ReplStates`, the session's REPL outlives the run: `CodeMode` restores it on the next prompt, and
 the guidance says so only to runs whose state is kept.
 """
 
+import posixpath
 from collections import deque
 from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -422,16 +424,31 @@ def _toolset_mode(mode: _MountMode | None, toolset: AbstractToolset[AgentDepsT])
     return mode
 
 
+_WINDOWS_VIRTUAL_PATH = '/workspace'
+"""The POSIX virtual path used inside the sandbox when the workspace's native path is Windows-style.
+
+Monty requires an absolute POSIX virtual_path regardless of host OS (pydantic_monty._monty.pyi
+MountDir: "Absolute POSIX-style path prefix ... regardless of host OS. Raises TypeError if not
+absolute"). A Windows path such as C:\\Users\\... passes ntpath.isabs but not posixpath.isabs, so
+it must be normalised to a POSIX prefix; '/workspace' is chosen to avoid the OSAccess scratch root.
+"""
+
+
 async def _workspace_mount(workspace: Workspace, mode: _MountMode | None) -> MountDir | None:
-    """The run's working directory at its real path, when `mode` allows a mount and the workspace is local.
+    """The run's working directory mounted into the sandbox, when `mode` allows it and the workspace is local.
 
     A sandbox plugin's workspace lives elsewhere, so a host mount would hand `pathlib` a different
     filesystem than the one the file tools act on. A read-only workspace is mounted read-only.
+
+    On Windows the native working directory (e.g. ``C:\\Users\\...``) is not a valid POSIX path, so
+    ``_WINDOWS_VIRTUAL_PATH`` is used as the sandbox mount point while ``host_path`` keeps the
+    native directory.  On POSIX the directory is used as both virtual and host path unchanged.
     """
     if mode is None or not is_local(workspace):
         return None
     directory = await workspace.working_dir()
-    return MountDir(virtual_path=directory, host_path=directory, mode='read-only' if workspace.read_only else mode)
+    virtual_path = directory if posixpath.isabs(directory) else _WINDOWS_VIRTUAL_PATH
+    return MountDir(virtual_path=virtual_path, host_path=directory, mode='read-only' if workspace.read_only else mode)
 
 
 def _permitted(
