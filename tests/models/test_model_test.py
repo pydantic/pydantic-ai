@@ -49,6 +49,7 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ToolAvailabilityDeltaPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.test import TestModel, _chars, _JsonSchemaTestData  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.output import OutputSpec
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
 
@@ -188,6 +189,33 @@ def test_custom_output_text():
     agent = Agent(output_type=tuple[str, str])
     with pytest.raises(AssertionError, match=re.escape('Plain response not allowed, but `custom_output_text` is set.')):
         agent.run_sync('x', model=TestModel(custom_output_text='custom'))
+
+
+class _TextOrStructured(BaseModel):
+    a: int
+
+
+TEXT_ALLOWING_OUTPUT_TYPES: dict[str, OutputSpec[str | _TextOrStructured]] = {
+    'text-first': [str, _TextOrStructured],
+    'text-last': [_TextOrStructured, str],
+    'pipe-union': str | _TextOrStructured,
+}
+
+
+@pytest.mark.parametrize('output_type', TEXT_ALLOWING_OUTPUT_TYPES.values(), ids=TEXT_ALLOWING_OUTPUT_TYPES.keys())
+def test_custom_output_text_text_allowing_union(output_type: OutputSpec[str | _TextOrStructured]):
+    """Regression test for #17700: an output type that also accepts text reaches `TestModel` as
+    `output_mode='tool'` with `allow_text_output=True`, so `custom_output_text` is a valid response."""
+    agent = Agent(TestModel(custom_output_text='custom'), output_type=output_type)
+    assert agent.run_sync('x').output == 'custom'
+
+
+@pytest.mark.parametrize('output_type', TEXT_ALLOWING_OUTPUT_TYPES.values(), ids=TEXT_ALLOWING_OUTPUT_TYPES.keys())
+async def test_custom_output_text_text_allowing_union_stream(output_type: OutputSpec[str | _TextOrStructured]):
+    """The same output types stream `custom_output_text` as their final output."""
+    agent = Agent(TestModel(custom_output_text='custom'), output_type=output_type)
+    async with agent.run_stream('x') as result:
+        assert await result.get_output() == 'custom'
 
 
 def test_custom_output_args():
