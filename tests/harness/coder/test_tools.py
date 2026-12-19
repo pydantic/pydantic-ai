@@ -1078,7 +1078,8 @@ Available sub-agents:
             for baseline in _instruction_records(messages, InstructionBaselinePart)
             if isinstance(baseline, InstructionBaselinePart)
         ] == [
-            [],
+            # An append-mode block is recorded in full, empty when there's no note yet.
+            [''],
             [
                 "At this workspace's authority, instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's, "
                 "aren't loaded as instructions, so they aren't in your context as instructions, "
