@@ -14,7 +14,7 @@ from _pytest.mark.structures import ParameterSet
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, PrepareTools, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapperCapability
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -533,8 +533,12 @@ async def test_a_wrapped_capability_hiding_a_tool_has_its_call_refused():
     assert _returns(result.all_messages(), 'spent') == ['used up', _REFUSAL]
 
 
-async def test_a_withdrawn_deferred_tool_that_comes_back_is_revealed_again_and_runs():
-    """A deferred tool the model found by search, withdrawn and then back, is revealed again rather than refused."""
+@pytest.mark.parametrize('owner', ['agent', 'always-on-capability'])
+async def test_a_withdrawn_deferred_tool_that_comes_back_is_revealed_again_and_runs(owner: str):
+    """A deferred tool the model found by search, withdrawn and then back, is revealed again rather than refused.
+
+    Also when an always-on capability owns it: only an unloaded capability's tools are left to the capability.
+    """
     hidden = {'later': False}
 
     async def prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -557,9 +561,13 @@ async def test_a_withdrawn_deferred_tool_that_comes_back_is_revealed_again_and_r
         hidden['later'] = not hidden['later']
         return 'toggled'
 
-    agent.tool_plain(name='later', defer_loading=True)(lambda: 'later ran')
-
-    result = await agent.run('go')
+    if owner == 'agent':
+        agent.tool_plain(name='later', defer_loading=True)(lambda: 'later ran')
+        result = await agent.run('go')
+    else:
+        toolset = FunctionToolset[None]()
+        toolset.add_function(lambda: 'later ran', name='later', defer_loading=True)
+        result = await agent.run('go', capabilities=[Capability[None](id='scheduling', toolsets=[toolset])])
 
     # `search_tools` leaves and comes back with it, as the only deferred tool.
     assert _deltas(result.all_messages()) == [

@@ -598,6 +598,8 @@ class ToolManager(Generic[AgentDepsT]):
         default_factory=dict[str, dict[str, Any]], init=False, repr=False
     )
     """The validated arguments of a call deferred inside a gate or bridge call this step, by that call's ID."""
+    _withdrawn_tool_names: frozenset[str] | None = field(default=None, init=False, repr=False)
+    """The tools history records as withdrawn, worked out once for the step: see `_withdrawn`."""
 
     @classmethod
     @contextmanager
@@ -1084,11 +1086,10 @@ class ToolManager(Generic[AgentDepsT]):
         if tool is not None and (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
             raise _ToolUnavailable(unavailable, tool)
         # Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it
-        # is refused even where a `before_model_request` hook only left it out of the request.
-        # Imported here: `_tool_search` imports the toolsets that import this module.
-        from .toolsets._tool_search import removed_tool_names
-
-        if name in removed_tool_names(self.ctx.messages):
+        # is refused even where a `before_model_request` hook only left it out of the request. An output tool is never
+        # recorded as withdrawn, so it isn't checked.
+        output_tool = tool is not None and isinstance(tool.toolset, OutputToolset)
+        if not output_tool and name in self._withdrawn():
             raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
         if tool is None:
             # Name only what the model can call this turn, the same `is_tool_available` gate the unavailable-tool
@@ -1119,6 +1120,16 @@ class ToolManager(Generic[AgentDepsT]):
             if await self.root_capability._refuses_calls_to_withdrawn_tools(self.ctx):  # pyright: ignore[reportPrivateUsage]
                 raise
             return call.tool_name, e.tool
+
+    def _withdrawn(self) -> frozenset[str]:
+        """The tools history records as withdrawn, worked out once per step: what history holds of them only changes between steps."""
+        if self._withdrawn_tool_names is None:
+            assert self.ctx is not None
+            # Imported here: `_tool_search` imports the toolsets that import this module.
+            from .toolsets._tool_search import removed_tool_names
+
+            self._withdrawn_tool_names = frozenset(removed_tool_names(self.ctx.messages))
+        return self._withdrawn_tool_names
 
     def _unloaded_capability_ids(self) -> list[str]:
         """The deferred capabilities that aren't loaded yet. Their tools aren't listed, so an unknown name may be theirs."""

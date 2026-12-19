@@ -8217,12 +8217,16 @@ def _record_tool_population_changes(
     ctx.deps.offered_tool_names.update(population)
     introduced = [name for name in immediate if name not in in_tools]
     # A deferred tool the model found by search that's back after its withdrawal is revealed again: no search reveals
-    # it once more, and its withdrawal would keep refusing a call to it. A capability's tool is left to its capability:
-    # an unloaded one keeps its tools in the population while they stay withdrawn, and a reload reveals them again.
+    # it once more, and its withdrawal would keep refusing a call to it. A tool of an unloaded capability is left to
+    # its capability: it stays in the population while withdrawn, and a reload reveals it again.
+    unloaded = code_unloaded_capability_ids(messages).keys()
     returned = sorted(
         tool.name
         for tool in parameters.function_tools
-        if tool.defer_loading and tool.capability_id is None and tool.name in removed and tool.name in discovered
+        if tool.defer_loading
+        and tool.capability_id not in unloaded
+        and tool.name in removed
+        and tool.name in discovered
     )
     if not introduced and not departed and not returned:
         return parameters
@@ -8240,14 +8244,9 @@ def _relocates_tools(root_capability: AbstractCapability[Any]) -> bool:
     the list isn't a withdrawal. Nothing tells a moved tool from one that left, so no withdrawal is recorded under
     such a capability, loaded or not: a call to a tool that really left is refused as unknown, as before.
     """
-    relocates = False
-
-    def visit(capability: AbstractCapability[Any]) -> None:
-        nonlocal relocates
-        relocates = relocates or capability._moves_tools_behind_its_own  # pyright: ignore[reportPrivateUsage]
-
-    root_capability.apply(visit)
-    return relocates
+    capabilities: list[AbstractCapability[Any]] = []
+    root_capability.apply(capabilities.append)
+    return any(capability._moves_tools_behind_its_own for capability in capabilities)  # pyright: ignore[reportPrivateUsage]
 
 
 def _given_tool_names(
