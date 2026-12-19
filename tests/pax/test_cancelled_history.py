@@ -29,7 +29,12 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, ClampOversizedParts, stopped_tool_calls
+from pydantic_ai_pax.runtime.session import (
+    UNKNOWN_OUTCOME_TOOL_RETURN,
+    ClampOversizedParts,
+    stopped_tool_calls,
+    unknown_outcome_notice,
+)
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 
 
@@ -246,6 +251,14 @@ def test_a_result_answers_only_one_of_the_calls_sharing_its_id() -> None:
         ModelRequest(parts=[ToolReturnPart('send', 'sent', tool_call_id='same')], state='interrupted'),
     ]
     assert stopped_tool_calls(messages, response_ran=False) == [other, second]
+
+
+def test_the_unknown_outcome_notice_makes_tool_names_inert() -> None:
+    """The model names the tools, so a control sequence in a name never reaches the terminal raw."""
+    notice = unknown_outcome_notice(['send', 'x\x1b]52;c;cGF4\x07'])
+    assert notice == (
+        'Outcome unknown, not run again: send, x\\x1b]52;c;cGF4\\x07. Check their effects before continuing.'
+    )
 
 
 DepsT = TypeVar('DepsT')

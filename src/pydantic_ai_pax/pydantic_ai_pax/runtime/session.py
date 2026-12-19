@@ -145,6 +145,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
 )
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -1508,8 +1509,12 @@ def close_stopped_tool_calls(
 
 
 def unknown_outcome_notice(tool_names: Sequence[str]) -> str:
-    """Tell the user which tool calls a stopped turn left with an unknown outcome, and that none runs again."""
-    return f'Outcome unknown, not run again: {", ".join(tool_names)}. Check their effects before continuing.'
+    """Tell the user which tool calls a stopped turn left with an unknown outcome, and that none runs again.
+
+    The model named the tools, so their control characters are made inert before the notice reaches a terminal.
+    """
+    names = ', '.join(terminal_text(name, keep='') for name in tool_names)
+    return f'Outcome unknown, not run again: {names}. Check their effects before continuing.'
 
 
 def fork_summary(source: ConversationSummary) -> ConversationSummary:
