@@ -5380,7 +5380,10 @@ class TestToolSearchIntegration:
         assert modified_desc.endswith(_SEARCH_TOOLS_MODIFIER)
 
     async def test_from_run_context_is_none_when_run_code_is_renamed(self) -> None:
-        """A wrapper outside CodeMode that renames `run_code` leaves the stream watchers no CodeMode toolset."""
+        """A wrapper outside CodeMode that renames `run_code` leaves the stream watchers no CodeMode toolset.
+
+        Not a VCR test: it pins the toolset lookup, with no provider exchange to record.
+        """
         wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))
         assert isinstance(wrapper, CodeModeToolset)
         ctx = await build_ctx(None, wrapper)
