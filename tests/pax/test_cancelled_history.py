@@ -236,15 +236,16 @@ async def test_a_cancelled_turn_marks_the_tool_it_left_running_unknown_and_never
 
 
 def test_a_result_answers_only_one_of_the_calls_sharing_its_id() -> None:
-    """A model that repeats a call ID leaves the second call unanswered when only the first returned."""
+    """A model that repeats a call ID leaves unanswered each call no result of the same tool answered."""
     first = ToolCallPart('send', {}, tool_call_id='same')
     second = ToolCallPart('send', {'again': True}, tool_call_id='same')
+    other = ToolCallPart('push', {}, tool_call_id='same')
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('send twice')]),
-        ModelResponse(parts=[first, second]),
+        ModelResponse(parts=[other, first, second]),
         ModelRequest(parts=[ToolReturnPart('send', 'sent', tool_call_id='same')], state='interrupted'),
     ]
-    assert stopped_tool_calls(messages, response_ran=False) == [second]
+    assert stopped_tool_calls(messages, response_ran=False) == [other, second]
 
 
 DepsT = TypeVar('DepsT')

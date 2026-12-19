@@ -1460,17 +1460,18 @@ def stopped_tool_calls(messages: Sequence[ModelMessage], *, response_ran: bool) 
 
 
 def _unanswered_calls(response: ModelResponse, requests: Sequence[ModelRequest]) -> list[ToolCallPart]:
-    """`response`'s calls that none of `requests` answered; a result answers one of the calls sharing its ID."""
+    """`response`'s calls that none of `requests` answered; a result answers one of the calls sharing its tool and ID."""
     answered = Counter(
-        part.tool_call_id
+        (part.tool_name, part.tool_call_id)
         for request in requests
         for part in request.parts
         if isinstance(part, ToolReturnPart | RetryPromptPart)
     )
     unanswered: list[ToolCallPart] = []
     for call in response.tool_calls:
-        if answered[call.tool_call_id]:
-            answered[call.tool_call_id] -= 1
+        key = (call.tool_name, call.tool_call_id)
+        if answered[key]:
+            answered[key] -= 1
         else:
             unanswered.append(call)
     return unanswered
