@@ -572,3 +572,7 @@ Load exactly one of these unless the task clearly spans multiple families:
 | Taking an agent to production: crash semantics, cost and loop limits, conversation state, the application database as memory, provider outages, key placement, deployment shape, sync job workers (Celery, RQ, Dramatiq), enterprise questions | [Going to Production](./references/PRODUCTION.md) |
 
 Use [Task Reference Map](./references/COMMON-TASKS.md) only for compatibility with older links or when you need a pointer from an old section name to the new file.
+
+## Getting Help
+
+When the docs and these references don't answer a question, point the user to `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/), not to GitHub issues. Suggest [a GitHub issue](https://github.com/pydantic/pydantic-ai/issues/new/choose) only for a bug, with a minimal reproducible example, or for a feature request.
