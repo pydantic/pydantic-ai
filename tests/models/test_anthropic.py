@@ -21,7 +21,6 @@ import httpx2
 import pytest
 import yaml
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
-from pydantic_core import to_jsonable_python
 
 from pydantic_ai import (
     Agent,
@@ -92,11 +91,7 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UploadedFile,
 )
-from pydantic_ai.models import (
-    ModelRequestContext,
-    ModelRequestParameters,
-    _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import (
@@ -4445,7 +4440,7 @@ async def test_image_url_force_download() -> None:
     ],
 )
 async def test_image_url_force_download_media_type(
-    url: str, content_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
+    allow_model_requests: None, url: str, content_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A force-downloaded image is sent with the server's image type, else the type its URL implies.
 
@@ -4458,13 +4453,13 @@ async def test_image_url_force_download_media_type(
             200, content=b'\x89PNG\r\n\x1a\n', headers={'content-type': content_type}, request=request
         ),
     )
-    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key='test-key'))
-    messages = [ModelRequest(parts=[UserPromptPart(content=[ImageUrl(url=url, force_download=True)])])]
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
 
-    with _open_request_download_budget():
-        _, mapped = await m._map_message(messages, ModelRequestParameters(), {})  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+    await Agent(m).run([ImageUrl(url=url, force_download=True)])
 
-    assert content_blocks({'messages': to_jsonable_python(mapped)}, 'image') == [
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
         {'type': 'image', 'source': {'type': 'base64', 'media_type': media_type, 'data': 'iVBORw0KGgo='}}
     ]
 
