@@ -1242,14 +1242,20 @@ class TestCheapModelDefault:
 
     @pytest.mark.parametrize('explicit', [False, True], ids=['default-model', 'explicit-model'])
     @pytest.mark.parametrize(
-        ('reviewer_settings', 'expected'),
+        ('supports_thinking', 'reviewer_settings', 'expected'),
         [
-            pytest.param(ModelSettings(thinking=False), [False], id='thinking-off'),
-            pytest.param(None, [None], id='default-leaves-the-reviewer-setting'),
+            pytest.param(True, ModelSettings(thinking=False), [False], id='thinking-off'),
+            pytest.param(True, None, [None], id='default-leaves-the-reviewer-setting'),
+            pytest.param(False, ModelSettings(thinking=False), [None], id='profile-drops-thinking'),
+            pytest.param(False, None, [None], id='profile-drops-default'),
         ],
     )
     async def test_the_review_leaves_thinking_to_the_reviewer_settings(
-        self, explicit: bool, reviewer_settings: ModelSettings | None, expected: list[object]
+        self,
+        explicit: bool,
+        supports_thinking: bool,
+        reviewer_settings: ModelSettings | None,
+        expected: list[object],
     ) -> None:
         thinking: list[object] = []
 
@@ -1263,7 +1269,7 @@ class TestCheapModelDefault:
                 return ModelResponse(parts=[TextPart('done')])
             return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
 
-        model = FunctionModel(respond, profile=ModelProfile(supports_thinking=True))
+        model = FunctionModel(respond, profile=ModelProfile(supports_thinking=supports_thinking))
         reviewer = ApprovalReviewer(
             model if explicit else None,
             question='Could this cause harm?',
