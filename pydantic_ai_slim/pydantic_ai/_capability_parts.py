@@ -603,15 +603,17 @@ def _lookalike_naming(source: CapabilityPartSource) -> LookalikeNaming:
     return naming
 
 
-def render_capability_parts(messages: list[ModelMessage]) -> list[ModelMessage]:
+def render_capability_parts(messages: list[ModelMessage], *, summary_note_last: bool = False) -> list[ModelMessage]:
     """`messages` with every capability part rendered in place, with no lookalike notes, or `messages` itself when there's none.
 
     For the paths with no lookalike pass: a second model reading a transcript, and a realtime session's seeded history.
+    `summary_note_last` puts a compaction summary's note behind its body, where `prepare_messages` places it for a
+    standard request (`_rendered_capability_part`).
     """
     if not has_capability_parts(messages):
         return messages
     return [
-        replace(message, parts=_render_parts(message.parts))
+        replace(message, parts=_render_parts(message.parts, summary_note_last=summary_note_last))
         if isinstance(message, ModelRequest) and _has_capability_parts(message)
         else message
         for message in messages
@@ -636,7 +638,8 @@ def render_capability_parts_for_live_channel(messages: list[ModelMessage]) -> li
             if isinstance(message, ModelRequest)
             else message
             for message in messages
-        ]
+        ],
+        summary_note_last=True,
     )
 
 
@@ -666,13 +669,15 @@ def _has_capability_parts(message: ModelMessage) -> bool:
     return isinstance(message, ModelRequest) and any(isinstance(part, CapabilityPart) for part in message.parts)
 
 
-def _render_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
+def _render_parts(parts: Sequence[ModelRequestPart], *, summary_note_last: bool) -> list[ModelRequestPart]:
     rendered: list[ModelRequestPart] = []
     for part in parts:
         if isinstance(part, CapabilityPart):
             # No profile to ask: a second model reads a transcript, and a realtime session sends every mid-conversation
             # system message as a `<system>` block in the user turn, so a withdrawal is worded for one.
-            rendered.extend(render_capability_part(part, inline_system=False).parts)
+            new = render_capability_part(part, inline_system=False).parts
+            # `render_capability_part` puts a note ahead of its body: `[note, body]`.
+            rendered.extend(reversed(new) if summary_note_last and isinstance(part, _ConversationSummaryPart) else new)
         else:
             rendered.append(part)
     return rendered
