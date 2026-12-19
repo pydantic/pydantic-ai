@@ -53,6 +53,7 @@ from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatches,
     HistorySource,
+    RunScopedHistorySource,
     SearchableHistorySource,
     delta_keys,
     inherited_count,
@@ -488,6 +489,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         searchable = isinstance(source, SearchableHistorySource)
         if searchable:
             _reject_scan_options(max_scanned_messages=max_scanned_messages, bm25_k1=bm25_k1, bm25_b=bm25_b)
+        if isinstance(source, RunScopedHistorySource) and not inspect.iscoroutinefunction(source.for_run):
+            # The protocol check only sees that a `for_run` attribute exists. Searching without the scope it would
+            # set could widen the search, so a source whose `for_run` isn't async is refused, not ignored.
+            raise UserError(
+                f'{type(source).__name__}.for_run must be an `async def` returning a `RunScope`, '
+                'as `RunScopedHistorySource` requires.'
+            )
         self._source = source
         self._max_scanned_messages = max_scanned_messages
         # One warning per instance, so a retrying model does not repeat it on every call. A
@@ -575,6 +583,29 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             conversation_id = ctx.conversation_id
 
         source = self._source
+        if isinstance(source, RunScopedHistorySource):
+            scope = await source.for_run(ctx)
+            # The toolset was configured for the outer source's kind (ranked by the source, or
+            # scanned and ranked here), so a scope of the other kind would silently change both.
+            searchable = isinstance(source, SearchableHistorySource)
+            if isinstance(scope.source, SearchableHistorySource) != searchable:
+                outer = type(source).__name__
+                expected = 'support `SearchableHistorySource`' if searchable else 'be a plain `HistorySource`'
+                raise UserError(
+                    f'{outer}.for_run returned a `RunScope` whose source, a {type(scope.source).__name__}, '
+                    f'must {expected} like {outer}.'
+                )
+            result = await self._search_in(scope.source, query, run_id, conversation_id)
+            return f'{scope.notice}\n\n{result}' if scope.notice else result
+        return await self._search_in(source, query, run_id, conversation_id)
+
+    async def _search_in(
+        self,
+        source: HistorySource | SearchableHistorySource,
+        query: str,
+        run_id: str | None,
+        conversation_id: str | None,
+    ) -> str:
         if isinstance(source, SearchableHistorySource):
             return await self._search_source(source, query, run_id, conversation_id)
 
