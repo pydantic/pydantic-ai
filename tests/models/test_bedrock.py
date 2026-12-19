@@ -290,6 +290,7 @@ async def test_bedrock_model(allow_model_requests: None, bedrock_provider: Bedro
         'global.openai.gpt-6-sol',
         'global.openai.gpt-6-luna',
         'global.openai.gpt-6-astra',
+        'global.openai.gpt-6.3-astra',
     ],
 )
 @pytest.mark.vcr(additional_matchers=['body'])

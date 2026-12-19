@@ -241,6 +241,7 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
         'gpt-6.1-terra',
         'gpt-6.2-sol',
         'gpt-6.2-astra',
+        'gpt-6.3-astra',
     ):
         assert BedrockProvider.model_profile(f'openai.{base_name}') == {
             'bedrock_supports_tool_choice': base_name not in ('gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-luna'),
@@ -248,7 +249,8 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
             'bedrock_supports_stop_sequences': False,
             'bedrock_thinking_variant': 'openai_responses',
             'supports_thinking': True,
-            'thinking_always_enabled': base_name in ('gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'),
+            'thinking_always_enabled': base_name
+            in ('gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'),
             # Converse rejects their `document` blocks and an `image` inside a `toolResult`.
             'bedrock_supported_media_kinds_in_tool_returns': frozenset(),
             'supports_document_input': False,
@@ -281,11 +283,20 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
     BedrockConverseModel('global.openai.gpt-6.2-sol', provider=BedrockProvider(region_name='us-west-2'))
     assert isinstance(infer_model('bedrock:global.openai.gpt-6.2-astra'), BedrockConverseModel)
     BedrockConverseModel('global.openai.gpt-6.2-astra', provider=BedrockProvider(region_name='us-west-2'))
+    # GPT-6.3 Astra too.
+    assert isinstance(infer_model('bedrock:global.openai.gpt-6.3-astra'), BedrockConverseModel)
+    BedrockConverseModel('global.openai.gpt-6.3-astra', provider=BedrockProvider(region_name='us-west-2'))
 
 
 @pytest.mark.parametrize(
     'model_name',
-    ['us.openai.gpt-6.1-sol', 'us.openai.gpt-6.1-terra', 'us.openai.gpt-6.2-sol', 'us.openai.gpt-6.2-astra'],
+    [
+        'us.openai.gpt-6.1-sol',
+        'us.openai.gpt-6.1-terra',
+        'us.openai.gpt-6.2-sol',
+        'us.openai.gpt-6.2-astra',
+        'us.openai.gpt-6.3-astra',
+    ],
 )
 async def test_bedrock_converse_gpt_6_1_and_6_2_drop_sampling_settings(
     allow_model_requests: None, mocker: MockerFixture, model_name: str
