@@ -320,6 +320,10 @@ def append_item(box: Box) -> None:
     box.items.append('y')
 
 
+def append_second(pair: list[Box]) -> None:
+    append_item(pair[1])
+
+
 def relabel(box: Box) -> None:
     box.label = 'b'
 
@@ -359,6 +363,14 @@ def test_an_argument_that_holds_itself_does_not_fail_the_trace():
 
     assert masked(executed({'v': loop}, {'v': loop}), {'v': 'MODEL'}) == {'v': 'MODEL'}
     assert masked(executed({'v': loop}, {'v': []}), {'v': 'MODEL'}) == {'v': REDACTED}
+
+
+def test_an_object_held_twice_in_one_argument_is_compared_at_each_place():
+    """Only an object's ancestors make a cycle, so an in-place edit to a shared object marks every place it is held."""
+    shared = Box('a', ['x'])
+    trace = in_place([shared, shared], append_second)
+
+    assert masked(trace, {'v': ['A', 'B'], 'keep': 'k'}) == {'v': [REDACTED, REDACTED], 'keep': 'k'}
 
 
 def test_a_str_replaced_by_the_same_text_as_bytes_shows_the_marker():
