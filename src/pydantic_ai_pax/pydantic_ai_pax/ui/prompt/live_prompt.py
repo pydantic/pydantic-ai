@@ -1253,19 +1253,7 @@ class LivePrompt:
             keys = self.working_keys()
             candidates = [[elapsed, *keys], keys, [stop_editing]]
         else:
-            # Esc closes the search or suggestions first, so the Esc hint waits until they close. Esc, unlike
-            # Ctrl+C, never counts toward the double press that quits.
-            esc = [] if self._closes_on_escape() else [interrupt]
-            candidates = [[elapsed, *esc]]
-            # Queue and steer hints only matter once there is something to send.
-            if keys := self.working_keys():
-                candidates = [[elapsed, *esc, *keys], [elapsed, *keys], keys]
-                # History search takes Ctrl+N as a search key, so the steer hint shows only outside it.
-                if self.queued_messages and self.questions.menu is None and self.buffer.search is None:
-                    # Ctrl+N is the first hint to give way when the row is full.
-                    candidates.insert(0, [elapsed, *esc, *keys, controls.hint('steer-next').render(separator=' to ')])
-            if esc:
-                candidates.append(esc)
+            candidates = self._turn_candidates(elapsed, interrupt, controls.hint('steer-next').render(separator=' to '))
         title = truncate(head + glyph, width)
         for parts in candidates:
             candidate = f'{head}{glyph} {" · ".join(parts)} '
@@ -1275,6 +1263,22 @@ class LivePrompt:
         if title.startswith(head + glyph):
             title = f'{head}{theme.sgr(theme.ACCENT)}{glyph}{reset}{muted}{title[len(head + glyph) :]}'
         return title
+
+    def _turn_candidates(self, elapsed: str, interrupt: str, steer_next: str) -> list[list[str]]:
+        """The working title's candidate rows while no queued prompt is being edited, fullest first."""
+        # Esc closes the search or suggestions first, so the Esc hint waits until they close. Esc, unlike
+        # Ctrl+C, never counts toward the double press that quits.
+        esc = [] if self._closes_on_escape() else [interrupt]
+        # Queue and steer hints only matter once there is something to send.
+        keys = self.working_keys()
+        if not keys:
+            return [[elapsed, *esc], esc] if esc else [[elapsed]]
+        candidates = [[elapsed, *esc, *keys], [elapsed, *keys], keys, *([esc] if esc else [])]
+        # History search takes Ctrl+N as a search key, so the steer hint shows only outside it.
+        if self.queued_messages and self.questions.menu is None and self.buffer.search is None:
+            # Ctrl+N is the first hint to give way when the row is full.
+            candidates.insert(0, [elapsed, *esc, *keys, steer_next])
+        return candidates
 
     def working_keys(self) -> list[str]:
         """The working title's keys: queue edits and question routing come before generic sending.
