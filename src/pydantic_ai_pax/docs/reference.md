@@ -2153,7 +2153,13 @@ the first press clears input and the second exits. Ctrl+D on an empty input and
 `/exit` also quit after earlier queued messages finish.
 The interrupted prompt and captured partial responses and tool results stay in
 conversation history, so you can follow up with a clarification. No interrupted
-run is automatically retried. Unanswered tool calls in retained failed or
+run is automatically retried. A tool call that was still running when the turn
+failed or was cancelled has no result, so Pax gives it one saying its outcome is
+unknown, that it was not run again, and to check its effects before calling it
+again, and names it in the output: `Outcome unknown, not run again: TOOL.` Where
+the session's step store recorded the call's tool effect as completed or failed,
+the result says that instead. No such call is run again, by the next prompt or by
+a turn that starts without one. Other unanswered tool calls in retained failed or
 interrupted turns are closed out by core on the next prompt, without replaying
 those tools. External application cancellation still propagates, and completed
 tool side effects cannot be undone.
@@ -4224,6 +4230,10 @@ Resuming a busy session does not wait for it or take it over. Pax copies its
 newest saved state, including the latest step checkpoint, into a new saved
 session titled with `(fork)`, and continues that copy. The original keeps
 running in its own process and may still change files; no tools are replayed.
+Resuming a session whose turn was cut off, as when Pax was killed, closes the
+tool calls that turn may have left running the same way an interrupted turn does:
+each gets a result from its recorded tool effect, or one saying its outcome is
+unknown, and the resume notice names the unknown ones.
 Resuming it again, from any Pax, continues the newest unarchived copy made this
 way that no other Pax runs, rather than copying it again. A fork you made yourself,
 with **Fork** or `/fork`, is never continued in its place.
@@ -5806,7 +5816,9 @@ turn). Native `agent.run` drives the loop through tools to completion. Successfu
 `result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
 including interrupted responses and tool results. A failed turn is retained the same way once the
 model has answered, so the next prompt does not re-run tools that already finished; one that
-fails before that leaves the previous history intact. Drop a retained turn that keeps failing with
+fails before that leaves the previous history intact. A tool call a failed or cancelled turn left
+running gets a result saying its outcome is unknown and never runs again; `session.unknown_outcome_calls`
+names those tools until the next prompt. Drop a retained turn that keeps failing with
 `session.replace_messages(...)`.
 External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.

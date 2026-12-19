@@ -1,7 +1,7 @@
 """Interrupted requests remain available to the next clarification."""
 
 import signal
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -29,7 +29,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.runtime.session import ClampOversizedParts
+from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, ClampOversizedParts
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 
 
@@ -133,6 +133,106 @@ async def test_a_failed_turn_keeps_its_tool_results_without_a_store() -> None:
     result = await session.prompt('continue')
     assert result.output == 'done'
     assert calls == ['push']
+
+
+def _two_tool_agent(
+    calls: list[str], seen: list[list[tuple[str, object, str]]], *, stop: Callable[[], Awaitable[None]]
+) -> Agent[None, str]:
+    """An agent whose model calls `push` then `send` once, and records the tool results it is sent."""
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        results = [
+            (part.tool_name, part.content, part.outcome)
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if not results:
+            yield {0: DeltaToolCall(name='push', json_args='{}', tool_call_id='push-1')}
+            yield {1: DeltaToolCall(name='send', json_args='{}', tool_call_id='send-1')}
+        else:
+            seen.append(results)
+            yield 'done'
+
+    agent = Agent(FunctionModel(stream_function=model))
+
+    @agent.tool_plain(sequential=True)
+    def push() -> str:
+        calls.append('push')
+        return 'pushed'
+
+    @agent.tool_plain(sequential=True)
+    async def send() -> str:
+        calls.append('send')
+        await stop()
+        return 'sent'  # pragma: no cover -- the turn always stops while `send` runs.
+
+    return agent
+
+
+def _turn_shape(messages: list[ModelMessage]) -> list[tuple[str, str, list[str]]]:
+    """Each message's type and state, with its parts' tool names, or their types when they belong to no tool."""
+    return [
+        (
+            type(message).__name__,
+            message.state,
+            [
+                part.tool_name if isinstance(part, ToolCallPart | ToolReturnPart) else type(part).__name__
+                for part in message.parts
+            ],
+        )
+        for message in messages
+    ]
+
+
+async def test_a_failed_turn_marks_the_tool_it_left_running_unknown_and_never_runs_it_again() -> None:
+    """A turn that fails while `send` runs gives `send` an unknown-outcome result, so a retry doesn't run it again.
+
+    Not a VCR test: the failure is a scripted dropped connection inside the tool, which a recording cannot replay.
+    """
+    calls: list[str] = []
+    seen: list[list[tuple[str, object, str]]] = []
+
+    async def drop() -> None:
+        raise ConnectionError('connection dropped')
+
+    session = Session(_two_tool_agent(calls, seen, stop=drop), deps=None)
+    with pytest.raises(ConnectionError):
+        await session.prompt('push and send')
+    assert _turn_shape(session.messages) == [
+        ('ModelRequest', 'complete', ['UserPromptPart']),
+        ('ModelResponse', 'complete', ['push', 'send']),
+        ('ModelRequest', 'interrupted', ['push', 'send']),
+    ]
+    assert session.unknown_outcome_calls == ('send',)
+
+    # Retrying the turn sends the kept results instead of running either tool again.
+    result = await session.prompt(None)
+    assert result.output == 'done'
+    assert calls == ['push', 'send']
+    assert seen == [[('push', 'pushed', 'success'), ('send', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]]
+    assert session.unknown_outcome_calls == ()
+
+
+async def test_a_cancelled_turn_marks_the_tool_it_left_running_unknown_and_never_runs_it_again() -> None:
+    calls: list[str] = []
+    seen: list[list[tuple[str, object, str]]] = []
+
+    async def interrupt() -> None:
+        signal.raise_signal(signal.SIGINT)
+        await anyio.sleep_forever()
+
+    session = Session(_two_tool_agent(calls, seen, stop=interrupt), deps=None)
+
+    async def turn() -> None:
+        await session.prompt('push and send')
+
+    assert not await Interrupts().run(turn())
+    assert session.unknown_outcome_calls == ('send',)
+    result = await session.prompt('continue')
+    assert result.output == 'done'
+    assert calls == ['push', 'send']
+    assert seen == [[('push', 'pushed', 'success'), ('send', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]]
 
 
 DepsT = TypeVar('DepsT')

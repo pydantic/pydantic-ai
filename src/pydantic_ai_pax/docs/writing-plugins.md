@@ -219,7 +219,9 @@ Ctrl+C during an agent run keeps the prompt and captured partial messages in
 conversation history for the next turn. Cancellation still reaches the running
 tools for cleanup; it does not undo completed side effects or retry the run.
 Retained failed turns and restored interrupted sessions are marked interrupted so
-core can close unanswered tool calls on the next prompt without replaying them.
+core can close unanswered tool calls on the next prompt without replaying them. A
+call the turn left running instead gets a result from Pax saying its outcome is
+unknown (or what its recorded tool effect says), so it never runs again.
 A prompt cancelled by `on_turn_start` never starts an agent run and is not retained.
 For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus
 each batched follow-up) and `on_turn_end` fires once with `TurnEnd.text` holding the
