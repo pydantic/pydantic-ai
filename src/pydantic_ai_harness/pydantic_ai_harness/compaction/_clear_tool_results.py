@@ -7,7 +7,6 @@ from dataclasses import KW_ONLY, dataclass, field
 
 from pydantic_ai._context_size import recorded_context_window
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
-from pydantic_ai.capabilities.abstract import _serves_compaction_for  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -109,21 +108,15 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     """
 
     min_clear_fraction: float | None = None
-    """For `'threshold'` requests another capability may serve: clear only to reclaim this share of the history.
+    """For `'threshold'` requests: clear only to reclaim this share of the history.
 
     The share is of the history's estimated tokens. A history held at a threshold, like `CompactionThreshold`'s,
     crosses it again after a few requests, and each time only the results that just fell outside `keep_pairs` are
     left to clear. Clearing those few invalidates the prompt cache from the oldest of them on for little gain, request
-    after request. With `0.25`, a clear has to bring the history down to 75% of its size; otherwise the request is
-    left to the next capability, like a summarizer.
-
-    It applies only where declining hands the request on: a threshold's request any capability may serve
-    ([`capabilities`][pydantic_ai.capabilities.CompactionRequest.capabilities] is `None`), one that falls back to
-    the others ([`fallback`][pydantic_ai.capabilities.CompactionRequest.fallback]), or one that's also for another
-    capability, as when a summarizer's own threshold is crossed together with one for this capability. With no compaction capability
-    after it, such a request goes unserved. A threshold scoped to this capability alone without `fallback`, and
-    requests with another reason, like a `/compact` command or a context overflow, clear as without it. `Coder`'s own
-    threshold falls back to the others, so it applies there.
+    after request. With `0.25`, a clear must reclaim at least a quarter of the history or this capability declines.
+    If another capability can serve the request, like a summarizer, it gets a turn. If the threshold is scoped
+    to this capability alone, like `Coder`'s 70% threshold, nothing compacts until enough old results accumulate.
+    Requests with another reason, like a `/compact` command or a context overflow, ignore the fraction.
 
     It never applies once the history is past 90% of the serving model's context window, as
     `CompactionThreshold` measures both, since the next request may overflow before a later capability compacts:
@@ -176,8 +169,8 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         """Blank old tool results in place, with a note saying how many were cleared. A `focus` is ignored.
 
         Returns `None` when there's nothing to clear, or it would reclaim less than `min_clear_tokens`, or, for a
-        threshold's request another capability may serve, less than `min_clear_fraction` of the history while it's
-        under 90% of the model's known context window.
+        `'threshold'` request, less than `min_clear_fraction` of the history. The fraction stops applying past
+        90% of a known context window.
         """
         return await traced_compaction(
             ctx,
@@ -216,7 +209,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
 
     def _reclaims_too_little(self, request: CompactionRequest, cleared: list[ModelMessage]) -> bool:
         """Whether *cleared* reclaims less than `min_clear_tokens`, or than `min_clear_fraction` where it applies."""
-        min_fraction = self.min_clear_fraction if self._hands_over(request) else None
+        min_fraction = self.min_clear_fraction if request.reason == 'threshold' else None
         if min_fraction is not None and self._near_window(request):
             min_fraction = None
         if self.min_clear_tokens is None and min_fraction is None:
@@ -226,20 +219,6 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         if self.min_clear_tokens is not None and reclaimed < self.min_clear_tokens:
             return True
         return min_fraction is not None and reclaimed < before * min_fraction
-
-    def _hands_over(self, request: CompactionRequest) -> bool:
-        """Whether declining this threshold's request leaves it to another capability.
-
-        It does when the request is open to any capability, falls back to the others, or is also scoped to another
-        capability, like a summarizer's threshold merged with one for this capability. One scoped to this capability alone, or to
-        a wrapper or container holding it, would leave nothing compacting, so it clears as without `min_clear_fraction`.
-        """
-        if request.reason != 'threshold':
-            return False
-        scope = request.capabilities
-        if scope is None or request.fallback:
-            return True
-        return any(not _serves_compaction_for(self, (capability,)) for capability in scope)
 
     def _near_window(self, request: CompactionRequest) -> bool:
         """Whether the history is past `_FRACTION_CEILING` of the serving model's window, when that window is known."""

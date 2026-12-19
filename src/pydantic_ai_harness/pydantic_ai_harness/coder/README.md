@@ -190,7 +190,7 @@ Then capabilities that shape the run without adding tools:
 
 7. A private [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
    at 70% of the model's context window, or of 200,000 tokens when the model's window is unknown, and
-   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(min_clear_fraction=0.25)`, which it asks first. Past `Coder`'s threshold, or a threshold any capability may serve, like a `CompactionThreshold` bound next to `Coder` without a `capability`, it clears only when that frees a quarter of the history's estimated tokens, so the prompt cache isn't rewritten for a few results. When it declines, with too little or nothing to clear, `Coder`'s threshold falls back to the other compaction capabilities: a summarizer bound next to `Coder` compacts from 70% then, not only at its own threshold. With none, nothing compacts until the old results add up to a quarter of the history. Past 90% of the model's context window it clears whatever it can, so the history stays bounded; with a default `CompactionThreshold()` at 85%, a small clear hands over between 85% and 90%. When the model's window isn't known, there's no such ceiling.
+   [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(min_clear_fraction=0.25)`, the only capability that serves that threshold. To avoid rewriting the prompt cache for a few results, it waits until clearing old results frees at least a quarter of the history's estimated tokens. Past 90% of a known window it clears whatever it can. When the window is unknown, there's no such ceiling. A summarizer next to `Coder` keeps its own threshold, even when `ClearToolResults` declines.
 8. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
@@ -455,7 +455,7 @@ the model should plan around its budget.
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
 | Strict mode | off for `Coder`'s tools | off for every tool and output tool that leaves it unset | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain before `Coder`. The first compaction handler to answer a request wins, and `Coder`'s own `ClearToolResults` answers whenever clearing old tool results frees a quarter of the history, or the history is past 90% of the window, so a chain listed after it runs only where it declines. Past `Coder`'s 70% threshold, the chain also serves where `ClearToolResults` declines, wherever it's listed:
+To compact like Pax, bind the chain before `Coder`. Only `Coder`'s `ClearToolResults` serves its private 70% threshold. At a threshold both can serve, the first handler to compact wins. If you list the chain after `Coder`, it runs only when `ClearToolResults` declines:
 
 ```python
 from pydantic_ai import Agent

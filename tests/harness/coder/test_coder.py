@@ -1349,15 +1349,8 @@ _COMPACTS = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
             id='coders-own-threshold-alone-past-ceiling',
             marks=_COMPACTS,
         ),
-        pytest.param(
-            None,
-            True,
-            145_000,
-            'found',
-            'summarizing',
-            id='coders-own-threshold-small-clear-hands-over',
-            marks=_COMPACTS,
-        ),
+        pytest.param(None, True, 145_000, 'found', None, id='coders-own-threshold-with-summarizer'),
+        pytest.param('default', True, 145_000, 'found', None, id='below-default-threshold'),
         pytest.param(
             'summarizers',
             True,
@@ -1411,11 +1404,8 @@ async def test_coder_clears_past_a_threshold_only_in_large_batches(
 ) -> None:
     """Past Coder's own threshold or one any capability may serve, its `ClearToolResults` clears only in large batches.
 
-    A history held at a threshold leaves only the result that just fell outside the kept pairs to clear, and clearing
-    it rewrites the cached prompt for a few hundred tokens: unless that frees a quarter of the history, a summarizer
-    next to `Coder` serves the request instead, also Coder's own, which falls back to the others. Without one, nothing
-    compacts until the old results add up to a quarter of the history, or the history passes 90% of the window: there
-    a clear can't wait any longer, so it clears whatever it can.
+    Coder waits until clearing frees a quarter of the history or the history passes 90% of the window.
+    A summarizer can serve an open request or one merged with its own, but not Coder's request alone.
     """
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1472,16 +1462,15 @@ async def test_coder_clears_past_a_threshold_only_in_large_batches(
     ('ask', 'input_tokens', 'summarizes'),
     [
         pytest.param(False, 135_000, False, id='under-coders-threshold'),
-        pytest.param(False, 145_000, True, id='coders-threshold-falls-back', marks=_COMPACTS),
+        pytest.param(False, 145_000, False, id='coders-threshold-alone'),
         pytest.param(True, 135_000, True, id='model-requested', marks=_COMPACTS),
     ],
 )
-async def test_coder_threshold_falls_back_to_a_summarizer_next_to_it(
+async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
     tmp_path: Path, ask: bool, input_tokens: int, summarizes: bool
 ) -> None:
-    """Coder's 70% threshold asks its bundled `ClearToolResults` first, then falls back to the others: with nothing to
-    clear, a summarizer next to it serves the request. Under it, the summarizer waits for a request of its own, like
-    the model asking with `compact_context`."""
+    """Coder's 70% threshold is for its bundled `ClearToolResults` alone. With nothing to clear, a summarizer
+    next to it runs only if the model asks with `compact_context`."""
     summaries: list[str] = []
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

@@ -75,9 +75,8 @@ out uncompacted), when one of these asks, each with a `reason`:
 (the same object the agent was given; a wrapper of it serves too, a strategy held only inside a
 `FallbackCompaction`/`TieredCompaction` doesn't count, so name the chain): only it compacts, and with
 `fallback=True` the others after it. A scoped `CompactionThreshold` has no default `id`, so it sits
-next to an unscoped one. `Coder`'s 70% threshold is scoped to its own `ClearToolResults` with
-`fallback=True`, so a summarizer next to `Coder` compacts at its own threshold, and from 70% wherever
-`ClearToolResults` declines (nothing to clear, or less than `min_clear_fraction`).
+next to an unscoped one. Only `Coder`'s own `ClearToolResults` serves its 70% threshold. A summarizer
+next to `Coder` keeps its own threshold even when `ClearToolResults` declines.
 
 The strategies' old trigger fields (`max_messages`, `max_tokens`, `max_fraction`, `context_window`,
 `fallback_context_window`) raise a `TypeError` pointing at `CompactionThreshold`; only the sizing
@@ -191,12 +190,10 @@ It runs when a result is cleared (again on a later request when `min_clear_token
 `min_clear_fraction` drops a clear that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
 whose `metadata` isn't `None` or a `dict`, and can't be set from an agent spec (strings only).
 `min_clear_tokens` skips clears too small to be worth a cache bust. `min_clear_fraction=0.25` (which `Coder`
-sets) makes a `'threshold'` request that another capability may serve (`request.capabilities is None`,
-`request.fallback`, or a scope that also names another capability) clear only when that reclaims a quarter of the history, and otherwise returns `None` so
-the next compaction capability, like a summarizer, compacts instead; with none after it, the request goes
-unserved. A threshold scoped to it alone without `fallback`, and other reasons, clear as without it.
-`Coder`'s own 70% one has `fallback=True`, so the fraction applies there: with no other compaction
-capability, a small clear waits until the old results add up to a quarter of the history. Past
+sets) applies to every `'threshold'` request. If clearing would reclaim less than a quarter of the
+history's estimated tokens, `ClearToolResults` returns `None`. Another capability can then compact if
+it's in scope. At `Coder`'s own threshold alone, clearing waits until enough old results accumulate.
+Requests with other reasons ignore the fraction. Past
 90% of the model's known context window (as `CompactionThreshold` measures it) the fraction never applies
 and it clears whatever it can, so the history stays bounded; with a default `CompactionThreshold()` at
 85%, a small clear hands over between 85% and 90%. With an unknown window it applies at any size. Core `search_tools` /

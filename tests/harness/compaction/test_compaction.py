@@ -3281,19 +3281,15 @@ class TestClearToolResults:
         assert _return_contents(result) == (['[tool result cleared]'] if clears else ['tiny'])
 
     @pytest.mark.parametrize(
-        ('scope', 'fallback', 'clears'),
+        ('scope', 'fallback'),
         [
-            pytest.param('self', False, True, id='scoped-without-fallback-clears'),
-            pytest.param('self', True, False, id='scoped-with-fallback-declines'),
-            pytest.param('wrapper', False, True, id='scoped-to-a-wrapper-of-it-clears'),
-            pytest.param('self-and-other', False, False, id='also-scoped-to-another-declines'),
+            pytest.param('self', False, id='scoped-without-fallback'),
+            pytest.param('self', True, id='scoped-with-fallback'),
+            pytest.param('wrapper', False, id='scoped-to-a-wrapper'),
+            pytest.param('self-and-other', False, id='also-scoped-to-another'),
         ],
     )
-    async def test_min_clear_fraction_on_a_threshold_scoped_to_it(self, scope: str, fallback: bool, clears: bool):
-        """A threshold scoped to it without `fallback` has no one else to compact, so a small clear still clears.
-
-        A request also scoped to another capability, like a summarizer's threshold merged with its own, is left to it.
-        """
+    async def test_min_clear_fraction_declines_a_small_clear_regardless_of_scope(self, scope: str, fallback: bool):
         cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
         scopes: dict[str, tuple[AbstractCapability[Any], ...]] = {
             'self': (cap,),
@@ -3311,7 +3307,7 @@ class TestClearToolResults:
             fallback=fallback,
         )
         result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
-        assert (result is not None) == clears
+        assert result is None
 
     @pytest.mark.parametrize(
         ('context_window', 'recorded_window', 'clears'),
