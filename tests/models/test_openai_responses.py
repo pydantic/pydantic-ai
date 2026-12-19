@@ -17516,8 +17516,10 @@ async def test_openai_responses_pre_compaction_introduced_tool_keeps_its_tools_d
 
     The trim drops the delta along with the rest of the pre-compaction history, so a plain tool it names
     keeps its regular `tools` declaration rather than vanishing from the request. This calls the model
-    directly; `test_openai_responses_newcomer_before_a_compaction_is_declared_in_tools` in
-    `test_tool_population_diff.py` covers the agent run, where the newcomer tracking decides it."""
+    directly, with a history that records nothing after the compaction. In an agent run, the next request
+    records the delta again after the compaction, so the newcomer arrives as an `additional_tools` item
+    while `tools` stays as it was: `test_openai_responses_newcomer_before_a_compaction_is_added_again_after_it`
+    in `test_tool_population_diff.py` covers that."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=mock_client))
     tool = ToolDefinition(

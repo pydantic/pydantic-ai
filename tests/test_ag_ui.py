@@ -15137,6 +15137,78 @@ async def test_conversation_store_saves_each_tool_return_once_after_a_frontend_t
     )
 
 
+async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from():
+    """A run naming, as `forwardedProps.pydanticAiEntryId`, the last stored entry the client was told about runs only while that entry is the thread's last.
+
+    Tab A and tab B show the same thread. Tab B sends a turn, so tab A's next turn would follow a reply tab A
+    doesn't show. Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+
+    def entry_ids(events: list[BaseEvent]) -> list[str]:
+        [saved] = [event for event in events if isinstance(event, CustomEvent)]
+        return saved.value['entry_ids']
+
+    both_tabs = entry_ids(
+        await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='hi'), thread_id='chat'))
+    )[-1]
+    tab_b = await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u2', content='from b'), thread_id='chat', forwarded_props={'pydanticAiEntryId': both_tabs}
+        ),
+    )
+    stored = await store.load('chat')
+    sent = len(requests)
+
+    tab_a = await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u3', content='from a'), thread_id='chat', forwarded_props={'pydanticAiEntryId': both_tabs}
+        ),
+    )
+
+    assert len(requests) == sent
+    assert [event.message for event in tab_a if isinstance(event, RunErrorEvent)] == snapshot(
+        [
+            'The stored conversation has changed since the client last saw it, say on another branch or in another tab, so this request did not run. Reload the conversation from the server and try again.'
+        ]
+    )
+    assert await store.load('chat') == stored
+    # Tab B is on the thread's last entry, so its turn runs; a `pydanticAiEntryId` that isn't a string is ignored.
+    tab_b_entry = entry_ids(tab_b)[-1]
+    await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u4', content='b again'),
+            thread_id='chat',
+            forwarded_props={'pydanticAiEntryId': tab_b_entry},
+        ),
+    )
+    await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u5', content='no entry'), thread_id='chat', forwarded_props={'pydanticAiEntryId': 1}
+        ),
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: from b',
+            'text: ok',
+            'user-prompt: b again',
+            'text: ok',
+            'user-prompt: no entry',
+        ]
+    )
+
+
 async def test_conversation_store_failure_warns_on_the_server_not_to_the_client():
     class FailingStore(InMemoryConversationStore):
         async def load(

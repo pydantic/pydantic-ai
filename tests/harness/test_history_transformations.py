@@ -786,6 +786,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._announce_tool_removal_messages',
             'pydantic_ai.models._project_tool_availability_deltas',
             'pydantic_ai.models.anthropic._compaction.without_unanswered_tool_calls',
+            'pydantic_ai.models.claude_agent.ClaudeAgentModel.prepare_messages',
             'pydantic_ai.models.decision.DecisionModel.prepare_messages',
             'pydantic_ai.models.decision._without_catalog_changes',
             'pydantic_ai.models.fallback.FallbackModel.prepare_messages',

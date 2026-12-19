@@ -178,6 +178,9 @@ with try_import() as anthropic_imports:
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from tests.models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
+with try_import() as claude_agent_imports:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
+
 with try_import() as openai_imports:
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
@@ -1249,6 +1252,7 @@ _EXPECTED_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'bedrock_guardrail_config',
         'bedrock_inference_profile',
         'bedrock_request_metadata',
+        'claude_agent_config_dir',
         'extra_headers',
         'google_interactions_safety_settings',
         'google_labels',
@@ -1301,6 +1305,8 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'cerebras_clear_thinking',
         'cerebras_disable_reasoning',
         'citations',
+        'claude_agent_inherit_mcp_servers',
+        'claude_agent_keep_transcripts',
         'decision_boolean_threshold',
         'decision_route_threshold',
         'extra_body',
@@ -1709,6 +1715,14 @@ class TestCompaction:
             google_interactions_safety_settings=[{'type': 'hate_speech', 'threshold': 'block_low_and_above'}],
         )
         assert await _run_summary_settings(interactions_run) == [interactions_expected, interactions_run]
+
+    @pytest.mark.skipif(not claude_agent_imports(), reason='claude-agent not installed')
+    async def test_summary_inherits_claude_agent_config_directory(self, tmp_path: Path):
+        settings = ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path, claude_agent_inherit_mcp_servers=True)
+        assert await _run_summary_settings(settings) == [
+            ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path),
+            settings,
+        ]
 
     @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
     async def test_summary_inherits_bedrock_allowlisted_settings(self):
