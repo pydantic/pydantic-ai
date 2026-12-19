@@ -326,7 +326,7 @@ def image_generation_media_type(output_format: str | None, image_data: bytes) ->
     """Media type of a generated image: the reported `output_format`, else the one sniffed from the bytes.
 
     The API may omit `output_format` or send `null`. Bytes that match no known signature fall back to
-    `image/png` rather than raising, so a response that succeeded before this fallback existed still does.
+    `image/png` rather than raising: an unrecognized image is still usable as bytes, so it is not an error.
     """
     if output_format:
         return f'image/{output_format}'
