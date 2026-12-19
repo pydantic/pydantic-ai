@@ -279,10 +279,24 @@ def secure_socket(path: Path) -> int:
     return info.st_ino
 
 
-def read_own_link(candidate: Path, directory: Path) -> Path | None:
+def changeable(info: os.stat_result) -> bool:
+    """Whether another user or a group can change the directory `info` describes: it is theirs, or writable and not a root-owned sticky one."""
+    sticky_root = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+    return info.st_uid not in (os.geteuid(), 0) or bool(info.st_mode & 0o022 and not sticky_root)
+
+
+def above_error(parent: Path, directory: Path) -> UserError:
+    return UserError(
+        f'{parent}, above peer directory {directory}, can be changed by another user or group: '
+        'use a directory under one only you can change.'
+    )
+
+
+def read_own_link(candidate: Path, directory: Path, entered: bool) -> Path | None:
     """What `candidate` links to, `None` when it is no symlink; a missing `candidate` raises `FileNotFoundError`.
 
-    A symlink another user owns is refused.
+    A symlink another user owns is refused, and so is a directory the walk goes on into (`entered`) that another
+    user or group can change: once every directory passed is closed to them, the lookups that follow it are stable.
     """
     try:
         info = candidate.lstat()
@@ -291,6 +305,8 @@ def read_own_link(candidate: Path, directory: Path) -> Path | None:
     except OSError as error:
         raise UserError(f'Peer directory {directory} cannot be checked at {candidate}: {error.strerror}.') from error
     if not stat.S_ISLNK(info.st_mode):
+        if entered and stat.S_ISDIR(info.st_mode) and changeable(info):
+            raise above_error(candidate, directory)
         return None
     if info.st_uid not in (os.geteuid(), 0):
         raise UserError(f'{candidate}, in peer directory {directory}, is a symlink another user owns.')
@@ -315,7 +331,7 @@ def resolve_checked(directory: Path) -> Path:
             continue
         candidate = current / name
         try:
-            target = read_own_link(candidate, directory)
+            target = read_own_link(candidate, directory, entered=bool(parts))
         except FileNotFoundError:
             return candidate.joinpath(*parts)
         if target is None:
@@ -333,17 +349,20 @@ def resolve_checked(directory: Path) -> Path:
 
 
 def create_missing(resolved: Path, directory: Path) -> None:
-    """Create each missing directory of `resolved` with mode 0700."""
+    """Create each missing directory of `resolved` with mode 0700, refusing one that became a symlink meanwhile."""
     for missing in reversed([resolved, *resolved.parents]):
-        if not missing.exists():
+        try:
+            missing.lstat()
+        except FileNotFoundError:
             try:
-                missing.mkdir(mode=0o700)
-            except FileExistsError:  # Not a directory: the check below reports it.
-                pass
+                with suppress(FileExistsError):
+                    missing.mkdir(mode=0o700)
             except OSError as error:
                 raise UserError(
                     f'Peer directory {directory} cannot be created at {missing}: {error.strerror}.'
                 ) from error
+        if stat.S_ISLNK(missing.lstat().st_mode):  # Planted since the walk: a link goes elsewhere.
+            raise above_error(missing, directory)
 
 
 def prepare_directory(directory: Path) -> Path:
@@ -357,17 +376,9 @@ def prepare_directory(directory: Path) -> Path:
     resolved = resolve_checked(directory)
     create_missing(resolved, directory)
     for parent in resolved.parents:
-        above = parent.lstat()  # A symlink swapped in after `resolve` is not a directory.
-        sticky_root = above.st_uid == 0 and above.st_mode & stat.S_ISVTX
-        if (
-            not stat.S_ISDIR(above.st_mode)
-            or above.st_uid not in (uid, 0)
-            or (above.st_mode & 0o022 and not sticky_root)
-        ):
-            raise UserError(
-                f'{parent}, above peer directory {directory}, can be changed by another user or group: '
-                'use a directory under one only you can change.'
-            )
+        above = parent.lstat()  # A symlink swapped in after the walk is not a directory.
+        if not stat.S_ISDIR(above.st_mode) or changeable(above):
+            raise above_error(parent, directory)
     info = resolved.lstat()
     mode = stat.S_IMODE(info.st_mode) & ~stat.S_ISGID  # Linux hands a setgid parent's bit to a new directory.
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or mode != 0o700:

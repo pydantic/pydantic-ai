@@ -488,6 +488,7 @@ class TestLocalSocketPeerNetwork:
         with pytest.raises(UserError, match=r'above peer directory'):
             async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
+        assert names(trusted) == []
 
     async def test_a_symlink_flipped_in_after_a_missing_component_is_not_followed(
         self, group: Path, monkeypatch: pytest.MonkeyPatch
@@ -514,6 +515,36 @@ class TestLocalSocketPeerNetwork:
         monkeypatch.setattr(Path, 'lstat', lstat_then_flip)
         with pytest.raises(UserError, match='above peer directory'):
             async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert names(trusted) == []
+
+    async def test_a_symlink_through_a_directory_others_can_change_is_refused(self, group: Path) -> None:
+        private = group / 'private'
+        private.mkdir(mode=0o700)
+        open_dir = group / 'open'
+        open_dir.mkdir()
+        open_dir.chmod(0o777)
+        (open_dir / 'link').symlink_to(private)
+        with pytest.raises(UserError, match='above peer directory'):
+            async with LocalSocketPeerNetwork(open_dir / 'link' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert names(private) == []
+
+    async def test_relative_links_and_dot_dot_resolve_like_the_kernel(self, group: Path) -> None:
+        real = group / 'real'
+        real.mkdir(mode=0o700)
+        sub = group / 'sub'
+        sub.mkdir(mode=0o700)
+        (sub / 'up').symlink_to('../real')
+        async with LocalSocketPeerNetwork(sub / 'up' / 'peers').join(handle='alice'):
+            assert len(sockets(real / 'peers')) == 1
+        async with LocalSocketPeerNetwork(sub / '..' / 'real' / 'peers').join(handle='bob'):
+            assert len(sockets(real / 'peers')) == 1
+
+    async def test_a_path_under_a_file_is_a_user_error(self, group: Path) -> None:
+        (group / 'file').write_text('')
+        with pytest.raises(UserError, match='cannot be checked'):
+            async with LocalSocketPeerNetwork(group / 'file' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
 
     @pytest.mark.skipif(os.geteuid() == 0, reason='root can write everywhere')
@@ -607,7 +638,15 @@ class TestLocalSocketPeerNetwork:
         target = group / 'trusted'
         target.mkdir()
         (group / 'link').symlink_to(target)
-        monkeypatch.setattr(os, 'geteuid', lambda: os.stat(group).st_uid + 1)  # The link is now another user's.
+        lstat = Path.lstat
+
+        def lstat_as_another_user(path: Path) -> os.stat_result:
+            info = lstat(path)
+            if path.name == 'link':  # The link is another user's.
+                return os.stat_result((info.st_mode, *info[1:4], info.st_uid + 1, *info[5:]))
+            return info
+
+        monkeypatch.setattr(Path, 'lstat', lstat_as_another_user)
         with pytest.raises(UserError, match='symlink another user owns'):
             async with LocalSocketPeerNetwork(group / 'link' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
