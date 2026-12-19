@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import anyio
 import pytest
-from anyio.abc import SocketListener
+from anyio.abc import SocketListener, SocketStream
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent
@@ -462,6 +462,51 @@ class TestLocalSocketPeerNetwork:
         with pytest.raises(OSError, match='no server'):
             async with network.join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
+        assert names(group) == []
+
+    async def test_a_failed_accept_does_not_end_the_peer(
+        self, network: LocalSocketPeerNetwork, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from_socket = SocketListener.from_socket
+        failures = [anyio.BrokenResourceError]
+
+        async def flaky(sock: socket.socket) -> SocketListener:
+            listener = await from_socket(sock)
+            accept = listener.accept
+
+            async def accept_after_failures() -> SocketStream:
+                if failures:
+                    raise failures.pop()
+                return await accept()
+
+            monkeypatch.setattr(listener, 'accept', accept_after_failures)
+            return listener
+
+        monkeypatch.setattr(SocketListener, 'from_socket', flaky)
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket._ACCEPT_RETRY_SECONDS', 0.01)
+        async with network.join(handle='bob', inbox=LocalPeerInbox()), network.join(handle='alice') as alice:
+            delivery = await alice.send(await only_peer(alice), 'hi', key='k')
+            assert delivery.status == 'queued'
+        assert failures == []
+
+    async def test_failures_in_the_block_and_the_server_are_both_reported(
+        self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entered = anyio.Event()
+
+        async def fail_once_entered(*args: object) -> None:
+            await entered.wait()
+            raise OSError('server')
+
+        monkeypatch.setattr('pydantic_ai_harness.peers._socket._Member.accept', fail_once_entered)
+        with pytest.raises(BaseExceptionGroup) as raised:
+            async with network.join(handle='alice'):
+                entered.set()
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    raise RuntimeError('block')
+        assert sorted(type(error).__name__ for error in raised.value.exceptions) == ['OSError', 'RuntimeError']
         assert names(group) == []
 
     async def test_cancelling_the_block_still_removes_every_file(

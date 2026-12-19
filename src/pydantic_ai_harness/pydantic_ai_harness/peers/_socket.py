@@ -27,6 +27,7 @@ from anyio import (
     connect_unix,
     create_task_group,
     fail_after,
+    sleep,
 )
 from anyio.abc import SocketAttribute, SocketListener, SocketStream, TaskGroup
 from anyio.streams.buffered import BufferedByteReceiveStream
@@ -270,6 +271,9 @@ def remove_member(directory: Path, record: Record, claim_path: Path, inode: int,
         leftover.unlink(missing_ok=True)
 
 
+_ACCEPT_RETRY_SECONDS = 0.1
+
+
 @dataclass(kw_only=True)
 class _Member:
     """One joined peer: what it serves, and where."""
@@ -287,7 +291,13 @@ class _Member:
         """Serve each connection `listener` accepts in `connections`, until `accepting` is cancelled."""
         async with listener:
             with self.accepting:
-                await listener.serve(self.serve, connections)
+                while True:
+                    try:
+                        stream = await listener.accept()
+                    except BrokenResourceError:  # Such as no file descriptor left: try again, never end the peer.
+                        await sleep(_ACCEPT_RETRY_SECONDS)
+                    else:
+                        connections.start_soon(self.serve, stream)
 
     def close(self) -> None:
         self.closed = True
@@ -552,7 +562,9 @@ class LocalSocketPeerNetwork:
                     finally:
                         member.close()
             except BaseExceptionGroup as group:
-                (error,) = group.exceptions  # The body's or the registration's own error.
+                if len(group.exceptions) != 1:
+                    raise
+                error = group.exceptions[0]
                 error.__suppress_context__ = True
                 raise error
         finally:
