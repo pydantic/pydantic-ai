@@ -14,7 +14,7 @@ from _pytest.mark.structures import ParameterSet
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, PrepareTools
+from pydantic_ai.capabilities import AbstractCapability, PrepareTools, WrapperCapability
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -514,6 +514,23 @@ async def test_a_client_reveal_does_not_bring_back_a_withdrawn_tool():
     )
 
     assert _returns(second.new_messages(), 'spent') == [_REFUSAL]
+
+
+async def test_a_wrapped_capability_hiding_a_tool_has_its_call_refused():
+    """A capability wrapped in another decides whether a call to a tool it withdrew is refused, as it would unwrapped."""
+    state = UsedUp()
+    agent = Agent(
+        FunctionModel(Script(['spent', 'spent'])),
+        deps_type=type(None),
+        capabilities=[WrapperCapability(_HideFromRequest(state))],
+    )
+    agent.tool_plain(name='keep')(lambda: 'kept')
+    agent.tool_plain(name='spent')(state.spent)
+
+    result = await agent.run('go')
+
+    assert _deltas(result.all_messages()) == [_REMOVED]
+    assert _returns(result.all_messages(), 'spent') == ['used up', _REFUSAL]
 
 
 async def test_a_withdrawn_deferred_tool_that_comes_back_is_revealed_again_and_runs():

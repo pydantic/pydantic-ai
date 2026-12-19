@@ -302,28 +302,10 @@ def record_tool_ui_visibility(
 def record_unloaded_tool_ui_visibilities(
     visibility_by_tool_name: dict[str, ToolUIVisibility], part: CapabilityLoadDeltaPart
 ) -> None:
-    """Record the `ui_visibility` an unload's record keeps for its tools: stored definitions, its private tools, or a `prepare_tools` change."""
-    record = part._prepared_tools  # pyright: ignore[reportPrivateUsage]
-    if record is None:
-        return
-    for name in record.private:
-        record_tool_ui_visibility(visibility_by_tool_name, name, 'private')
-    for definition in record.definitions:
-        name = definition.get('name')
-        if isinstance(name, str):
-            record_tool_ui_visibility(visibility_by_tool_name, name, _ui_visibility(definition.get('ui_visibility')))
-    for name, fields in record.changed.items():
-        record_tool_ui_visibility(visibility_by_tool_name, name, _ui_visibility(fields.get('ui_visibility')))
-
-
-def _ui_visibility(value: object) -> ToolUIVisibility | None:
-    if value == 'public':
-        return 'public'
-    if value == 'redacted':
-        return 'redacted'
-    if value == 'private':
-        return 'private'
-    return None
+    """Record the tools an unload's record keeps as `'private'`, so no reveal of one goes to a client after the unload."""
+    if (record := part._prepared_tools) is not None:  # pyright: ignore[reportPrivateUsage]
+        for name in record.private:
+            record_tool_ui_visibility(visibility_by_tool_name, name, 'private')
 
 
 def tool_ui_visibilities(messages: Sequence[ModelMessage]) -> dict[str, ToolUIVisibility]:

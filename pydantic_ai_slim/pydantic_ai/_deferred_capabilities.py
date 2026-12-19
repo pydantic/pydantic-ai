@@ -416,9 +416,12 @@ def prepared_tools_record(
     """
     if not raw and not prepared:
         return None
+    private = [tool_def.name for tool_def in prepared if tool_def.ui_visibility == 'private']
     if store_definitions:
         return _PreparedToolsRecord(
-            definitions=[_tool_def_json(tool_def) for tool_def in prepared], hash=_tool_defs_hash(prepared)
+            definitions=[_tool_def_json(tool_def) for tool_def in prepared],
+            private=private,
+            hash=_tool_defs_hash(prepared),
         )
     raw_by_name = {tool_def.name: _tool_def_json(tool_def) for tool_def in raw}
     changed: dict[str, dict[str, pydantic.JsonValue]] = {}
@@ -430,7 +433,7 @@ def prepared_tools_record(
     return _PreparedToolsRecord(
         changed=changed,
         hidden=[name for name in raw_by_name if name not in kept],
-        private=[tool_def.name for tool_def in prepared if tool_def.ui_visibility == 'private'],
+        private=private,
         hash=_tool_defs_hash(prepared),
     )
 

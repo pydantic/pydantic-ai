@@ -4204,7 +4204,7 @@ class _PreparedToolsRecord:
     private: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
         default_factory=lambda: []
     )
-    """The names of the tools whose `ui_visibility` is `'private'`, so a UI adapter leaves them out of what it sends a client even after the unload, when no definition says so. Left out of the serialized record while empty; empty with `definitions`, which say so themselves."""
+    """The names of the tools whose `ui_visibility` is `'private'`, so a UI adapter leaves them out of what it sends a client even after the unload. Left out of the serialized record while empty."""
 
     hash: str
     """A hash of the definitions the model was last given, which the rebuilt ones are checked against."""
