@@ -269,6 +269,7 @@ def _store_patterns(store: SettingsStore) -> list[str]:
         'input-history',
         'telemetry.log*',
         'asyncio.log*',
+        'pax.log*',
     )
     for database in databases:
         patterns += [f'{directory}/{name}' for directory in _spellings(database.parent) for name in siblings]
