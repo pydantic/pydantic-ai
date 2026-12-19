@@ -493,12 +493,19 @@ class TestLocalSocketPeerNetwork:
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         entered = anyio.Event()
+        from_socket = SocketListener.from_socket
 
-        async def fail_once_entered(*args: object) -> None:
-            await entered.wait()
-            raise OSError('server')
+        async def failing(sock: socket.socket) -> SocketListener:
+            listener = await from_socket(sock)
 
-        monkeypatch.setattr('pydantic_ai_harness.peers._socket._Member.accept', fail_once_entered)
+            async def accept_after_entered() -> SocketStream:
+                await entered.wait()
+                raise OSError('server')
+
+            monkeypatch.setattr(listener, 'accept', accept_after_entered)
+            return listener
+
+        monkeypatch.setattr(SocketListener, 'from_socket', failing)
         with pytest.raises(BaseExceptionGroup) as raised:
             async with network.join(handle='alice'):
                 entered.set()
