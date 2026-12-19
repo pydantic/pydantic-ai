@@ -74,6 +74,7 @@ from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces._authority_paths import authority_layer
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
@@ -1329,13 +1330,12 @@ def local_workspace(
             capability = wrapper(capability)
         return capability
 
+    levels = _levels(authority, path_authority)
     if defer or supplies_workspace(configured):
         # No id: a function's `LocalWorkspace` shares the default id and would replace this whole.
-        fallback = wrapped(
-            fallback_type(directory, env=command_env(), id=None, authority=authority, path_authority=path_authority)
-        )
+        fallback = wrapped(fallback_type(directory, env=command_env(), id=None, authority=levels))
         return DynamicCapability[DepsT](lambda ctx: fallback)
-    return wrapped(local(directory, env=command_env(), authority=authority, path_authority=path_authority))
+    return wrapped(local(directory, env=command_env(), authority=levels))
 
 
 def agent_workspace(
@@ -1358,13 +1358,13 @@ def agent_workspace(
     if _conversation_supplies(configured, messages) or (own := _promotable(configured, folder, run_level)) is None:
         return None
     set_up: AbstractCapability[DepsT] = own
-    if own.authority == 'operator':
-        own_paths = _absolute(own.path_authority, Path(own.working_dir))
+    own_level, own_entries = authority_layer(own.authority)
+    if own_level == 'operator':
+        own_paths = _absolute(own_entries, Path(own.working_dir))
         paths: dict[str, Authority] = {**_capped(_absolute(path_authority, folder), own_paths), **own_paths}
         # A copy, not `replace`, which would drop a `with_authority` ceiling.
         set_up = promoted = shallow_copy(own)
-        promoted.authority = authority
-        promoted.path_authority = paths or None
+        promoted.authority = _levels(authority, paths)
         promoted.__post_init__()
     for wrapper in _local_wrappers(configured):
         set_up = wrapper(set_up)
@@ -1372,6 +1372,13 @@ def agent_workspace(
 
 
 _RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+
+
+def _levels(authority: Authority, paths: Mapping[str, Authority] | None) -> Authority | dict[str, Authority]:
+    """`authority` and the levels of `paths` as one `LocalWorkspace(authority=...)`: a plain level without paths."""
+    if not paths:
+        return authority
+    return dict(paths) if authority == 'operator' else {'.': authority, **paths}
 
 
 def _absolute(paths: Mapping[str, Authority] | None, root: Path) -> dict[str, Authority]:
@@ -3183,7 +3190,7 @@ class Session(Generic[DepsT, OutputT]):
                     await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted])
                     raise
                 except Exception as exc:
-                    await self._save_failed_turn(exc, messages)
+                    await self._save_failed_turn(exc, messages, run_id=run_id)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
@@ -3205,14 +3212,20 @@ class Session(Generic[DepsT, OutputT]):
             cancelled.add_note(f'Could not save cancelled turn: {exc}')
             logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
 
-    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage]) -> None:
-        """Report a failed turn's setup errors and save it as `failed` when the session persists conversations."""
+    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage], *, run_id: str) -> None:
+        """Report a failed turn's setup errors, keep what it produced, and save it as `failed` in a stored session."""
         self._close_steering()
         self._report_setup_errors(exc)
         await self._checkpoint.clear()
-        if self.conversations is not None:
+        # A stored session keeps every failed turn. Without a store, keep one only once the model answered
+        # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
+        # not resent with the next prompt.
+        if self.conversations is not None or any(
+            isinstance(message, ModelResponse) and message.parts and message.run_id == run_id for message in messages
+        ):
             self._messages = messages or self._messages
             self._mark_interrupted()
+        if self.conversations is not None:
             await self._save_turn(outcome='failed')
 
     def _reselect_for_override(self, active_models: Sequence[str]) -> object | None:

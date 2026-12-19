@@ -30,7 +30,27 @@ _BUILDS_A_WORKSPACE = (
     'operator-voice text before anything is read, so a file can only lose authority by it'
 )
 
+_SKILL_LISTED_AS_DATA = (
+    "UNVERIFIED: picks the skills at `'user'` to list or load as framed data, from the `WorkspaceSource` "
+    "`skill_source` built for each `SKILL.md` from the workspace, not from the file's text; operator skills stay in "
+    'the instructions as before, and nothing is raised'
+)
+_OPERATOR_SKILL_KEEPS_ITS_NAME = (
+    "UNVERIFIED: on a name clash, lets an `'operator'` skill keep the name over one below `'operator'`, from the "
+    '`WorkspaceSource` `skill_source` built for each `SKILL.md` from the workspace; the lower one is skipped, never raised'
+)
+_DEFINITION_FROM_WORKSPACE = (
+    "UNVERIFIED: reads a disk sub-agent definition's level from the `WorkspaceSource` it just built with "
+    "`WorkspaceSource.from_workspace`: `'none'` skips the file, below `'operator'` keeps it out of the instructions "
+    'as framed data; nothing is raised'
+)
+
 DECISION_SITES: dict[Site, str] = {
+    (HARNESS + 'coder/_capability.py', '_CoderGuidance.for_run', AUTHORITY_READ): (
+        "reads the run workspace's level and its configured `path_authority` zones to choose which instruction-file "
+        "note `Coder` appends; the note only says files may be kept out of the instructions, so it can't raise what "
+        'any file or part may do'
+    ),
     (HARNESS + 'conversation_search/_source.py', 'delta_keys', AUTHORITY_READ): (
         "hashes an `InstructionDeltaPart`'s stored fields into the storage key `SqliteIndexedHistorySource` keeps; "
         'decides nothing about what the part may do'
@@ -58,6 +78,16 @@ DECISION_SITES: dict[Site, str] = {
         "keeps a path that looks like a framework frame out of the notice's operator-voice text, counting it "
         'instead: a filter that only removes text, never a decision that grants anything'
     ),
+    (HARNESS + 'skills/_capability.py', 'Skills.for_run', AUTHORITY_READ): _SKILL_LISTED_AS_DATA,
+    (HARNESS + 'skills/_capability.py', 'Skills._untrusted_skills', AUTHORITY_READ): _SKILL_LISTED_AS_DATA,
+    (HARNESS + 'skills/_capability.py', '_lowered', AUTHORITY_READ): (
+        'UNVERIFIED: keeps the skills whose `SKILL.md` `WorkspaceSource`, built from the workspace with `skill_source`, '
+        "is below `'operator'`, so they are lowered or framed as data; it can only take a skill out of the operator's voice"
+    ),
+    (HARNESS + 'skills/_loader.py', 'settle_name_clash', AUTHORITY_READ): _OPERATOR_SKILL_KEEPS_ITS_NAME,
+    (HARNESS + 'skills/_loader.py', 'settle_name_clash#2', AUTHORITY_READ): _OPERATOR_SKILL_KEEPS_ITS_NAME,
+    (HARNESS + 'sub_agents/_disk.py', '_read_definition_file', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
+    (HARNESS + 'sub_agents/_disk.py', '_read_definition_file#2', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
     (HARNESS + 'sub_agents/_toolset.py', '_with_parent_authority', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
     (PAX_CAPABILITIES + 'coder_skill_commands.py', 'SkillCommands._source', AUTHORITY_READ): (
         "UNVERIFIED: loads a skill as the user's own only when the `WorkspaceSource` it just built for the skill's "

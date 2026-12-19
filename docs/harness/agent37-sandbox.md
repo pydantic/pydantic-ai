@@ -60,7 +60,7 @@ Harness raises [`WorkspaceOutputLimitError`][pydantic_ai.workspaces.WorkspaceOut
 
 ## Security model
 
-Commands run with the Agent37 instance user's permissions. The working directory chooses where commands start. Bind saved refs to the application user who owns them before reattaching. Use `authority` and `path_authority` to label workspace content by origin. For network boundaries, see [what an Agent37 network policy covers](https://www.agent37.com/docs/agents-api/instance-network#what-a-policy-covers).
+Commands run with the Agent37 instance user's permissions. The working directory chooses where commands start. Bind saved refs to the application user who owns them before reattaching. Use `authority`, a level or a mapping of paths to levels, to label workspace content by origin. For network boundaries, see [what an Agent37 network policy covers](https://www.agent37.com/docs/agents-api/instance-network#what-a-policy-covers).
 
 ## Telemetry
 

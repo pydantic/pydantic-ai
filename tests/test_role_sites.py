@@ -96,8 +96,13 @@ ROLE_SITES: dict[Site, str] = {
         "'operator' instructions, since a capability's instructions below 'operator' go into history as framed data"
     ),
     (CORE + 'models/__init__.py', '_tool_change_announcement', SYSTEM_PART): (
-        'the announcement of removed and newly available tools, in system voice; a name with a framing tag is left '
-        "out, and unless the request's own tools vouch for the names, so is any name that isn't a plain tool name"
+        "the framework's fixed announcement of removed tools: only names matching `[A-Za-z0-9_-]{1,64}` (#15747) are "
+        'stated, so no toolset- or server-chosen text beyond an identifier reaches system voice'
+    ),
+    (CORE + 'models/__init__.py', '_tool_availability_announcement', SYSTEM_PART): (
+        "the framework's fixed announcement for one tool-availability delta: only names matching "
+        '`[A-Za-z0-9_-]{1,64}` (#15747) are stated, and any other revealed tool is counted, so no '
+        'toolset- or server-chosen text beyond an identifier reaches system voice'
     ),
     (CORE + 'models/__init__.py', '_request_parts_without_load_deltas', SYSTEM_PART): (
         "the framework's fixed note for an unload from application code (`capability_unload_notes`): fixed wording "

@@ -189,7 +189,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
-        tools = capability_tool_names(prepared, capability_id)
+        tools = revealed_tool_names(prepared, capability_id, ctx)
         return ToolReturn(return_value=result, tools=tools or None)
 
     async def _enter_toolsets(
@@ -218,30 +218,69 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 await toolset.activate_and_list_tools(ctx)
             activated = await activate_capabilities(ctx, loading=capability_id)
             loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
-            return {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
+            tool_defs = {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
+            _refuse_gated_tools_in_session(tool_defs, capability_id, ctx)
+            return tool_defs
         except BaseException as error:
             # Also a cancellation, such as a realtime user interrupting the load: nothing of the load stays entered or
             # activated either way, and the cleanup is shielded so the cancellation can't skip it. Its activation is
             # kept when a durable engine suspends the run, which isn't over: the resumed run deactivates it at its end.
-            rollback_errors: list[Exception] = []
-            with anyio.CancelScope(shield=True):
-                if not suspends_run(ctx, error):
-                    rollback_errors = await roll_back_activation(ctx, activated)
-                for toolset in owned:
-                    # A failing exit is secondary to the load error, which is chained, and its message can hold
-                    # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
-                    with suppress(Exception):
-                        await toolset.deactivate()
+            rollback_errors = await _roll_back_load(ctx, error, activated, owned)
             # A cancellation, the error a durable engine suspends the container with (an `on_activate` that
             # waits durably on Absurd or pgtask), or the one it fails a diverged replay with passes through
             # unchanged: turning it into a failed load would let the task run on past a wait it never recorded.
-            if not isinstance(error, Exception) or isinstance(error, engine_errors):
+            if isinstance(error, _GatedInSession) and rollback_errors:
+                # The refusal stands, and doesn't consume retries; a failed rollback is chained onto it for logs.
+                raise error from ExceptionGroup('Rolling back the refused load failed', rollback_errors)
+            if not isinstance(error, Exception) or isinstance(error, (*engine_errors, _GatedInSession)):
                 raise
             if rollback_errors:
                 error = ExceptionGroup(
                     'Loading the capability failed, and so did rolling back its activation', [error, *rollback_errors]
                 )
             _raise_load_failure(ctx, capability_id, error, spec)
+
+
+async def _roll_back_load(
+    ctx: RunContext[AgentDepsT],
+    error: BaseException,
+    activated: list[AbstractCapability[AgentDepsT]],
+    owned: list[CapabilityOwnedToolset[AgentDepsT]],
+) -> list[Exception]:
+    """Undo a failed load, shielded from cancellation, returning what rolling back its activation raised."""
+    rollback_errors: list[Exception] = []
+    with anyio.CancelScope(shield=True):
+        if not suspends_run(ctx, error):
+            rollback_errors = await roll_back_activation(ctx, activated)
+        for toolset in owned:
+            # A failing exit is secondary to the load error, which is chained, and its message can hold
+            # credentials, so it mustn't replace the sanitized error or stop the other toolsets from exiting.
+            with suppress(Exception):
+                await toolset.deactivate()
+    return rollback_errors
+
+
+class _GatedInSession(ToolFailed):
+    """A load a realtime session refuses, once entering the capability's toolsets showed its tools need a gate tool."""
+
+
+def _refuse_gated_tools_in_session(
+    tool_defs: Mapping[str, ToolDefinition], capability_id: str, ctx: RunContext[Any]
+) -> None:
+    """Refuse loading `capability_id` in a realtime session if its tools, now listed, have definitions below operator.
+
+    The session refuses such tools when it opens if it can tell then: tools already listed, a
+    `DefinitionAuthorityToolset` below `'operator'` beneath a deferred capability, or a toolset that lists without
+    being entered. Definitions only lowered once the capability's toolsets are entered show here, and a session can't
+    offer them (see `_reject_realtime_gated_tools`), so the load fails rather than reporting tools the model can't use.
+    """
+    from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
+
+    if ctx.realtime and any(_gets_gate(tool_defs[name]) for name in capability_tool_names(tool_defs, capability_id)):
+        raise _GatedInSession(
+            f"Capability {capability_id!r} can't be loaded in this session: its tools have definitions written below "
+            "operator authority, which a realtime session can't offer. Continue without it."
+        )
 
 
 def _raise_load_failure(
@@ -345,6 +384,15 @@ async def resolve_capability_block_instructions(
         # Attributed to the capability, as `CapabilityOwnedToolset.get_instructions` would: what the toolset enqueues
         # while resolving them is held to the capability's authority.
         parts.extend(await collect_toolset_instructions(ts.live, ctx._attributed_to(capability)))  # pyright: ignore[reportPrivateUsage]
+
+    # What a gate tool of the capability's calls, below `'operator'`: its catalog, with the rest of a block that is
+    # itself below `'operator'`. An operator block never carries it: the catalog is stated at its own authority.
+    if capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
+        from ._definition_gate import gate_catalogs
+
+        for group, catalog, _ in await gate_catalogs(toolset, ctx):
+            if group.owner is capability:
+                parts.append(catalog)
 
     source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]
@@ -599,6 +647,19 @@ def _load_calls_in(response: ModelResponse, capability_id: str) -> list[LoadCapa
 def capability_tool_names(tool_defs: Mapping[str, ToolDefinition], capability_id: str) -> list[str]:
     """The tools a load of `capability_id` reveals, the same for a model's load and a load from code."""
     return sorted(name for name, tool_def in tool_defs.items() if tool_def.capability_id == capability_id)
+
+
+def revealed_tool_names(
+    tool_defs: Mapping[str, ToolDefinition], capability_id: str, ctx: RunContext[AgentDepsT]
+) -> list[str]:
+    """The tools a load of `capability_id` reveals, listed under the gate, as the model sees them.
+
+    A tool whose definition is below `'operator'` is revealed as its gate tool, once.
+    """
+    from ._definition_gate import visible_tool_names
+
+    names = capability_tool_names(tool_defs, capability_id)
+    return visible_tool_names([tool_defs[name] for name in names], ctx)
 
 
 def registered_beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:

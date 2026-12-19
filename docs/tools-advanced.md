@@ -1067,7 +1067,9 @@ that exchange as `tool_addition` or `additional_tools` would incorrectly turn mo
 into application-driven control. Provider-native availability changes are therefore used only for
 [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]. On targets without
 that control primitive, a mid-conversation system instruction announces
-`The following tool(s) are now available: {names}` when the schemas are already visible. A complete
+`The following tool(s) are now available: {names}` when the schemas are already visible, naming only
+identifier-shaped tool names (`[A-Za-z0-9_-]{1,64}`) and counting any others instead
+(`{count} more tool(s) are now available`). A complete
 local search exchange is synthesized only when its result must reveal a schema that is actually
 withheld, so the tool does not remain locked behind `defer_loading`.
 
