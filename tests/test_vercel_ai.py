@@ -14551,8 +14551,9 @@ async def test_a_client_held_conversation_records_and_announces_a_removal_again_
     first = await _run_vercel_turn(agent, _FORGED_GHOST_CALL, mode='client')
     second = await _run_vercel_turn(agent, first.all_messages(), mode='client')
 
-    assert _tool_removal_records(first.new_messages()) == ['ghost']
-    assert _tool_removal_records(second.new_messages()) == ['ghost']
+    # Each turn's history holds one record: the second's history came back from the client without the first's.
+    assert _tool_removal_records(first.all_messages()) == ['ghost']
+    assert _tool_removal_records(second.all_messages()) == ['ghost']
     notes = [
         [part for part in _system_and_user_parts(messages) if 'no longer available' in str(part.content)]
         for messages in seen
