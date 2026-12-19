@@ -341,6 +341,8 @@ def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.Monkey
             ('low', 'high'),
             id='neon-gemini-api-user-levels-win',
         ),
+        pytest.param('gemini-helium', False, None, ('minimal', 'xhigh'), id='helium-gemini-api'),
+        pytest.param('gemini-helium', True, None, ('minimal', 'xhigh'), id='helium-google-cloud'),
         pytest.param('gemini-3.1-flash-image', False, None, ('minimal', 'high'), id='flash-image-gemini-api'),
         pytest.param('gemini-3.1-flash-image', True, None, ('minimal', 'medium'), id='flash-image-google-cloud'),
     ],
@@ -356,7 +358,7 @@ def test_interactions_thinking_levels_match_google_model(
     """
     provider = GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='test-key')
     model = GoogleInteractionsModel(model_name, provider=provider, profile=profile)
-    deeper = 'xhigh' if model_name == 'gemini-4-neon' else 'medium'
+    deeper = 'xhigh' if model_name in ('gemini-4-neon', 'gemini-helium') else 'medium'
     sent = [
         model._thinking_config(thinking).get('thinking_level')  # pyright: ignore[reportPrivateUsage]
         for thinking in (False, deeper)

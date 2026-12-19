@@ -3630,6 +3630,21 @@ async def test_a_capability_route_label_collision_renames_the_capability(allow_m
     )
 
 
+async def test_a_lowered_capability_route_leaves_its_description_out(allow_model_requests: None):
+    """A capability below `'operator'` is still a route, but its description, which a lower authority wrote, is not.
+
+    Not a VCR test: the route question is built before any request, so its criteria are what this test checks.
+    """
+    refunds, shipping = deferred_capabilities()
+    model = RoutingDecisionModel({'Triage': 0.9, 'refunds': 0.05, 'shipping': 0.05})
+    agent = Agent(model, output_type=Triage, capabilities=[refunds.with_authority('none'), shipping])
+    await agent.run('Has my refund gone through?')
+
+    assert route_question(model).criteria == snapshot(
+        {'Triage': 'Triage a support ticket.', 'refunds': None, 'shipping': 'Use for where an order is.'}
+    )
+
+
 async def test_a_load_capability_tool_without_its_catalog_hands_off(allow_model_requests: None):
     """Without a catalog of what it can load, `load_capability` is offered as it is, and its free-form `id` hands off.
 
