@@ -431,10 +431,10 @@ async def review_call(
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
     is written in it. It also sees `prompt`, what the user typed for the turn and steered it with, never tool
-    results, so text the agent read can't talk it into approving. Only a `yes` answer to the harm question asks the
-    user: `no`, `unsure` and a failed review run the call, as rule-based `auto` does without a request-response
-    model. A call the user denied before, a command computed in a cell, one with no model call to review, or one
-    whose prompt has attachments the reviewer can't read still asks.
+    results, so text the agent read can't talk it into approving. Only a `yes` answer to the harm question or a
+    failed review asks the user: `no` and `unsure` run the call. A call the user denied before, a command computed
+    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read still
+    asks.
 
     The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it, and
     `denials` remembers the user's denials and reads only the messages added since the previous review.
@@ -456,7 +456,7 @@ async def review_call(
     reviewer = _reviewer_for_prompt(reviewers, prompt)
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
     review = await reviewer.review(replace(ctx, messages=messages), made)
-    # Only a positive harm verdict asks the person; `unsure` and a failed review follow rule-based `auto`.
+    # Only a positive harm verdict or a failed review asks the person; `no` and `unsure` run the call.
     cleared = review.decision == 'approve'
     if made is not call and cells is not None:
         # Only the latest cell: its commands run back to back, and nothing older is needed.
@@ -480,7 +480,7 @@ def _reviewer_for_prompt(
             question=question,
             include_conversation=True,
             conversation_window=sys.maxsize,
-            on_uncertain='approve',
+            on_unsure='approve',
         )
     return reviewers[question]
 

@@ -135,7 +135,7 @@ Approval requests for tools the selector does not match go to the person unrevie
 | `unsure` | the call is left for the person |
 | the model raised, failed validation, passed `timeout`, or the run's usage limits could not fit the review | the call is left for the person |
 
-`on_uncertain` chooses what `unsure` and a failed review do. It is `'ask'` by default, leaving the call for the person: a reviewer that is down, overloaded, or out of budget makes the run ask, and never makes it approve. With `'approve'`, only `yes` leaves the call for the person; `no`, `unsure`, and a failed review approve it. Pax's `auto` mode uses `'approve'`.
+`on_unsure` chooses what an `unsure` answer does. It is `'ask'` by default, leaving the call for the person. With `'approve'`, `no` and `unsure` approve the call and only `yes` leaves it for the person; a failed review always leaves the call for the person, so a reviewer that is down, overloaded, or out of budget makes the run ask. Pax's `auto` mode uses `'approve'`.
 
 `timeout` is the number of seconds the whole review may take, the reviewer's own retries included. It is `None` by default, which sets no deadline. A request timeout in the reviewer model's settings bounds each request instead, so retries multiply it. A review that passes `timeout` counts as a failed model call: the span records `model_result='error'` with `error.type='TimeoutError'`, and the call is left for the person.
 

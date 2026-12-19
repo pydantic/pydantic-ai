@@ -257,7 +257,7 @@ class TestConfiguration:
             tools=['danger'],
             include_conversation=True,
             conversation_window=100,
-            on_uncertain='approve',
+            on_unsure='approve',
             timeout=2.5,
             id='gate',
         )
@@ -265,7 +265,7 @@ class TestConfiguration:
         assert reviewer.tools == ['danger']
         assert reviewer.include_conversation is True
         assert reviewer.conversation_window == 100
-        assert reviewer.on_uncertain == 'approve'
+        assert reviewer.on_unsure == 'approve'
         assert reviewer.timeout == 2.5
         assert reviewer.id == 'gate'
 
@@ -280,7 +280,7 @@ class TestConfiguration:
             'tools',
             'include_conversation',
             'conversation_window',
-            'on_uncertain',
+            'on_unsure',
             'timeout',
             'id',
             'description',
@@ -343,16 +343,16 @@ class TestDecisions:
             (_reviewer_model('yes'), 'yes', 'ask'),
             (_reviewer_model('no'), 'no', 'approve'),
             (_reviewer_model('unsure'), 'unsure', 'approve'),
-            (_error_model(), None, 'approve'),
+            (_error_model(), None, 'ask'),
         ],
-        ids=['yes-asks', 'no-approves', 'unsure-approves', 'error-approves'],
+        ids=['yes-asks', 'no-approves', 'unsure-approves', 'error-asks'],
     )
-    async def test_on_uncertain_approve_only_asks_on_yes(
+    async def test_on_unsure_approve_only_asks_on_yes_or_failure(
         self, model: FunctionModel, answer: str | None, decision: str
     ) -> None:
         ran: list[str] = []
         reviews: list[ApprovalReview] = []
-        reviewer = _reviewer(model, on_uncertain='approve', on_review=reviews.append)
+        reviewer = _reviewer(model, on_unsure='approve', on_review=reviews.append)
         agent = _agent(reviewer, outer=_outer_model(_danger()), ran=ran)
         result = await agent.run('go')
         assert [(r.decision, r.answer) for r in reviews] == [(decision, answer)]

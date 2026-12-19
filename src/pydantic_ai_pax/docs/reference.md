@@ -3064,8 +3064,8 @@ calls for approval outside `full` mode and while plan mode is on; other tools, s
 It uses the provider's small model when available, otherwise the session's model. It sees each command no rule decides, as the call the
 model made (the `run_code` cell, in code mode, when the command is written in it) with your prompt for the turn, but
 never tool results. In an interactive session, Pax runs commands unless the reviewer flags them as destructive,
-and asks you about the flagged ones, including when a decision no longer applies; `no`, `unsure` and a failed
-review run the command. For commands that would go to review, Pax asks you directly
+and asks you about the flagged ones, including when a decision no longer applies; `no` and `unsure` run the
+command, while `yes` and a failed review ask. For commands that would go to review, Pax asks you directly
 if the same tool retries one you denied in this conversation during this session, even after compaction. A
 matching approval remembered for this session still takes precedence. In code mode, Pax asks you if it can't
 find the command text in the cell, either literally or with string escapes. When the reviewer checks a command

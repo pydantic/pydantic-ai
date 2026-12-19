@@ -156,7 +156,7 @@ agent = Agent(
 )
 ```
 
-Calls approved or remembered before aren't reviewed again. A call whose arguments validation or a hook changed goes to the person unreviewed, so the review judges exactly what runs. A cleared call still needs any approval its tool requires. Pax's `auto` mode uses this with its harm question and runs a call unless the reviewer answers `yes`: `no`, `unsure`, and a failed review run the call.
+Calls approved or remembered before aren't reviewed again. A call whose arguments validation or a hook changed goes to the person unreviewed, so the review judges exactly what runs. A cleared call still needs any approval its tool requires. Pax's `auto` mode uses this with its harm question and runs a call on `no` or `unsure`, asking the person on `yes` or a failed review.
 
 `review` runs in `before_tool_execute`, which a durable run executes in workflow code, so a model review there must be a durable operation. `ApprovalReviewer.review` is one when the reviewer is also one of the agent's capabilities, with an `id`: add it to `capabilities`, and keep `tools=[]` so its own approval handler doesn't approve the commands `Permissions` holds for the person.
 

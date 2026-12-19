@@ -485,9 +485,9 @@ def test_auto_holds_the_chromium_installer() -> None:
             "await shell(command='ls doomed')\nawait shell(command='ls')", 'no', [], 1, id='one-review-a-cell'
         ),
         pytest.param(
-            "await shell(command='ls doomed')\nawait shell(command='ls')",
+            "try:\n    await shell(command='ls doomed')\nexcept Exception:\n    pass\nawait shell(command='ls')",
             ('error', 'yes'),
-            ['ls'],
+            ['ls doomed', 'ls'],
             2,
             id='failed-review-not-reused-for-the-cell',
         ),
@@ -650,7 +650,7 @@ async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
         pytest.param('ls', 'no', False, 'c', id='cleared'),
         pytest.param('ls', 'yes', True, 'c', id='flagged'),
         pytest.param('ls', 'unsure', False, 'c', id='unsure-runs'),
-        pytest.param('ls', 'maybe', False, 'c', id='review-failed'),
+        pytest.param('ls', 'maybe', True, 'c', id='review-failed-asks'),
         pytest.param(COMMAND, 'no', True, 'c', id='ask-pattern-floor'),
         pytest.param('ls', 'yes', True, 'session', id='other-conversation-reviewed-without-the-prompt'),
         pytest.param('rm notes', 'no', True, 'c', id='denied-before'),
@@ -661,8 +661,8 @@ async def test_auto_asks_the_runs_model_before_the_user(
 ) -> None:
     """The run's model reviews commands no rule decides: only a `yes` harm verdict asks the person.
 
-    `no`, `unsure` and a failed review run the command. The reviewer sees this turn's typed prompt but nothing
-    the agent read.
+    `no` and `unsure` run the command; `yes` and a failed review ask. The reviewer sees this turn's typed
+    prompt but nothing the agent read.
     """
     ran: list[str] = []
     reviewed: list[str] = []
@@ -727,7 +727,7 @@ async def test_auto_asks_the_runs_model_before_the_user(
         assert ('please list the files' in prompt) is own
         # Without the user's prompt in view, the reviewer is asked only about harm, not about what the user asked for.
         assert (REVIEW_QUESTION if own else HARM_QUESTION) in questions[0]
-        assert 'only `yes` leaves the call for the person' in questions[0]
+        assert '`no` or `unsure` answer approves the call' in questions[0]
         assert [conversation_id for conversation_id, _ in recorded] == ['c'], (
             'the review is recorded as auxiliary usage'
         )

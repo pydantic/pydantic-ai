@@ -53,8 +53,8 @@ _CONSEQUENCE_ASK = (
     'for the person to decide.'
 )
 _CONSEQUENCE_APPROVE = (
-    'A `no` or `unsure` answer approves the call without asking the person; only `yes` leaves the call for the person '
-    'to decide.'
+    'A `no` or `unsure` answer approves the call without asking the person; `yes` and a failed review leave the call '
+    'for the person to decide.'
 )
 
 _ANSWERED_BY = 'approval_reviewer'
@@ -161,8 +161,11 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     full.
     """
 
-    on_uncertain: Literal['ask', 'approve'] = 'ask'
-    """What `unsure` and a failed review do: `'ask'` leaves the call for the person, `'approve'` approves it."""
+    on_unsure: Literal['ask', 'approve'] = 'ask'
+    """What an `unsure` answer does: `'ask'` leaves the call for the person, `'approve'` approves it.
+
+    A failed review always leaves the call for the person.
+    """
 
     on_review: Callable[[ApprovalReview], None] | None = field(default=None, repr=False)
     """Optional callback invoked with each review, for application code and tests.
@@ -194,7 +197,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             deps_type=type(None),
             instructions=_REVIEWER_INSTRUCTIONS.format(
                 question=self.question,
-                consequence=_CONSEQUENCE_APPROVE if self.on_uncertain == 'approve' else _CONSEQUENCE_ASK,
+                consequence=_CONSEQUENCE_APPROVE if self.on_unsure == 'approve' else _CONSEQUENCE_ASK,
                 transcript_format=f'\n\n{HARNESS_HISTORY_NOTE}' if self.include_conversation else '',
             ),
             output_type=JudgeAnswer,
@@ -221,7 +224,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         include_conversation: bool = False,
         conversation_window: int = 4_000,
-        on_uncertain: Literal['ask', 'approve'] = 'ask',
+        on_unsure: Literal['ask', 'approve'] = 'ask',
         timeout: float | None = None,
         id: str | None = None,
         description: str | None = None,
@@ -234,7 +237,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             tools=tools,
             include_conversation=include_conversation,
             conversation_window=conversation_window,
-            on_uncertain=on_uncertain,
+            on_unsure=on_unsure,
             timeout=timeout,
             id=id,
             description=description,
@@ -312,7 +315,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         )
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
             answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
-            approved = answer == 'no' or (self.on_uncertain == 'approve' and answer != 'yes')
+            approved = answer == 'no' or (self.on_unsure == 'approve' and answer == 'unsure')
             review = ApprovalReview(
                 tool_name=call.tool_name,
                 tool_call_id=call.tool_call_id,
