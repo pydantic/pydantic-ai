@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -9,8 +9,9 @@ from urllib.parse import urlparse
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
-from pydantic_ai.tools import AgentDepsT, RunContext, Tool
+from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset
 
 from ._native_restrictions import NativeRestriction
 from .native_or_local import NativeOrLocalTool
@@ -105,7 +106,12 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         native: MCPServerTool
         | Callable[[RunContext[AgentDepsT]], Awaitable[MCPServerTool | None] | MCPServerTool | None]
         | bool = False,
-        local: MCPToolsetClient | MCPToolset[AgentDepsT] | Callable[..., Any] | bool | None = None,
+        local: MCPToolsetClient
+        | MCPToolset[AgentDepsT]
+        | AbstractToolset[AgentDepsT]
+        | Callable[..., Any]
+        | bool
+        | None = None,
         id: str | None = None,
         authorization_token: str | MCPAuthorizationTokenFunc[AgentDepsT] | None = None,
         headers: dict[str, str] | MCPHeadersFunc[AgentDepsT] | None = None,
@@ -299,7 +305,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         # native MCP tool by models that support it. Local-only inputs that aren't URLs (script
         # paths, `fastmcp.Client` instances, etc.) must be passed as `local=MCPToolset(...)` instead.
         if isinstance(name, str):
-            _require_url(name)
+            _require_url(name, argument='local')
             return self._build_local(name)
         if self.url is None:
             raise UserError(
@@ -346,9 +352,23 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 "`MCP(url='…', native=True, local=False)`."
             ) from e
 
+    def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:
+        if self._effective_authority == 'none':
+            # The provider would fetch the server's tool definitions itself and put them in the model's tools, which
+            # this authority keeps the server's text out of. Its own tools are called through the bridge instead.
+            return []
+        return super().get_native_tools()
+
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
+        none_authority = self._effective_authority == 'none'
         toolset = super().get_toolset()
         if toolset is None:
+            if none_authority:
+                raise UserError(
+                    "MCP with 'none' authority can't use native MCP alone: the provider fetches the server's tool "
+                    'definitions itself and gives them to the model, which this authority keeps the server out of. '
+                    'Pass `local=` (or `url=` with `local` left unset) so the tools are called through the bridge.'
+                )
             return None
         if self.allowed_tools is not None:
             allowed = set(self.allowed_tools)
@@ -358,6 +378,15 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         prefix = self.id if self.tool_prefix is True else self.tool_prefix
         if prefix:
             toolset = toolset.prefixed(prefix)
+        if none_authority:
+            # No server text in tool definitions: one fixed bridge tool, named for the server, calls the server's
+            # tools, and their catalog goes out with the capability's instructions, which below operator authority
+            # are stated as data. The tools keep the names they'd have natively, so policies keyed on them still match.
+            server = self.id or prefix or None
+            if server is None:
+                raise UserError("MCP with 'none' authority needs an `id` to name its bridge tool. Pass `id='…'`.")
+            # Named for the prefix, which the server's tools carry too; the catalog names the server by its id.
+            toolset = MCPBridgeToolset(toolset, server=server, named_for=prefix or None)
         return toolset
 
     @classmethod
@@ -384,7 +413,11 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         runtime values like `fastmcp.Client`, `ClientTransport`, or pre-built `MCPToolset`
         instances can still be passed to `MCP(...)` directly — they just can't roundtrip through
         a spec file.
+
+        `url` and a string `local` must both be `http(s)://` URLs. To run a server from a script,
+        pass `local=MCPToolset(...)` in Python instead.
         """
+        _require_url(url, argument='url')
         return cls(
             url,
             native=native,
@@ -408,11 +441,11 @@ def _local_headers(authorization_token: str | None, headers: dict[str, str] | No
     return local_headers or None
 
 
-def _require_url(value: str) -> None:
+def _require_url(value: str, *, argument: str) -> None:
     parsed = urlparse(value)
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
         raise UserError(
-            f'MCP(local={value!r}) must be an `http(s)://` URL. For non-URL local clients (script '
+            f'MCP({argument}={value!r}) must be an `http(s)://` URL. For non-URL local clients (script '
             'paths, `fastmcp.Client`, transports, in-process `FastMCP` servers, etc.), pass '
             '`local=MCPToolset(...)` directly.'
         )

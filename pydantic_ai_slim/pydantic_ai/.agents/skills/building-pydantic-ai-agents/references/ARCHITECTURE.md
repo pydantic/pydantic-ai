@@ -191,15 +191,16 @@ Need deterministic, fast tests?
 |----------|--------|---------|
 | OpenAI | `openai:` | `openai:gpt-5.2` |
 | Anthropic | `anthropic:` | `anthropic:claude-sonnet-4-6` |
+| Your own Claude account, through Claude Code (your own use only) | `claude-agent:` | `claude-agent:claude-sonnet-5-5` |
 | Google (Gemini API) | `google:` | `google:gemini-3-pro-preview` |
 | Google Interactions | `google-interactions:` | `google-interactions:gemini-4-hydrogen` |
 | Google Cloud | `google-cloud:` | `google-cloud:gemini-3-pro-preview` |
 | Groq | `groq:` | `groq:llama-3.3-70b-versatile` |
 | Mistral | `mistral:` | `mistral:mistral-large-latest` |
 | Cohere | `cohere:` | `cohere:command-r-plus-08-2024` |
-| TypeSafe (Jev, structured output only) | `typesafe:` | `typesafe:jev-latest` |
+| TypeSafe (Jev, text and image input; structured output only) | `typesafe:` | `typesafe:jev-latest` |
 | OpenAI Decisions API (text and image input; structured output only) | `openai-decisions:` | `openai-decisions:gpt-6-luna` |
-| Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-1` |
+| Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-2` |
 | Decision models on the `/v1/systemone` API (CLM, Laya; structured output only; needs `SYSTEM_ONE_BASE_URL`) | `system-one:` | `system-one:clm-latest` |
 | Cloudflare Workers AI Clef (text and image input; structured output only; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare-decisions:` | `cloudflare-decisions:@cf/cloudflare/clef-flash` |
 | OpenRouter's decision models (text input only in Pydantic AI; structured output only; needs `OPENROUTER_API_KEY`) | `openrouter-decisions:` | `openrouter-decisions:liquid/d1.2` |
@@ -222,9 +223,11 @@ Need deterministic, fast tests?
 | Crusoe | `crusoe:` | `crusoe:zai/GLM-5.2` |
 | Meta (Muse; Responses API) | `meta:` | `meta:muse-spark-1.3` |
 
-**Additional prefixes:** `litellm:`, `nebius:`, `otari:`, `ovhcloud:`, `alibaba:`, `sambanova:`, `stav:`, `vercel:`, `moonshotai:`. For any other OpenAI-compatible endpoint, point `OpenAIChatModel` at it with `provider=OpenAICompatibleProvider('<service-name>', base_url=..., api_key=...)` from `pydantic_ai.providers.openai_compatible`; keep `OpenAIProvider(base_url=...)` for OpenAI itself or a transparent proxy to it. A server whose responses deviate from the OpenAI schema can be repaired by overriding `OpenAIChatModel.validate_completion` (and `OpenAIStreamedResponse.validate_chunks` with `streamed_response_cls` for streams). For anything that isn't OpenAI-compatible, subclass `Model`. After `prepare_messages` (which `Agent` runs), its requests hold `SystemPromptPart`, `UserPromptPart` and `ToolReturnPart`, plus a request-side `CompactionPart` where a local compaction stored its summary: map each request's parts through `pydantic_ai.models.sendable_request_parts` so that summary goes out as framed user text, as the built-in adapters send it; see [Custom Models](https://pydantic.dev/docs/ai/models/overview/#custom-models). For a backend that answers typed yes/no, pick-one and rubric questions rather than writing text, like TypeSafe's Jev, subclass `DecisionModel` from `pydantic_ai.models.decision` and implement `decide`; see the [Decision models guide](https://pydantic.dev/docs/ai/models/decision/).
+**Additional prefixes:** `litellm:`, `nebius:`, `otari:`, `ovhcloud:`, `alibaba:`, `sambanova:`, `stav:`, `vercel:`, `moonshotai:`. For any other OpenAI-compatible endpoint, point `OpenAIChatModel` at it with `provider=OpenAICompatibleProvider('<service-name>', base_url=..., api_key=...)` from `pydantic_ai.providers.openai_compatible`; keep `OpenAIProvider(base_url=...)` for OpenAI itself or a transparent proxy to it. A server whose responses deviate from the OpenAI schema can be repaired by overriding `OpenAIChatModel.validate_completion` (and `OpenAIStreamedResponse.validate_chunks` with `streamed_response_cls` for streams). For anything that isn't OpenAI-compatible, subclass `Model`. After `prepare_messages` (which `Agent` runs), its requests hold `SystemPromptPart`, `UserPromptPart` and `ToolReturnPart`, and a local compaction's summary arrives already rendered, as a framed `UserPromptPart` followed by a note; on a direct `Model.request` call, which skips `prepare_messages`, map each request's parts through `pydantic_ai.models.sendable_request_parts` so a `CompactionPart` goes out as framed user text, as the built-in adapters send it; see [Custom Models](https://pydantic.dev/docs/ai/models/overview/#custom-models). For a backend that answers typed yes/no, pick-one and rubric questions rather than writing text, like TypeSafe's Jev, subclass `DecisionModel` from `pydantic_ai.models.decision` and implement `decide`; see the [Decision models guide](https://pydantic.dev/docs/ai/models/decision/).
 
 For GitHub Copilot device login, use `GitHubCopilotOAuthFlow(client_id=...)` from `pydantic_ai.providers.github_copilot`. Call `start()`, display the returned `verification_uri` and `user_code`, then await `wait_for_authorization()`. Pass its `access_token` to `GitHubCopilotProvider(api_key=...)`. The application must have device flow enabled; GitHub authorization does not establish Copilot entitlement or acceptance of that application's token. Browser opening, credential storage, and renewal stay application-owned. See the [Copilot provider guide](https://pydantic.dev/docs/ai/models/github-copilot/#device-login).
+
+To run an agent on your own Claude subscription instead of an API key, use the `claude-agent:` prefix or `ClaudeAgentModel` from `pydantic_ai.models.claude_agent`, with the `claude-agent` extra. You sign in to Claude Code once with `claude auth login`; Pydantic AI never reads, stores or forwards those credentials. It is for your own use only: Anthropic doesn't let developers offer Claude subscription login in their products, so use `anthropic:` with an API key for anything you offer to other people. See the [Claude Agent guide](https://pydantic.dev/docs/ai/models/claude-agent/).
 
 For an OpenAI Codex (ChatGPT subscription) login on a machine without a browser, use `OpenAICodexDeviceOAuthFlow()` from `pydantic_ai.providers.openai_codex`: call `start()`, show the returned `verification_uri` and `user_code`, then await `wait_for_authorization()` and pass the credentials to `OpenAICodexProvider(credentials=...)`. With a browser, `OpenAICodexOAuthFlow` runs the redirect login.
 
@@ -271,7 +274,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `UseThreadExecutor` | Runs sync tools and other sync callbacks in a custom `Executor`, e.g. a bounded pool in a long-running server | No |
 | `IncludeToolReturnSchemas` | Sends tool return-type schemas to the model, natively where supported, otherwise in the tool description | Yes |
 | `SetToolMetadata` | Merges metadata onto selected tools for other capabilities or custom logic to read | Yes |
-| `Instrumentation` | OpenTelemetry spans for the run, each model request and each tool call | Yes |
+| `Instrumentation` | OpenTelemetry spans for the run, each model request, each tool call and each workspace call | Yes |
 | `XSearch` | Search over X posts; native on xAI models only, so on other models set `fallback_subagent_model` to an xAI model | Yes |
 | `NativeCompaction` | Compacts history on request with the serving model's own compaction API | Yes |
 | `CompactionThreshold` | Requests compaction (reason `'threshold'`) before an attempt whose estimated size passes `fraction` of the serving model's window (default 0.85) or `tokens`; pair it with a handler like `NativeCompaction` | Yes |

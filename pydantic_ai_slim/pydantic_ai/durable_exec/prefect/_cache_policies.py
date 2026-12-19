@@ -32,6 +32,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
+from ._request_settings import dispatched_request_settings
+
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
@@ -195,13 +197,42 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # A tool reads `tool_access='copy'` capability state from a copy of these values, and its recorded result
+        # carries its change against them, so a task that started from other values must not replay it. The values list
+        # each set's items sorted, so a retry on a worker that iterates a set in another order still hits. Projected
+        # only when there are any, so other keys are unchanged.
+        **(
+            {'_capability_state': capability_state}
+            if (run_state := value._run_state) is not None  # pyright: ignore[reportPrivateUsage]
+            and (capability_state := run_state.snapshot())
+            else {}
+        ),
         # A tool reading `user_id` must not replay a result computed for another user. Projected only
         # when set, so the keys of runs without one are unchanged.
         **({'user_id': value.user_id} if value.user_id is not None else {}),
         # A delegation run under a different managed permission layer can end differently, so it must not replay
         # another's result. Projected only when set, so the keys of runs without one are unchanged.
         **({'_permission_layers': layers} if (layers := permission_layers(value)) is not None else {}),
+        # A durable `process_history` reads the parameters of the request it processes the history for (its tools,
+        # output schema, instructions), so two requests that differ only in them must not replay each other's
+        # processed history. Hashed like a model-request task's own parameters, with their sets sorted for a
+        # deterministic key. Projected only when set, which is only while `process_history` runs, so the keys of
+        # tool and other tasks are unchanged.
+        **(
+            {'model_request_parameters': _sorted_sets(_strip_cache_excluded_fields(params))}
+            if (params := value.model_request_parameters) is not None
+            else {}
+        ),
     }
+
+
+def _sorted_sets(value: Any) -> Any:
+    """`value` with every set in it replaced by a sorted list, as sets have no stable iteration order."""
+    if isinstance(value, set | frozenset):
+        return sorted(value, key=repr)  # pyright: ignore[reportUnknownArgumentType,reportUnknownVariableType]
+    if _is_container(value):
+        return _map_container(value, _sorted_sets)
+    return value
 
 
 _CACHE_EXCLUDED_FIELDS = frozenset({'timestamp', 'run_id', 'conversation_id'})
@@ -466,6 +497,12 @@ class PrefectAgentInputs(CachePolicy):
         inputs_without_toolset_tools = _replace_toolset_tools(inputs)
         inputs_with_hashable_context = _replace_run_context(inputs_without_toolset_tools)
         filtered_inputs = _strip_cache_excluded_fields(inputs_with_hashable_context)
+        if (dispatched := dispatched_request_settings()) is not None and dispatched.digest is not None:
+            # A model request whose capabilities added settings with `resolve_model_settings`, like a tenant's
+            # credential, must not share a cache entry with one that got different ones: the inputs alone can be
+            # the same for two tenants' nested runs in one flow. Only the digest is keyed, and only when there are
+            # settings, so the keys of requests without them are what they were before.
+            filtered_inputs = {**filtered_inputs, '_resolved_settings_digest': dispatched.digest}
 
         return INPUTS.compute_key(task_ctx, filtered_inputs, flow_parameters, **kwargs)
 

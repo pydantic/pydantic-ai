@@ -188,6 +188,7 @@ with workflow.unsafe.imports_passed_through():
         dynamic_toolset_temporal_agent,
         model,
         payload_limit_detail,
+        scheduled_activity_types,
         simple_temporal_agent,
         workflow_activity_raises,
         workflow_raises,
@@ -399,6 +400,83 @@ async def test_mcp_app_tool_input_crosses_into_its_activity(client: Client):
             task_queue=TASK_QUEUE,
         )
     assert output == "{'city': 'a'}"
+
+
+bridged_mcp_server = FastMCP('bridged')
+
+
+@bridged_mcp_server.tool
+def add(a: int, b: int) -> int:
+    return a + b
+
+
+def _call_bridge_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Call the server's `add` through the bridge of the `MCP` capability `docs`, then answer with its result."""
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(f'sum: {returns[-1].content}')])
+    return ModelResponse(
+        parts=[ToolCallPart('call_mcp_46b42b42_tool', {'tool_name': 'add', 'args_json': '{"a": 1, "b": 2}'})]
+    )
+
+
+mcp_bridge_agent = Agent(
+    FunctionModel(_call_bridge_then_finish),
+    name='mcp_bridge',
+    capabilities=[
+        MCP(local=bridged_mcp_server, id='docs').with_authority('none'),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class McpBridgeWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await mcp_bridge_agent.run(prompt)).output
+
+
+async def test_mcp_bridge_call_runs_the_server_tool_in_its_activity_and_replays(client: Client):
+    """A bridge call of an `MCP` capability lowered to `'none'` runs the server's tool in the server's activity.
+
+    The bridge itself runs in the workflow: it parses the model's arguments and calls the server's tool through the
+    durable toolset, as a native call would, so the activities are those of a native call, and the history replays.
+    Not a VCR test: the model is a `FunctionModel` and the server is in-process, so the activities are what's pinned.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[McpBridgeWorkflow],
+        plugins=[AgentPlugin(mcp_bridge_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        wf = await client.start_workflow(
+            McpBridgeWorkflow.run,
+            args=['Add 1 and 2.'],
+            id=f'{McpBridgeWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await wf.result() == 'sum: 3'
+        history = await wf.fetch_history()
+
+    assert scheduled_activity_types(history) == snapshot(
+        [
+            'agent__mcp_bridge__mcp_server__docs__get_tools',
+            'agent__mcp_bridge__mcp_server__docs__get_instructions',
+            'agent__mcp_bridge__model_request',
+            'agent__mcp_bridge__mcp_server__docs__call_tool',
+            'agent__mcp_bridge__mcp_server__docs__get_instructions',
+            'agent__mcp_bridge__model_request',
+        ]
+    )
+
+    replay = await Replayer(
+        workflows=[McpBridgeWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
@@ -1435,7 +1513,7 @@ async def test_oversized_tool_return_payload(client: Client):
     ):
         with workflow_raises(
             UserError,
-            f"Tool 'get_oversized_image' returned a result too large for Temporal. {payload_limit_detail(2133520)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. Return a reference instead of the value itself, like a URL or a key your application resolves later. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads",
+            f"Tool 'get_oversized_image' returned a result too large for Temporal. {payload_limit_detail(2133520)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. Return a reference instead of the value itself, like a URL or a key your application resolves later. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/harness/temporal/#large-payloads",
         ):
             await client.execute_workflow(
                 OversizedToolReturnWorkflow.run,

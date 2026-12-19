@@ -737,6 +737,8 @@ print(LOG)
 
 _(This example is complete, it can be run "as is")_
 
+A wrapper that changes the tools it lists by overriding `get_tools()` should derive each tool from the one it was given. A custom wrapper toolset must build the tools it returns with `dataclasses.replace`, so tools from a lowered MCP server stay routed through its bridge. Otherwise the run raises a `UserError` rather than offer a server's tool as itself (see [lowering an untrusted server](capabilities/mcp.md#lowering-an-untrusted-server)).
+
 ## External Toolset
 
 If your agent needs to be able to call [external tools](deferred-tools.md#external-tool-execution) that are provided and executed by an upstream service or frontend, you can build an [`ExternalToolset`][pydantic_ai.toolsets.ExternalToolset] from a list of [`ToolDefinition`s][pydantic_ai.tools.ToolDefinition] containing the tool names, arguments JSON schemas, and descriptions.
@@ -984,7 +986,7 @@ Toolsets support lifecycle hooks for per-run isolation and per-step state manage
 
 ### Custom toolsets and durable execution
 
-The [durable execution](durable_execution/overview.md) integrations wrap the toolset types they know: [`MCPToolset`][pydantic_ai.mcp.MCPToolset] and dynamic toolsets on all three engines, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] tool calls on Temporal (an activity) and Prefect (a task), while DBOS runs function tools in workflow code unless you decorate them with `@DBOS.step`. A custom toolset is not one of those types, so its own `get_tools()` and `call_tool()` run in workflow or flow code rather than inside an activity, step, or task. Each engine's page has the details for function tools: [Temporal](durable_execution/temporal.md), [DBOS](durable_execution/dbos.md), [Prefect](durable_execution/prefect.md).
+The [durable execution](durable_execution/overview.md) integrations wrap the toolset types they know: [`MCPToolset`][pydantic_ai.mcp.MCPToolset] and dynamic toolsets on all three engines, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] tool calls on Temporal (an activity) and Prefect (a task), while DBOS runs function tools in workflow code unless you decorate them with `@DBOS.step`. A custom toolset is not one of those types, so its own `get_tools()` and `call_tool()` run in workflow or flow code rather than inside an activity, step, or task. Each engine's page has the details for function tools: [Temporal](harness/temporal.md), [DBOS](harness/dbos.md), [Prefect](harness/prefect.md).
 
 If your custom toolset is pure, with tool listing and calling that perform no I/O and are deterministic given the run context, that's fine, and it works with all three engines as is.
 
@@ -1095,3 +1097,26 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
 The toolset emits Pydantic AI `instructions` that nudge the agent to call the matching `harness_*` tool before generating. Pass `add_instructions=False` to suppress and supply routing guidance from your own system prompt.
+
+### ClickHouse Loom {#loom-tools}
+
+[`clickhouse-loom`](https://pypi.org/project/clickhouse-loom/) is the Python SDK for [ClickHouse Loom](https://loom.clickhouse.com/docs/), a self-hosted server that gives agents shared long-term memory. Its `loom_toolset` function returns a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] with tools to store and search memories (`loom_remember`, `loom_recall`, `loom_ask`), park large text outside the conversation and read it back (`loom_offload`, `loom_fetch`), and append to Loom's working notes (`loom_note`).
+
+You will need to install `clickhouse-loom[pydantic-ai]` and point the Loom SDK at your deployment, for example with the `LOOM_BASE_URL` and `LOOM_API_KEY` environment variables.
+
+```python {test="skip - needs clickhouse-loom and a Loom server, which the docs tests do not provide" typecheck="skip - clickhouse-loom is not installed in the test environment"}
+from loom import Agent as LoomAgent
+from loom.integrations.pydantic_ai import loom_toolset
+
+from pydantic_ai import Agent
+
+
+async def main(user_id: str):
+    async with LoomAgent(org='acme', namespace='support') as loom_agent:
+        toolset = loom_toolset(loom_agent, user_id=user_id)
+        agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+        result = await agent.run('Which seat do I usually choose?')
+        print(result.output)
+```
+
+The tools are bound to the `user_id`, `session_id` or `run_id` you pass: give the authenticated ID of the user the run serves. Pass `only=[...]` to keep a subset of the tools by name. See Loom's [Pydantic AI guide](https://loom.clickhouse.com/docs/features/integrations/frameworks#pydantic-ai) for the other options.

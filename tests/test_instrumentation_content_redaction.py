@@ -23,7 +23,8 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Sequence
+import os
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -68,10 +69,12 @@ from pydantic_ai._instrumentation import (
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CombinedCapability,
     CompactionRequest,
     CompactionResult,
     Hooks,
     LocalWorkspace,
+    WindowsWorkspace,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -98,6 +101,13 @@ from pydantic_ai.output import PromptedOutput
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.realtime.codec import InputTranscript, OutputTranscript, ResponseDone, ToolCall
 from pydantic_ai.tools import Tool, ToolDefinition
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceCommand,
+    WrapperWorkspace,
+)
 
 from .conftest import try_import
 from .manifests import assert_classified
@@ -154,12 +164,24 @@ SECRETS = {
     'deps': 'SENTINEL-deps',
     'user_id': 'SENTINEL-user-id',
     'validation_context': 'SENTINEL-validation-context',
+    # A user's class names, recorded as `user_class` on the agent run span, and the id a run assigns a
+    # capability without one, which is built from the lowercased class name.
+    'capability_class': 'SENTINEL_capability_class',
+    'capability_run_assigned_id': 'sentinel_capability_class',
+    'bundle_class': 'SENTINEL_bundle_class',
+    'toolset_class': 'SENTINEL_toolset_class',
+    # An id taken from run content, like a Harness skill's name.
+    'content_id': 'SENTINEL-content-id',
     'helper_content': 'SENTINEL-helper-content',
     'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
+    'workspace_path': 'SENTINEL-workspace-path',
+    'workspace_command': 'SENTINEL-workspace-command',
+    'workspace_shell_command': 'SENTINEL-workspace-shell-command',
+    'workspace_env': 'SENTINEL-workspace-env',
 }
 
 
@@ -192,9 +214,27 @@ def redacted_setup(include_content: bool = False) -> tuple[InstrumentationSettin
     return InstrumentationSettings(include_content=include_content, tracer_provider=provider), exporter
 
 
-async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) -> None:
+posix_only = pytest.mark.skipif(os.name != 'posix', reason='`LocalWorkspaceBackend` only supports POSIX platforms')
+
+
+@pytest.mark.parametrize(
+    'workspace_provider, workspace_type',
+    [
+        pytest.param('windows', WindowsWorkspace),
+        pytest.param('local', LocalWorkspace, marks=posix_only),
+    ],
+)
+async def test_workspace_identity_is_recorded_without_content(
+    workspace_provider: str,
+    workspace_type: type[WindowsWorkspace] | type[LocalWorkspace],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if workspace_type is WindowsWorkspace:
+        monkeypatch.setattr('pydantic_ai.workspaces.windows._on_windows', lambda: True)
     settings, exporter = redacted_setup(include_content=False)
-    agent = Agent(TestModel(), capabilities=[LocalWorkspace(tmp_path), Instrumentation(settings=settings)])
+    workspace = workspace_type(tmp_path)
+    agent = Agent(TestModel(), capabilities=[workspace, Instrumentation(settings=settings)])
     await agent.run('go')
     run_spans = [
         span
@@ -204,8 +244,51 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert len(run_spans) == 1
     attributes = run_spans[0].attributes
     assert attributes is not None
-    assert attributes['pydantic_ai.workspace.provider'] == 'local'
+    assert attributes['pydantic_ai.workspace.provider'] == workspace_provider
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
+
+
+class _EnvInArgvWorkspace(WrapperWorkspace):
+    """Passes a command's `env` on in its argv, as `BubblewrapWorkspace` does with `--setenv NAME VALUE`."""
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        if isinstance(command, str):
+            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+        variables = [f'{name}={value}' for name, value in (env or {}).items()]
+        return await self.wrapped.run(['env', *variables, *command], timeout=timeout, cwd=cwd)
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path, include_content: bool) -> None:
+    """The file path and the command of a call on the run's workspace, as the tool gave them, argv or shell string.
+
+    A command's `env` is never recorded, even where a wrapper passes it on in the argv it runs.
+    """
+    settings, exporter = redacted_setup(include_content)
+    agent = Agent(TestModel(call_tools=['use_workspace']), capabilities=[Instrumentation(settings=settings)])
+
+    @agent.tool
+    async def use_workspace(ctx: RunContext[object]) -> str:
+        await ctx.workspace.write_text(SECRETS['workspace_path'], 'data')
+        result = await ctx.workspace.run(
+            ['true', SECRETS['workspace_command']], env={'TOKEN': SECRETS['workspace_env']}
+        )
+        assert result.exit_code == 0
+        result = await ctx.workspace.run(f'true {SECRETS["workspace_shell_command"]}', shell=True)
+        assert result.exit_code == 0
+        return 'done'
+
+    await agent.run('go', workspace=_EnvInArgvWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    check(exporter, include_content, {'workspace_path', 'workspace_command', 'workspace_shell_command'})
 
 
 async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
@@ -640,6 +723,15 @@ async def test_only_url_derived_mcp_ids_are_masked(include_content: bool, native
     assert observed_parameters
     # The id is derived from the hostname alone, so the path's token never reaches it.
     assert capability.id == 'mcp.example.test'
+    composition = [
+        str(span.attributes.get(key))
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('pydantic_ai.capabilities', 'pydantic_ai.toolsets', 'pydantic_ai.active_capabilities')
+        if key in span.attributes
+    ]
+    assert composition, 'no composition attributes exported: the scenario proves nothing about them'
+    assert not any(capability.id in value for value in composition)
     if native:
         assert json.loads(serialized)['native_tools'][0]['id'] == '[REDACTED]'
         assert any(
@@ -1014,6 +1106,59 @@ async def test_no_content_reaches_telemetry_from_a_deferred_capability_catalog(i
     await agent.run(SECRETS['user_prompt'])
 
     check(exporter, include_content, {'user_prompt', 'model_text', 'capability_description'})
+
+
+class SENTINEL_capability_class(AbstractCapability[object]):
+    """A user capability whose class name, and so the id a run assigns it, is a sentinel."""
+
+
+class SENTINEL_toolset_class(FunctionToolset[object]):
+    """A user toolset whose class name is a sentinel."""
+
+
+class SENTINEL_bundle_class(CombinedCapability[object]):
+    """A user's bundle of capabilities, recorded as one, whose class name is a sentinel."""
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_the_run_composition(include_content: bool) -> None:
+    """User class names and run-assigned ids in `pydantic_ai.capabilities`, `pydantic_ai.toolsets` and `pydantic_ai.active_capabilities`."""
+    settings, exporter = redacted_setup(include_content)
+    toolset = SENTINEL_toolset_class()
+
+    @toolset.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    agent = Agent(
+        TestModel(),
+        toolsets=[toolset],
+        capabilities=[SENTINEL_bundle_class([SENTINEL_capability_class()]), Instrumentation(settings=settings)],
+    )
+    await agent.run('go')
+
+    check(
+        exporter, include_content, {'capability_class', 'capability_run_assigned_id', 'toolset_class', 'bundle_class'}
+    )
+
+
+class ContentIdCapability(AbstractCapability[object]):
+    """A capability whose `id` comes from run content, as a Harness skill's name does."""
+
+    def _id_is_content(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_a_content_id_a_factory_returns(include_content: bool) -> None:
+    """A content-derived id stays content when a capability function returns it, whose wrapper adopts the id."""
+    settings, exporter = redacted_setup(include_content)
+    content_id = ContentIdCapability()
+    content_id.id = SECRETS['content_id']
+    agent = Agent(TestModel(), capabilities=[lambda ctx: content_id, Instrumentation(settings=settings)])
+    await agent.run('go')
+
+    check(exporter, include_content, {'content_id'})
 
 
 @pytest.mark.parametrize('include_content', [True, False])

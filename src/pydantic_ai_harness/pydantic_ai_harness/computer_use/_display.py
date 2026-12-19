@@ -3,11 +3,13 @@
 from __future__ import annotations as _annotations
 
 import base64
-from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, nullcontext
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from typing import Protocol, TypeVar, runtime_checkable
 
 import anyio
+from opentelemetry.trace import INVALID_SPAN, Span
 
 from pydantic_ai.computer_use import Point, Region
 from pydantic_ai.exceptions import UserError
@@ -53,6 +55,25 @@ def png_from_base64(encoded: str | None, source: str) -> bytes:
     if not data.startswith(PNG_SIGNATURE):
         raise WorkspaceError(f'{source} did not return a PNG screenshot.')
     return data
+
+
+_display_start_span: ContextVar[Callable[[], AbstractContextManager[Span]] | None] = ContextVar(
+    '_display_start_span', default=None
+)
+
+
+@contextmanager
+def tracing_display_start(open_span: Callable[[], AbstractContextManager[Span]]) -> Generator[None]:
+    """Open a span from `open_span` around any display start in this block.
+
+    `ComputerUse` sets it around its first display call, as only it has the run context to trace on. A start a shell
+    command causes is inside that command's span already.
+    """
+    token = _display_start_span.set(open_span)
+    try:
+        yield
+    finally:
+        _display_start_span.reset(token)
 
 
 class DisplayDriver(Display, SupportsZoom, SupportsCursorPosition, Protocol):
@@ -116,7 +137,11 @@ class LazyDisplay:
         # One start at a time: two would both find no display and start two.
         async with self._start_lock:
             if not self._running:
-                if await self._start_display():
+                open_span = _display_start_span.get()
+                with nullcontext(INVALID_SPAN) if open_span is None else open_span() as span:
+                    restarted = await self._start_display()
+                    span.set_attribute('pydantic_ai.computer_use.display_restarted', restarted)
+                if restarted:
                     self._restarted = True
                 self._running = True
 

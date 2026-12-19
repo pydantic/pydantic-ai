@@ -5904,6 +5904,34 @@ async def test_adapter_dispatch_request_returns_422_for_malformed_uploaded_file(
     assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
 
 
+@pytest.mark.parametrize('url', ['data:image/png;base64,abc', 'data:image/png,abc', 'https://example.com/a.png'])
+async def test_adapter_dispatch_request_returns_422_for_undecodable_assistant_file(url: str):
+    """An assistant file part whose URL isn't a decodable base64 data URI is answered with 422, not a 500 (#15939)."""
+    agent = Agent(model=TestModel())
+    request = SubmitMessage(
+        id='foo',
+        messages=[
+            UIMessage(
+                id='bar', role='assistant', parts=[FileUIPart(media_type='image/png', url=url), TextUIPart(text='hi')]
+            ),
+        ],
+    )
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': request.model_dump_json().encode('utf-8')}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await VercelAIAdapter.dispatch_request(starlette_request, agent=agent)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert {error['type'] for error in json.loads(bytes(response.body))} == {'invalid_client_file'}
+
+
 async def test_adapter_dispatch_request_cancellation_token():
     token = CancellationToken()
     token.cancel()
@@ -14906,6 +14934,26 @@ def test_tool_availability_delta_treats_blank_tool_call_id_as_absent(tool_call_i
     ]
 
 
+def test_records_after_a_user_prompt_load_back_after_it():
+    """A load and a reveal recorded behind a user prompt, as after an in-request compaction (#17183), keep their place.
+
+    Loaded ahead of the prompt instead, the next request would send them in another order than the server's history.
+    """
+    request = ModelRequest(
+        parts=[
+            UserPromptPart(content='Question 1'),
+            CapabilityLoadDeltaPart(loaded=['refunds']),
+            ToolAvailabilityDeltaPart(tools_added=['refund_status']),
+        ]
+    )
+
+    [loaded] = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages([request]))
+
+    assert [type(part).__name__ for part in loaded.parts] == snapshot(
+        ['UserPromptPart', 'CapabilityLoadDeltaPart', 'ToolAvailabilityDeltaPart']
+    )
+
+
 @pytest.mark.parametrize(
     'added, expected_added',
     [
@@ -16414,6 +16462,79 @@ async def test_conversation_store_regenerate_branches():
     )
     record = await store.read_record('chat')
     assert record is not None and len(record.branches) == 1
+
+
+def _submit_from_entry(messages: list[UIMessage], entry_id: str) -> SubmitMessage:
+    """A submit whose body names, as `pydanticAiEntryId`, the last stored entry the client was told about."""
+    return SubmitMessage.model_validate({'id': 'chat', 'messages': messages, 'pydanticAiEntryId': entry_id})
+
+
+def _regenerate_from_entry(messages: list[UIMessage], entry_id: str) -> RegenerateMessage:
+    """A regenerate of the last reply whose body names, as `pydanticAiEntryId`, the last stored entry the client was told about."""
+    return RegenerateMessage.model_validate(
+        {'trigger': 'regenerate-message', 'id': 'chat', 'messages': messages, 'pydanticAiEntryId': entry_id}
+    )
+
+
+@pytest.mark.parametrize('trigger', ['submit', 'regenerate'])
+async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from(trigger: str):
+    """A request naming the last stored entry the client was told about runs only while that entry is the conversation's last.
+
+    Tab A and tab B show the same conversation. Tab B edits the second prompt, which branches the stored
+    conversation, so tab A's next turn would follow tab B's edit, which tab A doesn't show.
+
+    Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+    await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[_HI]))
+    both_tabs = _saved_entry_ids(
+        await _stored_turn(agent, store, SubmitMessage(id='chat', messages=[_HI, _OK, _AND_NOW]))
+    )[-1]
+    tab_b = await _stored_turn(agent, store, _submit_from_entry([_HI, _OK, _EDITED], both_tabs))
+    edited = await store.load('chat')
+    assert edited is not None
+    sent = len(requests)
+
+    third = UIMessage(id='u3', role='user', parts=[TextUIPart(text='third')])
+    if trigger == 'submit':
+        tab_a_turn = _submit_from_entry([_HI, _OK, _AND_NOW, _OK, third], both_tabs)
+    else:
+        tab_a_turn = _regenerate_from_entry([_HI, _OK, _AND_NOW, _OK], both_tabs)
+    tab_a = await _stored_turn(agent, store, tab_a_turn)
+
+    assert len(requests) == sent
+    [error] = [chunk for chunk in tab_a if isinstance(chunk, ErrorChunk)]
+    assert error.error_text == snapshot(
+        'The stored conversation has changed since the client last saw it, say on another branch or in another tab, so this request did not run. Reload the conversation from the server and try again.'
+    )
+    assert await store.load('chat') == edited
+    # Tab B is on the stored conversation's last entry, so its turn runs.
+    tab_b_entry = _saved_entry_ids(tab_b)[-1]
+    if trigger == 'submit':
+        await _stored_turn(agent, store, _submit_from_entry([_HI, _OK, _EDITED, _OK, third], tab_b_entry))
+        assert conversation_view(requests[-1]) == snapshot(
+            ['user-prompt: hi', 'text: ok', 'user-prompt: edited', 'text: ok', 'user-prompt: third']
+        )
+    else:
+        await _stored_turn(agent, store, _regenerate_from_entry([_HI, _OK, _EDITED, _OK], tab_b_entry))
+        assert conversation_view(requests[-1]) == snapshot(['user-prompt: hi', 'text: ok', 'user-prompt: edited'])
+
+
+async def test_conversation_store_rejects_an_entry_id_for_a_conversation_it_has_not_stored():
+    """A request naming a stored entry of a conversation the store has no record of, say a deleted one, doesn't run.
+
+    Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+
+    chunks = await _stored_turn(agent, store, _submit_from_entry([_HI], 'an-entry-of-a-deleted-conversation'))
+
+    assert requests == []
+    [error] = [chunk for chunk in chunks if isinstance(chunk, ErrorChunk)]
+    assert error.error_text.startswith('The stored conversation has changed since the client last saw it')
+    assert await store.load('chat') is None
 
 
 def _keep_last_two(messages: list[ModelMessage]) -> list[ModelMessage]:

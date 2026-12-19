@@ -11,27 +11,30 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.function_signature import FunctionSignature
-from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, ToolReturnPart, UserContent
+from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, ToolReturnPart
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
+from pydantic_ai.toolsets._mcp_bridge import fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._code_tools import (
-    can_be_sandboxed,
+    BLOCKED_CALL_REFUSAL,
+    RunEndingError,
     contains_multimodal,
     from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
+    sandboxable,
     schema_arg_names,
     signatures_and_conflicts,
     strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
+from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
 RUN_CODE_TOOL_NAME = 'run_code'
@@ -131,10 +134,8 @@ class _Cell:
     call_count: int = 0
     calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
-    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
-        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
-    )
-    run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
+    user_content: dict[str, NestedCallSegment | None] = field(default_factory=dict[str, NestedCallSegment | None])
+    run_ending_error: RunEndingError | None = None
 
     async def call_function(self, request: str) -> str:
         """Run the tool behind one function call from the kernel and return the JSON reply."""
@@ -146,6 +147,8 @@ class _Cell:
         name = call['name']
         if name not in self.tool.callable_defs:
             return json.dumps({'error': f'{name!r} is no longer an available function.'})
+        if isinstance(self.run_ending_error, GuardrailError):
+            return json.dumps({'error': f'RuntimeError: {BLOCKED_CALL_REFUSAL}'})
         if self.call_count >= self.max_tool_calls:
             return json.dumps(
                 {
@@ -157,7 +160,7 @@ class _Cell:
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
         # Reserved before the call runs, so `ToolReturn.content` reaches the model in call order.
-        self.user_content[tool_call_id] = (None, [])
+        self.user_content[tool_call_id] = None
         call_part = ToolCallPart(
             tool_name=self.tool.sanitized_to_original.get(name, name),
             args=schema_arg_names(self.tool.callable_defs[name], call['args']),
@@ -187,7 +190,8 @@ class _Cell:
             return_value = {'output': output, 'result': result}
         return ToolReturn(
             return_value=return_value,
-            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
+            content=NestedCallContent([segment for segment in self.user_content.values() if segment is not None])
+            or None,
             metadata={'code_mode': True, 'tool_calls': self.calls, 'tool_returns': self.returns},
         )
 
@@ -269,13 +273,15 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Return the `run_code` tool plus the tools that stay native."""
-        wrapped_tools = await self.wrapped.get_tools(ctx)
+        # A lowered MCP server's tools are offered as its bridge, which stays native, so no server definition is
+        # listed in `run_code`'s description, and an approval wrapper outside this one handles the server's tools.
+        wrapped_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self)
         in_kernel: dict[str, ToolsetTool[AgentDepsT]] = {}
         native: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in wrapped_tools.items():
             tool_def = tool.tool_def
             if (
-                can_be_sandboxed(tool_def)
+                sandboxable(tool)
                 and ctx.is_tool_available(tool_def)
                 and not from_native_capability(ctx, tool_def, self.native_capabilities)
                 and await matches_tool_selector(self.tool_selector, ctx, tool_def)

@@ -61,6 +61,7 @@ These tools are never bridged, so they reach the model as usual:
 - Tools with a `tool_kind`, such as tool search, `load_capability` and `FileSystem`'s `read_file`, which the run and other capabilities find by kind (`ToolOutputLimits`, `Memory` and compaction among them), and tools that step aside for one with `unless_tool_kind`, so the run leaves out the same tools it would without the bridge.
 - Code-execution tools, such as Code Mode's `run_code` and Shell's `run_command`, which take a program as a string argument, so it isn't sent JSON-escaped inside `args_json`.
 - Local fallbacks for a provider-native tool (`unless_native`), so the model can drop them when the provider runs the tool natively.
+- The bridge tool of an [`MCP` server lowered to `'none'`](../capabilities/mcp.md#lowering-an-untrusted-server), which stays a direct tool call and is never bridged, so wrappers outside `ToolBridge`, such as an approval wrapper, handle the server's tools.
 
 Tools with `defer_loading=True` are bridged and found with `tool_search`, so [`ToolSearch`](../capabilities/tool-search.md) has nothing left to reveal. Deferred tools that a capability owns, such as the tools of a capability with `defer_loading=True`, stay native, so core's tool search and `load_capability` reveal them as usual. The tool names `tool_search`, `tool_describe` and `tool_call` are reserved: an agent tool with one of them raises a `UserError`.
 
@@ -73,6 +74,8 @@ Tools with `defer_loading=True` are bridged and found with `tool_search`, so [`T
 ## Composition
 
 Two `ToolBridge` capabilities on one agent merge into one; the later one's settings win. One bridge per agent is supported: given distinct `id`s, the outer bridge refuses the inner one's reserved tool names with a `UserError`. The bridge sits just inside tool search and outside every other capability that wraps the toolset, whatever order the capabilities are listed in, so wrappers such as `SetToolMetadata` and `PrefixTools` apply to the bridged tools. With [`CodeMode`](code-mode.md) too, Code Mode exposes the three dispatchers as sandbox functions rather than the bridged tools; use Code Mode alone to put many tools behind `run_code`.
+
+With `ToolBridge(defer_loading=True)`, the bridge is an [on-demand capability](../capabilities/on-demand.md): until the model loads it, its wrapper is skipped, so the agent's tools are offered and called directly. On the request after the load, they move behind the three dispatchers, which moves the cached prefix once. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets).
 
 ## Telemetry
 

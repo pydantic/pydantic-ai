@@ -10813,6 +10813,53 @@ async def test_dispatch_request_returns_422_for_malformed_uploaded_file(field: s
     assert [error['loc'] for error in json.loads(bytes(response.body))] == [[field]]
 
 
+def _file_activity(url: str) -> Message:
+    return ActivityMessage(id='activity_1', activity_type='pydantic_ai_file', content={'url': url})
+
+
+@pytest.mark.parametrize(
+    'file_message',
+    [
+        pytest.param(lambda: _file_activity(''), id='activity-empty-url'),
+        pytest.param(lambda: _file_activity('data:image/png,abc'), id='activity-data-uri-not-base64'),
+        pytest.param(lambda: _file_activity('data:image/png;base64,abc'), id='activity-bad-base64'),
+        pytest.param(
+            lambda: UserMessage(
+                id='msg_0',
+                content=[
+                    ImageInputContent(source=InputContentDataSource(type='data', value='abc', mime_type='image/png'))
+                ],
+            ),
+            id='typed-input-bad-base64',
+            marks=requires_ag_ui('0.1.15'),
+        ),
+        pytest.param(
+            lambda: UserMessage(id='msg_0', content=[legacy_binary(mime_type='image/png', data='abc')]),
+            id='binary-input-bad-base64',
+            marks=skip_if_ag_ui_1_0,
+        ),
+    ],
+)
+async def test_dispatch_request_returns_422_for_undecodable_client_file(file_message: Callable[[], Message]) -> None:
+    """A client file that fails to decode when its messages load is answered with 422, not a 500 (#15939)."""
+    agent = Agent(model=TestModel())
+    body = create_input(file_message(), UserMessage(id='msg_1', content='hi')).model_dump_json(by_alias=True).encode()
+
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body}
+
+    starlette_request = Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]},
+        receive=receive,
+    )
+
+    response = await AGUIAdapter.dispatch_request(starlette_request, agent=agent, preserve_file_data=True)
+
+    assert response.status_code == 422
+    assert response.media_type == 'application/json'
+    assert {error['type'] for error in json.loads(bytes(response.body))} == {'invalid_client_file'}
+
+
 async def test_dispatch_request_returns_422_for_non_utf8_body() -> None:
     """A body that isn't decodable at all is answered with 422, not an unhandled error.
 
@@ -15076,6 +15123,78 @@ async def test_conversation_store_saves_each_tool_return_once_after_a_frontend_t
             'return front-1: a.txt',
             'text: ok',
             'user-prompt: and now?',
+        ]
+    )
+
+
+async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from():
+    """A run naming, as `forwardedProps.pydanticAiEntryId`, the last stored entry the client was told about runs only while that entry is the thread's last.
+
+    Tab A and tab B show the same thread. Tab B sends a turn, so tab A's next turn would follow a reply tab A
+    doesn't show. Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+
+    def entry_ids(events: list[BaseEvent]) -> list[str]:
+        [saved] = [event for event in events if isinstance(event, CustomEvent)]
+        return saved.value['entry_ids']
+
+    both_tabs = entry_ids(
+        await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='hi'), thread_id='chat'))
+    )[-1]
+    tab_b = await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u2', content='from b'), thread_id='chat', forwarded_props={'pydanticAiEntryId': both_tabs}
+        ),
+    )
+    stored = await store.load('chat')
+    sent = len(requests)
+
+    tab_a = await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u3', content='from a'), thread_id='chat', forwarded_props={'pydanticAiEntryId': both_tabs}
+        ),
+    )
+
+    assert len(requests) == sent
+    assert [event.message for event in tab_a if isinstance(event, RunErrorEvent)] == snapshot(
+        [
+            'The stored conversation has changed since the client last saw it, say on another branch or in another tab, so this request did not run. Reload the conversation from the server and try again.'
+        ]
+    )
+    assert await store.load('chat') == stored
+    # Tab B is on the thread's last entry, so its turn runs; a `pydanticAiEntryId` that isn't a string is ignored.
+    tab_b_entry = entry_ids(tab_b)[-1]
+    await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u4', content='b again'),
+            thread_id='chat',
+            forwarded_props={'pydanticAiEntryId': tab_b_entry},
+        ),
+    )
+    await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u5', content='no entry'), thread_id='chat', forwarded_props={'pydanticAiEntryId': 1}
+        ),
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: from b',
+            'text: ok',
+            'user-prompt: b again',
+            'text: ok',
+            'user-prompt: no entry',
         ]
     )
 

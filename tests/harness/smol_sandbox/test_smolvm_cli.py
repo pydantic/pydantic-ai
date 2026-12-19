@@ -25,6 +25,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness._smolvm_cli import SmolvmCliBackend, delete_machine, find_cli
 
+from .._startup_spans import StartupSpanCases
 from .fake_smolvm import FakeSmolvm, put_smolvm_in
 
 
@@ -33,7 +34,7 @@ async def _delete(backend: WorkspaceBackend) -> None:
     await delete_machine(backend.ref.id)
 
 
-class TestFakeSmolvmCliBackend(WorkspaceBackendSuite):
+class TestFakeSmolvmCliBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def working_dir(self, fake_smolvm: FakeSmolvm, tmp_path: Path) -> str:
         # Resolved so the directory `pwd -P` reports matches it on hosts whose temp directory is a symlink.

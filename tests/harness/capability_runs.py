@@ -39,7 +39,7 @@ from pydantic_ai_harness.sub_agents import ParentMessagePart
 
 from .. import capability_cases as core
 from ..append_only import OneCallPerResponse, build_calls, discover_capabilities, drain_events
-from ..capability_cases import CORE_CAPABILITY_PACKAGES, CapabilityCase
+from ..capability_cases import CORE_CAPABILITY_PACKAGES, CapabilityCase, lowered
 from .capability_cases import CASES as HARNESS_CASES, HARNESS_CAPABILITY_PACKAGES
 
 CASES: dict[str, CapabilityCase] = {**core.CASES, **HARNESS_CASES}
@@ -218,7 +218,7 @@ class RouteRun:
 
 
 async def build_lowered(calls: Calls, directory: Path) -> tuple[list[AbstractCapability[None]], Observer]:
-    capabilities = await build_calls(calls.build, directory)
+    capabilities = await build_calls(lowered(calls).build, directory)
     return [capability.with_authority('none') for capability in capabilities], Observer()
 
 
@@ -230,7 +230,11 @@ def tools_ran(calls: Calls, observer: Observer) -> list[str]:
 async def run_native(calls: Calls, directory: Path) -> RouteRun:
     """What `calls` do as plain tool calls."""
     capabilities, observer = await build_lowered(calls, directory)
-    agent = Agent(OneCallPerResponse(calls.made).model, deps_type=type(None), capabilities=[*capabilities, observer])
+    agent = Agent(
+        OneCallPerResponse(lowered(calls).made).model,
+        deps_type=type(None),
+        capabilities=[*capabilities, observer],
+    )
     result = await agent.run('go', event_stream_handler=drain_events)
     return RouteRun(result.all_messages(), tools_ran(calls, observer), observer.params[-1])
 
