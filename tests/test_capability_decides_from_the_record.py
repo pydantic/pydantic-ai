@@ -41,6 +41,11 @@ DECISION_SITES: dict[Site, str] = {
     (CORE + 'capability.py', 'Capability._collect_state', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'capability.py', 'Capability._state_authority', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'wrapper.py', 'WrapperCapability._collect_state', AUTHORITY_READ): _STATE_CEILING,
+    (HARNESS + 'coder/_capability.py', '_CoderGuidance.for_run', AUTHORITY_READ): (
+        "reads the run workspace's level and its configured `path_authority` zones to choose which instruction-file "
+        "note `Coder` appends; the note only says files may be kept out of the instructions, so it can't raise what "
+        'any file or part may do'
+    ),
     (HARNESS + 'conversation_search/_source.py', 'delta_keys', AUTHORITY_READ): (
         "hashes an `InstructionDeltaPart`'s stored fields into the storage key `SqliteIndexedHistorySource` keeps; "
         'decides nothing about what the part may do'
