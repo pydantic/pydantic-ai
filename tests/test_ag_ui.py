@@ -15632,3 +15632,83 @@ async def test_resent_run_input_run_id_fails_the_run():
 
     errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
     assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]
+
+
+async def test_builtin_tool_search_return_from_previous_request() -> None:
+    """A native tool return reported in a later request than its call is skipped, not a stream error.
+
+    Anthropic can report a server tool result in a response after the one that called it, so the second
+    AG-UI stream never announced the call and has no client tool call to attach the result to.
+    """
+    response_count = 0
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[BuiltinToolCallsReturns | str]:
+        nonlocal response_count
+        response_count += 1
+        if response_count == 1:
+            yield 'Searching.'
+            yield {
+                0: NativeToolCallPart(
+                    tool_name='tool_search',
+                    tool_call_id='srv_1',
+                    args='{"query": "chats"}',
+                    provider_name='anthropic',
+                )
+            }
+        else:
+            yield {
+                0: NativeToolReturnPart(
+                    tool_name='tool_search',
+                    tool_call_id='srv_1',
+                    content='search_chats',
+                    provider_name='anthropic',
+                )
+            }
+            yield 'Found your chats.'
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function))
+    run_input = create_input(UserMessage(id='msg_1', content='Find my earlier chats'))
+
+    first_events = await run_and_collect_events(agent, run_input)
+    assert [event['type'] for event in first_events][-1] == 'RUN_FINISHED'
+    assert 'pyd_ai_builtin|anthropic|srv_1' in [
+        event.get('toolCallId') for event in first_events if event['type'] == 'TOOL_CALL_START'
+    ]
+
+    second_events = await run_and_collect_events(agent, run_input)
+
+    second_types = [event['type'] for event in second_events]
+    assert 'RUN_ERROR' not in second_types
+    assert second_types[-1] == 'RUN_FINISHED'
+    assert ''.join(event['delta'] for event in second_events if event['type'] == 'TEXT_MESSAGE_CONTENT') == (
+        'Found your chats.'
+    )
+    # The call was announced by the previous run, so this stream emits no result frame for it.
+    assert [event for event in second_events if event['type'] == 'TOOL_CALL_RESULT'] == []
+
+
+async def test_builtin_tool_search_return_without_announced_call() -> None:
+    """A native tool return whose call this stream never announced completes without a stream error."""
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[BuiltinToolCallsReturns | str]:
+        yield {
+            0: NativeToolReturnPart(
+                tool_name='tool_search',
+                tool_call_id='srv_unannounced',
+                content='search_chats',
+                provider_name='anthropic',
+            )
+        }
+        yield 'Here you go.'
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function))
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg_1', content='Find my earlier chats')))
+
+    types = [event['type'] for event in events]
+    assert 'RUN_ERROR' not in types
+    assert types[-1] == 'RUN_FINISHED'
+    assert ''.join(event['delta'] for event in events if event['type'] == 'TEXT_MESSAGE_CONTENT') == ('Here you go.')
