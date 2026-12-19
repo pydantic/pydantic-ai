@@ -49,6 +49,7 @@ from .messages import (
     SystemPromptPart,
     TextContent,
     ToolAvailabilityDeltaPart,
+    ToolCallPart,
     ToolReturnPart,
     ToolSearchReturnPart,
     UserPromptPart,
@@ -250,7 +251,9 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
     and a plain tool return is tool output whatever its sender (as are the fields of a typed one a hook received that
     its kind declares no shape for, which `hold_added_messages` lets through). Anything else is refused, such as the
     framework's records of the run's own state, which the model reads in the application's voice, a summary standing in
-    for earlier history, a typed tool return the framework acts on, and speech below `'user'`.
+    for earlier history, a typed tool return the framework acts on, a plain one with metadata that is read back and
+    acted on (see `register_acted_on_metadata`), and speech below `'user'`. Which call such a return answers isn't known
+    here, so an entry registered for some calls' returns counts on any return.
     """
     if ceiling == 'operator':
         return part
@@ -283,7 +286,9 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
             return part
         case SpeechPart() if ceiling == 'user':
             return part
-        case ToolReturnPart() if type(part) is ToolReturnPart and not _is_legacy_discovery(part):
+        case ToolReturnPart() if (
+            type(part) is ToolReturnPart and not _is_legacy_discovery(part) and not _acted_on_metadata(part, None)
+        ):
             return part
         case _:
             raise UserError(
@@ -1025,11 +1030,25 @@ class MessagesSnapshot:
     typed_returns: dict[tuple[type, str], list[ToolReturnPart[Any, Any]]] = field(
         default_factory=dict[tuple[type, str], list[ToolReturnPart[Any, Any]]]
     )
+    # The tool calls of the responses received, by `tool_call_id`, to tell which call a tool return answers.
+    calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
+    # By the `id` of each plain tool return received, the call it answered and a copy of the entries of its metadata
+    # that are acted on, so an edit in place shows whether it changes the entries or moves them to another call.
+    acted_on: dict[int, _ActedOn] = field(default_factory=dict[int, '_ActedOn'])
+    # The same by `tool_call_id`, to find what one said when a hook rebuilt it.
+    acted_on_by_call: dict[str, list[_ActedOn]] = field(default_factory=dict[str, list['_ActedOn']])
 
 
 def snapshot_messages(messages: Sequence[ModelMessage]) -> MessagesSnapshot:
     """What `messages` say before a hook runs, for `hold_added_messages`."""
     snapshot = MessagesSnapshot(received=[], said={}, copies={}, instructions=set())
+    snapshot.calls = {
+        part.tool_call_id: part
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    }
     for message in messages:
         if isinstance(message, ModelResponse):
             _snapshot_item(snapshot, message, copy_said(message))
@@ -1051,6 +1070,13 @@ def _snapshot_request_part(snapshot: MessagesSnapshot, request: ModelRequest, pa
         # A plain tool return is tool output whoever edits it, and can hold any object. A typed one is copied: the
         # framework acts on it, so `within_ceiling` refuses an edited one.
         _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else _copy_typed(_meant(part)))
+        if isinstance(part, ToolReturnPart):
+            # Its metadata is shared, so the entries acted on, and only those, are copied to show an edit in place. A
+            # typed return's are too: they're read wherever they are, whatever metadata shape its kind declares.
+            acted_on = _acted_on_metadata(part, snapshot.calls)
+            received = _ActedOn(part.tool_call_id, part.tool_name, deepcopy(acted_on) if acted_on else acted_on)
+            snapshot.acted_on[id(part)] = received
+            snapshot.acted_on_by_call.setdefault(part.tool_call_id, []).append(received)
     if _is_request_scoped(part):
         snapshot.request_scoped.setdefault(id(request), []).append(copy_said(part))
 
@@ -1223,6 +1249,86 @@ def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
     )
 
 
+_ACTED_ON_METADATA: dict[tuple[str, ...], Callable[[ToolCallPart], bool] | None] = {}
+"""The entries `register_acted_on_metadata` registered, by their key path, each with the calls whose returns it counts on."""
+
+
+def register_acted_on_metadata(*path: str, applies_to: Callable[[ToolCallPart], bool] | None = None) -> None:
+    """Hold a plain tool return's `metadata` entry at `path` to a capability's ceiling, as it's read back from history.
+
+    Other plain tool-return metadata is tool output whoever writes it. A model request hook of a capability below
+    operator authority can't add, change or move this entry, and such a capability can't enqueue a return that has it.
+
+    Args:
+        path: The keys that lead to the entry, outermost first, such as `'__pydantic_ai__', 'permissions'`.
+        applies_to: Whether the entry is read on the return of a given call, for one read only on some calls' returns.
+            `None` for one read on every return.
+    """
+    _ACTED_ON_METADATA[path] = applies_to
+
+
+@dataclass(frozen=True)
+class _ActedOn:
+    """What a plain tool return received by a hook said that's acted on: the call it answered and those entries."""
+
+    tool_call_id: str
+    tool_name: str
+    entries: dict[tuple[str, ...], Any]
+
+
+def _says_the_same_acted_on(new: _ActedOn, old: _ActedOn) -> bool:
+    """Whether `new` holds no acted-on entry `old` didn't hold, on the same call: `True` is only `True`, as its readers have it.
+
+    Removing an entry only lowers what the return claims, so it isn't a change. Without such entries, the call
+    doesn't matter: the rest of the return is tool output.
+    """
+    if not new.entries:
+        return True
+    return (new.tool_call_id, new.tool_name) == (old.tool_call_id, old.tool_name) and all(
+        path in old.entries and says_the_same(value, old.entries[path]) for path, value in new.entries.items()
+    )
+
+
+_MISSING = object()
+
+
+def _entry(metadata: object, path: tuple[str, ...]) -> object:
+    """The value at `path` in `metadata`, read through any mapping as its readers do, or `_MISSING`."""
+    value = metadata
+    for key in path:
+        if not isinstance(value, Mapping) or key not in value:
+            return _MISSING
+        value = cast(Mapping[str, object], value)[key]
+    return value
+
+
+def _acted_on_metadata(
+    part: ToolReturnPart[Any, Any], calls: Mapping[str, ToolCallPart] | None
+) -> dict[tuple[str, ...], Any]:
+    """The entries of a plain tool return's `metadata` that are read back and acted on, unlike other tool output.
+
+    `calls` are the tool calls the return can answer, by `tool_call_id`, or `None` when they aren't known, which counts
+    every registered entry.
+    """
+    found: dict[tuple[str, ...], Any] = {}
+    for path, applies_to in _ACTED_ON_METADATA.items():
+        value = _entry(part.metadata, path)
+        if value is not _MISSING and _applies(applies_to, part, calls):
+            found[path] = value
+    return found
+
+
+def _applies(
+    applies_to: Callable[[ToolCallPart], bool] | None,
+    part: ToolReturnPart[Any, Any],
+    calls: Mapping[str, ToolCallPart] | None,
+) -> bool:
+    if applies_to is None or calls is None:
+        return True
+    call = calls.get(part.tool_call_id)
+    return call is not None and applies_to(call)
+
+
 def _is_request_scoped(part: object) -> bool:
     return isinstance(part, SystemPromptPart) and part.scope == 'request'
 
@@ -1283,6 +1389,11 @@ class _Added:
         `says_the_same` ignores metadata, which a durable engine rebuilds without it equaling the original; a shape the
         framework acts on is plain data, so it is compared here.
         """
+        if isinstance(item, ToolReturnPart) and not _is_legacy_discovery(item):
+            if self._changed_acted_on_metadata(item):
+                return True
+            if type(item) is ToolReturnPart:
+                return False
         legacy = _is_legacy_discovery(item)
         if not legacy and (not _is_typed_return(item) or not _declares_metadata(item)):
             return False
@@ -1296,9 +1407,15 @@ class _Added:
         framework doesn't act on them, so they're tool output whoever writes them, as a plain `ToolReturnPart`'s are. A
         hook that changed the type or any other field, or one the kind does declare a shape for, isn't covered.
         """
-        if not isinstance(part, ToolReturnPart) or type(part) is ToolReturnPart or part.tool_kind is None:
+        if not isinstance(part, ToolReturnPart) or _is_legacy_discovery(part):
             return False
-        kind = _TOOL_KINDS.get(part.tool_kind)
+        # Metadata the framework acts on is held whatever shape the return's kind declares.
+        if self._changed_acted_on_metadata(part):
+            return False
+        if type(part) is ToolReturnPart:
+            # Tool output whoever writes it.
+            return True
+        kind = None if part.tool_kind is None else _TOOL_KINDS.get(part.tool_kind)
         original = self._received_original(part)
         if kind is None or original is None:
             return False
@@ -1306,6 +1423,21 @@ class _Added:
             return False
         rebuilt = replace(part, content=original.content) if kind.content is None else part
         return says_the_same(rebuilt, original)
+
+    def _changed_acted_on_metadata(self, part: ToolReturnPart[Any, Any]) -> bool:
+        """Whether `part`, a plain tool return, has metadata the framework acts on that the return it was received as didn't.
+
+        A new return is compared with those received for its call, and one for a call none answered with none.
+        """
+        acted_on = _ActedOn(part.tool_call_id, part.tool_name, _acted_on_metadata(part, self._snapshot.calls))
+        received = self._snapshot.acted_on.get(id(part))
+        if received is not None:
+            return not _says_the_same_acted_on(acted_on, received)
+        # A call no received return answered had none of these entries.
+        received_for_call = self._snapshot.acted_on_by_call.get(part.tool_call_id) or [
+            _ActedOn(part.tool_call_id, part.tool_name, {})
+        ]
+        return not any(_says_the_same_acted_on(acted_on, old) for old in received_for_call)
 
     def _received_original(self, part: ToolReturnPart[Any, Any]) -> ToolReturnPart[Any, Any] | None:
         """What `part`, a typed tool return, said when the hook received it: itself edited in place, or its rebuild."""

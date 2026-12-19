@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
@@ -77,8 +77,14 @@ if TYPE_CHECKING:
     from pydantic_ai import _agent_graph
     from pydantic_ai.agent.abstract import AbstractAgent
     from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
-    from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
-    from pydantic_ai.output import OutputContext
+    from pydantic_ai.models import (
+        InstructionVisibility,
+        KnownModelName,
+        Model,
+        ModelRequestContext,
+        ModelResolutionContext,
+    )
+    from pydantic_ai.output import OutputContext, OutputMode, OutputObjectDefinition
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
     from pydantic_graph import End
@@ -1488,7 +1494,7 @@ class _HeldHandler:
         self._held = held
         self._inner = inner
         self._snapshot = snapshot_messages(request_context.messages)
-        self._instructions = copy_said(request_context.model_request_parameters.instruction_parts or [])
+        self._instructions = _InstructionsSaid.of(request_context)
         # Each response with a copy of it, so a change made to it in place isn't taken for the handler's.
         self.returned: list[tuple[ModelResponse, ModelResponse]] = []
         # Each error with what it told the model when raised, so one changed before it's re-raised isn't handed on.
@@ -1926,7 +1932,7 @@ async def _request_hook_held(
         return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)
     mirrored = _MirroredHistory.of(request_context.messages)
-    instructions = copy_said(request_context.model_request_parameters.instruction_parts or [])
+    instructions = _InstructionsSaid.of(request_context)
 
     def hold_added() -> None:
         hold_added_messages(request_context.messages, snapshot, *held)
@@ -1953,16 +1959,54 @@ async def _request_hook_held(
     return request_context
 
 
+@dataclass
+class _InstructionsSaid:
+    """What decides the request's instructions before a hook ran, for `_check_instructions_unchanged`."""
+
+    # Each instruction part, with whether it goes to the system prompt or to the history.
+    parts: list[tuple[InstructionPart, InstructionVisibility]]
+    # The template the output schema's instructions are rendered with.
+    prompted_output_template: str | Literal[False] | None
+    # The output schema those instructions describe, with its name and descriptions, and the mode that decides whether
+    # they're rendered at all.
+    output_object: OutputObjectDefinition | None
+    output_mode: OutputMode
+
+    @classmethod
+    def of(cls, request_context: ModelRequestContext) -> _InstructionsSaid:
+        params = request_context.model_request_parameters
+        parts = params.instruction_parts or []
+        return cls(
+            parts=list(zip(copy_said(parts), [params.instruction_visibility_of(part) for part in parts])),
+            prompted_output_template=params.prompted_output_template,
+            # Copied, as a hook can edit its JSON schema in place.
+            output_object=deepcopy(params.output_object),
+            output_mode=params.output_mode,
+        )
+
+
 def _check_instructions_unchanged(
-    held: tuple[str, Authority], instructions: Sequence[InstructionPart], request_context: ModelRequestContext
+    held: tuple[str, Authority], instructions: _InstructionsSaid, request_context: ModelRequestContext
 ) -> None:
     """Raise if a capability below `'operator'` added to or changed the request's instructions.
 
     The model reads them as the operator's, so there's no lower authority to hold them to. Removing them adds nothing.
+    Where each one goes, and the output instructions `Model.prepare_request` renders from the output mode, template
+    and schema, decide what the system prompt says too, so a part that moves between the system prompt and the
+    history, or a change to any of those, is refused.
     """
-    if any(
-        not any(says_the_same(part, old) for old in instructions)
-        for part in request_context.model_request_parameters.instruction_parts or ()
+    params = request_context.model_request_parameters
+    if (
+        any(
+            not any(
+                says_the_same(part, old) and params.instruction_visibility_of(part) == visibility
+                for old, visibility in instructions.parts
+            )
+            for part in params.instruction_parts or ()
+        )
+        or params.prompted_output_template != instructions.prompted_output_template
+        or params.output_object != instructions.output_object
+        or params.output_mode != instructions.output_mode
     ):
         capability_id, ceiling = held
         raise UserError(
