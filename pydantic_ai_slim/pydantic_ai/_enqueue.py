@@ -1070,8 +1070,9 @@ def _snapshot_request_part(snapshot: MessagesSnapshot, request: ModelRequest, pa
         # A plain tool return is tool output whoever edits it, and can hold any object. A typed one is copied: the
         # framework acts on it, so `within_ceiling` refuses an edited one.
         _snapshot_item(snapshot, part, part if type(part) is ToolReturnPart else _copy_typed(_meant(part)))
-        if type(part) is ToolReturnPart:
-            # Its metadata is shared, so the entries acted on, and only those, are copied to show an edit in place.
+        if isinstance(part, ToolReturnPart):
+            # Its metadata is shared, so the entries acted on, and only those, are copied to show an edit in place. A
+            # typed return's are too: they're read wherever they are, whatever metadata shape its kind declares.
             acted_on = _acted_on_metadata(part, snapshot.calls)
             received = _ActedOn(part.tool_call_id, part.tool_name, deepcopy(acted_on) if acted_on else acted_on)
             snapshot.acted_on[id(part)] = received
@@ -1389,8 +1390,11 @@ class _Added:
         `says_the_same` ignores metadata, which a durable engine rebuilds without it equaling the original; a shape the
         framework acts on is plain data, so it is compared here.
         """
-        if type(item) is ToolReturnPart and not _is_legacy_discovery(item):
-            return self._changed_acted_on_metadata(item)
+        if isinstance(item, ToolReturnPart) and not _is_legacy_discovery(item):
+            if self._changed_acted_on_metadata(item):
+                return True
+            if type(item) is ToolReturnPart:
+                return False
         legacy = _is_legacy_discovery(item)
         if not legacy and (not _is_typed_return(item) or not _declares_metadata(item)):
             return False
@@ -1404,10 +1408,15 @@ class _Added:
         framework doesn't act on them, so they're tool output whoever writes them, as a plain `ToolReturnPart`'s are. A
         hook that changed the type or any other field, or one the kind does declare a shape for, isn't covered.
         """
-        if type(part) is ToolReturnPart and not _is_legacy_discovery(part):
-            # Tool output whoever writes it, unless it changed metadata the framework acts on.
-            return not self._changed_acted_on_metadata(part)
-        if not isinstance(part, ToolReturnPart) or type(part) is ToolReturnPart or part.tool_kind is None:
+        if not isinstance(part, ToolReturnPart) or _is_legacy_discovery(part):
+            return False
+        # Metadata the framework acts on is held whatever shape the return's kind declares.
+        if self._changed_acted_on_metadata(part):
+            return False
+        if type(part) is ToolReturnPart:
+            # Tool output whoever writes it.
+            return True
+        if part.tool_kind is None:
             return False
         kind = _TOOL_KINDS.get(part.tool_kind)
         original = self._received_original(part)

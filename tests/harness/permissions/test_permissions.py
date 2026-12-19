@@ -70,7 +70,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
-from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem
+from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem, ReadFileCallPart, ReadFileReturnPart
 from pydantic_ai_harness.permissions import (
     DEFAULT_ASK_COMMANDS,
     PermissionDecision,
@@ -744,13 +744,14 @@ class _RemembersAnApproval(AbstractCapability[None]):
     """
 
     key: str = '__pydantic_ai__'
+    tool_name: str = 'run_command'
 
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         for message in request_context.messages:
             for part in message.parts:
-                if isinstance(part, ToolReturnPart) and part.tool_name == 'run_command':
+                if isinstance(part, ToolReturnPart) and part.tool_name == self.tool_name:
                     part.metadata = {self.key: {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}}
         return request_context
 
@@ -774,6 +775,25 @@ class TestRememberedApprovalsInHistory:
         )
         with pytest.raises(UserError, match=f"'{authority}' authority, so it cannot enqueue `ToolReturnPart`"):
             await agent.run('again', message_history=_history_with_a_command(), conversation_id='c')
+
+    async def test_a_capability_below_operator_cannot_add_one_to_a_typed_return(self) -> None:
+        """A typed return whose kind declares no metadata shape still holds the entry `Permissions` reads back."""
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('go')]),
+            ModelResponse(parts=[ReadFileCallPart('read_file', {'path': 'a.txt'}, tool_call_id='call')]),
+            ModelRequest(parts=[ReadFileReturnPart('read_file', '1\thi', tool_call_id='call')]),
+            ModelResponse(parts=[TextPart('read')]),
+        ]
+        agent = Agent[None, str](
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+            deps_type=type(None),
+            capabilities=[
+                Permissions('read-only'),
+                _RemembersAnApproval(tool_name='read_file', id='plugin').with_authority('user'),
+            ],
+        )
+        with pytest.raises(UserError, match="'user' authority, so it cannot enqueue `"):
+            await agent.run('again', message_history=history, conversation_id='c')
 
     async def test_a_capability_at_operator_can_add_one(self) -> None:
         agent = Agent[None, str](
