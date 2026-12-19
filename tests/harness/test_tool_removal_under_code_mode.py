@@ -65,3 +65,38 @@ async def test_a_tool_that_left_under_code_mode_is_not_recorded_as_withdrawn(
     result = await agent.run('again', message_history=_HISTORY)
 
     assert _removals(result.new_messages()) == ([] if caps else [['spent']])
+
+
+async def test_a_tool_withdrawn_before_code_mode_runs_through_run_code() -> None:
+    """An earlier run's withdrawal of a tool doesn't block it once code mode moved it behind `run_code`.
+
+    No reveal lifts the withdrawal, since the tool isn't in the list the model is sent, so code mode's call to it,
+    still defined, runs.
+    """
+    history: list[ModelMessage] = [
+        *_HISTORY[:2],
+        ModelRequest(
+            parts=[ToolReturnPart('spent', 'used up', tool_call_id='c1'), ToolAvailabilityDeltaPart(tools_removed=['spent'])]
+        ),
+        _HISTORY[3],
+    ]
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(message, ModelResponse) for message in messages[len(history) :]):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'print(await spent())'})])
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[CodeMode()])
+    agent.tool_plain(name='spent')(lambda: 'ran again')
+
+    result = await agent.run('again', message_history=history)
+
+    [run_code] = [
+        part
+        for message in result.new_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+    ]
+    assert run_code.outcome == 'success'
+    assert 'ran again' in run_code.model_response_str()

@@ -1123,10 +1123,24 @@ class ToolManager(Generic[AgentDepsT]):
         refused even where a `before_model_request` hook only left it out of the request. An output tool is never
         recorded as withdrawn, so it isn't checked.
         """
-        if tool is not None and isinstance(tool.toolset, OutputToolset):
+        if tool is not None and (isinstance(tool.toolset, OutputToolset) or self._relocates_tools()):
             return
         if name in self._withdrawn():
             raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
+
+    def _relocates_tools(self) -> bool:
+        """Whether a capability of the run moves the agent's tools behind its own, as code mode and a tool bridge do.
+
+        A tool it moved is still defined but not in the list the model is sent, and no reveal lifts an earlier run's
+        withdrawal of it, so a still-defined tool's withdrawal isn't enforced under such a capability.
+        """
+        assert self.ctx is not None
+        root = self.ctx.root_capability
+        if root is None:
+            return False
+        capabilities: list[AbstractCapability[Any]] = []
+        root.apply(capabilities.append)
+        return any(capability._moves_tools_behind_its_own for capability in capabilities)  # pyright: ignore[reportPrivateUsage]
 
     def _withdrawn(self) -> frozenset[str]:
         """The tools history records as withdrawn, worked out once per step: what history holds of them only changes between steps."""
