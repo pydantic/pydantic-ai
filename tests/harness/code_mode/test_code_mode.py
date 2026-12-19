@@ -5382,6 +5382,7 @@ class TestToolSearchIntegration:
     async def test_from_run_context_is_none_when_run_code_is_renamed(self) -> None:
         """A wrapper outside CodeMode that renames `run_code` leaves the stream watchers no CodeMode toolset."""
         wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))
+        assert isinstance(wrapper, CodeModeToolset)
         ctx = await build_ctx(None, wrapper)
         ctx.tool_manager = await ToolManager(toolset=wrapper.prefixed('p')).for_run_step(ctx)
 
