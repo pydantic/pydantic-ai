@@ -189,9 +189,9 @@ class Push(BaseModel):
 
     before: str
     after: str
-    timestamp: datetime
     # `None` for an account GitHub has since deleted.
     actor: ReviewUser | None
+    timestamp: datetime
 
 
 class ReviewRun(BaseModel):
@@ -1864,9 +1864,6 @@ class _PullHead(BaseModel):
 
 
 _PERMISSION = TypeAdapter(_Permission)
-_ISSUE_EVENT_PAGES = TypeAdapter(list[list[IssueEvent]])
-
-
 _ISSUE = TypeAdapter(_Issue)
 _COMMIT_PAGES = TypeAdapter(list[list[Commit]])
 _SIZED_FILE_PAGES = TypeAdapter(list[list[_SizedFile]])
@@ -1874,6 +1871,7 @@ _SIZED_FILES = TypeAdapter(list[_SizedFile])
 _REVIEW_PAGES = TypeAdapter(list[list[Review]])
 _COMMENT_PAGES = TypeAdapter(list[list[ReviewComment]])
 _PUSH_PAGES = TypeAdapter(list[list[Push]])
+_ISSUE_EVENT_PAGES = TypeAdapter(list[list[IssueEvent]])
 _JOB_PAGES = TypeAdapter(list[_Jobs])
 _THREAD_PAGES = TypeAdapter(list[_ThreadsPage])
 # A douwebot finding always starts its own thread, so the first comment identifies it.

@@ -998,8 +998,8 @@ scheduled run reads the new value without a pull request.
   `@dsfaccini`: every `pyproject.toml` and `uv.lock`, `.pre-commit-config.yaml` and `Makefile`.
 - **Everything under `.github/`**, owned by `@dsfaccini` only: workflows, actions, scripts and the
   rest of the directory, with three exceptions. `@DouweM` and `@adtyavrdhn` also own `CODEOWNERS`
-  itself, so the lead maintainers see every ownership change. `scripts/compliance_lock.py` is the
-  other: its owners are listed below. `api-compatibility-waivers/` has no
+  itself, so the lead maintainers see every ownership change. `scripts/compliance_lock.py` is
+  another: its owners are listed below. `api-compatibility-waivers/` has no
   owner, so a PR that adds a waiver requests no review for it.
 - **Agent instructions and config**, owned by `@dsfaccini`: every `CLAUDE.md` and `AGENTS.md`,
   everything under an `agent_docs/` directory at any depth, and everything under the root
