@@ -694,6 +694,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return False
 
     @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        """Whether `get_wrapper_toolset` moves the agent's tools behind tools it adds, which stay callable through them.
+
+        Code mode and a tool bridge do, subclasses included. A moved tool leaves the tools the model is sent without
+        leaving the run, so core records no withdrawal of a tool under such a capability.
+
+        Private: a core contract with the harness capabilities that declare it.
+        """
+        return False
+
+    @property
     def _has_prepare_model_request(self) -> bool:
         return type(self).prepare_model_request is not AbstractCapability.prepare_model_request
 

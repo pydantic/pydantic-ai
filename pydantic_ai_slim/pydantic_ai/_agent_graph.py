@@ -8167,10 +8167,7 @@ def _relocates_tools(root_capability: AbstractCapability[Any]) -> bool:
 
     def visit(capability: AbstractCapability[Any]) -> None:
         nonlocal relocates
-        relocates = relocates or (
-            capability._can_wrap_toolset  # pyright: ignore[reportPrivateUsage]
-            and capability._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
-        )
+        relocates = relocates or capability._moves_tools_behind_its_own  # pyright: ignore[reportPrivateUsage]
 
     root_capability.apply(visit)
     return relocates
