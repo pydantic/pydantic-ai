@@ -166,7 +166,8 @@ async def test_deferred_tools_hidden_and_no_browser_launched_until_loaded(
     result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=loaded.capabilities).run('hello')
     assert result.output == 'done'
     assert seen_tools == [['load_capability']]
-    assert 'browser' in seen_instructions[0]
+    assert '- browser: ' in seen_instructions[0]
+    assert 'cdp_browser' not in seen_instructions[0]
     assert 'browser_cdp' not in seen_tools[0]
     assert fake_chrome.launches == []
 
