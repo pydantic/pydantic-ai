@@ -76,8 +76,13 @@ def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     restricted. A local fallback (`unless_native`) has to stay native so `Model.prepare_request`
     can drop it when the provider supports the native tool; and a tool that is itself a code-execution sandbox (e.g.
     DynamicWorkflow's `run_workflow`) is a peer of `run_code`, not something to fold inside it, and neither is a tool
-    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`.
+    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`. A tool whose definition was
+    written below `'operator'` authority (`description_authority`) stays native too: `run_code`'s description is the
+    application's, and the text of such a definition never goes in it. The agent's gate tool offers it, and states its
+    catalog as data.
     """
+    if tool_def.description_authority != 'operator':
+        return False
     metadata = tool_def.metadata or {}
     model_facing = tool_def.annotations.model_facing if tool_def.annotations is not None else None
     if model_facing is None:

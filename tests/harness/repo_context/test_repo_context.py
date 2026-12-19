@@ -1070,9 +1070,7 @@ class TestNestedTraversal:
                 RepoContext(autoload_instructions=False, nested_traversal=True, nested_inject=nested_inject),
             ],
         )
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority='operator', path_authority=path_authority
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority=path_authority)
         result = await agent.run('go', workspace=workspace)
         # What the model sees: the note's own wording in the application's voice, the path and contents as data.
         parts = [
@@ -2086,8 +2084,7 @@ NESTED BODY
             'go',
             workspace=AuthorityWorkspace(
                 Workspace(LocalWorkspaceBackend(working_dir=root)),
-                authority='operator',
-                path_authority=path_authority or {},
+                authority=path_authority or {},
             ),
             message_history=message_history,
         )
@@ -2163,9 +2160,7 @@ NESTED BODY
             ],
         ).run(
             'go',
-            workspace=AuthorityWorkspace(
-                Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority='operator', path_authority={}
-            ),
+            workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), authority='operator'),
         )
         [note] = self._note_parts(result.all_messages())
         assert isinstance(note, ContextFilePart)
@@ -2207,8 +2202,7 @@ NESTED BODY
             'go',
             workspace=AuthorityWorkspace(
                 Workspace(LocalWorkspaceBackend(working_dir=tmp_path)),
-                authority='operator',
-                path_authority=path_authority or {},
+                authority=path_authority or {},
             ),
         )
         return self._note_parts(result.all_messages())
@@ -2350,8 +2344,7 @@ NESTED BODY
             'go',
             workspace=AuthorityWorkspace(
                 Workspace(LocalWorkspaceBackend(working_dir=tmp_path)),
-                authority='operator',
-                path_authority={str(tmp_path / 'sub' / 'untrusted'): 'none'},
+                authority={str(tmp_path / 'sub' / 'untrusted'): 'none'},
             ),
         )
 
@@ -2897,12 +2890,11 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert parts == [(ContextFilePart, 'R' * 40), (ContextFilePart, 'nested rules')]
 
     async def test_an_operator_workspace_can_lower_its_own_file(self, tmp_path: Path) -> None:
-        # The docs case: an `'operator'` workspace whose `path_authority` lowers the working directory's own file.
+        # The docs case: an `'operator'` workspace whose `authority` mapping lowers the working directory's own file.
         working_dir = self._repo(tmp_path)
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            authority='operator',
-            path_authority={str(tmp_path / 'AGENTS.md'): 'operator', 'AGENTS.md': 'none'},
+            authority={str(tmp_path / 'AGENTS.md'): 'operator', 'AGENTS.md': 'none'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace, nested_traversal=True)
         assert 'repo rules' in instructions and parts == []
@@ -2915,8 +2907,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         working_dir = self._repo(tmp_path)
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            authority='operator',
-            path_authority={str(tmp_path / 'AGENTS.md'): 'operator', 'ext': 'none'},
+            authority={str(tmp_path / 'AGENTS.md'): 'operator', 'ext': 'none'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace, nested_traversal=True)
         assert 'repo rules' in instructions and parts == []
@@ -2931,8 +2922,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         working_dir = self._repo(tmp_path)
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            authority=authority,
-            path_authority={str(tmp_path / 'AGENTS.md'): 'operator'},
+            authority={'.': authority, str(tmp_path / 'AGENTS.md'): 'operator'},
         )
         instructions, _, _ = await self._run(tmp_path, workspace, nested_traversal=True)
         if authority == 'operator':
@@ -2956,9 +2946,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # Nested traversal still reads `ext/AGENTS.md` without the walk-up, so a lower `ext` keeps its files
         # from ranking over the operator's.
         _write(tmp_path / 'ext' / 'AGENTS.md', 'external rules')
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority=path_authority
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority=path_authority)
         instructions: list[str | None] = []
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -2978,8 +2966,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         working_dir = self._repo(tmp_path)
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            authority='none',
-            path_authority={str(tmp_path / 'AGENTS.md'): 'operator'},
+            authority={'.': 'none', str(tmp_path / 'AGENTS.md'): 'operator'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
         assert 'repo rules' in instructions
@@ -2991,8 +2978,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         working_dir = self._repo(tmp_path)
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            authority='operator',
-            path_authority={str(tmp_path / 'AGENTS.md'): 'none'},
+            authority={str(tmp_path / 'AGENTS.md'): 'none'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
         assert 'package rules' in instructions
@@ -3056,7 +3042,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         working_dir = self._repo(tmp_path)
         _write(tmp_path / 'AGENTS.md', 'package rules')
         workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(working_dir)), authority='none', path_authority={'AGENTS.md': 'operator'}
+            Workspace(LocalWorkspaceBackend(working_dir)), authority={'.': 'none', 'AGENTS.md': 'operator'}
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
         assert 'package rules' in instructions
@@ -3522,8 +3508,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir=repo)),
-            authority='none',
-            path_authority={str(global_file): 'operator'},
+            authority={'.': 'none', str(global_file): 'operator'},
         )
         cap = RepoContext[object](
             home_dir=parent,
@@ -3619,8 +3604,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # while the operator global file and lowered ancestor file are included.
         untrusted = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir=sub)),
-            authority='none',
-            path_authority={str(global_file): 'operator'},
+            authority={'.': 'none', str(global_file): 'operator'},
         )
         untrusted_result = await agent.run('go', workspace=untrusted)
         untrusted_return = next(
@@ -3751,8 +3735,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         untrusted = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(working_dir=src)),
-            authority='none',
-            path_authority={global_link.as_posix(): 'operator'},
+            authority={'.': 'none', global_link.as_posix(): 'operator'},
         )
         result = await Agent(
             FunctionModel(stream_function=stream),

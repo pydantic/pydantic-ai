@@ -146,9 +146,7 @@ async def _read_nested(
     ).run(
         'go',
         message_history=history,
-        workspace=AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(working_dir=root)), authority='operator', path_authority=path_authority
-        ),
+        workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=root)), authority=path_authority),
     )
 
 

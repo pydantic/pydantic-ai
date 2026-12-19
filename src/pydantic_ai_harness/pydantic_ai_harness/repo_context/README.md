@@ -110,8 +110,7 @@ agent = Agent(
     capabilities=[
         LocalWorkspace(
             '.',
-            authority='none',
-            path_authority={str(home / '.claude' / 'CLAUDE.md'): 'operator'},
+            authority={'.': 'none', str(home / '.claude' / 'CLAUDE.md'): 'operator'},
         ),
         RepoContext(
             walk_up='repo_root',
@@ -242,7 +241,7 @@ instruction files you would put in your own instructions.
 Whatever the workspace's
 [authority](https://pydantic.dev/docs/ai/core-concepts/workspace/#workspace-authority),
 the walk-up reads each file at its own level, `Workspace.authority_of(path)`. A
-file above the working directory gets the level of the `path_authority` entry
+file above the working directory gets the level of the `authority` mapping entry
 covering it, or else the workspace's own level, so a plain workspace loads its
 ancestors' files as before. Only files at `'operator'` go in the instructions:
 
@@ -253,15 +252,15 @@ ancestors' files as before. Only files at `'operator'` go in the instructions:
   `ContextFilePart` with the run's first request: repository data on
   the user channel, with a note saying who wrote it. It's sent again when its
   text changed, and put back on the next request when a compaction drops it.
-- When the workspace or a `path_authority` entry puts any file in the working
+- When the workspace or an `authority` mapping entry puts any file in the working
   directory below `'operator'`, or the walk-up loads an instruction file below
   it, the instructions leave out the sentence on how nested
   instruction files relate ("the more deeply nested one takes precedence"),
   which would rank repository files over the operator's.
 
-Give the operator's own files above an untrusted checkout their level with
-`path_authority`, such as
-`LocalWorkspace('./checkout', authority='none', path_authority={'~/AGENTS.md': 'operator'})`.
+Give the operator's own files above an untrusted checkout their level in an
+`authority` mapping, such as
+`LocalWorkspace('./checkout', authority={'.': 'none', '~/AGENTS.md': 'operator'})`.
 
 Authorize a directory containing only trusted instruction files, such as
 `/opt/agent-context`, rather than `/` or your entire home directory. A repository's
@@ -274,7 +273,7 @@ however the traversal found it. A file at `'operator'` is sent as a
 `ContextFileInstructionPart`, a mid-conversation system message
 (`<system>`-tagged user text where the model has none) holding the same
 `<context-file path="...">` block the walk-up puts in the instructions. A file
-below `'operator'`, such as one under a `path_authority` entry that lowers a
+below `'operator'`, such as one under an `authority` mapping entry that lowers a
 vendored directory or a checkout someone else wrote, is sent as a
 `ContextFilePart`: repository data on the user channel. A file at `'operator'`
 whose text looks like one of Pydantic AI's frames, such as a `<system>` tag,
@@ -289,8 +288,8 @@ kind of note carries a `WorkspaceSource`: for a workspace the operator doesn't
 control, it has no authority, and a data note also says the file was written by
 its author, not by the user or the application.
 
-Lowering a file's authority mid-conversation, such as adding a `path_authority`
-entry after a note for it went out in the application's voice, doesn't retract
+Lowering a file's authority mid-conversation, such as adding an `authority`
+mapping entry after a note for it went out in the application's voice, doesn't retract
 that earlier system note: it stays in the history as sent. The file is surfaced
 again, as data at its new authority, but the model can still read the earlier
 note. Retracting the earlier note is tracked in

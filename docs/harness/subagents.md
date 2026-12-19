@@ -223,7 +223,7 @@ delegation = SubAgents(
 ```
 
 - The child's relative file paths and repository instructions use the returned workspace. Read-only restrictions from the parent or `SubAgent(read_only=True)` still apply. Limit the delegate to trusted read-only tools too, since arbitrary Python tools can bypass the workspace API. The resolver must keep any other backend restrictions the application requires.
-- The child's whole workspace gets the lowest `authority` the parent gives anything in or above that directory, `path_authority` entries included, so no file gets more authority in the child than the parent gives it. A directory outside the parent's working directory is at `'none'`, as the parent gives it, unless one of the parent's `path_authority` entries contains it: name it there, such as `{'/srv/checkouts': 'operator'}`, to let the delegate's repository instructions, skills and agent definitions reach it as instructions.
+- The child's whole workspace gets the lowest `authority` the parent gives anything in or above that directory, mapping entries included, so no file gets more authority in the child than the parent gives it. A directory outside the parent's working directory is at `'none'`, as the parent gives it, unless one of the parent's `authority` mapping entries contains it: name it there, such as `{'/srv/checkouts': 'operator'}`, to let the delegate's repository instructions, skills and agent definitions reach it as instructions.
 - The caller owns the returned workspace and keeps its resources alive until background children finish.
 - Managed tasks record the resolved directory in `DelegationTask.working_directory`. A resume without the argument resolves that saved directory again, so the resolver must accept its own resolved spelling; changing it is rejected. Older tasks without this field inherit the parent workspace.
 - Remote and durable delegations reject directory overrides.
@@ -674,7 +674,7 @@ Definitions are read at the start of every run from the run's [workspace](../wor
 
 A definition file at `'none'` [authority](../workspace-custom.md#workspace-authority) in the workspace it's read from, such as one in a repository the operator doesn't control, is not loaded, and the run warns naming it: nobody on the application's side wrote it. It's left out before names are compared, so it can't shadow a definition of the same name. Read the folders from a workspace the operator controls with `workspace=` instead.
 
-A definition file at `'user'` authority, such as one in the user's own workspace (`LocalWorkspace(..., authority='user')` or a `path_authority` entry of `'user'`), is loaded, but none of its text goes in the application's voice:
+A definition file at `'user'` authority, such as one in the user's own workspace (`LocalWorkspace(..., authority='user')` or an `authority` mapping entry of `'user'`), is loaded, but none of its text goes in the application's voice:
 
 - Its name and description are listed in the parent's conversation as framed data on the user channel attributed to the user's file, rather than in the parent's instructions. The instructions' listing points at them instead.
 - Its body goes in the sub-agent's own conversation, framed the same way, rather than in the sub-agent's instructions. In a delegated run it follows the task, which arrives as the delegating agent's message; when the request holds a user prompt, it comes before that prompt.

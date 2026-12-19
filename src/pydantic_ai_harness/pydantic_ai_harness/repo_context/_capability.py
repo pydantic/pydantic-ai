@@ -489,7 +489,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._loaded_file_labels = None
         run._by_authority = True
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
-        # workspace. `before_run` also looks for a `path_authority` entry lowering files where nested traversal reads.
+        # workspace. `before_run` also looks for an `authority` mapping entry lowering files where nested traversal reads.
         run._lowered = ctx.workspace.authority != 'operator'
         return run
 
@@ -1078,7 +1078,7 @@ def _autoload_view(
 ) -> Workspace:
     """`workspace` as autoload reads it, with walk-up ancestors, authorized link roots, and extra sources inside it.
 
-    `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it.
+    `authority_of` puts a path outside the working directory at `'none'` unless an `authority` mapping entry covers it.
     Autoload reads an ancestor's file, a link's target in an authorized root, or an extra source outside the working
     directory at the level of the entry covering it, if any, and otherwise at the workspace's own level, so a plain
     workspace loads them as before, and one lowered with `authority='none'` lowers them too. Naming those paths at
@@ -1091,7 +1091,7 @@ def _autoload_view(
     paths.extend(path.as_posix() for path in extra_paths)
     if not paths:
         return workspace
-    return AuthorityWorkspace(workspace, authority='operator', path_authority=dict.fromkeys(paths, 'operator'))
+    return AuthorityWorkspace(workspace, authority=dict.fromkeys(paths, 'operator'))
 
 
 def _note(
