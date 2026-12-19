@@ -16,6 +16,7 @@ from types import TracebackType
 
 import pytest
 from rich.console import Console
+from rich.logging import RichHandler
 
 import pydantic_ai
 from pydantic_ai import Agent
@@ -27,7 +28,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.ui.telemetry_log import runtime_log, telemetry_log, unhandled_log
+from pydantic_ai_pax.ui.telemetry_log import detach_fastmcp_logger, runtime_log, telemetry_log, unhandled_log
 from tests.pax.test_app_edges import inputs
 
 _METRICS = 'opentelemetry.exporter.otlp.proto.http.metric_exporter'
@@ -446,3 +447,97 @@ def test_runtime_log_respects_disabled_last_resort_explicit_warning_file_and_nes
     assert 'RuntimeError: no obj' in pax_text
     assert 'ERROR pydantic_ai_pax.thread: Exception in thread <unknown>' in pax_text
     assert 'RuntimeError: no thread' in pax_text
+
+
+def test_runtime_log_detaches_and_restores_fastmcp_stderr_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`runtime_log` detaches FastMCP's stderr handlers while active and restores them on exit, even when nested.
+
+    Local logging with no provider request, so not a VCR test.
+    """
+    monkeypatch.delenv('FASTMCP_LOG_LEVEL', raising=False)
+    monkeypatch.setitem(sys.modules, 'fastmcp', sys.modules[__name__])
+    fastmcp_logger = logging.getLogger('fastmcp')
+    before = (list(fastmcp_logger.handlers), fastmcp_logger.propagate)
+    rich_stderr = RichHandler(console=Console(stderr=True))
+    plain_stderr = logging.StreamHandler(sys.stderr)
+    log = tmp_path / 'pax.log'
+    try:
+        fastmcp_logger.handlers = [rich_stderr, plain_stderr]
+        fastmcp_logger.propagate = False
+        # Outside `runtime_log`, `detach_fastmcp_logger` leaves FastMCP's handlers alone.
+        detach_fastmcp_logger()
+        assert fastmcp_logger.handlers == [rich_stderr, plain_stderr]
+        assert fastmcp_logger.propagate is False
+
+        with (
+            unconfigured_logging(),
+            runtime_log(log, console=Console(file=io.StringIO())),
+        ):
+            assert fastmcp_logger.handlers == []
+            assert fastmcp_logger.propagate is True
+            with runtime_log(tmp_path / 'inner.log', console=Console(file=io.StringIO())):
+                detach_fastmcp_logger()
+                assert fastmcp_logger.handlers == []
+            # Exiting the nested `runtime_log` keeps handlers detached until the outermost session ends.
+            assert fastmcp_logger.handlers == []
+            logging.getLogger('fastmcp.client').warning('FastMCP warning while active')
+            assert capsys.readouterr().err == ''
+
+        assert fastmcp_logger.handlers == [rich_stderr, plain_stderr]
+        assert fastmcp_logger.propagate is False
+    finally:
+        fastmcp_logger.handlers, fastmcp_logger.propagate = before
+
+    assert 'WARNING fastmcp.client: FastMCP warning while active' in log.read_text(encoding='utf-8')
+
+
+def test_runtime_log_respects_fastmcp_env_absent_module_and_custom_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`runtime_log` leaves FastMCP alone when `FASTMCP_LOG_LEVEL` is set, when absent, or with custom handlers.
+
+    Local logging with no provider request, so not a VCR test.
+    """
+    fastmcp_logger = logging.getLogger('fastmcp')
+    before = (list(fastmcp_logger.handlers), fastmcp_logger.propagate)
+    custom_stream = io.StringIO()
+    custom_handlers: list[logging.Handler] = [
+        RichHandler(console=Console(file=custom_stream)),
+        logging.StreamHandler(custom_stream),
+        logging.NullHandler(),
+    ]
+    try:
+        # 1. `fastmcp` absent on entry, then appears mid-session and `detach_fastmcp_logger()` is called.
+        monkeypatch.delenv('FASTMCP_LOG_LEVEL', raising=False)
+        monkeypatch.delitem(sys.modules, 'fastmcp', raising=False)
+        stderr_handler = RichHandler(console=Console(stderr=True))
+        fastmcp_logger.handlers = []
+        fastmcp_logger.propagate = False
+        with unconfigured_logging(), runtime_log(tmp_path / 'lazy.log', console=Console(file=io.StringIO())):
+            monkeypatch.setitem(sys.modules, 'fastmcp', sys.modules[__name__])
+            fastmcp_logger.handlers = [stderr_handler]
+            detach_fastmcp_logger()
+            assert fastmcp_logger.handlers == []
+            assert fastmcp_logger.propagate is True
+        assert fastmcp_logger.handlers == [stderr_handler]
+        assert fastmcp_logger.propagate is False
+
+        # 2. Custom non-stderr handlers are never detached.
+        for custom in custom_handlers:
+            fastmcp_logger.handlers = [custom]
+            fastmcp_logger.propagate = False
+            with unconfigured_logging(), runtime_log(tmp_path / 'custom.log', console=Console(file=io.StringIO())):
+                assert fastmcp_logger.handlers == [custom]
+                assert fastmcp_logger.propagate is False
+
+        # 3. `FASTMCP_LOG_LEVEL` opts out of detaching stderr handlers.
+        monkeypatch.setenv('FASTMCP_LOG_LEVEL', 'DEBUG')
+        fastmcp_logger.handlers = [stderr_handler]
+        fastmcp_logger.propagate = False
+        with unconfigured_logging(), runtime_log(tmp_path / 'env.log', console=Console(file=io.StringIO())):
+            assert fastmcp_logger.handlers == [stderr_handler]
+            assert fastmcp_logger.propagate is False
+    finally:
+        fastmcp_logger.handlers, fastmcp_logger.propagate = before

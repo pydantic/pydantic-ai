@@ -650,7 +650,7 @@ def test_unknown_names_are_not_exported() -> None:
 
 @pytest.mark.subprocess(reason='the logger level and handlers a fresh interpreter ends up with depend on import order')
 def test_fastmcp_info_logging_stays_off_the_prompt() -> None:
-    """FastMCP installs INFO stderr RichHandlers on import: Pax raises to WARNING and routes through propagation."""
+    """Outside an interactive session, importing `pydantic_ai_pax.mcp` raises FastMCP to WARNING without stripping its handlers."""
     script = (
         'import json, logging; from pydantic_ai_pax.mcp import http_client; '
         "root = logging.getLogger('fastmcp'); "
@@ -665,8 +665,50 @@ def test_fastmcp_info_logging_stays_off_the_prompt() -> None:
     result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=True, env=env)
     state = json.loads(result.stdout)
     assert state['level'] >= logging.WARNING
-    assert state['handlers'] == 0
-    assert state['propagate'] is True
+    assert state['handlers'] > 0
+    assert state['propagate'] is False
+
+
+@pytest.mark.subprocess(
+    reason='verifies lazy FastMCP import inside a fresh interpreter with runtime_log already active'
+)
+def test_fastmcp_lazy_import_during_runtime_log_routes_to_pax_log_and_restores(tmp_path: Path) -> None:
+    """When `pydantic_ai_pax.mcp` is imported mid-session, `runtime_log` detaches FastMCP's stderr handlers and restores them on exit.
+
+    Local logging with no provider request, so not a VCR test.
+    """
+    log_path = tmp_path / 'pax.log'
+    script = '\n'.join(
+        [
+            'import io, json, logging, sys',
+            'from pathlib import Path',
+            'from rich.console import Console',
+            'from pydantic_ai_pax.ui.telemetry_log import runtime_log',
+            f'log_path = Path({str(log_path)!r})',
+            "assert 'fastmcp' not in sys.modules",
+            'with runtime_log(log_path, console=Console(file=io.StringIO())):',
+            '    from pydantic_ai_pax.mcp import http_client',
+            '    del http_client',
+            "    root = logging.getLogger('fastmcp')",
+            "    child = logging.getLogger('fastmcp.client.auth.oauth')",
+            "    child.warning('oauth refresh timed out')",
+            "    inside = {'level': child.getEffectiveLevel(), 'handlers': len(root.handlers), 'propagate': root.propagate}",
+            "after = {'handlers': len(root.handlers), 'propagate': root.propagate}",
+            "print(json.dumps({'inside': inside, 'after': after}))",
+        ]
+    )
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name != 'FASTMCP_LOG_LEVEL' and not name.startswith('COVERAGE_')
+    }
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=True, env=env)
+    assert result.stderr == ''
+    state = json.loads(result.stdout)
+    assert state['inside'] == {'level': logging.WARNING, 'handlers': 0, 'propagate': True}
+    assert state['after']['handlers'] > 0
+    assert state['after']['propagate'] is False
+    assert 'WARNING fastmcp.client.auth.oauth: oauth refresh timed out' in log_path.read_text(encoding='utf-8')
 
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')

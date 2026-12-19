@@ -22,11 +22,15 @@ from pathlib import Path
 from typing import TextIO
 
 from rich.console import Console
+from rich.logging import RichHandler
 
 import pydantic_ai
 from pydantic_ai_pax.ui.rendering import theme
 
 _MAX_BYTES = 1_000_000
+_fastmcp_lock = threading.Lock()
+_fastmcp_depth = 0
+_fastmcp_saved: tuple[list[logging.Handler], bool] | None = None
 
 
 class _LogFile(RotatingFileHandler):
@@ -165,12 +169,14 @@ def unhandled_log(
 
 @contextmanager
 def _runtime_hooks() -> Generator[None]:
-    """Route warnings, unraisable errors, and uncaught thread tracebacks through `logging` instead of stderr."""
+    """Route warnings, unraisable errors, and uncaught thread tracebacks through `logging` and suppress core's banner."""
     previous_warning = warnings.showwarning
     previous_unraisable = sys.unraisablehook
     previous_thread = threading.excepthook
     previous_banner = pydantic_ai.BANNER_ENABLED
 
+    # Save/restore directly rather than `logging.captureWarnings(True/False)`, which would disable an embedding app's
+    # existing capture on exit.
     def show_warning(
         message: Warning | str,
         category: type[Warning],
@@ -213,6 +219,57 @@ def _runtime_hooks() -> Generator[None]:
         threading.excepthook = previous_thread
 
 
+def _is_stderr_handler(handler: logging.Handler) -> bool:
+    """Whether `handler` writes to stderr (such as FastMCP's default `RichHandler` or `StreamHandler`)."""
+    if isinstance(handler, RichHandler):
+        return handler.console.stderr
+    stream: object = getattr(handler, 'stream', None)
+    return isinstance(handler, logging.StreamHandler) and stream in (sys.stderr, sys.__stderr__)
+
+
+def _detach_fastmcp_locked() -> None:
+    global _fastmcp_saved
+    if _fastmcp_saved is not None or 'FASTMCP_LOG_LEVEL' in os.environ or 'fastmcp' not in sys.modules:
+        return
+    logger = logging.getLogger('fastmcp')
+    if not logger.handlers or not all(_is_stderr_handler(handler) for handler in logger.handlers):
+        return
+    _fastmcp_saved = (list(logger.handlers), logger.propagate)
+    logger.handlers.clear()
+    logger.propagate = True
+
+
+def detach_fastmcp_logger() -> None:
+    """Detach `fastmcp`'s stderr handlers while an interactive `runtime_log` session is active.
+
+    `pydantic_ai_pax.mcp.client` is imported lazily, so FastMCP may install its handlers after `runtime_log`
+    has already entered. Calling this on import keeps those handlers off the editor until `runtime_log` exits.
+    """
+    with _fastmcp_lock:
+        if _fastmcp_depth > 0:
+            _detach_fastmcp_locked()
+
+
+@contextmanager
+def _fastmcp_log() -> Generator[None]:
+    """Detach FastMCP's stderr handlers for the duration of `runtime_log` and restore them on exit."""
+    global _fastmcp_depth, _fastmcp_saved
+    with _fastmcp_lock:
+        _fastmcp_depth += 1
+        _detach_fastmcp_locked()
+    try:
+        yield
+    finally:
+        with _fastmcp_lock:
+            _fastmcp_depth -= 1
+            if _fastmcp_depth == 0 and _fastmcp_saved is not None:
+                handlers, propagate = _fastmcp_saved
+                _fastmcp_saved = None
+                logger = logging.getLogger('fastmcp')
+                logger.handlers[:0] = handlers
+                logger.propagate = propagate
+
+
 @contextmanager
 def runtime_log(path: Path, *, console: Console) -> Generator[None]:
     """Keep remaining unhandled logs, warnings, unraisable errors, and thread tracebacks off the terminal."""
@@ -225,5 +282,6 @@ def runtime_log(path: Path, *, console: Console) -> Generator[None]:
             catch_last_resort=True,
         ),
         _runtime_hooks(),
+        _fastmcp_log(),
     ):
         yield
