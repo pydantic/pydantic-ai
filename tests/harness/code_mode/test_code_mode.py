@@ -7476,7 +7476,9 @@ async def test_run_code_result_passes_files_kept_across_calls() -> None:
 class _PrefixOutsideCodeMode(AbstractCapability[None]):
     """Prefixes the run's tools from outside `CodeMode`, and records what `from_run_context` finds after each request."""
 
-    found: list[tuple[set[str], CodeModeToolset[None] | None]] = field(default_factory=list)
+    found: list[tuple[set[str], CodeModeToolset[None] | None]] = field(
+        default_factory=list[tuple[set[str], CodeModeToolset[None] | None]]
+    )
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
