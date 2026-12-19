@@ -778,7 +778,10 @@ The user wants you to delete X.\
         # third call's body still runs with its full budget instead of exhausting it.
         assert retries == [0, 0]
 
-    async def test_permissions_denied_background_call_delivers_denial(self, tmp_path: Path) -> None:
+    async def test_permissions_denied_background_call_delivers_denial(
+        self, tmp_path: Path, instrumented: Instrumented
+    ) -> None:
+        instrumentation, exporter = instrumented(False)
         agent = Agent(
             _model_calling('run_command', args='{"command": "git push"}'),
             capabilities=[
@@ -786,6 +789,7 @@ The user wants you to delete X.\
                 Shell(denied_commands=[]),
                 Permissions('auto', rules=[PermissionRule('deny', command='git push')]),
                 BackgroundTools(tools='all'),
+                instrumentation,
             ],
         )
 
@@ -795,6 +799,8 @@ The user wants you to delete X.\
             result.all_messages(), 'A permission rule denied this command, so it did not run. Do not retry it.'
         )
         assert [part.outcome for part in _results(result.all_messages())] == ['denied']
+        span = _summary(_span(exporter, 'background_tools execute run_command'))
+        assert (span['attributes'][_OUTCOME], span['status']) == ('denied', 'UNSET')
         # The denied `git push` never reached `Shell`: in this non-repository directory it would have failed there.
         assert not any('not a git repository' in text for text in _prompt_texts(result.all_messages()))
         assert result.output == 'done'

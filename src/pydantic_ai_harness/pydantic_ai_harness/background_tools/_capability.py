@@ -220,7 +220,7 @@ _RETRIED_ERRORS = (ToolRetryError, ModelRetry, ValidationError)
 _FAILED_ERRORS = (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed)
 """Errors a background task reports to the model as a failed result that is not retried."""
 
-_OutcomeLabel = Literal['success', 'retried', 'failed', 'interrupted', 'error']
+_OutcomeLabel = Literal['success', 'retried', 'failed', 'denied', 'interrupted', 'error']
 """How a background call ended, recorded as `pydantic_ai.background_tools.outcome`."""
 
 _OUTCOME_ATTR = 'pydantic_ai.background_tools.outcome'
@@ -233,7 +233,7 @@ def _outcome_of_error(error: BaseException) -> _OutcomeLabel:
     """
     if isinstance(error, SkipToolExecution):
         # The skip's result is delivered like a successful call's, so it does not end the run.
-        return 'success'
+        return 'denied' if isinstance(error.result, ToolDenied) else 'success'
     if isinstance(error, _RETRIED_ERRORS):
         return 'retried'
     if isinstance(error, _FAILED_ERRORS):
