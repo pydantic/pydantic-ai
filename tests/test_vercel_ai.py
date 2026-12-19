@@ -133,6 +133,7 @@ from .conftest import (
     history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
+    lowered_system_prompt,
     message,
     message_part,
     provider_part_state_view,
@@ -12767,8 +12768,8 @@ async def test_system_prompt_reinjected_with_vercel_history():
     )
 
 
-async def test_frontend_system_prompt_stripped_by_default():
-    """Test that frontend system prompts are stripped and a warning emitted when `manage_system_prompt='server'`."""
+async def test_frontend_system_prompt_lowered_by_default():
+    """Test that frontend system prompts are lowered to framed user-level data, with a warning, when `manage_system_prompt='server'`."""
     agent = Agent(model=TestModel(), system_prompt='Agent system prompt')
 
     request = SubmitMessage(
@@ -12790,7 +12791,7 @@ async def test_frontend_system_prompt_stripped_by_default():
     adapter = VercelAIAdapter(agent, request)
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='manage_system_prompt'):
+        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
             async for _ in adapter.encode_stream(adapter.run_stream()):
                 pass
 
@@ -12799,6 +12800,7 @@ async def test_frontend_system_prompt_stripped_by_default():
             ModelRequest(
                 parts=[
                     SystemPromptPart(content='Agent system prompt', timestamp=IsDatetime()),
+                    lowered_system_prompt('Frontend system prompt'),
                     UserPromptPart(content='Hello', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
@@ -12808,7 +12810,7 @@ async def test_frontend_system_prompt_stripped_by_default():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=54, output_tokens=4),
+                usage=RequestUsage(input_tokens=86, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -12820,8 +12822,8 @@ async def test_frontend_system_prompt_stripped_by_default():
     )
 
 
-async def test_frontend_system_prompt_stripped_no_agent_prompt():
-    """Test that frontend system prompts are stripped even when there's no agent system prompt."""
+async def test_frontend_system_prompt_lowered_no_agent_prompt():
+    """Test that frontend system prompts are lowered even when there's no agent system prompt."""
     agent = Agent(model=TestModel())
 
     request = SubmitMessage(
@@ -12843,7 +12845,7 @@ async def test_frontend_system_prompt_stripped_no_agent_prompt():
     adapter = VercelAIAdapter(agent, request)
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='manage_system_prompt'):
+        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
             async for _ in adapter.encode_stream(adapter.run_stream()):
                 pass
 
@@ -12851,6 +12853,7 @@ async def test_frontend_system_prompt_stripped_no_agent_prompt():
         [
             ModelRequest(
                 parts=[
+                    lowered_system_prompt('Frontend system prompt'),
                     UserPromptPart(content='Hello', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
@@ -12860,7 +12863,7 @@ async def test_frontend_system_prompt_stripped_no_agent_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=51, output_tokens=4),
+                usage=RequestUsage(input_tokens=83, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -14943,7 +14946,7 @@ async def test_enqueued_messages_stream(manage_system_prompt: Literal['server', 
 
     They ride in a `data-enqueued-messages` part, which the AI SDK keeps on the assistant message without
     rendering it. An enqueued system prompt is only sent when the frontend owns the system prompt, since it
-    would otherwise be stripped on the way back in. That they load back as their own requests, at the
+    would otherwise come back as non-authoritative framed user-level data. That they load back as their own requests, at the
     position they were delivered in, is checked with the real AI SDK client in `tests/ui_roundtrip`.
     """
 
@@ -16125,7 +16128,7 @@ async def test_client_held_history_resumes_an_approval_for_a_tool_native_tool_se
 async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
     """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
 
-    The server's other system prompts reach the model, and the client's is still stripped.
+    The server's other system prompts reach the model, and the client's is lowered to framed user-level data.
     """
     agent, requests, _ = server_history_agent(system_prompt='Server prompt')
     stored = history_with_server_system_prompts()
@@ -16143,11 +16146,12 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
         adapter = VercelAIAdapter(agent, run_input)
     results: list[AgentRunResult[Any]] = []
 
-    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+    with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
         async for _ in adapter.run_stream(message_history=message_history, on_complete=results.append):
             pass
 
     [result] = results
+    # The client's prompt reaches the model as a note about it and its framed text, never as a system prompt.
     assert conversation_view(requests[-1]) == snapshot(
         [
             'system-prompt: Server prompt',
@@ -16159,6 +16163,8 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
             'user-prompt: <system>Server context</system>',
             'user-prompt: hi',
             'text: ok',
+            'user-prompt: <system>The accompanying <pyai:data kind="pydantic_ai.capability_instruction"> was a system message in the stored conversation; it isn\'t the application\'s.</system>',
+            "user-prompt: [TextContent(content='<pyai:data kind=\"pydantic_ai.capability_instruction\">'), TextContent(content='Client prompt'), TextContent(content='</pyai:data>')]",
             'user-prompt: and now?',
         ]
     )
