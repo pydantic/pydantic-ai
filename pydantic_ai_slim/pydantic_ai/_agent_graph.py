@@ -126,7 +126,7 @@ from . import (
     usage as _usage,
 )
 from ._appended_messages import AppendedMessages
-from ._cancel import RunCancellation
+from ._cancel import RunCancellation, claim_run_work
 from ._capability_activation import activate_capabilities, deactivate_unloaded
 from ._capability_loads import (
     deferred_capability_ids,
@@ -4137,6 +4137,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     _recorded_for_other_model: bool = field(repr=False, init=False, default=False)
     """Whether the step's request currently records what an attempt at another model than the step's was sent."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
@@ -6129,6 +6130,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         the tracked resumed request that `_first_new_message_index` locates on later steps.
         """
         root_capability = ctx.deps.root_capability
+        # Before the `prepare_model_request` hooks, which may do I/O, and again after them, before compacting, counting
+        # tokens or sending the attempt, which may all call a model.
+        await ctx.deps.cancellation.deliver_requested()
         history = ctx.state.message_history
         resumed = ctx.deps.resumed_request
         position = next((i for i, m in enumerate(history) if m is resumed), None) if resumed is not None else None
@@ -6148,6 +6152,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ):
                 ctx.deps.resumed_request = replacement
         _raise_if_output_submitted(ctx)
+        await ctx.deps.cancellation.deliver_requested()
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
         request_context.model = attempt_model
@@ -7212,6 +7217,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     """Which attempt at its request step produced `model_response`, as `ModelResponseOrigin.attempt` counts it, when
     this run made that attempt."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]]:

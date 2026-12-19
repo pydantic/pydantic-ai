@@ -28,7 +28,7 @@ from _pytest.mark import ParameterSet
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, PrepareTools
 from pydantic_ai.capabilities.conformance import Calls
-from pydantic_ai.exceptions import SkipToolExecution, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilitySource,
@@ -132,12 +132,6 @@ _DELEGATES_TO_SELF = (
     "`Coder`'s `SubAgents(include_self=True)` delegates to the running agent, so a sub-agent that gets it from "
     '`shared_capabilities`, rather than bound to its `Agent`, is refused as a configuration error'
 )
-_BACKGROUND_SKIP = (
-    "`BackgroundTools` ends the run with `SkipToolExecution` when a `before_tool_execute` hook, such as `Permissions`' "
-    'deny rule, skips a call it runs in the background, instead of delivering the skip result '
-    '(https://github.com/pydantic/pydantic-ai/issues/15919)'
-)
-
 _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
     ('CodeMode', 'code_mode'),
     ('CodeMode', 'ipython_code_mode'),
@@ -359,7 +353,6 @@ async def test_calls_reach_the_model_the_same_through_ipython_code_mode(
     await _assert_same(name, route, tmp_path, ipython_kernel)
 
 
-@pytest.mark.xfail(strict=True, raises=SkipToolExecution, reason=_BACKGROUND_SKIP)
 async def test_a_hook_skipping_an_operator_call_run_in_the_background(tmp_path: Path) -> None:
     """At `'operator'`, as the matrix runs it below `'operator'` the deny rule skips the call the gate tool dispatches."""
     await _assert_same('Permissions', 'background_tools', tmp_path, authority='operator')
