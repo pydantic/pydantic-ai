@@ -4501,8 +4501,8 @@ async def test_image_url_force_download_media_type(
     """A force-downloaded image is sent with the type its bytes sniff to, else the server's type when Anthropic
     reads it, else the type its URL implies.
 
-    Not a VCR test: it needs an image CDN that serves a type other than its URL's extension, which no provider
-    endpoint can be made to record.
+    The download is mocked, not recorded: it needs an image CDN that serves a type other than its URL's extension,
+    which no provider endpoint can be made to record. The `vcr` marker only lets the mocked host through.
     """
     mock_downloads(
         monkeypatch,
