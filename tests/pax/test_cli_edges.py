@@ -174,8 +174,6 @@ def test_cli_reset_hint_names_the_command_and_leaves_out_the_default_database(
     tmp_path: Path, run_cli: CliRunner
 ) -> None:
     """Under `python -m`, the hint still names the installed command, and the default database needs no `--database`."""
-    from pydantic_ai_pax.paths import config_dir
-
     path = config_dir() / 'config.db'
     path.parent.mkdir(parents=True)
     with closing(sqlite3.connect(path)) as connection, connection:

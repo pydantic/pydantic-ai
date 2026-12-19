@@ -253,7 +253,11 @@ class SettingsStore:
             try:
                 resolve_settings({key: _JSON.validate_json(value_json)}, stored=True)
             except ValidationError as exc:
-                invalid[key] = exc.errors()[0]['msg'].removeprefix('Value error, ')
+                # A validator's own `ValueError` keeps its message as written; pydantic's `msg` prefixes it.
+                error = exc.errors()[0]
+                invalid[key] = (
+                    str(error['ctx']['error']) if error['type'] == 'value_error' and 'ctx' in error else error['msg']
+                )
         return invalid
 
     def kept_worktree(self, path: Path) -> str | None:
