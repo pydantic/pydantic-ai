@@ -271,6 +271,8 @@ class WebService:
         """
         client.watching = set(conversation_ids)
         client.shown = next(iter(conversation_ids), None)
+        # Send each newly watched session's snapshot before `live_changed` broadcasts `LiveChanged`.
+        self.follow(client)
         # Every page hears which sessions it may archive now, though no watcher count may have changed.
         self.live_changed()
 
@@ -290,9 +292,9 @@ class WebService:
                 client.unwatch.pop(live_id)()
             for live_id, channel in wanted.items():
                 if live_id not in client.unwatch:
-                    client.unwatch[live_id] = channel.session.watch()
                     if snapshots:
                         self.hub.send([client], dump(channel.snapshot()))
+                    client.unwatch[live_id] = channel.session.watch()
         finally:
             self._following = False
 
