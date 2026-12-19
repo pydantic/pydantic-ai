@@ -1205,7 +1205,7 @@ class TestDeltaSnapshots:
         assert 'No matches' in await _search(_toolset(store), 'mango')
         assert 'Skipping unparsable snapshot row for run r1' in caplog.text
 
-    async def test_a_run_indexed_before_deltas_were_read_is_indexed_again(self, tmp_path: Path) -> None:
+    async def test_a_run_indexed_by_an_earlier_record_version_is_indexed_again(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_deltas(store)
@@ -1216,7 +1216,8 @@ class TestDeltaSnapshots:
         format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
         [(format_version,)] = _rows(database, format_sql)
 
-        # What a build that skipped delta snapshots indexed: the same state, without the message only one holds.
+        # What an earlier record version that skipped delta snapshots indexed: the same state, without the message
+        # only one holds.
         await _write(
             database,
             "DELETE FROM conversation_search_messages WHERE run_id = 'compacted' AND hash || ' ' || deltas IN "
@@ -1225,7 +1226,7 @@ class TestDeltaSnapshots:
         await _write(
             database,
             'UPDATE conversation_search_runs SET format_version = ?',
-            (f'{format_version}.1',),
+            (f'{format_version}.0',),
         )
         assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words LIKE '%mango%'") == [
             (0,)
