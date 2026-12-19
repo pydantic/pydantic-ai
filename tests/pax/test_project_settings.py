@@ -1116,6 +1116,7 @@ def test_pax_project_file_wins_over_legacy_clai_fallback(tmp_path: Path) -> None
         ({'request_limit': 0}, 'request_limit: Input should be greater than 0'),
         ({'plugins': [{'id': 'mine'}]}, 'plugins.0.factory: Field required'),
         ({'hooks': []}, 'hooks: Input should be a valid dictionary'),
+        ({'footer_fields': [1]}, 'footer_fields.0: Input should be a valid string'),
     ],
 )
 def test_project_file_errors_name_the_entry_as_written(tmp_path: Path, contents: JsonValue, reason: str) -> None:

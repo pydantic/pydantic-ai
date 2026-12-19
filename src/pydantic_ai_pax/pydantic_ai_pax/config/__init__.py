@@ -3,7 +3,7 @@
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Literal, TypedDict, get_args
 
 from pydantic import (
     AfterValidator,
@@ -30,7 +30,15 @@ from pydantic_ai_pax.config.theme_names import names
 
 _WORKTREE_COMMAND_PLACEHOLDER = re.compile(r'{[A-Za-z_]\w*}')
 _PROVIDER = re.compile(r'[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)?')
-_STORED_FOOTER_FIELDS: TypeAdapter[list[str]] = TypeAdapter(list[str])
+
+
+class _StoredFooter(TypedDict):
+    """`footer_fields` checked on its own, so an error's location starts with the field's name."""
+
+    footer_fields: list[str]
+
+
+_STORED_FOOTER_FIELDS: TypeAdapter[_StoredFooter] = TypeAdapter(_StoredFooter)
 
 UpdateChannel = Literal['stable', 'main']
 UPDATE_CHANNELS: tuple[UpdateChannel, ...] = get_args(UpdateChannel)
@@ -661,7 +669,9 @@ def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -
     values: dict[str, JsonValue] = {SETTING_FIELDS[key]: value for key, value in overrides.items()}
     if stored and 'footer_fields' in values:
         # Project and store overrides remain raw; only the effective snapshot skips future names.
-        fields = _STORED_FOOTER_FIELDS.validate_python(values['footer_fields'], strict=True)
+        fields = _STORED_FOOTER_FIELDS.validate_python({'footer_fields': values['footer_fields']}, strict=True)[
+            'footer_fields'
+        ]
         values['footer_fields'] = [field for name in fields for field in FOOTER_FIELDS if field == name]
     if stored and isinstance(stored_bindings := values.get('input_bindings'), dict):
         values['input_bindings'] = _sanitize_stored_bindings(stored_bindings)
