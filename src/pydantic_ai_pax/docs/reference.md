@@ -1268,15 +1268,15 @@ if you depend on a gateway, also set the provider's environment variable or don'
 downgrade.
 
 Set `api_key` to the name of a `/keys` entry for a model to use that key instead of
-the provider's environment variable. Only the name is saved; the key stays in `/keys`
+the provider's environment variable or saved connection token. Only the name is saved; the key stays in `/keys`
 and is read each time the model is built, so deleting the key in `/keys` fails the
 turn until you pick another, and `/keys` refuses to rename it. The row
-shows when the environment variable, such as `OPENAI_API_KEY`, already supplies a key.
+shows when the environment variable, such as `OPENAI_API_KEY`, or a saved connection already supplies a key.
 The plain model's `api_key` also applies to its `@default` account, which uses the
-environment's key; a profile such as `openai@work` keeps its own sign-in unless its
+environment's key or default connection; a profile such as `openai@work` keeps its own sign-in unless its
 own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
-if that is one of them. OpenRouter, compatible servers, GitHub Copilot, Codex, chains, `@*` pools,
+if that is one of them. GitHub Copilot, Codex, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
@@ -1587,7 +1587,7 @@ An `openai-compatible` model gets Pydantic AI's [OpenAI-compatible model profile
 
 ### openrouter connection
 
-Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
+Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Use or enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
 
 Manual entry still accepts a key from https://openrouter.ai/keys in a masked prompt. After either method, select a model from the live catalog. Pax validates the key with `/api/v1/key` before fetching `/api/v1/models`. Cancelling before model selection leaves the saved connection unchanged.
 
@@ -1645,7 +1645,7 @@ the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for th
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, a compatible server's token prompt and OpenRouter's **Enter API key** flow
+When saved keys exist, a compatible server's token prompt and OpenRouter's **Use or enter API key** flow
 show a searchable list of names. Choose one, enter a different key privately, or
 choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.

@@ -24,6 +24,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui.menu import MenuResult
+from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai import Agent, BinaryContent
 from pydantic_ai.capabilities import Instrumentation
@@ -45,7 +46,7 @@ from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
-from pydantic_ai_pax.config.api_keys import save_key
+from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionEnd, SessionStart, TurnEnd, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
@@ -1025,12 +1026,14 @@ async def test_variables_key_is_kept_apart_from_another_builds_settings(
         PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire', settings=leftovers),
         requires={key: frozenset({'fleet-control'}) for key in leftovers},
     )
-    scripted = Script(lists=[pick('variables_key'), MenuResult(cancelled=True)], choices=[], texts=[typed('MY_KEY')])
+    scripted = Script(lists=[pick('variables_key'), MenuResult(cancelled=True)], choices=[pick('MY_KEY')], texts=[])
     monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
     save_key(name='MY_KEY', value='lf-read-variables-key')
     try:
         await loader.load_all()
-        assert await loader.command(['configure', 'observability']) == 'Saved Variables API key.'
+        assert await loader.command(['configure', 'observability']) == (
+            'Observability reads managed variables with MY_KEY. Manage it in /keys.'
+        )
         [declaration] = store.plugins()
         assert declaration.settings['variables_key'] == {'name': 'MY_KEY'}
         assert {key: declaration.settings[key] for key in leftovers} == leftovers
@@ -1086,8 +1089,16 @@ async def test_menu_saves_every_option_and_reloads_with_them(
             pick('variables_key'),
             MenuResult(cancelled=True),
         ],
-        choices=[pick('false'), pick('true'), pick('true'), pick('git-email'), pick('true'), pick('false')],
-        texts=[typed('my-clai'), typed('LOGFIRE_API_KEY_TEAM')],
+        choices=[
+            pick('false'),
+            pick('true'),
+            pick('true'),
+            pick('git-email'),
+            pick('true'),
+            pick('false'),
+            pick('LOGFIRE_API_KEY_TEAM'),
+        ],
+        texts=[typed('my-clai')],
     )
     save_key(name='LOGFIRE_API_KEY_TEAM', value='lf-read-variables-key')
     monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
@@ -1097,7 +1108,8 @@ async def test_menu_saves_every_option_and_reloads_with_them(
         assert loader.configurable('observability')
         assert await loader.command(['configure', 'observability']) == (
             'Saved Send to Logfire.\nSaved Service name.\nSaved Message content.\nSaved Binary content.\n'
-            'Saved User tag.\nSaved HTTP requests.\nSaved UI events.\nSaved Variables API key.'
+            'Saved User tag.\nSaved HTTP requests.\nSaved UI events.\n'
+            'Observability reads managed variables with LOGFIRE_API_KEY_TEAM. Manage it in /keys.'
         )
         [declaration] = store.plugins()
         assert declaration.settings == {
@@ -1137,6 +1149,30 @@ async def test_closing_the_menu_unchanged_keeps_the_running_plugin(
         await loader.load_all()
         assert await loader.configure('observability') == 'Observability (Logfire): nothing changed.'
         assert len(recorder.instances) == 1
+    finally:
+        await loader.close('exit')
+
+
+async def test_variables_key_picker_saves_new_key_and_handles_cancel(
+    tmp_path: Path, recorder: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling the `variables_key` picker keeps settings unchanged; typing a new key saves it as `LOGFIRE_API_KEY`."""
+    scripted = Script(
+        lists=[pick('variables_key'), pick('variables_key'), MenuResult(cancelled=True)],
+        choices=[],
+        texts=[TextInputResult(cancelled=True), typed('lf-vars-secret')],
+    )
+    monkeypatch.setattr(dialogs, 'RUNNERS', scripted.runners)
+    loader, store = observability_loader(tmp_path)
+    try:
+        await loader.load_all()
+        assert await loader.command(['configure', 'observability']) == (
+            'Observability reads managed variables with LOGFIRE_API_KEY. Manage it in /keys.'
+        )
+        [declaration] = store.plugins()
+        assert declaration.settings['variables_key'] == {'name': 'LOGFIRE_API_KEY'}
+        assert load_keys()['LOGFIRE_API_KEY'].get_secret_value() == 'lf-vars-secret'
+        assert recorder.api_keys == [None, 'lf-vars-secret']
     finally:
         await loader.close('exit')
 

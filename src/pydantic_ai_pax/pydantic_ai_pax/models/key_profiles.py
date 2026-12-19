@@ -71,8 +71,8 @@ KEY_VARIABLES = {
 }
 """Providers whose API key variables are not just `PROVIDER_API_KEY`."""
 
-KEYED_ELSEWHERE = (*CONNECTIONS, 'github-copilot', 'openai-codex')
-"""Providers Pax builds with the key `/model add` or `/login` saved, or a Codex sign-in, never a model's `api_key`."""
+KEYED_ELSEWHERE = ('github-copilot', 'openai-codex')
+"""Providers Pax builds from a GitHub Copilot or Codex sign-in, never a model's `api_key`."""
 
 
 class KeyedProvider(Protocol):
@@ -168,7 +168,7 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
     `api_key` names the `/keys` entry saved for the model, which wins over the profile's own key.
     """
     ref = parse_model(name)
-    key = None if api_key is None else _saved_key(api_key)
+    key = None if api_key is None else saved_key(api_key)
     if ref.profile is None and (ref.provider not in hosted.ENDPOINTS or key is not None):
         return hosted.model(name, provider_factory=partial(build_provider, key=key, base_url=base_url))
     if keyed_provider(ref.provider) is None:
@@ -218,7 +218,7 @@ def takes_endpoint(provider: str) -> bool:
         return True
 
 
-def _saved_key(name: str) -> str:
+def saved_key(name: str) -> str:
     """The `/keys` entry a model's `api_key` names, failing closed with the model setting as the fix."""
     keys = load_keys()
     if name not in keys:
@@ -227,13 +227,10 @@ def _saved_key(name: str) -> str:
 
 
 def takes_key(provider: str) -> bool:
-    """Whether a `/keys` entry saved for a `provider:` model replaces its environment's API key.
-
-    Connections such as OpenRouter keep the key `/model add` saved, and Codex signs in instead.
-    """
+    """Whether a `/keys` entry saved for a `provider:` model replaces its environment or connection API key."""
     if provider in KEYED_ELSEWHERE:
         return False
-    if provider.startswith('gateway/'):
+    if provider.startswith('gateway/') or provider in CONNECTIONS:
         return True
     try:
         return keyed_provider(provider) is not None

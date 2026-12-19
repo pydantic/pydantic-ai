@@ -24,6 +24,7 @@ from pydantic_ai_pax.models.connections import (
     save_token_connection,
     saved_connection,
 )
+from pydantic_ai_pax.models.key_profiles import saved_key
 from pydantic_ai_pax.models.profiles import key_name, parse_model
 from pydantic_ai_pax.openrouter_auth import OpenRouterAuth
 from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
@@ -59,12 +60,19 @@ async def discover(connection: Connection, *, transport: httpx.AsyncBaseTranspor
     return names
 
 
-def model(name: str, *, base_url: str | None = None) -> OpenRouterModel:
-    """Resolve a saved OpenRouter selection through core, without global API-key fallbacks."""
+def model(name: str, *, base_url: str | None = None, api_key: str | None = None) -> OpenRouterModel:
+    """Resolve a saved OpenRouter selection through core, without global API-key fallbacks.
+
+    `api_key` names a `/keys` entry saved in `/model settings`, overriding the saved connection's token.
+    """
     ref = parse_model(name)
-    setup = '/model add > openrouter' if ref.profile is None else f'/login {ref.account}'
-    connection = saved_connection(Connection, account=ref.account, setup=setup)
-    provider = OpenRouterProvider(api_key=resolve_key(token=connection.token), base_url=base_url)
+    if api_key is not None:
+        key = saved_key(api_key)
+    else:
+        setup = '/model add > openrouter' if ref.profile is None else f'/login {ref.account}'
+        connection = saved_connection(Connection, account=ref.account, setup=setup)
+        key = resolve_key(token=connection.token)
+    provider = OpenRouterProvider(api_key=key, base_url=base_url)
     return OpenRouterModel(ref.name, provider=provider)
 
 
@@ -109,21 +117,21 @@ async def prompt_connection(*, console: Console, account: str = 'openrouter') ->
 
 
 def authentication_menu() -> Menu:
-    """Choose browser authorization or the existing masked API-key prompt."""
+    """Choose browser authorization or selecting/entering an API key through `/keys`."""
+    previews = {
+        'browser': 'Authorize Pax on openrouter.ai.\nCredentials stay out of history.',
+        'key': 'Choose a saved key from /keys,\nor enter a new API key.\nCredentials stay out of history.',
+    }
     return (
         MenuBuilder('OpenRouter authentication')
         .style(markdown_style())
         .items(
             [
                 MenuItem('Sign in with browser', value='browser'),
-                MenuItem('Enter API key', value='key'),
+                MenuItem('Use or enter API key', value='key'),
             ]
         )
-        .preview(
-            lambda item: (
-                'Authorize Pax on openrouter.ai, or enter an existing API key. Credentials stay out of history.'
-            )
-        )
+        .preview(lambda item: previews.get(str(item.value), ''))
         .footer_hint('Enter selects - Esc closes')
         .key_source(menu_key)
         .build()

@@ -147,12 +147,12 @@ async def test_deprecated_prompt_picks_by_name(
 @pytest.mark.parametrize('cancel', [False, True])
 async def test_provider_saved_key(monkeypatch: pytest.MonkeyPatch, provider: str, cancel: bool) -> None:
     api_keys.save_key(name='MY_KEY', value='saved-secret')
-    script_command_dialogs(monkeypatch, [Back() if cancel else Pick(value='MY_KEY')])
+    key_answer = Back() if cancel else Pick(value='MY_KEY')
     if provider == 'openai-compatible':
-        prompt = Prompt(values=['http://localhost:8000'])
-        monkeypatch.setattr(compatible, 'PromptSession', lambda: prompt)
+        script_command_dialogs(monkeypatch, [Type(text='http://localhost:8000'), key_answer])
         connection = await compatible.prompt_connection()
     else:
+        script_command_dialogs(monkeypatch, [key_answer])
         method = iter(['down', 'enter'])
         monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
         connection = await openrouter.prompt_connection(console=QUIET)
@@ -174,15 +174,15 @@ async def test_provider_typed_key_is_saved_with_the_connection(
 
     Not a VCR test: no provider request runs; the claim is local key storage.
     """
-    script_command_dialogs(monkeypatch, [Type(text=' typed-secret ')])
     if provider == 'openai-compatible':
-        monkeypatch.setattr(compatible, 'PromptSession', lambda: Prompt(values=['http://localhost:8000']))
+        script_command_dialogs(monkeypatch, [Type(text='http://localhost:8000'), Type(text=' typed-secret ')])
         server = await compatible.prompt_connection()
         assert server is not None
         assert api_keys.load_keys() == {}, 'nothing is saved before a model is chosen'
         save_token_connection(server, account=provider)
         saved = compatible.Connection.model_validate_json(load_credentials(account=provider) or '').token
     else:
+        script_command_dialogs(monkeypatch, [Type(text=' typed-secret ')])
         method = iter(['down', 'enter'])
         monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
         router = await openrouter.prompt_connection(console=QUIET)
@@ -209,12 +209,14 @@ async def test_compatible_connection_may_have_no_token(monkeypatch: pytest.Monke
     """ "No API key" or an empty token builds a tokenless connection. Not a VCR test: no provider request runs; the claim is local connection construction."""
     if saved:
         api_keys.save_key(name='MY_KEY', value='saved-secret')
-    dialogs = script_command_dialogs(monkeypatch, [Pick(value='none') if saved else Type(text='')])
-    monkeypatch.setattr(compatible, 'PromptSession', lambda: Prompt(values=['http://localhost:8000']))
+    dialogs = script_command_dialogs(
+        monkeypatch, [Type(text='http://localhost:8000'), Pick(value='none') if saved else Type(text='')]
+    )
     connection = await compatible.prompt_connection()
     assert connection is not None
     assert isinstance(connection.token, SecretStr) and not connection.token.get_secret_value()
     assert list(api_keys.load_keys()) == (['MY_KEY'] if saved else [])
     if not saved:
-        [asked] = dialogs.asked
-        assert asked.placeholder.endswith('or leave it empty for no key'), 'an empty token is allowed and says so'
+        assert dialogs.asked[1].placeholder.endswith('or leave it empty for no key'), (
+            'an empty token is allowed and says so'
+        )
