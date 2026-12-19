@@ -725,19 +725,25 @@ class TestSnapshotHistorySource:
         assert message_hash(with_app) != message_hash(replace(plain, metadata={'app': 2}))
         assert message_hash(other_framework) != message_hash(plain)
 
-        # Writing the record back can reorder the metadata, and leave an empty mapping where there was none.
+        # The guard writes its record in place, so taking it out gives back the metadata as it was.
         framework_first = replace(plain, metadata={'__pydantic_ai__': {'other': True}, 'app': 1})
-        recorded_last = replace(plain, metadata={'app': 1, '__pydantic_ai__': {'other': True, **record}})
-        assert message_hash(framework_first) == message_hash(recorded_last)
-        assert message_hash(replace(plain, metadata={})) == message_hash(plain)
-        assert message_hash(replace(plain, metadata={'app': {'b': 1, 'a': [{'y': 2, 'x': 1}]}})) == message_hash(
-            replace(plain, metadata={'app': {'a': [{'x': 1, 'y': 2}], 'b': 1}})
-        )
-        # The stored message keeps its metadata as it was.
-        assert list(framework_first.metadata or {}) == ['__pydantic_ai__', 'app']
+        recorded_in_place = replace(plain, metadata={'__pydantic_ai__': {'other': True, **record}, 'app': 1})
+        assert message_hash(framework_first) == message_hash(recorded_in_place)
 
+    def test_a_request_without_a_screening_record_keeps_the_key_it_had(self) -> None:
+        """Metadata without a record is hashed as it is: `SqliteIndexedHistorySource` stores these keys.
+
+        The digest is the one earlier releases compute for this request.
+        """
+        request = ModelRequest(
+            parts=[UserPromptPart('hello', timestamp=datetime(2026, 1, 1, tzinfo=UTC))],
+            metadata={'zeta': 1, '__pydantic_ai__': {'other': True}, 'app': {'b': 1, 'a': 2}},
+        )
+        assert message_hash(request) == snapshot('67e82df8027f627c08d62087f876f7e19c327c82563274721333f5e86f3fc102')
+
+    @pytest.mark.parametrize('metadata', [None, {'zeta': 1, 'app': 2}], ids=['no-metadata', 'app-metadata'])
     async def test_a_request_an_input_guardrail_screens_after_a_frontier_snapshot_does_not_duplicate_the_run(
-        self,
+        self, metadata: dict[str, int] | None
     ) -> None:
         """The guard records what it screened on a supplied request the frontier snapshot already saved."""
         store = InMemoryStepStore()
@@ -755,7 +761,8 @@ class TestSnapshotHistorySource:
         )
         with pytest.warns(UserWarning, match='lowered'):
             history = sanitize_messages(
-                [ModelRequest(parts=[SystemPromptPart('client rule')]), _reply('noted')], max_authority='user'
+                [ModelRequest(parts=[SystemPromptPart('client rule')], metadata=metadata), _reply('noted')],
+                max_authority='user',
             )
         result = await agent.run('next', message_history=history, conversation_id='c1')
         run_id = (await store.list_runs())[0].run_id

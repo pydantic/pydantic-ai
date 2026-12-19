@@ -31,7 +31,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import chain, takewhile
-from typing import Any, Protocol, TypeGuard, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
@@ -210,32 +210,24 @@ _SCREENING_RECORD_KEY = 'input_guardrail'
 
 
 def _canonical_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    """A request's `metadata` for its dedup key: without `InputGuardrail`'s screening record, in a canonical form.
+    """A request's `metadata` for its dedup key: without `InputGuardrail`'s screening record.
 
-    The key hashes serialized bytes, so mappings are sorted by key at every level and an empty one is `None`: writing
-    the record back can reorder the metadata and leave an empty mapping behind, which says nothing different.
+    `InputGuardrail` writes its record in place, keeping the order of the other keys and adding the reserved namespace
+    last when it wasn't there, so taking the record out gives back the metadata as it was before the guard wrote it.
+    Metadata without a record is left exactly as it is, so the key of every other request, which
+    `SqliteIndexedHistorySource` stores, doesn't change.
     """
     framework = (metadata or {}).get(_FRAMEWORK_METADATA_KEY)
-    if is_str_dict(framework) and _SCREENING_RECORD_KEY in framework:
-        assert metadata is not None
-        rest = {key: value for key, value in framework.items() if key != _SCREENING_RECORD_KEY}
-        metadata = {key: value for key, value in metadata.items() if key != _FRAMEWORK_METADATA_KEY}
-        if rest:
-            metadata[_FRAMEWORK_METADATA_KEY] = rest
-    return _sorted_mapping(metadata) or None
-
-
-def _sorted_mapping(value: Any) -> Any:
-    """`value` with every mapping in it sorted by key, so its serialized form doesn't depend on insertion order."""
-    if is_str_dict(value):
-        return {key: _sorted_mapping(value[key]) for key in sorted(value)}
-    if _is_list(value):
-        return [_sorted_mapping(item) for item in value]
-    return value
-
-
-def _is_list(value: Any) -> TypeGuard[list[Any]]:
-    return isinstance(value, list)
+    if not is_str_dict(framework) or _SCREENING_RECORD_KEY not in framework:
+        return metadata
+    assert metadata is not None
+    rest = {key: value for key, value in framework.items() if key != _SCREENING_RECORD_KEY}
+    kept = {
+        key: rest if key == _FRAMEWORK_METADATA_KEY else value
+        for key, value in metadata.items()
+        if key != _FRAMEWORK_METADATA_KEY or rest
+    }
+    return kept or None
 
 
 def message_hash(message: ModelMessage) -> str:

@@ -644,16 +644,23 @@ def _kept_records(message: ModelRequest, owner: str | None, screened: set[_Scree
 
 
 def _metadata_with_records(message: ModelRequest, records: dict[str, Any]) -> dict[str, Any] | None:
-    """`message`'s metadata with `records` as the guards' records, and without the namespace when there are none."""
-    metadata = message.metadata or {}
+    """`message`'s metadata with `records` as the guards' records, and without the namespace when there are none.
+
+    Written in place: the other keys keep their order, and a namespace that wasn't there goes last. Conversation
+    search takes the record out of a request's dedup key and relies on getting the metadata back as it was.
+    """
+    metadata = dict(message.metadata or {})
     framework = metadata.get(_FRAMEWORK_METADATA_KEY)
-    framework = {
-        key: value for key, value in (framework if is_str_dict(framework) else {}).items() if key != _NAMESPACE_KEY
-    }
+    framework = dict(framework) if is_str_dict(framework) else {}
     if records:
         framework[_NAMESPACE_KEY] = records
-    others = {key: value for key, value in metadata.items() if key != _FRAMEWORK_METADATA_KEY}
-    return {**others, _FRAMEWORK_METADATA_KEY: framework} if framework else others or None
+    else:
+        framework.pop(_NAMESPACE_KEY, None)
+    if framework:
+        metadata[_FRAMEWORK_METADATA_KEY] = framework
+    else:
+        metadata.pop(_FRAMEWORK_METADATA_KEY, None)
+    return metadata or None
 
 
 def _own_record(message: ModelRequest) -> dict[str, Any]:
