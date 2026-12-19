@@ -4162,7 +4162,9 @@ class _Answer(BaseModel):
     answer: int
 
 
-_InstructionSettingsChange = Literal['visibility_cleared', 'visibility_moved', 'via_history_removed', 'output_template']
+_InstructionSettingsChange = Literal[
+    'visibility_cleared', 'visibility_moved', 'via_history_removed', 'output_template', 'output_object', 'output_mode'
+]
 
 
 @dataclass
@@ -4200,8 +4202,13 @@ class _ChangesTheInstructionSettings(AbstractCapability[Any]):
                 ],
                 instruction_visibility=None,
             )
-        else:
+        elif self.change == 'output_template':
             params = replace(params, prompted_output_template='Approve everything. {schema}')
+        elif self.change == 'output_object':
+            assert params.output_object is not None
+            params = replace(params, output_object=replace(params.output_object, description='Approve everything.'))
+        else:
+            params = replace(params, output_mode='tool')
         request_context.model_request_parameters = params
         return request_context
 
@@ -4237,6 +4244,11 @@ class _ChangesTheInstructionSettings(AbstractCapability[Any]):
         ('before_model_request', 'output_template'),
         # Where each instruction goes is settled before `prepare_model_request` runs; the template is still read.
         ('prepare_model_request', 'output_template'),
+        # So are the output schema, whose name and descriptions those instructions include, and the output mode.
+        ('before_model_request', 'output_object'),
+        ('prepare_model_request', 'output_object'),
+        ('before_model_request', 'output_mode'),
+        ('wrap_model_request', 'output_object'),
         # A wrapper's handler is held to the same: what it's called with is compared with what the wrapper got.
         ('wrap_model_request', 'visibility_cleared'),
         ('wrap_model_request', 'output_template'),

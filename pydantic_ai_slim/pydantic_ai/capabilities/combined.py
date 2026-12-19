@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
@@ -84,7 +84,7 @@ if TYPE_CHECKING:
         ModelRequestContext,
         ModelResolutionContext,
     )
-    from pydantic_ai.output import OutputContext
+    from pydantic_ai.output import OutputContext, OutputMode, OutputObjectDefinition
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
     from pydantic_graph import End
@@ -1967,6 +1967,10 @@ class _InstructionsSaid:
     parts: list[tuple[InstructionPart, InstructionVisibility]]
     # The template the output schema's instructions are rendered with.
     prompted_output_template: str | Literal[False] | None
+    # The output schema those instructions describe, with its name and descriptions, and the mode that decides whether
+    # they're rendered at all.
+    output_object: OutputObjectDefinition | None
+    output_mode: OutputMode
 
     @classmethod
     def of(cls, request_context: ModelRequestContext) -> _InstructionsSaid:
@@ -1975,6 +1979,9 @@ class _InstructionsSaid:
         return cls(
             parts=list(zip(copy_said(parts), [params.instruction_visibility_of(part) for part in parts])),
             prompted_output_template=params.prompted_output_template,
+            # Copied, as a hook can edit its JSON schema in place.
+            output_object=deepcopy(params.output_object),
+            output_mode=params.output_mode,
         )
 
 
@@ -1984,8 +1991,9 @@ def _check_instructions_unchanged(
     """Raise if a capability below `'operator'` added to or changed the request's instructions.
 
     The model reads them as the operator's, so there's no lower authority to hold them to. Removing them adds nothing.
-    Where each one goes and the template the output instructions are rendered with decide what the system prompt says
-    too, so a part that moves between the system prompt and the history, or a new template, is refused.
+    Where each one goes, and the output instructions `Model.prepare_request` renders from the output mode, template
+    and schema, decide what the system prompt says too, so a part that moves between the system prompt and the
+    history, or a change to any of those, is refused.
     """
     params = request_context.model_request_parameters
     if (
@@ -1997,6 +2005,8 @@ def _check_instructions_unchanged(
             for part in params.instruction_parts or ()
         )
         or params.prompted_output_template != instructions.prompted_output_template
+        or params.output_object != instructions.output_object
+        or params.output_mode != instructions.output_mode
     ):
         capability_id, ceiling = held
         raise UserError(
