@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from . import _run_user, _usage_attribution, _usage_reservations, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
@@ -1149,6 +1150,11 @@ class ToolManager(Generic[AgentDepsT]):
         if (capability_id := tool_def.capability_id) is not None and (
             capability_id not in self.ctx.active_capability_ids
         ):
+            if context_code_unloaded_capability_ids(self.ctx).get(capability_id) is False:
+                return (
+                    f'Tool {tool_def.name!r} is not available: its capability {capability_id!r} was unloaded '
+                    'and is no longer available.'
+                )
             return (
                 f'Tool {tool_def.name!r} is not available yet: it belongs to capability '
                 f'{capability_id!r}. Call `load_capability` for it first, then call the tool again '
