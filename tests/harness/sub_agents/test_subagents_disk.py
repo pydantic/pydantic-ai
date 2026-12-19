@@ -172,7 +172,7 @@ def _untrusted(backend: WorkspaceBackend) -> AuthorityWorkspace:
     return AuthorityWorkspace(Workspace(backend), authority='none')
 
 
-async def _listing(cap: SubAgents[object], workspace: WorkspaceBackend | None) -> str | None:
+async def _listing(cap: SubAgents[object], workspace: WorkspaceBackend | Workspace | None) -> str | None:
     """The sub-agent listing a run sees on its first step."""
     seen: list[tuple[str | None, list[str]]] = []
     parent: Agent[object, str] = Agent(_recording_model(seen), capabilities=[cap])
@@ -879,6 +879,18 @@ class TestUserLevelDiskAgents:
         assert _framed(seen.parent[-1]) == [
             '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
         ]
+
+    async def test_an_oversized_user_definition_is_skipped_but_an_operator_one_is_read(self, tmp_path: Path) -> None:
+        oversized = '---\nname: huge\ndescription: Huge.\n---\n' + 'x' * (1024 * 1024)
+        _write_agent(tmp_path / '.agents' / 'agents', 'huge.md', oversized)
+
+        user_workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+        with pytest.warns(UserWarning, match='over the .*byte limit'):
+            listing = await _listing(SubAgents(agent_folders='agents'), user_workspace)
+        assert listing is None
+
+        listing = await _listing(SubAgents(agent_folders='agents'), LocalWorkspaceBackend(tmp_path))
+        assert listing is not None and '- huge' in listing
 
     async def test_a_user_definition_is_listed_and_delegated_to_as_framed_data(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)

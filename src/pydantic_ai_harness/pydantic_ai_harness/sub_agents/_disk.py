@@ -160,6 +160,10 @@ class DiskDefinition:
     `None` for one at `'operator'`."""
 
 
+_MAX_USER_DEFINITION_BYTES = 1024 * 1024
+"""The largest definition file read at `'user'` authority: the per-file limit `Coder`'s bundled `Skills` discovery
+applies to a `SKILL.md`, so a definition someone else planted in a workspace costs at most that much to read."""
+
 _USER_DEFINITION_LABEL = 'agent definition'
 """How a note names a definition file at `'user'` authority: not by its path, whose stem is usually the agent's name,
 which the user wrote."""
@@ -223,6 +227,13 @@ def _warn_unreadable(path: str, exc: Exception) -> None:
     warnings.warn(f'Skipping unreadable disk sub-agent file {path!r}: {exc}', stacklevel=3)
 
 
+def _warn_oversized(path: str, size: int) -> None:
+    warnings.warn(
+        f'Skipping disk sub-agent file {path!r}: {size:,} bytes, over the {_MAX_USER_DEFINITION_BYTES:,}-byte limit.',
+        stacklevel=3,
+    )
+
+
 async def _read_definition_file(
     workspace: Workspace, path: str, lowered: list[str]
 ) -> tuple[str, WorkspaceSource | None] | None:
@@ -240,10 +251,25 @@ async def _read_definition_file(
     if source.authority == 'none':
         lowered.append(path)
         return None
+    if source.authority == 'user':
+        # Bound the read before it happens, as bundled `Skills` discovery bounds a `SKILL.md`: a file whose
+        # size is known and over the limit is skipped unread. A backend that reports no size, or a file that
+        # grew since it was statted, is checked again once read and discarded when it is over.
+        try:
+            entry = await stat_or_none(workspace, path)
+        except (WorkspaceError, OSError) as exc:
+            _warn_unreadable(path, exc)
+            return None
+        if entry is not None and entry.size is not None and entry.size > _MAX_USER_DEFINITION_BYTES:
+            _warn_oversized(path, entry.size)
+            return None
     try:
         text = await workspace.read_text(path)
     except (OSError, UnicodeDecodeError) as exc:
         _warn_unreadable(path, exc)
+        return None
+    if source.authority == 'user' and len(text.encode()) > _MAX_USER_DEFINITION_BYTES:
+        _warn_oversized(path, len(text.encode()))
         return None
     return text, None if source.authority == 'operator' else source
 

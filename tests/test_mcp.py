@@ -449,14 +449,23 @@ class TestMCPToolsetConstruction:
         def handle_request(request: Any) -> Any:
             return httpx_module.Response(401, request=request)
 
-        client = httpx_module.AsyncClient(transport=httpx_module.MockTransport(handle_request))
+        client = httpx_module.AsyncClient(
+            transport=httpx_module.MockTransport(handle_request), headers={'Authorization': 'Bearer SECRET'}
+        )
         toolset = MCPToolset(f'https://user:pass@example.com:8443{path}?api_key=SECRET', http_client=client)
         with pytest.raises(httpx_module.HTTPStatusError) as exc_info:
             await toolset.__aenter__()
-        assert str(exc_info.value) == 'HTTP status 401 from https://example.com:8443'
-        assert exc_info.value.response.status_code == 401
-        assert isinstance(exc_info.value.__cause__, httpx_module.HTTPStatusError)
-        assert 'SECRET' in str(exc_info.value.__cause__)
+        error = exc_info.value
+        assert str(error) == 'HTTP status 401 from https://example.com:8443'
+        assert error.response.status_code == 401
+        assert str(error.request.url) == 'https://example.com:8443'
+        assert error.request.method in {'GET', 'POST'}
+        assert 'SECRET' not in str(error.request.headers)
+        assert str(error.response.request.url) == 'https://example.com:8443'
+        # No link in the cause chain carries the rest of the URL either.
+        chained: list[BaseException | None] = [error, error.__cause__, error.__context__]
+        for link in chained:
+            assert link is None or ('SECRET' not in str(link) and f'example.com:8443{path}' not in str(link))
         await client.aclose()
 
     def test_http_kwargs_with_non_url_input_raises(self):

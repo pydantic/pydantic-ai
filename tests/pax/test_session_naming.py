@@ -10,6 +10,7 @@ import anyio
 import pytest
 from pydantic import ValidationError
 
+import pydantic_ai_pax.runtime.session_naming as session_naming
 from pydantic_ai import Agent
 from pydantic_ai._framing import in_second_model_prompt
 from pydantic_ai.messages import (
@@ -114,6 +115,34 @@ async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:
     assert not await namer.name(conversation_id=summary.id, client=client)
     assert SessionNamer.needed(replace(named, revision=named.revision + 16))
     assert not SessionNamer.needed(replace(named, title_source='user', revision=1000))
+
+
+async def test_naming_measures_the_conversation_without_rendering_it_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checking whether the start adds to the tail needs only a bounded measure, not a full render."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    summary = await store.save(
+        summary=ConversationSummary(workspace='/a', title='Fallback'),
+        messages=[ModelRequest(parts=[UserPromptPart('old' * 2000 + ' fix renderer')])],
+    )
+    caps: list[int | None] = []
+    render = session_naming._naming_transcript  # pyright: ignore[reportPrivateUsage]
+
+    def bounded(messages: object, *, max_chars: int | None = None, keep: str = 'tail') -> str:
+        caps.append(max_chars)
+        return render(messages, max_chars=max_chars, keep=keep)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(session_naming, '_naming_transcript', bounded)
+    prompts: list[str] = []
+
+    async def generate(prompt: str) -> NamingResult:
+        prompts.append(prompt)
+        return NamingResult(name=SessionName(title='Fix renderer'), tokens=5)
+
+    assert await SessionNamer(store=store).name(conversation_id=summary.id, client=NamingClient(generate=generate))
+    assert caps and all(cap is not None for cap in caps)
+    assert 'Conversation start:' in prompts[0]
 
 
 async def test_one_long_reply_does_not_leave_the_naming_tail_mostly_empty(tmp_path: Path) -> None:

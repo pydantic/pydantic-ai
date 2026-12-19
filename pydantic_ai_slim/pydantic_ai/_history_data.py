@@ -3,6 +3,7 @@
 from __future__ import annotations as _annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, get_args
@@ -263,24 +264,75 @@ def _opening_request(messages: Sequence[ModelMessage], *, asking: set[int]) -> r
     asked, so the opening is that run's, and so on back. `asking` holds the indices of the messages with a part the
     reader is shown that asks something (`_Group.asks`), so the caller's `include` decides it.
     """
-    starts: list[int] = [0]
-    if messages and messages[-1].run_id is not None:
-        seen: set[str] = set()
-        starts = []
-        for index, message in enumerate(messages):
-            if isinstance(message, ModelRequest) and message.run_id is not None and message.run_id not in seen:
-                seen.add(message.run_id)
-                starts.append(index)
-        starts = starts or [0]
-    openings = [_opening_at(messages, start) for start in starts]
-    return next((opening for opening in reversed(openings) if not asking.isdisjoint(opening)), openings[-1])
+    # One sweep lists the responses, so each opening's end is a lookup rather than a fresh scan from its start:
+    # with a run starting at nearly every message and no response between them, scanning from each start is
+    # quadratic in the history length. The asking indices are sorted once, so testing an opening against them
+    # is a lookup too, instead of a scan of every index in it.
+    responses = [index for index, message in enumerate(messages) if isinstance(message, ModelResponse)]
+    return _latest_asking_opening(_run_starts(messages), responses, asking, len(messages))
 
 
-def _opening_at(messages: Sequence[ModelMessage], start: int) -> range:
-    end = next(
-        (index for index in range(start, len(messages)) if isinstance(messages[index], ModelResponse)), len(messages)
-    )
-    return range(start, end)
+def _run_starts(messages: Sequence[ModelMessage]) -> list[int]:
+    """Where each run starts: its first request's index, or `[0]` when the history carries no run ids."""
+    if not messages or messages[-1].run_id is None:
+        return [0]
+    seen: set[str] = set()
+    starts: list[int] = []
+    for index, message in enumerate(messages):
+        if isinstance(message, ModelRequest) and message.run_id is not None and message.run_id not in seen:
+            seen.add(message.run_id)
+            starts.append(index)
+    return starts or [0]
+
+
+def _latest_asking_opening(starts: list[int], responses: list[int], asking: set[int], length: int) -> range:
+    """The latest run's opening that contains an asking index, or the latest run's opening when none does."""
+    ordered_asking = sorted(asking)
+    for start in reversed(starts):
+        opening = _opening_at(start, responses, length)
+        at = bisect_left(ordered_asking, start)
+        if at < len(ordered_asking) and ordered_asking[at] < opening.stop:
+            return opening
+    return _opening_at(starts[-1], responses, length)
+
+
+def _opening_at(start: int, responses: list[int], length: int) -> range:
+    """The opening at `start`: from it to the first response at or after it, or the end of the history."""
+    at = bisect_left(responses, start)
+    return range(start, responses[at] if at < len(responses) else length)
+
+
+def rendered_history_exceeds(
+    messages: Sequence[ModelMessage],
+    *,
+    tag: DataTag | RegisteredTag,
+    describe: PartDescriber | None,
+    limit: int,
+    include_system: bool = False,
+    include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None = None,
+    part_max_chars: int | None = None,
+) -> bool:
+    """Whether the uncut rendering of `messages` is longer than `limit` characters, stopping once it is known.
+
+    The elements are measured as they are rendered and the scan ends as soon as the running length passes
+    `limit`, so a caller that only needs the comparison never builds the whole joined rendering.
+    """
+    descriptions = _file_descriptions(messages)
+    step = 0
+    total = 0
+    seen = False
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            step += 1
+        for part in message.parts:
+            group = _group(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
+            if group is None:
+                continue
+            total += len(group.text) + (1 if seen else 0)
+            seen = True
+            if total > limit:
+                return True
+    return False
 
 
 def _group(

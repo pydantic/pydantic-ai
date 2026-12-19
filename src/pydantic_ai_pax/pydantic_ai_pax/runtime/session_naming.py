@@ -13,7 +13,7 @@ import anyio
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
-from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._history_data import render_relabeled_history_as_data, rendered_history_exceeds
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.framing import neutralize_tags, register_tag, second_model_prompt
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserPromptPart
@@ -45,6 +45,17 @@ def _naming_transcript(
         keep=keep,
         include=lambda part: isinstance(part, UserPromptPart | TextPart),
         describe=describe_harness_data,
+    )
+
+
+def _naming_transcript_exceeds(messages: Sequence[ModelMessage], *, limit: int) -> bool:
+    """Whether the whole naming transcript is longer than `limit`, without rendering all of it to measure it."""
+    return rendered_history_exceeds(
+        messages,
+        tag=_NAMING_ENTRY,
+        describe=describe_harness_data,
+        limit=limit,
+        include=lambda part: isinstance(part, UserPromptPart | TextPart),
     )
 
 
@@ -288,10 +299,9 @@ class SessionNamer:
             # A fallback title is a placeholder cut from the first prompt, not a name to keep stable: sessions
             # started from one template would all keep the same prefix. Their distinguishing detail, such as
             # an issue number, may lie past it and have left the tail, so the namer sees the start instead.
-            full = _naming_transcript(saved.messages)
             context = (
                 f'Conversation start:\n{_naming_transcript(saved.messages, max_chars=400, keep="head")}\n'
-                if len(full) > len(digest)
+                if _naming_transcript_exceeds(saved.messages, limit=len(digest))
                 else ''
             )
         siblings = await self._siblings(saved.summary)

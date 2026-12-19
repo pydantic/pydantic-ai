@@ -107,6 +107,28 @@ _HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusEr
 )
 
 
+def _status_error_at_origin(
+    error: httpx2.HTTPStatusError | httpx.HTTPStatusError,
+) -> httpx2.HTTPStatusError | httpx.HTTPStatusError:
+    """A copy of an HTTP status error that exposes only its status and the URL's origin.
+
+    The text of such an error carries the server's full URL, path and query included, and the request it
+    carries can hold credentials in its URL and headers, so both are rebuilt: the request keeps only its
+    method and the origin, and the response only its status code. `type(error)` is one of two HTTPX
+    families' errors, and pyright can't pair it with its own `request` and `response`, so it flags the
+    arguments below as the other family's.
+    """
+    parsed = urlsplit(str(error.request.url))
+    origin = f'{parsed.scheme}://{parsed.netloc.rpartition("@")[2]}'
+    request = type(error.request)(error.request.method, origin)
+    response = type(error.response)(error.response.status_code, request=request)  # pyright: ignore[reportArgumentType]
+    return type(error)(
+        f'HTTP status {error.response.status_code} from {origin}',
+        request=request,  # pyright: ignore[reportArgumentType]
+        response=response,  # pyright: ignore[reportArgumentType]
+    )
+
+
 class _MCPSDKServer(Protocol):
     """The MCP SDK's own in-process server: `MCPServer` in SDK v2, `mcp.server.fastmcp.FastMCP` in SDK v1.
 
@@ -1515,19 +1537,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # once initialization fully succeeds, so `_initialized` can't see stale data from a
         # session that got torn down mid-setup.
         async with AsyncExitStack() as exit_stack:
+            status_error: httpx2.HTTPStatusError | httpx.HTTPStatusError | None = None
+            keeps_connection = False
+            session_run_context: RunContext[object] | None = None
             try:
                 keeps_connection, session_run_context = await self._enter_client(exit_stack)
             except _HTTP_STATUS_ERRORS as e:
-                # The text of an HTTP status error carries the server's full URL, path and query included,
-                # and an error's text can reach logs and UI clients: report only the status and the origin.
-                # `type(e)` is one of two HTTPX families' errors, and pyright can't pair it with its own
-                # `request` and `response`, so it flags the arguments below as the other family's.
-                origin = urlsplit(str(e.request.url))
-                raise type(e)(
-                    f'HTTP status {e.response.status_code} from {origin.scheme}://{origin.netloc.rpartition("@")[2]}',
-                    request=e.request,  # pyright: ignore[reportArgumentType]
-                    response=e.response,  # pyright: ignore[reportArgumentType]
-                ) from e
+                # Report only the status and the origin: an error's text, and everything it carries, can
+                # reach logs and UI clients. The copy is raised below, outside this handler, so no link in
+                # its cause chain reaches the error it was cut from.
+                status_error = _status_error_at_origin(e)
+            if status_error is not None:
+                raise status_error
             # A modern (sessionless) session has no `initialize` handshake, so server
             # metadata comes from era-neutral client properties; older clients only populate
             # `initialize_result`.
