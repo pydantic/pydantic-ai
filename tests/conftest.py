@@ -45,6 +45,7 @@ from pydantic_ai import (
     DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
+    Transcriber,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
 from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
@@ -615,7 +616,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
     ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
-    ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
+    *((func, 'pydantic_monty/_binary.py', 'find_monty_binary') for func in ('os.stat', 'os.access')),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it
     # there, so starting and stopping the portal and each call through it wait on the portal thread.
     (
@@ -1157,6 +1158,7 @@ def no_instrumentation_by_default():
     Agent.instrument_all(False)
     Embedder.instrument_all(False)
     ImageGenerator.instrument_all(False)
+    Transcriber.instrument_all(False)
 
 
 @pytest.fixture(autouse=True)
@@ -1915,6 +1917,11 @@ def xai_api_key() -> str:
 @pytest.fixture(scope='session')
 def elevenlabs_api_key() -> str:
     return os.getenv('ELEVENLABS_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def deepgram_api_key() -> str:
+    return os.getenv('DEEPGRAM_API_KEY', 'mock-api-key')
 
 
 @pytest.fixture(scope='session')

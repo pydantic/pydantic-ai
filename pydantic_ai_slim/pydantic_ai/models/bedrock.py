@@ -93,6 +93,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     ERROR_OUTCOMES,
+    RETURN_VALUE_KEY,
     InstructionPart,
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
@@ -682,6 +683,18 @@ def _citations_provider_details(citations: Sequence[CitationOutputTypeDef | Cita
     return {'citations': [dict(citation) for citation in citations]}
 
 
+def _exposed_additional_model_response_fields(fields: object) -> object | None:
+    """The `additionalModelResponseFields` to expose in `provider_details`, or `None` when there is nothing to expose.
+
+    The gateway reports a stream's cost inside this dict (see `gateway_reported_cost`); those blocks are the
+    gateway's, not the model's, so they stay out, and a response carrying only them exposes nothing.
+    """
+    if _utils.is_str_dict(fields):
+        exposed = {k: v for k, v in fields.items() if k not in ('logfire_ai_gateway', 'pydantic_ai_gateway')}
+        return exposed or None
+    return fields
+
+
 def _parse_s3_source(url: str) -> DocumentSourceTypeDef:
     """Parse an S3 URL into a Bedrock DocumentSourceTypeDef."""
     parsed = urlparse(url)
@@ -829,6 +842,13 @@ class BedrockModelSettings(ModelSettings, total=False):
 
     bedrock_additional_model_response_fields_paths: list[str]
     """JSON paths to extract additional fields from model responses.
+
+    Bedrock returns the extracted values in `additionalModelResponseFields`, which is stored as received under
+    `additional_model_response_fields` in [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details]
+    on both the `Converse` and `ConverseStream` paths — for example, requesting `/stop_sequence` with
+    [`stop_sequences`][pydantic_ai.settings.ModelSettings.stop_sequences] makes the stop sequence that fired available as
+    `provider_details['additional_model_response_fields']['stop_sequence']`. The Pydantic AI Gateway's own cost blocks in
+    that dict are not included.
 
     See more about it on <https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html>.
     """
@@ -1511,6 +1531,10 @@ class BedrockConverseModel(Model[BaseClient]):
         provider_details: dict[str, Any] = {'finish_reason': raw_finish_reason}
         if 'trace' in response:
             provider_details['trace'] = response['trace']
+        if (
+            fields := _exposed_additional_model_response_fields(response.get('additionalModelResponseFields'))
+        ) is not None:
+            provider_details['additional_model_response_fields'] = fields
         finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
 
         model_response = ModelResponse(
@@ -1986,12 +2010,30 @@ class BedrockConverseModel(Model[BaseClient]):
                         await self._map_tool_return_file(item, part, ctx, colocated_media_content)
                     )
                 case _:
-                    tool_result_content.append({'text': item} if isinstance(item, str) else {'json': item})
+                    tool_result_content.append(
+                        {'text': item} if isinstance(item, str) else self._tool_result_json_block(item)
+                    )
         if not tool_result_content:
             tool_result_content.append(
-                {'text': str(part.content)} if ctx.tool_result_content_mode == 'str' else {'json': part.content}
+                {'text': str(part.content)}
+                if ctx.tool_result_content_mode == 'str'
+                else self._tool_result_json_block(part.content)
             )
         return tool_result_content
+
+    @staticmethod
+    def _tool_result_json_block(value: Any) -> dict[str, Any]:
+        """A `toolResult` `json` content block holding `value`.
+
+        The API reference types the field as a "JSON value"
+        (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultContentBlock.html).
+        A probe on `mistral.mistral-large-3-675b-instruct` returned 200 for an object and `null`, and a 400
+        `ValidationException` ("Provide a json object for the field") for an array, an empty array, a number, a
+        string and a bool. So a non-object is wrapped as `ToolReturnPart.model_response_object` does. Only Mistral
+        models send `json` blocks, and the wrap is safe for any family, as an object is never rejected. The cassettes
+        of `test_bedrock_mistral_tool_returning_list` and `test_bedrock_mistral_output_validation_retry` record the fix.
+        """
+        return {'json': value if value is None or _utils.is_str_dict(value) else {RETURN_VALUE_KEY: value}}
 
     async def _map_tool_return_file(
         self,
@@ -2639,6 +2681,11 @@ class BedrockStreamedResponse(StreamedResponse):
                 response_fields = message_stop.get('additionalModelResponseFields')
                 if (cost := gateway_reported_cost({'usage': response_fields})) is not None:
                     self._usage.cost = cost
+                if (fields := _exposed_additional_model_response_fields(response_fields)) is not None:
+                    self.provider_details = {
+                        **(self.provider_details or {}),
+                        'additional_model_response_fields': fields,
+                    }
             case {'metadata': metadata}:
                 if 'usage' in metadata:  # pragma: no branch
                     self._add_usage(

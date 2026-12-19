@@ -14,6 +14,7 @@ from pydantic_core import to_json
 from ..._framing import NATIVE_TOOL_CALL_TAG, NATIVE_TOOL_RESULT_TAG, frame
 from ..._utils import is_list, is_str_dict
 from ...exceptions import UserError
+from ...images._media_type import image_media_type_from_bytes
 from ...messages import BinaryImage, FilePart, ModelResponse, NativeToolCallPart, NativeToolReturnPart
 from ...native_tools import (
     CodeExecutionTool,
@@ -325,9 +326,11 @@ def map_web_search_tool_call(
         if sources := args.pop('sources', None):
             result['sources'] = sources
 
-    # Dumped rather than read off the item, as the SDK keeps `results` as an extra field until its type declares them.
-    if (results := item.model_dump(mode='json', include={'results'}, warnings=False).get('results')) is not None:
-        result['results'] = results
+    if item.results is not None:
+        # `exclude_unset` keeps only the fields the API returned, so optional fields it never sent don't persist
+        # as `null`s in message history or drift with each SDK release that adds one. `warnings=False` because a
+        # result variant the SDK doesn't know yet is built as the first union member, whose `type` literal then warns.
+        result['results'] = [r.model_dump(mode='json', exclude_unset=True, warnings=False) for r in item.results]
 
     return (
         NativeToolCallPart(
@@ -375,6 +378,17 @@ def map_file_search_tool_call(
     )
 
 
+def image_generation_media_type(output_format: str | None, image_data: bytes) -> str:
+    """Media type of a generated image: the reported `output_format`, else the one sniffed from the bytes.
+
+    The API may omit `output_format` or send `null`. Bytes that match no known signature fall back to
+    `image/png` rather than raising: an unrecognized image is still usable as bytes, so it is not an error.
+    """
+    if output_format:
+        return f'image/{output_format}'
+    return image_media_type_from_bytes(image_data) or 'image/png'
+
+
 def map_image_generation_tool_call(
     item: responses.response_output_item.ImageGenerationCall, provider_name: str
 ) -> tuple[NativeToolCallPart, NativeToolReturnPart, FilePart | None]:
@@ -392,14 +406,14 @@ def map_image_generation_tool_call(
         result['size'] = size
     if revised_prompt := getattr(item, 'revised_prompt', None):
         result['revised_prompt'] = revised_prompt
-    output_format = getattr(item, 'output_format', 'png')
 
     file_part: FilePart | None = None
     if item.result:
+        image_data = base64.b64decode(item.result)
         file_part = FilePart(
             content=BinaryImage(
-                data=base64.b64decode(item.result),
-                media_type=f'image/{output_format}',
+                data=image_data,
+                media_type=image_generation_media_type(item.output_format, image_data),
             ),
             id=item.id,
         )

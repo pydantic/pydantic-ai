@@ -406,7 +406,7 @@ share it are one answerer stated twice: they become one when they agree, and the
 in [PrefixTools](../capabilities/prefix-tools.md), since both register `ask_user_question`.
 To serve several UIs, pass one answerer that dispatches to them.
 
-## Tracing
+## Telemetry
 
 `AskUser` emits no spans. Core's tool-call span records the questions as the tool's arguments,
 and the two events above carry what was asked and answered. The answers, custom text, notes and

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import keyword
 import re
 import warnings
@@ -16,10 +17,10 @@ from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias
 import anyio
 from pydantic import TypeAdapter
 from pydantic_core import to_json, to_jsonable_python
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
@@ -33,7 +34,6 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnContent,
     ToolReturnPart,
-    UserContent,
     _rebuild_recorded_file,  # pyright: ignore[reportPrivateUsage]
     _recording_files,  # pyright: ignore[reportPrivateUsage]
 )
@@ -48,6 +48,7 @@ try:
         ExternalModule,
         MontyComplete,
         MountDir,
+        OsFunction,
         OsHandler,
         OSPolicy,
         ResourceLimits,
@@ -74,6 +75,7 @@ from pydantic_ai_harness._code_tools import (
 from pydantic_ai_harness._monty_exec import (
     MontyExecutor,
     MontyRunState,
+    MontySandbox,
     MontyStoresNoSessions,
     MontyTurnFailed,
     MontyTurnUnavailable,
@@ -94,7 +96,13 @@ from pydantic_ai_harness._monty_exec import (
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
 from pydantic_ai_harness._mount_guard import requires_read_only_mounts
-from pydantic_ai_harness._warn import renamed_selector
+from pydantic_ai_harness._warn import (
+    HarnessDeprecationWarning,
+    renamed_duration_limit,
+    renamed_selector,
+    stacklevel_past_positional_shim,
+    warn_argument_renamed,
+)
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -105,8 +113,11 @@ if TYPE_CHECKING:
 
     from pydantic_ai_harness.code_mode._speculation import SpeculationCoordinator, SpeculativeCall
 
+# Deprecated: a positional `(name, args, kwargs)` OS callback. Pass Monty's keyword-only `OsHandler`
+# instead; this form is still accepted and will be removed in the next breaking release.
+CodeModeOSCallback = Callable[[OsFunction, tuple[object, ...], dict[str, object]], object]
 # Accepted by `CodeMode.os_access`: a ready-made OS implementation or a handler that decides each call.
-CodeModeOS = AbstractOS | OsHandler
+CodeModeOS = AbstractOS | OsHandler | CodeModeOSCallback
 # Accepted by `CodeMode.os_policy`: Monty's session policies, merged key by key over the defaults.
 CodeModeOSPolicy = OSPolicy
 # Accepted by `CodeMode.mount`: one or more host-directory mounts.
@@ -137,6 +148,68 @@ _SANDBOX_LIMIT_MARKERS = {
 
 _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
 _ASYNC_SEQUENTIAL_PATCH = 'pydantic_ai_harness.code_mode.async_sequential_tools'
+
+
+def monty_sandbox_from_url(
+    monty_sandbox: MontySandbox | None, monty_sandbox_url: str | None, owner: str
+) -> MontySandbox | None:
+    """The `monty_sandbox` to use, moving the deprecated `monty_sandbox_url` into it."""
+    if monty_sandbox_url is None:
+        return monty_sandbox
+    if monty_sandbox is not None:
+        raise UserError('Pass `monty_sandbox` only; `monty_sandbox_url` is its deprecated form.')
+    warn_argument_renamed(owner, 'monty_sandbox_url', 'monty_sandbox', stacklevel=5)
+    return monty_sandbox_url
+
+
+def _is_os_handler(os_access: CodeModeOS) -> TypeIs[AbstractOS | OsHandler]:
+    """Whether `os_access` takes Monty's keyword call, rather than the deprecated positional one.
+
+    Only a callable that takes `(name, args, kwargs)` positionally and cannot take Monty's keyword
+    call counts as positional. Anything else is passed to Monty unchanged, so a malformed handler
+    gets Monty's own error rather than a deprecation warning.
+    """
+    if isinstance(os_access, AbstractOS):
+        return True
+    try:
+        signature = inspect.signature(os_access)
+    except (TypeError, ValueError):  # pragma: no cover - builtins and some C callables have no signature
+        return True
+    return _binds(signature, name='os.getenv', args=(), kwargs={}, is_async=False) or not _binds(
+        signature, 'os.getenv', (), {}
+    )
+
+
+def _binds(signature: inspect.Signature, *args: object, **kwargs: object) -> bool:
+    try:
+        signature.bind(*args, **kwargs)
+    except TypeError:
+        return False
+    return True
+
+
+def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None:
+    """Return `os_access` in the keyword-only shape Monty calls, warning once for the positional form.
+
+    Called from the `__post_init__` of the dataclasses that take `os_access`, which store the result:
+    their per-run copies re-run `__post_init__` and then see a handler that needs no warning.
+    """
+    if os_access is None or _is_os_handler(os_access):
+        return os_access
+    warnings.warn(
+        'A positional `os_access(name, args, kwargs)` callback is deprecated. Accept keyword arguments '
+        'instead, as `pydantic_monty.OsHandler` does: `def handler(*, name, args, kwargs, **_): ...`. '
+        'The positional form will be removed in the next breaking release.',
+        category=HarnessDeprecationWarning,
+        # this function, `__post_init__`, the dataclass `__init__`, then the caller (plus shim when wrapped)
+        stacklevel=stacklevel_past_positional_shim(4),
+    )
+    callback: Callable[..., object] = os_access
+
+    def handler(*, name: OsFunction, args: tuple[Any, ...], kwargs: dict[str, Any], **_: Any) -> object:
+        return callback(name, args, kwargs)
+
+    return handler
 
 
 def _downgrade_mount(mount: MountDir) -> MountDir:
@@ -445,6 +518,8 @@ class CodeModeResourceLimits(TypedDict, total=False):
 
     Sleeping is not execution time, so each snippet may also sleep for up to this long in total.
     """
+    max_duration_secs: float
+    """Deprecated: renamed to `max_duration_seconds`."""
     max_memory: int
     max_suspensions: int
     """Cumulative host-interaction budget per session, not a per-snippet tool-call count.
@@ -459,7 +534,8 @@ class CodeModeResourceLimits(TypedDict, total=False):
     """
 
 
-_RESOURCE_LIMIT_KEYS = frozenset(CodeModeResourceLimits.__annotations__)
+# Without the deprecated key, which `__post_init__` renames.
+_RESOURCE_LIMIT_KEYS = frozenset(CodeModeResourceLimits.__annotations__) - {'max_duration_secs'}
 _DEFAULT_RESOURCE_LIMITS: CodeModeResourceLimits = {
     'max_duration_seconds': 30,
     'max_memory': 256 * 1024 * 1024,
@@ -923,9 +999,7 @@ class RunCodeExecution:
     nested_returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
     # Nested `ToolReturn.content` never enters the sandbox; it reaches the model on the `run_code` return.
     # Each call reserves its slot when it starts, so concurrent calls keep call order, as core does.
-    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
-        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
-    )
+    user_content: dict[str, NestedCallSegment | None] = field(default_factory=dict[str, NestedCallSegment | None])
     # Each nested call's error, by call ID in the order the calls settled. Monty hands back only an
     # uncaught error's text, so this is how the feed tells that a `ToolFailed` escaped the snippet.
     nested_errors: dict[str, Exception] = field(default_factory=dict[str, Exception])
@@ -993,7 +1067,7 @@ class RunCodeExecution:
             )
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
-        self.user_content[tool_call_id] = (None, [])
+        self.user_content[tool_call_id] = None
         return tool_call_id
 
     def finish(self, call_part: ToolCallPart, outcome: NestedCallOutcome) -> Any:
@@ -1030,7 +1104,8 @@ class RunCodeExecution:
 
         return ToolReturn(
             return_value=return_value,
-            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
+            content=NestedCallContent([segment for segment in self.user_content.values() if segment is not None])
+            or None,
             metadata={
                 'code_mode': True,
                 'tool_calls': self.nested_calls,
@@ -1288,6 +1363,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     )
     """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`."""
 
+    monty_sandbox_url: str | None = field(default=None, kw_only=True, repr=False)
+    """Deprecated: pass `monty_sandbox=url` instead."""
+
     tool_selector: ToolSelector[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
     """Deprecated: renamed to `tools`."""
 
@@ -1354,10 +1432,15 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     _host_modules_note: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        # Converted once here, so the copies `for_run` and `for_run_step` make do not warn again.
         self.tools, self.tool_selector = (
             renamed_selector('CodeModeToolset', 'tool_selector', self.tool_selector, self.tools),
             None,
         )
+        self.os_access = as_os_handler(self.os_access)
+        self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeModeToolset')
+        self.monty_sandbox_url = None
+        self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeModeToolset')
         modules = self.external_modules or {}
         check_external_modules(modules)
         self._module_functions = module_functions(modules)
@@ -1429,7 +1512,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         tool = tool_manager.tools.get(RUN_CODE_TOOL_NAME)
         if tool is None:
-            return None  # pragma: no cover - `CodeMode` always contributes `run_code`
+            # A wrapper outside `CodeMode`, like a prefix, renamed `run_code`. The stream watchers only act on
+            # calls named `run_code`, so there's nothing for them to do.
+            return None
         return tool.toolset if isinstance(tool.toolset, cls) else None
 
     async def _functions_revealed_by(self, ctx: RunContext[AgentDepsT], names: Sequence[str]) -> dict[str, str]:
@@ -1819,7 +1904,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             session.feed_start,
             code,
             print_callback=capture.callback,
-            os=self.os_access,
+            # Already converted in `__post_init__`; this narrows the field's type.
+            os=as_os_handler(self.os_access),
             mount=downgrade_read_write_mounts(self.mount)
             if read_only_mounts and self.mount is not None
             else self.mount,
@@ -1970,7 +2056,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             # The configured limit, kept under durable execution too: Monty's elapsed-time
             # check is dropped where the engine replays, but sleeps are charged what they request.
             max_sleep_seconds=configured.get('max_feed_duration_secs'),
-            os_handler=self.os_access,
+            # Already converted in `__post_init__`; this narrows the field's type.
+            os_handler=as_os_handler(self.os_access),
             module_functions=self._module_functions,
             module_call_guard=partial(self._module_call_guard, ctx, execution),
             reraise=reraise,
