@@ -1263,6 +1263,7 @@ def no_registered_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start from no registered tag, as the extensions imported in the same process register their own."""
     monkeypatch.setattr(_framing, '_registered_tags', ())
     monkeypatch.setattr(_framing, '_data_tag_openers', _framing._tag_openers(*_framing._BUILTIN_TAGS))  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(_framing, '_json_data_tag_openers', _framing._json_tag_openers(*_framing._BUILTIN_TAGS))  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(_framing, '_registered_lookalike', None)
 
 
