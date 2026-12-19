@@ -267,6 +267,11 @@ def test_guard_prefilter_admits_every_guarded_client(tmp_path: Path, monkeypatch
             'pydantic_ai._http.create_async_httpx2_client',
         ),
         (
+            'from ..models import create_async_http_client as make\nmake()\n',
+            'providers/sample.py',
+            'pydantic_ai.models.create_async_http_client',
+        ),
+        (
             'from . import _http\n_http.create_async_httpx2_client()\n',
             'sample.py',
             'pydantic_ai._http.create_async_httpx2_client',
