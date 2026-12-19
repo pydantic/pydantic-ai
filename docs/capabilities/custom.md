@@ -498,7 +498,7 @@ Below `'operator'`, `ctx.enqueue` treats what the capability sends by kind, so n
 - A `SystemPromptPart` goes out as an instruction part lowered to the ceiling.
 - User content or a `UserPromptPart` from a capability at `'none'` goes out as data in a `<pyai:data capability="<id>">` frame whose note names the capability.
 - Retry feedback, which would otherwise say the application's validation failed, goes out as the capability's own text: plain user text at `'user'`, and data at `'none'`.
-- The [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] of a tool the capability contributes goes out as `<pyai:data capability="<id>">` data at `'none'`, rather than as user text, also when a [realtime](../realtime/overview.md) model calls it. Code Mode and `ToolBridge` don't run such a tool: it's called through the capability's gate tool (see above).
+- The [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] of a tool the capability contributes goes out as `<pyai:data capability="<id>">` data at `'none'`, rather than as user text. Code Mode and `ToolBridge` don't run such a tool: it's called through the capability's gate tool (see above). In a [realtime](../realtime/overview.md) session, this applies only to content attributed to the capability through a nested call: a session refuses a lowered capability that contributes tools, when it opens or when the model loads it, since it can't offer their [gate tool](../toolsets.md#definition-authority) yet ([#14458](https://github.com/pydantic/pydantic-ai/issues/14458)).
 - A plain `ToolReturnPart` is tool output whoever sends it, so it's kept as it is.
 
 Anything else raises `UserError` in `ctx.enqueue`:
