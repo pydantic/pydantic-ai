@@ -4588,6 +4588,8 @@ class TestRunningCalls:
             assert completion.outcome == 'ok'
             assert completion.part.outcome == 'denied'
             assert 'denied by guard hook' in str(completion.part.content)
+            # As core counts a sequential after-hook skip: the body once, plus once in the skip catch.
+            assert result.usage.tool_calls == 2
 
     async def test_detached_running_calls_errors_collision_and_aclose(self) -> None:
         completions: list[BackgroundCallCompletion] = []

@@ -526,7 +526,8 @@ class RunningCall:
 class BackgroundCallCompletion:
     """Outcome of a tool call detached through `RunningCalls(on_complete=...)`.
 
-    `outcome` is `'ok'` on a normal return, `'failed'` on a tool-signalled failure (such as
+    `outcome` is `'ok'` on a normal return or a hook skip delivered as the call's result (with
+    `part.outcome == 'denied'` and the denial message for a `ToolDenied` skip), `'failed'` on a tool-signalled failure (such as
     `ModelRetry` or `ToolFailed`), `'cancelled'` when cancelled, and `'error'` on an unhandled
     exception (including failures raised after the originating run ends when a run-scoped toolset
     or `wrap_run` cleanup closes its resources). In all failure modes, `part` is a failed
