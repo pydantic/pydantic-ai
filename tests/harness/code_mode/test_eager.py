@@ -14,7 +14,7 @@ import pytest
 from pydantic_monty import AsyncSnapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapperCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -34,7 +34,8 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
+from pydantic_ai.toolsets.filtered import FilteredToolset
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._monty_exec import MontyExecutor
@@ -161,6 +162,36 @@ class TestEagerCodeMode:
             'output': 'result:alpha\nresult:beta\n',
             'result': 'ok',
         }
+
+    async def test_a_wrapper_without_run_code_leaves_the_stream_unwatched(self):
+        """A wrapper outside `CodeMode` that drops `run_code` leaves the eager stream watcher with no toolset to feed."""
+
+        @dataclasses.dataclass
+        class _DropRunCode(WrapperCapability[None]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:
+                wrapped_toolset = self.wrapped.get_wrapper_toolset(toolset)
+                return (
+                    FilteredToolset(wrapped_toolset, lambda ctx, tool_def: tool_def.name != 'run_code')
+                    if wrapped_toolset is not None
+                    else None
+                )
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'done'
+
+        async def search(query: str) -> str:
+            return f'result:{query}'
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[_DropRunCode(wrapped=CodeMode(eager=True))],
+        )
+        agent.tool_plain(search)
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
 
     async def test_nested_tool_hooks_apply_to_eager_fragments(self):
         seen: list[str] = []
