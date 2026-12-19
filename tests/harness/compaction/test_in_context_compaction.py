@@ -36,7 +36,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
@@ -49,6 +49,10 @@ from tests._inline_snapshot import snapshot
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import RequestCapture, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+with try_import() as anthropic_installed:
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
 
 with try_import() as openai_installed:
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
@@ -272,8 +276,91 @@ class TestInContextCompaction:
             )
         assert summarize.calls == 0
 
+    @pytest.mark.skipif(not anthropic_installed(), reason='anthropic not installed')
+    async def test_local_denial_keeps_anthropics_cached_tools_and_choice(
+        self, allow_model_requests: None, request_capture: RequestCapture
+    ):
+        def lookup(city: str) -> str:
+            """Look up flights to a city."""
+            raise AssertionError('The record request must never dispatch a tool.')  # pragma: no cover
+
+        replies = iter(['Earlier reply ' * 50, '<summary>Booked</summary>', 'done'])
+
+        def reply(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                json={
+                    'id': 'msg_1',
+                    'type': 'message',
+                    'role': 'assistant',
+                    'model': 'claude-sonnet-4-5',
+                    'content': [{'type': 'text', 'text': next(replies)}],
+                    'stop_reason': 'end_turn',
+                    'usage': {'input_tokens': 10, 'output_tokens': 5},
+                },
+            )
+
+        async with request_capture.http_client(transport=httpx2.MockTransport(reply)) as client:
+            model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', http_client=client))
+            agent = Agent(
+                model,
+                tools=[lookup],
+                model_settings={'max_tokens': 1000},
+                capabilities=[InContextCompaction(model_settings={'tool_choice': 'none', 'max_tokens': 500})],
+            )
+            first = await agent.run('Find a flight')
+            result = await agent.run('next', message_history=first.all_messages(), compact=True)
+        assert result.output == 'done'
+        original, record, answer = request_capture.bodies('/messages')
+        assert (original['max_tokens'], record['max_tokens'], answer['max_tokens']) == (1000, 500, 1000)
+        assert original['tools'] == record['tools'] == answer['tools']
+        assert 'Look up flights to a city.' in str(record['tools'])
+        assert original['tool_choice'] == record['tool_choice'] == answer['tool_choice'] == {'type': 'auto'}
+        assert isinstance(record['messages'], list) and record['messages'][:1] == original['messages']
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_denies_a_tool_call_even_alongside_a_valid_summary(self, streaming: bool):
+        calls: list[str] = []
+
+        def lookup(city: str) -> str:
+            calls.append(city)  # pragma: no cover
+            return 'found'  # pragma: no cover
+
+        recorder = Recorder(
+            record=ModelResponse(
+                parts=[TextPart('<summary>Booked</summary>'), ToolCallPart('lookup', {'city': 'Lisbon'})],
+                usage=RECORD_USAGE,
+            )
+        )
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            yield '<summary>Booked</summary>'
+            yield {0: DeltaToolCall(name='lookup', json_args='{"city":"Lisbon"}')}
+
+        fallback = Summarize()
+        agent = Agent(
+            FunctionModel(recorder, stream_function=stream),
+            tools=[lookup],
+            capabilities=[
+                InContextCompaction(
+                    model_settings={'tool_choice': 'none'},
+                    event_stream_handler=drain_summary_events if streaming else None,
+                ),
+                fallback,
+            ],
+        )
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+        assert calls == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+        assert result.usage.requests == 2
+        assert result.usage.output_tokens > result.response.usage.output_tokens
+        assert 'Booked' not in str(result.all_messages())
+
     @pytest.mark.skipif(not openai_installed(), reason='openai not installed')
-    async def test_settings_only_on_the_record(self, allow_model_requests: None, request_capture: RequestCapture):
+    @pytest.mark.parametrize('with_function', [False, True])
+    async def test_settings_only_on_the_record(
+        self, allow_model_requests: None, request_capture: RequestCapture, with_function: bool
+    ):
         replies = iter(['<summary>Booked</summary>', 'done'])
 
         def reply(request: httpx2.Request) -> httpx2.Response:
@@ -292,6 +379,7 @@ class TestInContextCompaction:
             model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(api_key='test', http_client=client))
             agent = Agent(
                 model,
+                tools=[search] if with_function else [],
                 capabilities=[
                     NativeTool(WebSearchTool()),
                     InContextCompaction(model_settings=ModelSettings(tool_choice='none', timeout=120, max_tokens=3000)),
@@ -309,7 +397,9 @@ class TestInContextCompaction:
         assert result.output == 'done'
         record, answer = (request_capture.body('/responses', index) for index in range(2))
         assert record['tools'] == answer['tools']
-        assert record['tools'] == [{'type': 'web_search', 'search_context_size': 'medium'}]
+        tools = record['tools']
+        assert isinstance(tools, list) and {'type': 'web_search', 'search_context_size': 'medium'} in tools
+        assert len(tools) == (2 if with_function else 1)
         assert (record['tool_choice'], answer['tool_choice']) == ('none', 'auto')
         assert (record['max_output_tokens'], answer['max_output_tokens']) == (3000, 500)
         assert [ext['timeout'] for ext in request_capture.extensions] == [

@@ -285,8 +285,10 @@ conversation's run context and raw record events separately from the answer. Ren
 deltas as plain text, including split tags and quotes. Clear the preview in `finally`, even on
 cancellation. A rejected record may have no end event. Use the committed `CompactionPart` for history.
 Without a handler the request stays non-streaming. Independently, `model_settings=` overrides the
-serving attempt for the record only. On OpenAI Responses, `ModelSettings(tool_choice='none', timeout=120,
-max_tokens=3000)` keeps tools declared but disables calls. Changing tool choice can reduce cache reuse.
+serving attempt for the record only. With `ModelSettings(tool_choice='none')`, reject replies containing
+tool calls. For function tools alone, the direct request keeps the serving declarations and choice
+where possible and never dispatches calls. With native tools it sends `'none'` to the adapter, which
+can affect cache reuse. Only the provider can prevent execution of hosted tools.
 For durable streaming, attach the strategy at agent construction with a stable `id` (the default works).
 
 ### `RelevanceCompaction`

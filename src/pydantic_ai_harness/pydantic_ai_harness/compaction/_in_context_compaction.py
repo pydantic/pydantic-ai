@@ -36,8 +36,11 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelRequestAttempt,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     RetryFeedbackPart,
     SystemPromptPart,
+    ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -272,7 +275,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
 
     model_settings: ModelSettings | None = None
     """Overrides for the record request alone, merged over the serving attempt before relaxing forced tool calls.
-    Changing `tool_choice` can reduce prompt cache reuse.
+    With `tool_choice='none'` and only local tools, the request keeps the serving tool choice for cache reuse.
+    The record request never executes function tools and rejects a record containing a tool call under this policy.
+    With native tools the provider must enforce `'none'`, which can reduce cache reuse.
     """
 
     event_stream_handler: EventStreamHandler[AgentDepsT] | None = None
@@ -393,9 +398,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             # A background job this handler won't wait for.
             await model.cancel_suspended_response(response)
             return response, None
-        if response.finish_reason == 'content_filter' or (
-            self.event_stream_handler is not None and response.state != 'complete'
-        ):
+        if not self._accepts_response(response):
             return response, None
         record = _parse_record(
             response.text or '',
@@ -404,6 +407,18 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             max_quote_chars=self.max_quote_chars,
         )
         return response, record
+
+    def _accepts_response(self, response: ModelResponse) -> bool:
+        if response.finish_reason == 'content_filter':
+            return False
+        if self.event_stream_handler is not None and response.state != 'complete':
+            return False
+        # A model can return both a call and a parseable summary. Never commit that summary under a no-tools policy.
+        if self.model_settings and self.model_settings.get('tool_choice') == 'none':
+            return not any(
+                isinstance(part, (ToolCallPart, NativeToolCallPart, NativeToolReturnPart)) for part in response.parts
+            )
+        return True
 
     async def _send_record(
         self,
@@ -513,6 +528,16 @@ def _text_settings(
     base: ModelSettings | None, overrides: ModelSettings | None, parameters: ModelRequestParameters
 ) -> ModelSettings | None:
     """Apply the record overrides, then relax a forced tool call to allow text, keeping the tools."""
+    if (
+        overrides
+        and overrides.get('tool_choice') == 'none'
+        and parameters.function_tools
+        and not parameters.native_tools
+    ):
+        # The direct request has no tool dispatch loop. Keep the serving declarations and choice on the wire:
+        # changing either can invalidate the prefix. Hosted tools can run before we see a call, so need provider enforcement.
+        overrides = overrides.copy()
+        del overrides['tool_choice']
     settings = merge_request_settings(base, overrides) if overrides else base
     choice = settings.get('tool_choice') if settings else None
     if choice == 'required':
