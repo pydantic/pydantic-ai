@@ -489,11 +489,91 @@ class TestLocalSocketPeerNetwork:
             async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
 
+    async def test_a_symlink_flipped_in_after_a_missing_component_is_not_followed(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        trusted = group / 'trusted'
+        trusted.mkdir(mode=0o700)
+        lstat = Path.lstat
+        flipped: list[Path] = []
+
+        def lstat_then_flip(path: Path) -> os.stat_result:
+            try:
+                info = lstat(path)
+            except FileNotFoundError:
+                if path.name == 'x' and not flipped:
+                    flipped.append(path)
+                    path.symlink_to(trusted)  # What another user does between the check and the use.
+                raise
+            if path in flipped:
+                return os.stat_result(
+                    (info.st_mode, *info[1:4], info.st_uid + 1, *info[5:])
+                )  # The link is another user's.
+            return info
+
+        monkeypatch.setattr(Path, 'lstat', lstat_then_flip)
+        with pytest.raises(UserError, match='above peer directory'):
+            async with LocalSocketPeerNetwork(group / 'x' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root can write everywhere')
+    async def test_a_directory_that_cannot_be_created_is_a_user_error(self, group: Path) -> None:
+        locked = group / 'locked'
+        locked.mkdir()
+        locked.chmod(0o500)
+        with pytest.raises(UserError, match='cannot be created'):
+            async with LocalSocketPeerNetwork(locked / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+
+    async def test_a_second_event_loop_is_not_held_up_by_the_stalled_threads_of_the_first(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        release = threading.Event()
+        stalled = threading.Event()
+        open_file = os.open
+
+        def stalled_open(path: str | Path, *args: int, **kwargs: int | None) -> int:
+            if Path(path).stem.startswith('00000000'):
+                stalled.set()
+                release.wait(READINESS_WAIT_TIMEOUT)
+            return open_file(path, *args, **kwargs)
+
+        network = LocalSocketPeerNetwork(group, timeout=5)
+        delivered: list[str] = []
+
+        def recipient_id() -> str:
+            return next(path.stem for path in group.glob('*.json') if '"handle":"y"' in path.read_text())
+
+        def second_loop() -> None:
+            async def exchange() -> None:
+                async with network.join(handle='x') as sender, network.join(handle='y', inbox=LocalPeerInbox()):
+                    recipient = await anyio.to_thread.run_sync(recipient_id)
+                    delivered.append((await sender.send(recipient, 'hi', key='k')).status)
+
+            anyio.run(exchange)
+
+        for index in range(48):
+            write_record(group, f'{index:016x}')
+        async with network.join(handle='alice') as alice, anyio.create_task_group() as tasks:
+            monkeypatch.setattr(os, 'open', stalled_open)
+            tasks.start_soon(alice.peers)
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await anyio.to_thread.run_sync(stalled.wait)
+                    await anyio.wait_all_tasks_blocked()
+                worker = threading.Thread(target=second_loop, daemon=True)
+                worker.start()
+                await anyio.to_thread.run_sync(worker.join, READINESS_WAIT_TIMEOUT)
+                assert not worker.is_alive()
+            finally:
+                release.set()
+        assert delivered == ['queued']
+
     async def test_a_loop_of_symlinks_is_refused(self, group: Path) -> None:
         (group / 'a').symlink_to(group / 'b')
         (group / 'b').symlink_to(group / 'a')
-        for path, message in ((group / 'a', 'too many symlinks'), (group / 'a' / 'peers', 'cannot be checked')):
-            with pytest.raises(UserError, match=message):
+        for path in (group / 'a', group / 'a' / 'peers'):
+            with pytest.raises(UserError, match='too many symlinks'):
                 async with LocalSocketPeerNetwork(path).join(handle='alice'):
                     raise AssertionError('joined')  # pragma: no cover
 

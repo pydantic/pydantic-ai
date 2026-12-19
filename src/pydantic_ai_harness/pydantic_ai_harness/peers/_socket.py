@@ -11,6 +11,7 @@ import socket
 import stat
 import struct
 import sys
+from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -31,6 +32,7 @@ from anyio import (
     sleep,
 )
 from anyio.abc import SocketAttribute, SocketListener, SocketStream, TaskGroup
+from anyio.lowlevel import RunVar
 from anyio.streams.buffered import BufferedByteReceiveStream
 from anyio.to_thread import run_sync
 from pydantic import Field, TypeAdapter, ValidationError
@@ -206,13 +208,31 @@ def read_registration(record_path: Path, directory: Path) -> tuple[Record, int, 
     return record, record_info.st_ino, socket_info.st_ino
 
 
-async def probe_record(record_path: Path, directory: Path, ping: Ping, limiter: CapacityLimiter) -> HelloReply | None:
+_THREAD_LIMITER = RunVar[CapacityLimiter]('pydantic_ai_harness.peers.thread_limiter')
+
+
+def thread_limiter() -> CapacityLimiter:
+    """The threads for the file reads of probing and sending in this event loop.
+
+    A stalled file then cannot starve the process's other threads. Each event loop has its own limiter, because
+    anyio's asyncio limiter wakes its waiters without locking and a loop that is blocked keeps its tokens.
+    """
+    try:
+        return _THREAD_LIMITER.get()
+    except LookupError:
+        limiter = CapacityLimiter(16)
+        _THREAD_LIMITER.set(limiter)
+        return limiter
+
+
+async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloReply | None:
     """The reply of the live member a record registers, removing a stale record and its socket.
 
     A record is stale when its socket refuses connections or is gone. A record whose socket answers as another
     instance belongs to a reused PID: its record and handle claim are removed, and the socket stays. A record or socket that is not private to this
     user is skipped and left in place.
     """
+    limiter = thread_limiter()
     registration = await run_sync(read_registration, record_path, directory, limiter=limiter)
     if registration is None:
         return None
@@ -259,27 +279,71 @@ def secure_socket(path: Path) -> int:
     return info.st_ino
 
 
-def refuse_foreign_symlinks(directory: Path, depth: int = 0) -> None:
-    """`Path.resolve` follows a symlink another user planted in a sticky directory, so none may be in the path.
+def read_own_link(candidate: Path, directory: Path) -> Path | None:
+    """What `candidate` links to, `None` when it is no symlink; a missing `candidate` raises `FileNotFoundError`.
 
-    The targets of the user's own symlinks are checked the same way, up to the kernel's limit of 40 links.
+    A symlink another user owns is refused.
     """
-    if depth > 40:
-        raise UserError(f'Peer directory {directory} passes through too many symlinks.')
-    for component in (directory, *directory.parents):
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise UserError(f'Peer directory {directory} cannot be checked at {candidate}: {error.strerror}.') from error
+    if not stat.S_ISLNK(info.st_mode):
+        return None
+    if info.st_uid not in (os.geteuid(), 0):
+        raise UserError(f'{candidate}, in peer directory {directory}, is a symlink another user owns.')
+    return Path(os.readlink(candidate))
+
+
+def resolve_checked(directory: Path) -> Path:
+    """`directory` with every symlink followed, refusing one that another user owns.
+
+    This is the one walk that both checks and resolves: `Path.resolve` would follow a symlink another user planted
+    in a sticky directory, or flipped after a separate check. A component that does not exist yet keeps the rest of
+    the path as written, and `prepare_directory` checks what it creates. At most 40 links are followed, as the
+    kernel does.
+    """
+    current = Path(directory.anchor)
+    parts = deque(directory.parts[1:])
+    links = 0
+    while parts:
+        name = parts.popleft()
+        if name == '..':
+            current = current.parent
+            continue
+        candidate = current / name
         try:
-            link = component.lstat()
+            target = read_own_link(candidate, directory)
         except FileNotFoundError:
+            return candidate.joinpath(*parts)
+        if target is None:
+            current = candidate
             continue
-        except OSError as error:  # A loop of symlinks, among others.
-            raise UserError(
-                f'Peer directory {directory} cannot be checked at {component}: {error.strerror}.'
-            ) from error
-        if not stat.S_ISLNK(link.st_mode):
-            continue
-        if link.st_uid not in (os.geteuid(), 0):
-            raise UserError(f'{component}, in peer directory {directory}, is a symlink another user owns.')
-        refuse_foreign_symlinks(component.parent / os.readlink(component), depth + 1)
+        links += 1
+        if links > 40:
+            raise UserError(f'Peer directory {directory} passes through too many symlinks.')
+        if target.is_absolute():
+            current = Path(target.anchor)
+            parts.extendleft(reversed(target.parts[1:]))
+        else:
+            parts.extendleft(reversed(target.parts))
+    return current
+
+
+def create_missing(resolved: Path, directory: Path) -> None:
+    """Create each missing directory of `resolved` with mode 0700."""
+    for missing in reversed([resolved, *resolved.parents]):
+        if not missing.exists():
+            try:
+                missing.mkdir(mode=0o700)
+            except FileExistsError:  # Not a directory: the check below reports it.
+                pass
+            except OSError as error:
+                raise UserError(
+                    f'Peer directory {directory} cannot be created at {missing}: {error.strerror}.'
+                ) from error
 
 
 def prepare_directory(directory: Path) -> Path:
@@ -290,12 +354,8 @@ def prepare_directory(directory: Path) -> Path:
     if not directory.is_absolute():
         raise UserError(f'Peer directory {directory} must be an absolute path.')
     uid = os.geteuid()
-    refuse_foreign_symlinks(directory)
-    resolved = directory.resolve()
-    for missing in reversed([resolved, *resolved.parents]):
-        if not missing.exists():
-            with suppress(FileExistsError):  # Not a directory: the check below reports it.
-                missing.mkdir(mode=0o700)
+    resolved = resolve_checked(directory)
+    create_missing(resolved, directory)
     for parent in resolved.parents:
         above = parent.lstat()  # A symlink swapped in after `resolve` is not a directory.
         sticky_root = above.st_uid == 0 and above.st_mode & stat.S_ISVTX
@@ -403,7 +463,6 @@ class _Member:
                 self.directory / f'{message.sender.id}.json',
                 self.directory,
                 self.transport.ping,
-                self.transport.limiter,
             )
             if _ID.fullmatch(message.sender.id)
             else None
@@ -440,10 +499,10 @@ class _Connection(PeerConnection):
 
     async def peers(self) -> Sequence[PeerInfo]:
         transport = self.member.transport
-        records = await run_sync(list, self.member.directory.glob('*.json'), limiter=transport.limiter)
+        records = await run_sync(list, self.member.directory.glob('*.json'), limiter=thread_limiter())
         replies = await gather(
             *(
-                probe_record(path, self.member.directory, transport.ping, transport.limiter)
+                probe_record(path, self.member.directory, transport.ping)
                 for path in records
                 if _ID.fullmatch(path.stem) and path.stem != self.member.record.id
             )
@@ -456,7 +515,7 @@ class _Connection(PeerConnection):
             raise LookupError(f'No peer {recipient!r}.')
         path = self.member.directory / f'{recipient}.sock'
         try:
-            socket_info = await run_sync(path.lstat, limiter=transport.limiter)
+            socket_info = await run_sync(path.lstat, limiter=thread_limiter())
         except OSError:
             socket_info = None
         if (
@@ -499,8 +558,6 @@ class _Transport:
     max_message_bytes: int
     timeout: float
     max_frame_bytes: int
-    limiter: CapacityLimiter
-    """Threads for the file reads of probing and sending, so a stalled file cannot starve the process's other threads."""
 
     async def exchange(self, path: Path, frame: Frame) -> Frame:
         """One request and its reply; the connection errors of a missing or unresponsive peer propagate."""
@@ -543,7 +600,7 @@ class _Transport:
                 try:
                     await run_sync(os.link, staged, claim)
                 except FileExistsError:
-                    if await probe_record(claim, self.directory, self.ping, self.limiter) is not None:
+                    if await probe_record(claim, self.directory, self.ping) is not None:
                         break
                 else:
                     await run_sync(os.replace, staged, self.directory / f'{record.id}.json')
@@ -583,7 +640,6 @@ class LocalSocketPeerNetwork:
             max_message_bytes=max_message_bytes,
             timeout=timeout,
             max_frame_bytes=max(65_536, 6 * max_message_bytes + 4_096),
-            limiter=CapacityLimiter(16),
         )
 
     @property
