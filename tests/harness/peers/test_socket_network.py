@@ -14,13 +14,14 @@ import socket
 import stat
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import anyio
 import pytest
+from anyio.abc import SocketListener
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent
@@ -321,6 +322,16 @@ class TestLocalSocketPeerNetwork:
             async with network.join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
 
+    @pytest.mark.parametrize('anyio_backend', ['asyncio', 'trio'])
+    async def test_peers_exchange_messages_on_either_backend(
+        self, network: LocalSocketPeerNetwork, anyio_backend: str
+    ) -> None:
+        inbox = LocalPeerInbox()
+        async with network.join(handle='bob', inbox=inbox), network.join(handle='alice') as alice:
+            delivery = await alice.send(await only_peer(alice), 'hi', key='k')
+            assert delivery.status == 'queued'
+            assert [message.text for message in await inbox.pending()] == ['hi']
+
     async def test_an_oversized_reply_to_is_refused_not_unreachable(self, network: LocalSocketPeerNetwork) -> None:
         async with network.join(handle='bob', inbox=LocalPeerInbox()), network.join(handle='alice') as alice:
             delivery = await alice.send(await only_peer(alice), 'hi', key='k', reply_to='x' * 110_000)
@@ -342,20 +353,27 @@ class TestLocalSocketPeerNetwork:
             replies.append(await reader.readline())
             writer.close()
 
+        leave, joined = asyncio.Event(), asyncio.Event()
+
+        async def bob() -> None:
+            async with network.join(handle='bob', inbox=inbox):
+                joined.set()
+                await leave.wait()
+
         async with network.join(handle='alice') as alice:
             sender_id = next(p.stem for p in sockets(group))
-            async with AsyncExitStack() as stack:
-                await stack.enter_async_context(network.join(handle='bob', inbox=inbox))
-                bob_id = await only_peer(alice)
-                reader, writer = await asyncio.open_unix_connection(str(group / f'{bob_id}.sock'))
-                await asyncio.sleep(0)  # Let the server accept callback queued by the connect run.
-                late = asyncio.create_task(late_send(reader, writer, sender_id, bob_id))
-                # The exit task runs first: join marks the peer closed synchronously, then waits for this
-                # connection, so the late frame is answered as a refusal instead of reaching the inbox.
-                leaving = asyncio.create_task(stack.aclose())
-                proceed.set()
-                await late
-                await leaving
+            leaving = asyncio.create_task(bob())
+            await joined.wait()
+            bob_id = await only_peer(alice)
+            reader, writer = await asyncio.open_unix_connection(str(group / f'{bob_id}.sock'))
+            await anyio.wait_all_tasks_blocked()  # Let the server accept the connection.
+            late = asyncio.create_task(late_send(reader, writer, sender_id, bob_id))
+            # Bob leaves first: join marks the peer closed synchronously, then waits for this connection,
+            # so the late frame is answered as a refusal instead of reaching the inbox.
+            leave.set()
+            proceed.set()
+            await late
+            await leaving
         assert json.loads(replies[0])['delivery']['reason'] == 'not a recipient'
         assert await inbox.pending() == []
 
@@ -437,10 +455,10 @@ class TestLocalSocketPeerNetwork:
     async def test_a_failed_start_leaves_nothing_behind(
         self, network: LocalSocketPeerNetwork, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def refuse(*args: object, **kwargs: object) -> asyncio.AbstractServer:
+        async def refuse(*args: object, **kwargs: object) -> SocketListener:
             raise OSError('no server')
 
-        monkeypatch.setattr('pydantic_ai_harness.peers._socket.asyncio.start_unix_server', refuse)
+        monkeypatch.setattr(SocketListener, 'from_socket', refuse)
         with pytest.raises(OSError, match='no server'):
             async with network.join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover

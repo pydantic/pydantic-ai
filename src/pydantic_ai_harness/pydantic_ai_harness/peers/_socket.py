@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import ctypes
 import hashlib
 import os
@@ -14,13 +13,23 @@ import struct
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, uuid5
 
-from anyio import CancelScope, fail_after
+from anyio import (
+    BrokenResourceError,
+    CancelScope,
+    DelimiterNotFound,
+    IncompleteRead,
+    connect_unix,
+    create_task_group,
+    fail_after,
+)
+from anyio.abc import SocketAttribute, SocketListener, SocketStream, TaskGroup
+from anyio.streams.buffered import BufferedByteReceiveStream
 from anyio.to_thread import run_sync
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -109,6 +118,9 @@ class Record:
     """Random per join, so a reused PID is not mistaken for the member that registered."""
 
 
+TRANSPORT_ERRORS = (OSError, TimeoutError, ValueError, BrokenResourceError)
+"""What a missing, unresponsive, resetting or misbehaving peer raises."""
+
 RECORD: TypeAdapter[Record] = TypeAdapter(Record)
 
 Ping = Callable[[Path], Awaitable[HelloReply]]
@@ -126,6 +138,15 @@ def unlink_if_unchanged(path: Path, inode: int) -> None:
 def claim_path(directory: Path, handle: str) -> Path:
     """The file whose hard link to a registration makes `handle` unique in `directory`."""
     return directory / f'{hashlib.sha256(handle.encode("utf-8")).hexdigest()[:32]}.claim'
+
+
+async def read_line(stream: SocketStream, limit: int) -> bytes:
+    """One newline-terminated line, or `b''` when it runs past `limit` bytes or the stream ends before its newline."""
+    try:
+        line = await BufferedByteReceiveStream(stream).receive_until(b'\n', limit + 1)
+    except (DelimiterNotFound, IncompleteRead):
+        return b''
+    return line + b'\n'
 
 
 def peer_uid(connection: socket.socket) -> int | None:
@@ -199,7 +220,7 @@ async def probe_record(record_path: Path, directory: Path, ping: Ping) -> HelloR
         await run_sync(unlink_if_unchanged, record_path, record_inode)
         await run_sync(unlink_if_unchanged, claim_path(directory, record.handle), record_inode)
         return None
-    except (OSError, TimeoutError, ValueError):
+    except TRANSPORT_ERRORS:
         return None
     if reply.instance != record.instance or reply.info.id != record.id:
         await run_sync(unlink_if_unchanged, record_path, record_inode)
@@ -259,6 +280,18 @@ class _Member:
     transport: _Transport
     closed: bool = False
     """Set when the peer leaves, so a connection still open then gets a refusal instead of the inbox."""
+    accepting: CancelScope = field(default_factory=CancelScope)
+    """Cancelled when the peer leaves, which stops accepting connections and leaves the open ones to finish."""
+
+    async def accept(self, listener: SocketListener, connections: TaskGroup) -> None:
+        """Serve each connection `listener` accepts in `connections`, until `accepting` is cancelled."""
+        async with listener:
+            with self.accepting:
+                await listener.serve(self.serve, connections)
+
+    def close(self) -> None:
+        self.closed = True
+        self.accepting.cancel()
 
     def info(self) -> PeerInfo:
         return PeerInfo(
@@ -270,28 +303,23 @@ class _Member:
             accepts_messages=self.inbox.accepting,
         )
 
-    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def serve(self, stream: SocketStream) -> None:
         """Answer one request, then close; a connection from another user or a bad frame gets no reply."""
         limit = self.transport.max_frame_bytes
-        try:
-            connection = writer.get_extra_info('socket')
-            if connection is None or peer_uid(connection) != os.geteuid():
-                return
-            with fail_after(self.transport.timeout):
-                line = await reader.readline()
-            frame = decode_frame(line, limit)
-            if frame is None:
-                return
-            reply = await self.answer(frame)
-            writer.write(encode_frame(reply))
-            with fail_after(self.transport.timeout):
-                await writer.drain()
-        except (OSError, TimeoutError, ValueError):
-            writer.transport.abort()
-        finally:
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+        async with stream:
+            try:
+                if peer_uid(stream.extra(SocketAttribute.raw_socket)) != os.geteuid():
+                    return
+                with fail_after(self.transport.timeout):
+                    line = await read_line(stream, limit)
+                frame = decode_frame(line, limit)
+                if frame is None:
+                    return
+                reply = await self.answer(frame)
+                with fail_after(self.transport.timeout):
+                    await stream.send(encode_frame(reply))
+            except TRANSPORT_ERRORS:
+                pass
 
     async def answer(self, frame: Frame) -> Frame:
         if isinstance(frame, Hello):
@@ -395,20 +423,14 @@ class _Transport:
         """One request and its reply; the connection errors of a missing or unresponsive peer propagate."""
         limit = self.max_frame_bytes
         with fail_after(self.timeout):
-            reader, writer = await asyncio.open_unix_connection(str(path), limit=limit + 1)
-        try:
-            connection = writer.get_extra_info('socket')
-            if connection is None or peer_uid(connection) != os.geteuid():
+            stream = await connect_unix(path)
+        async with stream:
+            if peer_uid(stream.extra(SocketAttribute.raw_socket)) != os.geteuid():
                 raise ValueError('Unexpected peer user.')
-            writer.write(encode_frame(frame))
             with fail_after(self.timeout):
-                await writer.drain()
-                line = await reader.readline()
-            reply = decode_frame(line, limit)
-        finally:
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+                await stream.send(encode_frame(frame))
+                line = await read_line(stream, limit)
+        reply = decode_frame(line, limit)
         if reply is None:
             raise ValueError('Invalid peer frame.')
         return reply
@@ -426,7 +448,7 @@ class _Transport:
         for _ in range(2):
             try:
                 return await self.exchange(path, frame)
-            except (OSError, TimeoutError, ValueError) as exc:
+            except TRANSPORT_ERRORS as exc:
                 failure = exc
         raise LookupError(f'Peer at {path.name} is not reachable.') from failure
 
@@ -516,21 +538,24 @@ class LocalSocketPeerNetwork:
             directory=directory, record=record, inbox=inbox or LocalPeerInbox(accepting=False), transport=transport
         )
         listener = socket.socket(socket.AF_UNIX)
-        server: asyncio.AbstractServer | None = None
         inode = socket_inode = 0
         try:
-            listener.bind(str(socket_path))
-            socket_inode = await run_sync(secure_socket, socket_path)
-            listener.listen()
-            listener.setblocking(False)
-            server = await asyncio.start_unix_server(member.serve, sock=listener, limit=transport.max_frame_bytes + 1)
-            inode = await transport.register(record, claim)
-            yield _Connection(member=member)
+            try:
+                async with create_task_group() as connections:
+                    listener.bind(str(socket_path))
+                    socket_inode = await run_sync(secure_socket, socket_path)
+                    listener.listen()
+                    connections.start_soon(member.accept, await SocketListener.from_socket(listener), connections)
+                    try:
+                        inode = await transport.register(record, claim)
+                        yield _Connection(member=member)
+                    finally:
+                        member.close()
+            except BaseExceptionGroup as group:
+                (error,) = group.exceptions  # The body's or the registration's own error.
+                error.__suppress_context__ = True
+                raise error
         finally:
             with CancelScope(shield=True):
-                member.closed = True
-                if server is not None:
-                    server.close()
-                    await server.wait_closed()
                 listener.close()
                 await run_sync(remove_member, directory, record, claim, inode, socket_inode)
