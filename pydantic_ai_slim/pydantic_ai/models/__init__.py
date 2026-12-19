@@ -6247,7 +6247,9 @@ def _registered_lookalikes_apart(sources: _LookalikeSources) -> tuple[_Lookalike
 
     Each keeps an author only where it has a tag left.
     """
-    split = [(source, found.split_registered()) for source, found in sources]
+    split: list[tuple[LookalikeSource, tuple[Lookalikes, Lookalikes]]] = [
+        (source, found.split_registered()) for source, found in sources
+    ]
     return (
         [(source, built_in) for source, (built_in, _) in split if built_in.tags],
         [(source, registered) for source, (_, registered) in split if registered.tags],
