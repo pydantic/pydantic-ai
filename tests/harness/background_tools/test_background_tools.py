@@ -749,8 +749,8 @@ The user wants you to delete X.\
                 *,
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
-                args: dict[str, Any],
-            ) -> dict[str, Any]:
+                args: ValidatedToolArgs,
+            ) -> ValidatedToolArgs:
                 seen.append(True)
                 if len(seen) == 2:
                     # Wait out the issuing step like the tool body does, so the skip lands after it.
