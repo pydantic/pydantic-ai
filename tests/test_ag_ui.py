@@ -118,7 +118,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import UsageLimits
@@ -14572,7 +14572,13 @@ async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answe
         )
 
     assert conversation_view(seen[-1]) == snapshot(
-        ['user-prompt: what time is it?', 'call srv-1', 'return srv-1: noon', 'user-prompt: thanks!']
+        [
+            'user-prompt: what time is it?',
+            'call srv-1',
+            'return srv-1: noon',
+            'user-prompt: thanks!',
+            'user-prompt: <system>The following tool(s) are no longer available: `get_time`</system>',
+        ]
     )
     assert conversation_view(result) == snapshot(
         [
@@ -14770,6 +14776,7 @@ async def test_client_held_history_drops_provider_part_state():
             'return loc-1: Paris',
             'text: You are in Paris.',
             'user-prompt: and now?',
+            'user-prompt: <system>The following tool(s) are no longer available: `get_location`</system>',
         ]
     )
 
@@ -14799,7 +14806,10 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
 
     The server's other system prompts reach the model, and the client's is still stripped.
     """
-    agent, requests, _ = server_history_agent(system_prompt='Server prompt')
+    # The agent still has the tool the stored history calls, so no removal is recorded.
+    agent, requests, _ = server_history_agent(
+        [ExternalToolset([ToolDefinition(name='get_location')])], system_prompt='Server prompt'
+    )
     stored = history_with_server_system_prompts()
     run_input = create_input(
         SystemMessage(id='s1', content='Client prompt'), UserMessage(id='u2', content='and now?'), thread_id='chat'
