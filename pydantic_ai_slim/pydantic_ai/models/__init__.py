@@ -74,7 +74,7 @@ from .._capability_parts import (
     render_capability_part,
     render_capability_parts,
 )
-from .._deferred_capabilities import unloaded_reveals
+from .._deferred_capabilities import capability_unload_notes, unloaded_reveals
 from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
     FileInputKind,
@@ -93,7 +93,6 @@ from .._framing import (
     in_second_model_prompt,
     lookalike_frame_note,
     lookalike_note_announcement,
-    neutralize_tags,
     system_frame,
 )
 from .._genai_prices import lookup_context_window, preload_pricing_data
@@ -4463,6 +4462,7 @@ def infer_model_profile(model: str) -> ModelProfile:
     provider, model_name = parse_model_id(model)
     if provider is None:
         return DEFAULT_PROFILE
+    provider_class_name = provider
     if provider.startswith('gateway/'):
         # Resolve the gateway prefix once, here: `infer_provider_class` would do it for the class lookup,
         # but genai-prices needs the upstream name too, and `gateway/chat` doesn't contain one.
@@ -4471,7 +4471,9 @@ def infer_model_profile(model: str) -> ModelProfile:
         provider = normalize_gateway_provider(provider)
 
     try:
-        provider_class = infer_provider_class(provider)
+        # Look the class up under the name as written: `gateway/doubleword` normalizes to `openai-chat`,
+        # which would resolve `OpenAIProvider` instead of the route's own provider class.
+        provider_class = infer_provider_class(provider_class_name)
     except ValueError:
         return DEFAULT_PROFILE
 
@@ -6580,6 +6582,9 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
 
     The reveals an unload among them ended go too: the capability's tools are no longer available, and a later load
     reveals them afresh. A request left with no parts is kept, as it is when every other part of it is dropped.
+
+    An unload from application code is told to the model in its place, as a `SystemPromptPart` note where the record
+    sits: what the catalog it was offered says is never rewritten, so the change is appended.
     """
     if not any(
         isinstance(part, CapabilityLoadDeltaPart)
@@ -6590,18 +6595,23 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
         return messages
     ended = unloaded_reveals(post_compaction_window(messages))
     return [
-        replace(
-            message,
-            parts=[
-                part
-                for part in message.parts
-                if not isinstance(part, CapabilityLoadDeltaPart) and id(part) not in ended
-            ],
-        )
+        replace(message, parts=_request_parts_without_load_deltas(message.parts, ended))
         if isinstance(message, ModelRequest)
         else message
         for message in messages
     ]
+
+
+def _request_parts_without_load_deltas(parts: Sequence[ModelRequestPart], ended: set[int]) -> list[ModelRequestPart]:
+    """`parts` without their `CapabilityLoadDeltaPart`s, each unload note in its place, and the reveals in `ended`."""
+    result: list[ModelRequestPart] = []
+    for part in parts:
+        if isinstance(part, CapabilityLoadDeltaPart):
+            if notes := capability_unload_notes(part):
+                result.append(SystemPromptPart(content='\n'.join(notes)))
+        elif id(part) not in ended:
+            result.append(part)
+    return result
 
 
 def _project_model_settings_deltas(messages: list[ModelMessage], *, keep: bool) -> list[ModelMessage]:
@@ -6767,7 +6777,7 @@ def _unprojected_instruction_delta_error() -> UserError:  # pyright: ignore[repo
     """Explain how direct model callers can project canonical instruction state."""
     return UserError(
         '`InstructionDeltaPart` and `InstructionBaselinePart` must be projected before calling this model. '
-        'Call `model.prepare_messages(messages)` first and pass the result. `Agent` does this for you.'
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the result.'
     )
 
 
@@ -7006,8 +7016,8 @@ def _unprepared_part_error(part: _UnpreparedPart) -> UserError:  # pyright: igno
     """
     return UserError(
         f'`{type(part).__name__}` cannot be rendered by this model. '
-        'Call `model.prepare_messages(messages)` first and pass the result — that translates the part '
-        'into the shape every model understands. `Agent` does this for you; a direct '
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the '
+        'result — that translates the part into the shape every model understands. A direct '
         '`Model.request()` or `Model.count_tokens()` call has to do it itself.'
     )
 
@@ -7028,13 +7038,14 @@ def _unconverted_speech_part_error() -> UserError:  # pyright: ignore[reportUnus
     """
     return UserError(
         '`SpeechPart` cannot be sent to this model as-is. '
-        'Call `model.prepare_messages(messages)` first and pass the result — that converts realtime '
-        'speech into the text and audio parts every model understands. `Agent` does this for you; a '
+        'Run the request through an `Agent`, or call `model.prepare_messages(messages)` first and pass the '
+        'result — that converts realtime speech into the text and audio parts every model understands. A '
         'direct `Model.request()` or `Model.count_tokens()` call has to do it itself.'
     )
 
 
 TOOL_AVAILABILITY_ANNOUNCEMENT = 'The following tool(s) are now available: {names}'
+TOOL_REMOVAL_ANNOUNCEMENT = 'The following tool(s) are no longer available: {names}'
 """What a tool-availability change says to a model whose API can't express one itself.
 
 Deliberately states only the fact. The tools appear in the request's `tools` list on this path, so
@@ -7042,7 +7053,17 @@ the model can already see their schemas; what it can't see is *when* they appear
 leaves it unable to explain a list that grew mid-conversation. Naming them is enough, and anything
 more — urging the model to use them, explaining why they arrived — is an instruction nobody asked
 for, on a turn the user didn't write.
+
+Only a name of 1 to 64 `[A-Za-z0-9_-]` characters is named in it: a name can come from a remote
+MCP server or a toolset, and restating a non-identifier verbatim in the application's voice would
+put that text under operator authority. The rest are counted instead, so the model still learns
+that tools arrived.
 """
+
+_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT = '{count} more tool(s) are now available'
+"""The count form of `TOOL_AVAILABILITY_ANNOUNCEMENT`, for tools whose names aren't identifiers."""
+
+_TOOL_NAME_IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,64}')
 
 
 def _translate_retry_parts(messages: list[ModelMessage], *, keep_feedback: bool, sealed: bool) -> list[ModelMessage]:
@@ -7233,6 +7254,48 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
+def _tool_change_announcements(
+    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None
+) -> list[SystemPromptPart]:
+    """What `part` says to a model whose API can't express a tool change itself: its removals, then its reveals.
+
+    Only an identifier-shaped name is named in system voice (see `TOOL_AVAILABILITY_ANNOUNCEMENT`): a removed tool
+    whose name isn't is left out, and its call is still refused.
+    """
+    announcements: list[SystemPromptPart] = []
+    removed = [
+        name
+        for name in part.tools_removed
+        if (deferred_tool_names is None or name in deferred_tool_names) and _TOOL_NAME_IDENTIFIER.fullmatch(name)
+    ]
+    if removed:
+        names = ', '.join(f'`{name}`' for name in removed)
+        announcements.append(SystemPromptPart(content=TOOL_REMOVAL_ANNOUNCEMENT.format(names=names)))
+    if announcement := _tool_availability_announcement(part, deferred_tool_names):
+        announcements.append(announcement)
+    return announcements
+
+
+def _tool_availability_announcement(
+    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None
+) -> SystemPromptPart | None:
+    """The announcement for one delta, or `None` when it adds nothing currently revealed.
+
+    Only an identifier-shaped name is named in system voice (see `TOOL_AVAILABILITY_ANNOUNCEMENT`);
+    the rest are counted, not restated. A name that isn't currently revealed isn't announced at all,
+    counted or named. The tools themselves still go on the wire in the request's tool definitions
+    either way.
+    """
+    added = [name for name in part.tools_added if deferred_tool_names is None or name in deferred_tool_names]
+    named = [name for name in added if _TOOL_NAME_IDENTIFIER.fullmatch(name)]
+    sentences: list[str] = []
+    if named:
+        sentences.append(TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=', '.join(f'`{name}`' for name in named)))
+    if unnamed := len(added) - len(named):
+        sentences.append(_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT.format(count=unnamed))
+    return SystemPromptPart(content='. '.join(sentences)) if sentences else None
+
+
 def _announce_tool_availability_delta_messages(
     messages: list[ModelMessage], deferred_tool_names: set[str] | None
 ) -> list[ModelMessage]:
@@ -7277,19 +7340,12 @@ def _announce_tool_availability_delta_messages(
             if not isinstance(part, ToolAvailabilityDeltaPart):
                 replacement_parts.append(part)
                 continue
-            # A delta that adds nothing has nothing to announce, so it drops out entirely. A name can come
+            # A delta that adds or removes nothing has nothing to announce, so it drops out entirely. A name can come
             # from a remote MCP server, so one that carries a framing tag (which could end the `<system>`
             # wrap on a fallback model, or open a frame of its own) isn't named. Its content gains nothing
             # otherwise: the model sees the same name in the request's tool definitions. The tool itself
             # still goes on the wire; it just isn't announced.
-            added = [
-                name
-                for name in part.tools_added
-                if (deferred_tool_names is None or name in deferred_tool_names) and neutralize_tags(name) == name
-            ]
-            if added:
-                names = ', '.join(f'`{name}`' for name in added)
-                replacement_parts.append(SystemPromptPart(content=TOOL_AVAILABILITY_ANNOUNCEMENT.format(names=names)))
+            replacement_parts.extend(_tool_change_announcements(part, deferred_tool_names))
         # A request whose only part was an empty delta would otherwise reach the adapter with no
         # parts at all, which providers reject.
         if replacement_parts:

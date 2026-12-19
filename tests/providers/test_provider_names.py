@@ -16,6 +16,7 @@ with try_import() as imports_successful:
     from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
     from openai import OpenAIError
 
+    from pydantic_ai.providers._gateway_doubleword import DoublewordGatewayProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -90,6 +91,7 @@ with try_import() as imports_successful:
         ('gateway/google', GoogleCloudProvider, 'PYDANTIC_AI_GATEWAY_API_KEY'),
         ('gateway/anthropic', AnthropicProvider, 'PYDANTIC_AI_GATEWAY_API_KEY'),
         ('gateway/converse', BedrockProvider, 'PYDANTIC_AI_GATEWAY_API_KEY'),
+        ('gateway/doubleword', DoublewordGatewayProvider, 'PYDANTIC_AI_GATEWAY_API_KEY'),
     ]
     default_url_providers = [
         CerebrasProvider,

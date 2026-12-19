@@ -8,12 +8,13 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Gene
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Self, TypeAlias, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, Self, TypeAlias, cast, get_args
 
 from pydantic import ValidationError
 from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
+from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
@@ -47,6 +48,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
+from pydantic_ai.toolsets._definition_authority import GateWording
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._merge import merge_capability_fields
@@ -420,7 +422,8 @@ class _CapabilityAuthority:
     cap its tool names and descriptions or its tools' return values: review or leave those out yourself.
 
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
-    default authority of the workspace's files. A file another capability reads through a workspace carries the
+    default authority of the workspace's files. It can map paths to levels there, and then what the capability
+    enqueues itself gets the working directory's level, `'.'`. A file another capability reads through a workspace carries the
     workspace's authority for that file, capped again by the reader's own `authority`.
     """
 
@@ -930,9 +933,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         capability already has leaves it where it is. Like the class attribute, it covers what the capability sends
         mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
         prefix: they're stated in history as framed data at that authority, never in the application's voice. It
-        doesn't cover its tool definitions: an MCP server's tool names and descriptions still reach the model as the
-        server wrote them. On a container or wrapper, it lowers the whole subtree: each capability inside keeps the
-        lower of its own authority and `authority`.
+        doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability below
+        `'operator'`, whose server's tools are called through one gate tool, with their catalog sent as data
+        (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)). On a container or
+        wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own authority and
+        `authority`, so an `MCP` inside a wrapper lowered below `'operator'` goes through the gate tool too.
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))
 
@@ -944,9 +949,21 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         nothing about what it can say, so it carries no authority, rather than failing a capability that never
         enqueues a capability part.
         """
-        authority: Authority = self.authority if self.authority in _AUTHORITIES else 'none'
+        # A subclass can declare `authority` as a mapping of paths to levels, which the base's type doesn't say.
+        own = cast('Authority | Mapping[str, Authority]', self.authority)
+        if isinstance(own, Mapping):
+            # Only a workspace capability's `authority` maps paths to levels: what it enqueues itself gets the working
+            # directory's, `'.'`, which is `'operator'` when left out. Another capability's mapping means something
+            # else, so it carries no authority.
+            own = own.get('.', 'operator') if self._supplies_workspace else 'none'
+        authority: Authority = own if own in _AUTHORITIES else 'none'
         ceiling = self._authority_ceiling
         return authority if ceiling is None else _lower_authority(authority, ceiling)
+
+    @property
+    def _supplies_workspace(self) -> bool:
+        """Whether this capability supplies a workspace, by overriding `get_workspace`."""
+        return type(self).get_workspace is not AbstractCapability.get_workspace
 
     def _lowered_instruction_sources(
         self, *, wrappers_relay: bool = True
@@ -986,6 +1003,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
                 stacklevel=2,
             )
         return [replace(source, own=False) for source in sources]
+
+    def _gate_wording(self) -> GateWording:
+        """How the gate tool for this capability's below-`'operator'` definitions names it, in text the framework writes."""
+        return GateWording()
 
     def _keep_authority(self, resolved: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Carry this instance's authority to what its `for_run` or `for_agent` returned.
@@ -1370,11 +1391,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         native compaction's request don't get the settings yet
         ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
 
-        Any agent run started inside the run, such as a capability's summary or review, or a run a history processor
-        or output validator starts, is asked about too, after the capabilities of the runs it was started in, so check
-        `model` before adding a credential that only one provider should see. A run a tool or an output function
-        starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing run's
-        capabilities, whichever toolset runs it: it may send its requests to another model or provider, so a
+        Any agent run started by the run's own steps and hooks, such as a capability's summary or review, or a run a
+        history processor or output validator starts, is asked about too, after the capabilities of the runs it was
+        started in, so check `model` before adding a credential that only one provider should see. A run a tool or an
+        output function starts, such as a sub-agent it delegates or hands off to, isn't asked about by the enclosing
+        run's capabilities, whichever toolset runs it, and neither is a run the application starts in its own code
+        around the run: inside an open `agent.iter()` or `agent.run_stream()` block, in a task created there, or
+        after the run (code a hook runs around a run it started is the hook's, so a run started there is asked
+        about by the hook's run). Such a run may send its requests to another model or provider, so a
         sub-agent that should get the same settings is passed them explicitly, with its own capability or
         `model_settings`. `model` is the model the request is handed to: a
         [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] is asked about once, and the settings are sent
@@ -1710,12 +1734,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         returning stops being active at the step that drops it: this fires for it as that step is prepared, before the
         step's model request and before the capability's toolsets are exited, and not again when the run ends.
 
+        An explicit unload fires this hook when the unload takes effect, not when it is queued. Loading the
+        capability again calls `on_activate` again.
+
         It fires once per activation. It isn't called for a capability whose `on_activate` raised, or that was never
         activated.
 
         If it raises, the other capabilities deactivated at the same point still are, and the exception is raised once
-        all of them were: several are raised together in an `ExceptionGroup`. At a step that drops a capability, it's
-        raised from that step, so it ends the run as an error from any other hook would. When the run is cancelled, the
+        all of them were: several are raised together in an `ExceptionGroup`. If an explicit unload or a per-step drop
+        triggers the hook, the error propagates from that step. Cleanup isn't retried at run end. When the run is cancelled, the
         cancellation is what the run raises, not the exception from this hook.
 
         Like `on_activate`, this runs in workflow code in a durable run, so it runs again when the run replays, at the
@@ -1935,6 +1962,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         # Containers and wrappers only reach here for a capability that has its own `process_history`.
         previous = request_context.messages
         messages = await _process_history_held(self, ctx, list(previous))
+        # A revocation outlives whatever the processor dropped, as it outlives compaction.
+        messages = keep_revocations_after_processing(previous, messages, deferred_ids=deferred_capability_ids(ctx))
         request_context.messages = messages.copy()
         ctx.messages[:] = messages
         # A `before_model_request` may still append to history the deprecated way.

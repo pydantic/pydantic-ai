@@ -268,8 +268,11 @@ the model. Below `"operator"`, Pax lowers the server's capability with
 instructions. An on-demand server below `"operator"` is left out of the catalog: its entry goes out as
 framed data at its authority, reading `Tools from the NAME MCP server.` rather than its
 `description` or its own instructions, and the model still loads it by its id.
-An unrecognized value is an error. Its tool names and descriptions
-still reach the model as the server wrote them.
+An unrecognized value is an error. Below `"operator"` (at `"user"` or `"none"`), the server's tool
+names and descriptions don't reach the model as tool definitions either: it gets
+one `call_mcp_<hash>_tool` gate tool (named by a hash of the server id, which stays out of tool definitions) and the server's tools as a catalog sent as data.
+Because the model calls them through that gate tool, the server's tools are no longer
+callable from code mode's `run_code` or through `ToolBridge`.
 
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
