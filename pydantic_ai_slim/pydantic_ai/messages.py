@@ -6609,11 +6609,10 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         description: str | None = None,
         note: str | None = None,
         attributes: Sequence[str] | None = None,
-        compaction_survival: CompactionSurvival | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
-        if compaction_survival is not None:
+        if kwargs.get('compaction_survival') is not None:
             raise UserError(
                 f'`StatePart` subclass {cls.__qualname__} declares `compaction_survival`, which state needs no policy '
                 'for: the framework states the current value of every key again after a compaction on its own.'
