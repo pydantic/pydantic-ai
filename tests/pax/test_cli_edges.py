@@ -141,6 +141,71 @@ def test_cli_recovers_unsupported_theme_without_losing_unknown_settings(
         assert dict(connection.execute('SELECT key, value_json FROM settings')) == saved
 
 
+@pytest.mark.parametrize('args', [[], ['config', 'show']])
+def test_cli_names_each_rejected_saved_setting_and_how_to_clear_it(
+    tmp_path: Path, run_cli: CliRunner, args: list[str]
+) -> None:
+    path = tmp_path / 'config.db'
+    # Saved out of alphabetical order, as a later `/set` would leave them; Pax names them sorted.
+    saved = {'run.request_limit': '0', 'model': '"test"', 'display.theme': '"light"'}
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.executemany('INSERT INTO settings VALUES (?, ?)', saved.items())
+    result = run_cli('--database', str(path), *args, cwd=tmp_path)
+    assert result.returncode == 2, result.stderr
+    lines = result.stderr.splitlines()
+    # The reset names this `--database`, so it clears the setting that stopped this launch.
+    reset = f'pax --database {path.resolve()} config reset'
+    assert lines[0].startswith('pax: saved setting display.theme is invalid: Unknown theme: light. Choose from: ')
+    assert lines[0].endswith(f'Run `{reset} display.theme` to fix it.')
+    assert lines[1:] == [
+        'pax: saved setting run.request_limit is invalid: Input should be greater than 0. '
+        f'Run `{reset} run.request_limit` to fix it.'
+    ]
+    # `run.request_limit` is otherwise changed only from a session, which cannot start while its value is rejected.
+    for command in (['config', 'reset', 'display.theme'], ['config', 'reset', 'run.request_limit'], args):
+        result = run_cli('--database', str(path), *command)
+        assert result.returncode == 0, result.stderr
+    assert SettingsStore(path).overrides() == {'model': 'test'}
+
+
+def test_cli_reset_hint_names_the_command_and_leaves_out_the_default_database(
+    tmp_path: Path, run_cli: CliRunner
+) -> None:
+    """Under `python -m`, the hint still names the installed command, and the default database needs no `--database`."""
+    from pydantic_ai_pax.paths import config_dir
+
+    path = config_dir() / 'config.db'
+    path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.execute("INSERT INTO settings VALUES ('run.request_limit', '0')")
+    result = run_cli('config', 'show', cwd=tmp_path, prog='__main__.py')
+    assert result.returncode == 2, result.stderr
+    assert result.stderr == (
+        '__main__.py: saved setting run.request_limit is invalid: Input should be greater than 0. '
+        'Run `pax config reset run.request_limit` to fix it.\n'
+    )
+
+
+def test_cli_names_a_rejected_saved_setting_without_a_command_it_cannot_quote(
+    tmp_path: Path, run_cli: CliRunner
+) -> None:
+    """A database path no shell quoting carries intact gets no reset command to paste, only the setting's name."""
+    folder = tmp_path / "it's"
+    folder.mkdir()
+    path = folder / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.execute("INSERT INTO settings VALUES ('run.request_limit', '0')")
+    result = run_cli('--database', str(path), 'config', 'show', cwd=tmp_path)
+    assert result.returncode == 2, result.stderr
+    assert result.stderr == 'pax: saved setting run.request_limit is invalid: Input should be greater than 0.\n'
+
+
 @pytest.mark.parametrize(
     'args',
     [

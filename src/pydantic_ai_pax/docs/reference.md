@@ -96,7 +96,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `--stock` | With `pax acp`, serve `open_stock_agent` alone without saved or drop-in plugins; see [Serving it over ACP](#serving-it-over-acp) |
 | `--version` | Print the installed Pax version, plus the commit for a `main` install, and exit |
 | `--database PATH` | Use another settings database (and session folder) |
-| `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
+| `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too. `pax config reset KEY` still clears a saved value this build rejects, which never applies |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
@@ -2610,7 +2610,8 @@ build: this build skips unsupported names, preserving their raw values when
 reading or changing unrelated settings. A future-only list shows no figures.
 Explicit layout replacement or reset replaces the whole saved value. Missing
 settings use the default; older builds that do not know this setting ignore it
-and preserve its saved value. Other invalid saved values remain errors.
+and preserve its saved value. Other invalid saved values remain errors: Pax
+names each one, keeps it saved, and `pax config reset KEY` clears it.
 `pax config reset display.footer_fields` removes the saved override.
 
 The optional `assistant_age` field reads `last text: 2m 3s`. Only a nonempty

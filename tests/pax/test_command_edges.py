@@ -1,6 +1,8 @@
 """Invalid commands and completion boundaries through the public registry."""
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -258,6 +260,25 @@ def test_clai2_from_a_shell_can_still_narrow_what_the_agent_may_do(
     store.set('run.permissions', 'full')
     _clai2(monkeypatch, store, 'config', 'reset', 'run.permissions')
     assert store.overrides() == {}
+
+
+def test_clai2_from_a_shell_resets_only_a_saved_value_this_build_rejects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pax cannot start to run `/config`, so the shell may clear the rejected value, but not set a new one."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.instructions', 'Be brief.')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO settings VALUES (?, ?)', ('run.permissions', '"yolo"'))
+    with pytest.raises(SystemExit) as error:
+        _clai2(monkeypatch, store, 'config', 'set', 'run.permissions', 'full')
+    assert error.value.code == 2
+    assert 'saved setting run.permissions is invalid' in capsys.readouterr().err
+    with pytest.raises(SystemExit) as error:
+        _clai2(monkeypatch, store, 'config', 'reset', 'run.instructions')
+    assert error.value.code == 2
+    _clai2(monkeypatch, store, 'config', 'reset', 'run.permissions')
+    assert store.overrides() == {'run.instructions': 'Be brief.'}
 
 
 def test_pax_plugins_list_shows_what_a_session_lists(tmp_path: Path, run_cli: CliRunner) -> None:

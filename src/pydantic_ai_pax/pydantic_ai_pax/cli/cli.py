@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
+from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, get_args
 
 from pydantic_ai_pax.cli import config_env
 from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loading_after_trust, untrusted_notice
@@ -456,7 +456,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     served = _web_handoff(_pop_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB))
     moved_to = _pop_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE)
     handed_only = _pop_env(_RELAUNCH_ONLY, _LEGACY_RELAUNCH_ONLY)
-    worktree = launched = launch_folder = None
+    worktree = launched = launch_folder = store = None
     resumable: list[tuple[str, Path]] = []
     try:
         store = SettingsStore(args.database, typed_paths=args.database_as_typed)
@@ -576,7 +576,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
-        parser.error(str(exc))
+        _launch_error(parser, exc, store=store)
     except KeyboardInterrupt:
         if _interrupt_fails(args):
             raise SystemExit(130) from None
@@ -664,6 +664,27 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
     finally:
         gc.freeze()
         gc.enable()
+
+
+def _launch_error(parser: argparse.ArgumentParser, exc: Exception, *, store: 'SettingsStore | None') -> NoReturn:
+    """Exit for `exc`, naming each saved setting that stops Pax from starting and the command that clears it.
+
+    The command names the same program and settings database as a resume command does.
+    """
+    from pydantic import ValidationError
+
+    from pydantic_ai_pax.cli.install import command_name, database_argv
+
+    if store is not None and isinstance(exc, ValidationError) and (invalid := store.invalid()):
+        reset = [command_name(), *database_argv(store.path), 'config', 'reset']
+        lines: list[str] = []
+        for key, why in invalid.items():
+            # A path no quoting carries intact gets no command to paste, as a resume command does not.
+            command = _shell_command([*reset, key])
+            fix = f' Run `{command}` to fix it.' if command is not None else ''
+            lines.append(f'{parser.prog}: saved setting {key} is invalid: {why.rstrip(".")}.{fix}\n')
+        parser.exit(2, ''.join(lines))
+    parser.error(str(exc))
 
 
 def _load_launch_dotenv(args: argparse.Namespace, launch: Path, trust: 'WorkspaceTrust') -> Path | None:
