@@ -961,7 +961,10 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
             assert isinstance(await anext(messages), Snapshot)
             service.hub.publish(DialogClosed(id='settings'))
             service.hub.publish(SessionsChanged())
-            assert isinstance(await anext(messages), SessionsChanged)
+            next_message = await anext(messages)
+            if isinstance(next_message, LiveChanged):
+                next_message = await anext(messages)
+            assert isinstance(next_message, SessionsChanged)
 
 
 async def test_an_unknown_workspace_keeps_no_lock(tmp_path: Path) -> None:
@@ -1001,6 +1004,22 @@ async def test_a_live_change_queued_before_a_switch_does_not_end_the_stream(tmp_
             message = await anext(received, None)
         assert isinstance(message, LiveChanged), 'the stream ended while the session was still live'
         assert [entry.id for entry in message.sessions] == [before]
+
+
+async def test_local_client_receives_snapshot_before_live_changed(tmp_path: Path) -> None:
+    """`LocalClient.messages()` yields `Snapshot` before the `LiveChanged` triggered by watching the session."""
+    async with parent(tmp_path, workspaces=False) as made:
+        service = made.service
+        session = await service.live.new(directory=tmp_path)
+        await service.live.new(directory=tmp_path)  # Becomes `_default_id()`, leaving `session` unkept.
+        channel = service.channel(session)
+        assert not next(entry.kept for entry in service.live_message().sessions if entry.id == channel.id)
+
+        async with LocalClient(service, session.id).messages() as messages:
+            assert isinstance(await anext(messages), Snapshot)
+            live = await anext(messages)
+        assert isinstance(live, LiveChanged)
+        assert next(entry.kept for entry in live.sessions if entry.id == channel.id)
 
 
 async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
