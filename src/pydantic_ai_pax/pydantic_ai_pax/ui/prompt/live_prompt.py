@@ -1252,22 +1252,20 @@ class LivePrompt:
             # Esc stops the edit rather than interrupting, so the edit's keys replace the Esc hint.
             keys = self.working_keys()
             candidates = [[elapsed, *keys], keys, [stop_editing]]
-        elif self._closes_on_escape():
-            # Esc closes the search or suggestions first, so the Esc hint waits until they close.
-            keys = self.working_keys()
-            candidates = [[elapsed, *keys], keys]
         else:
-            # Esc, unlike Ctrl+C, never counts toward the double press that quits.
-            candidates = [[elapsed, interrupt]]
+            # Esc closes the search or suggestions first, so the Esc hint waits until they close. Esc, unlike
+            # Ctrl+C, never counts toward the double press that quits.
+            esc = [] if self._closes_on_escape() else [interrupt]
+            candidates = [[elapsed, *esc]]
             # Queue and steer hints only matter once there is something to send.
             if keys := self.working_keys():
-                candidates = [[elapsed, interrupt, *keys], [elapsed, *keys], keys]
-                if self.queued_messages and self.questions.menu is None:
+                candidates = [[elapsed, *esc, *keys], [elapsed, *keys], keys]
+                # History search takes Ctrl+N as a search key, so the steer hint shows only outside it.
+                if self.queued_messages and self.questions.menu is None and self.buffer.search is None:
                     # Ctrl+N is the first hint to give way when the row is full.
-                    candidates.insert(
-                        0, [elapsed, interrupt, *keys, controls.hint('steer-next').render(separator=' to ')]
-                    )
-            candidates.append([interrupt])
+                    candidates.insert(0, [elapsed, *esc, *keys, controls.hint('steer-next').render(separator=' to ')])
+            if esc:
+                candidates.append(esc)
         title = truncate(head + glyph, width)
         for parts in candidates:
             candidate = f'{head}{glyph} {" · ".join(parts)} '

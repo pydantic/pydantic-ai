@@ -853,9 +853,14 @@ async def test_esc_closes_history_search_or_suggestions_before_it_interrupts(
     """
     async with editor() as (live, _, _):
         async with running(live) as completed:
+            live.console.width = 200
+            live.submit('follow-up')
             await _open_overlay(live, monkeypatch, overlay)
             # The working title names Esc only once Esc would interrupt.
-            assert not any('Esc to interrupt' in Text.from_ansi(row).plain for row in live.frame())
+            title = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
+            assert 'Esc to interrupt' not in title
+            # Ctrl+N still steers the queued prompt past open suggestions; history search takes it as a search key.
+            assert ('Ctrl+N to steer next' in title) == (overlay == 'suggestions')
             draft = live.buffer.text
             live.feed('escape')
             assert live.interrupts.active, 'the Esc that closed the overlay cancelled the turn'
