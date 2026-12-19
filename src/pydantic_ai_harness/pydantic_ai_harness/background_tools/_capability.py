@@ -296,12 +296,16 @@ def _format_background_cancelled(tool_name: str, task_id: str, reason: str | Non
     return make_background_result(tool_name, task_id, message, failed=True)
 
 
-def _skipped_result(result: Any) -> Any:
-    """A skip's result as core delivers it: a `ToolDenied`'s message, not the object itself."""
-    return result.message if isinstance(result, ToolDenied) else result
+def _skipped_delivery(result: Any) -> tuple[Any, str | None]:
+    """A skip's result and frame outcome as core delivers them: a `ToolDenied`'s message with `'denied'`."""
+    if isinstance(result, ToolDenied):
+        return result.message, 'denied'
+    return result, None
 
 
-def _format_background_result(tool_name: str, task_id: str, result: Any) -> BackgroundToolResultPart:
+def _format_background_result(
+    tool_name: str, task_id: str, result: Any, *, outcome: str | None = None
+) -> BackgroundToolResultPart:
     """The call's result as model-visible content: the return value, its files, then any `ToolReturn.content`."""
     if isinstance(result, ToolReturn):
         return_value: object = result.return_value
@@ -328,7 +332,7 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
         else:
             merged.append(item)
     body = merged[0] if len(merged) == 1 and isinstance(merged[0], str) else merged
-    return make_background_result(tool_name, task_id, body, metadata=metadata)
+    return make_background_result(tool_name, task_id, body, metadata=metadata, outcome=outcome)
 
 
 async def _propagate_requested_cancellation() -> None:
@@ -1189,10 +1193,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 # A hook skipped the call, so its body never ran for core to count it. Count it here, as core
                 # does for a skip; the run's finally still releases the reservation, leaving one count.
                 record_tool_call(ctx.usage)
+                skipped, outcome = _skipped_delivery(exc.result)
                 completion = _Completion(
                     tool_name,
                     ctx.max_retries,
-                    _format_background_result(tool_name, task_id, _skipped_result(exc.result)),
+                    _format_background_result(tool_name, task_id, skipped, outcome=outcome),
                     dispatched,
                     succeeded=True,
                 )

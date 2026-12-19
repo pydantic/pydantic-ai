@@ -222,7 +222,7 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] (adjacent text joined on separate
   lines) in a `<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame (adding `outcome="failed"` on handled
-  failures), with a note that the tool wrote it, so the model can tell it apart from user or
+  failures and `outcome="denied"` when a hook refuses a call), with a note that the tool wrote it, so the model can tell it apart from user or
   application text. Text imitating the frame's own tag or an application frame such as `<system>` is
   left in place with the same authorship note, so it cannot close the frame or spoof the
   application.

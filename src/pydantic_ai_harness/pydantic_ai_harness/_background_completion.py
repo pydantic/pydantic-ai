@@ -38,7 +38,8 @@ class BackgroundToolResultPart(
     """The id of the call the "running in background" reply announced."""
 
     outcome: str | None = None
-    """`'failed'` for a call that failed, like [`ToolReturnPart.outcome`][pydantic_ai.messages.ToolReturnPart.outcome]."""
+    """`'failed'` for a call that failed, or `'denied'` for a call a hook refused, like
+    [`ToolReturnPart.outcome`][pydantic_ai.messages.ToolReturnPart.outcome]."""
 
 
 def make_background_result(
@@ -48,6 +49,7 @@ def make_background_result(
     *,
     failed: bool = False,
     metadata: dict[str, Any] | None = None,
+    outcome: str | None = None,
 ) -> BackgroundToolResultPart:
     """A background call's result, written by the tool, with its `ToolReturn.metadata`, which isn't sent to the model."""
     return BackgroundToolResultPart(
@@ -56,7 +58,7 @@ def make_background_result(
         source=ToolResultSource(tool_name=tool_name, tool_call_id=tool_call_id),
         tool_name=tool_name,
         tool_call_id=tool_call_id,
-        outcome='failed' if failed else None,
+        outcome=outcome if outcome is not None else ('failed' if failed else None),
     )
 
 

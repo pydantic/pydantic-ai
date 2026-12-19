@@ -753,6 +753,7 @@ The user wants you to delete X.\
         assert _follow_up_seen(
             result.all_messages(), 'A permission rule denied this command, so it did not run. Do not retry it.'
         )
+        assert [part.outcome for part in _results(result.all_messages())] == ['denied']
         # The denied `git push` never reached `Shell`: in this non-repository directory it would have failed there.
         assert not any('not a git repository' in text for text in _prompt_texts(result.all_messages()))
         assert result.output == 'done'
