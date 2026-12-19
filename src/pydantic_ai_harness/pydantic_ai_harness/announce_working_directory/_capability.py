@@ -7,9 +7,48 @@ from dataclasses import dataclass, field, replace
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.workspaces import WorkspaceUnavailableError
+from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
 
 _ID = 'announce_working_directory'
+
+
+async def _ask_working_directory(ctx: RunContext[AgentDepsT]) -> str | None:
+    """The line naming the workspace's working directory, or `None` when there is no workspace to ask."""
+    try:
+        return f'The working directory is `{await ctx.workspace.working_dir()}`.'
+    except WorkspaceUnavailableError:
+        # No workspace, or one that is gone: the first tool call reports why.
+        return None
+
+
+@dataclass
+class LoadedWorkingDirectory:
+    """What a deferred `FileSystem` or `Shell` says about the working directory in its own loaded instructions.
+
+    It's resolved when the capability loads, which is when the workspace starts, and once per run like
+    `AnnounceWorkingDirectory`'s line: the capability gives each run a fresh one. An active `AnnounceWorkingDirectory`
+    (one of yours, or one an always-on `FileSystem` or `Shell` brought) already states the line, so there's none here.
+    """
+
+    _line: str | None = field(default=None, init=False, repr=False)
+    _asked: bool = field(default=False, init=False, repr=False)
+
+    async def __call__(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        # Decided once per run: a workspace that goes away, or an announcer loaded later, mustn't rewrite the block.
+        if not self._asked:
+            self._asked = True
+            if any(
+                isinstance(capability, AnnounceWorkingDirectory) and capability_id in ctx.active_capability_ids
+                for capability_id, capability in ctx.capabilities.items()
+            ):
+                return None
+            try:
+                self._line = await _ask_working_directory(ctx)
+            except WorkspaceError:
+                # A failed probe (a Docker command's output, say) is left out rather than raised from instructions,
+                # which stream to the client: the announcement is optional, and the first tool call reports what's wrong.
+                self._line = None
+        return self._line
 
 
 @dataclass(kw_only=True)
@@ -45,9 +84,5 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
         # Asked once per run: a workspace that goes away partway through mustn't rewrite the prompt's prefix.
         if not self._asked:
             self._asked = True
-            try:
-                self._line = f'The working directory is `{await ctx.workspace.working_dir()}`.'
-            except WorkspaceUnavailableError:
-                # No workspace, or one that is gone: the first tool call reports why.
-                self._line = None
+            self._line = await _ask_working_directory(ctx)
         return self._line

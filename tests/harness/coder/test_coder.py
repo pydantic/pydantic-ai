@@ -58,7 +58,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
-from pydantic_ai_harness import ArtifactScanner, coder
+from pydantic_ai_harness import ArtifactScanner, HarnessDeprecationWarning, coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
 from pydantic_ai_harness.compaction import ClearToolResults, CompactOnRequest, SummarizingCompaction
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
@@ -222,9 +222,7 @@ async def test_coder_reads_skills_from_the_working_directory_only(tmp_path: Path
 async def test_coder_offers_a_skill_below_operator_authority_as_data(tmp_path: Path) -> None:
     _write_skill(tmp_path / '.agents' / 'skills', 'review', 'Project review.')
     _write_skill(tmp_path / '.claude' / 'skills', 'release', 'Project release.')
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'.claude': 'none'}
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.claude': 'none'})
 
     instructions, tools = await _first_request(workspace)
 
@@ -967,7 +965,9 @@ def test_coder_spec_forwards_every_option(monkeypatch: pytest.MonkeyPatch) -> No
     }
 
 
-def test_coder_spec_still_takes_a_task_control() -> None:
+def test_coder_spec_still_takes_the_deprecated_workspace_and_a_task_control() -> None:
+    with pytest.warns(HarnessDeprecationWarning, match='workspace'):
+        assert isinstance(Coder[None].from_spec('./project'), Coder)
     control = TaskControl()
     coder = Coder[None].from_spec(task_control=control)
     assert next(c for c in coder.capabilities if isinstance(c, SubAgents)).task_control is control

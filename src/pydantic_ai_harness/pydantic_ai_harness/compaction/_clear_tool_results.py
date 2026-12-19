@@ -10,6 +10,7 @@ from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, Comp
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     handler_result,
@@ -40,6 +41,16 @@ can. It's above `CompactionThreshold`'s default `0.85`, so past that threshold a
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
+@positional_args_deprecated(
+    'max_messages',
+    'max_tokens',
+    'keep_pairs',
+    'placeholder',
+    'exclude_tools',
+    'clear_tool_inputs',
+    'min_clear_tokens',
+    'tokenizer',
+)
 @dataclass
 class ClearToolResults(AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of old tool results.

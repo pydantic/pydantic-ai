@@ -390,9 +390,11 @@ async def run_persistent_command(
 
     The wait is the launcher's: one workspace call that returns when the command exits or the wait ends. In a
     durable unit with a timeout of its own (a Temporal activity) the wait is cut to end in time for the call to
-    return before the unit times out. Where the call emits no events (see `event_ctx`), it stays that one workspace call,
-    so a durable engine that records workspace calls replays the same ones; where it does, the output is emitted as it
-    is written, from a task beside it.
+    return before the unit times out. Where the call emits no events (see `event_ctx`), or runs in durable workflow
+    code that records each workspace call as an operation of its own (a DBOS workflow, which runs function tools
+    inline), it stays that one workspace call, so the engine replays the same ones, and the output is emitted once the
+    wait ends. Elsewhere, the output is emitted as it is written, from a task beside it: how many times that task reads
+    the log depends on timing, so recorded reads would not replay.
 
     A call that fails or is cancelled stops and removes its job, as it cannot return the handles,
     except when the engine abandoned the unit to run it again: the next attempt attaches to the job. A retry did
@@ -431,7 +433,12 @@ async def run_persistent_command(
     )
 
     job, output = await _launch(
-        ctx, directory, start, command=command, output_for=output_for, streaming=foreground and events is not None
+        ctx,
+        directory,
+        start,
+        command=command,
+        output_for=output_for,
+        streaming=foreground and events is not None and not ctx.durability.runs_function_tools_inline,
     )
     command_id = ctx.workspace.paths.basename(job.directory)
 
