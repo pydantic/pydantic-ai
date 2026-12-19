@@ -9,8 +9,6 @@ Explore and plan with read-only tools and bundled [`Planning`](planning.md) unti
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/plan_mode/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Overview
 
 `PlanMode` is a combined capability pairing a planning tool filter (`PlanModeGuard`) with [`Planning`](planning.md). While active:

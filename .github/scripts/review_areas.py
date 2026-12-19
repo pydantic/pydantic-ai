@@ -192,7 +192,7 @@ AREAS: tuple[Area, ...] = (
         id='pax',
         scope='Pax, the coding agent product: its CLI, runtime, plugins, web control UI and ACP server.',
         doc='src/pydantic_ai_pax/AGENTS.md',
-        floor=_floor(r'src/(pydantic_ai_pax|pydantic_clai2)/.*|tests/pax/.*'),
+        floor=_floor(r'src/pydantic_ai_pax/.*|tests/pax/.*'),
     ),
     Area(
         id='evals-graph',

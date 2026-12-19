@@ -10,8 +10,6 @@ description: "Make Pydantic AI agents durable with Temporal, running model reque
 
 Import [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] and its supporting types from `pydantic_ai_harness.temporal`, and install the `pydantic-ai-harness[temporal]` extra. The code lives in `pydantic_ai.durable_exec.temporal` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.temporal` keep working until v3, and switching between them doesn't change any recorded activity name. The deprecated `TemporalAgent` is not re-exported here; it stays importable from the core path until v3.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Durable Execution
 
 In Temporal's durable execution implementation, a program that crashes or encounters an exception while interacting with a model or API will retry until it can successfully complete.
