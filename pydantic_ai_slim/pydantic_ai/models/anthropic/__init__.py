@@ -4389,8 +4389,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
+            # A server type that isn't an image (an error page served as `text/html`) says nothing about the bytes.
+            media_type = downloaded['data_type']
+            if not media_type.startswith('image/'):
+                media_type = item.media_type
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
-                downloaded['data'], item.media_type, include_citations=include_citations
+                downloaded['data'], media_type, include_citations=include_citations
             )
         return BetaImageBlockParam(source={'type': 'url', 'url': item.url}, type='image')
 

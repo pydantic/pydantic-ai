@@ -21,6 +21,7 @@ import httpx2
 import pytest
 import yaml
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 from pydantic_ai import (
     Agent,
@@ -91,7 +92,11 @@ from pydantic_ai.messages import (
     ToolSearchReturnPart,
     UploadedFile,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import (
+    ModelRequestContext,
+    ModelRequestParameters,
+    _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import (
@@ -134,6 +139,7 @@ from .conftest import (
     content_blocks,
     json_objects,
     message_shape,
+    mock_downloads,
 )
 from .mock_async_stream import MockAsyncStream
 
@@ -4400,7 +4406,7 @@ async def test_image_url_force_download() -> None:
     with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'\x89PNG\r\n\x1a\n fake image data',
-            'content_type': 'image/png',
+            'data_type': 'image/png',
         }
 
         messages = [
@@ -4424,6 +4430,42 @@ async def test_image_url_force_download() -> None:
 
         mock_download.assert_called_once()
         assert mock_download.call_args[0][0].url == 'https://example.com/image.png'
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'content_type', 'media_type'),
+    [
+        pytest.param('https://93.184.215.14/photo.jpg', 'image/png', 'image/png', id='server-type-wins-over-extension'),
+        pytest.param('https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', 'image/webp', id='parameters'),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/png', 'image/png', id='no-extension'),
+        pytest.param('https://93.184.215.14/photo.jpg', 'application/octet-stream', 'image/jpeg', id='generic-type'),
+        pytest.param('https://93.184.215.14/photo.jpg', 'text/html', 'image/jpeg', id='non-image-type'),
+    ],
+)
+async def test_image_url_force_download_media_type(
+    url: str, content_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A force-downloaded image is sent with the server's image type, else the type its URL implies.
+
+    Not a VCR test: it needs an image CDN that serves a type other than its URL's extension, which no provider
+    endpoint can be made to record.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'\x89PNG\r\n\x1a\n', headers={'content-type': content_type}, request=request
+        ),
+    )
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key='test-key'))
+    messages = [ModelRequest(parts=[UserPromptPart(content=[ImageUrl(url=url, force_download=True)])])]
+
+    with _open_request_download_budget():
+        _, mapped = await m._map_message(messages, ModelRequestParameters(), {})  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+
+    assert content_blocks({'messages': to_jsonable_python(mapped)}, 'image') == [
+        {'type': 'image', 'source': {'type': 'base64', 'media_type': media_type, 'data': 'iVBORw0KGgo='}}
+    ]
 
 
 async def test_image_url_no_force_download() -> None:
