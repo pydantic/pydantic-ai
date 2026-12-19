@@ -53,6 +53,7 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilitySource,
     CompactionPart,
+    CompactionSurvival,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -2019,6 +2020,19 @@ def test_a_state_part_subclass_cannot_declare_a_tag():
         pass
 
     assert ConfigDiff(key='config', content='x', source=UserSource()).kind == 'app.config_diff'
+
+
+def test_a_state_part_subclass_cannot_declare_compaction_survival():
+    """A survival policy is refused: the framework states each key's current value again after a compaction itself.
+
+    A policy would add the stored statement back as it was, ahead of that restatement.
+    """
+    with pytest.raises(UserError, match='declares `compaction_survival`'):
+
+        class Board(  # pyright: ignore[reportUnusedClass]
+            StatePart, namespace='tasks', compaction_survival=CompactionSurvival(keep_latest_by=('key',))
+        ):
+            pass
 
 
 def test_a_state_part_subclass_requires_a_namespace():

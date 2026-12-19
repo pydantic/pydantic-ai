@@ -439,6 +439,7 @@ The class arguments declare the part's kind and, for a data kind, what its frame
 | `note` | Data kinds only. What goes with each data part in the application's voice. Leave it out (`None`) for the default: who wrote the content, and that it has no authority. Or give a fixed sentence naming its frame with `{frame}` exactly once, which renders as the frame's opening tag, such as `<pyai:data kind="reviewer.feedback" reviewer="loop_check">`: it replaces the "no authority" ending, and who wrote the content follows it. Name the frame, never its position: providers order system and user content their own way. |
 | `attribution_only` | Data kinds only. `True` for a note that says only who wrote the content, for a kind whose content another note already tells the model to follow. It can't be combined with `note`. A separate argument, so earlier versions that don't know it still load the part, with the default note. |
 | `tag` | Data kinds only, and no longer rendered: every data part's frame is `<pyai:data>`, which no capability can declare since the `pyai:` prefix is reserved. Keep declaring one for now: earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new histories unreadable by them, such as during a rolling deploy. |
+| `compaction_survival` | A [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival] whose `keep_latest_by` names the typed fields that key the parts of the kind whose latest one [survives compaction](#surviving-compaction), or `()` for the single latest part of the kind. |
 
 A data part from the example reaches the model as its note, then the framed content:
 
@@ -565,6 +566,50 @@ Capability parts are stored in the message history like any other part, so they 
 The [UI adapters](../ui/overview.md) keep capability parts on the server: they aren't sent to the frontend, even with `manage_system_prompt='client'`, and [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops one a client sends back whatever `strip_system_prompts` says, since a client could write one in the application's voice. A conversation whose model should keep seeing them keeps its history on the server, for example with [conversation storage](../persistence.md).
 
 Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart], or with user text that contains something that looks like a framework frame (such as a `<system>` tag), emits a `UserWarning` pointing here. Application code, such as a tool registered on the agent or a function registered with [`Hooks`][pydantic_ai.capabilities.Hooks], enqueues either as before.
+
+### Surviving compaction {#surviving-compaction}
+
+A [compaction](compaction.md) replaces the history before it with a summary, so a part the model should keep seeing, such as a memory snapshot or the latest handoff note from each sub-agent, would be gone from the next request. This is for parts your code enqueues and stores, which nothing computes again: for a value your code can compute before each request, such as the state of a task board, use [state](#state) instead, which states the current value again after a compaction on its own, and can't be combined with `compaction_survival`. A kind whose latest part must stay declares `compaction_survival` with a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival], whose `keep_latest_by` names the typed fields whose values tell its parts apart:
+
+```python {title="surviving_compaction.py"}
+from dataclasses import dataclass
+
+from pydantic_ai import CompactionSurvival, DataCapabilityPart
+
+
+@dataclass(kw_only=True)
+class HandoffNotePart(
+    DataCapabilityPart[str],
+    namespace='handoff',
+    tag='handoff_note',
+    compaction_survival=CompactionSurvival(keep_latest_by=('agent_id',)),
+):
+    agent_id: str
+
+
+print(HandoffNotePart.kind)
+#> handoff.handoff_note
+```
+
+This example keeps the latest part for each `agent_id`. To keep just one latest part across all sub-agents, pass `compaction_survival=CompactionSurvival(keep_latest_by=())`.
+
+After any compaction, including provider-native compaction, Pydantic AI checks the latest part for each key since the previous compaction. If compaction dropped it, Pydantic AI restores it as stored, [alongside any restored capability loads](compaction.md#the-compaction-hook), right after the summary or the provider's compaction response.
+
+A part with the same key that's at least as new supersedes the dropped part. For example, if a tool enqueues a newer note from the same sub-agent for the request after provider-native compaction, Pydantic AI doesn't restore the old note alongside it.
+
+To redact a part in your `compact_history` hook, replace it with a part of the same kind and key. Use `dataclasses.replace` to preserve its `record_id`, or create a fresh part. If you delete the part or change its kind or key, Pydantic AI restores the original.
+
+If your hook keeps older messages but drops newer ones, drop the older parts for the same key too. Otherwise they stay in their original messages and can appear **after** the restored latest part.
+
+A key is never retired: once a part has had a key, the latest part with that key is added again after every later compaction. So key a kind by fields with a small, bounded set of values, such as a memory scope, and not by something that keeps growing, such as a task ID.
+
+The keyed fields hold strings or integers (or `None`), and an instruction kind that declares `compaction_survival` can't have `'request'`-scoped parts. A kind without `compaction_survival` is compacted like any other part.
+
+A part gets its kind's policy when your code creates it, and stores it as its [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival], so a history loaded by a process that doesn't define the kind keeps it across compaction too.
+
+The policy a part stored is the one that applies, in both directions. Loading history never adds a policy: a part stored before its kind declared `compaction_survival` has none, and a compaction can drop it like any other part, so a stored conversation keeps sending the same messages after an upgrade. And changing a kind's `keep_latest_by` or dropping its `compaction_survival` only affects the parts created after that: the parts already stored keep surviving compaction under the policy they were created with.
+
+A subclass of a kind with `compaction_survival` has the same policy unless it passes another one. Passing `compaction_survival=None` is the same as not passing it, so it keeps the parent's policy rather than opting out.
 
 ## State the model sees {#state}
 
