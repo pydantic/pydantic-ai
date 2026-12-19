@@ -937,8 +937,7 @@ Available sub-agents:
         (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={str(tmp_path / 'AGENTS.md'): 'none'},
+            authority={'.': 'operator', str(tmp_path / 'AGENTS.md'): 'none'},
         )
         await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
         assert model.last_model_request_parameters is not None
@@ -987,8 +986,7 @@ Available sub-agents:
 
         workspace = ProbeFreeWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={str(tmp_path / 'vendor'): 'none'},
+            authority={'.': 'operator', str(tmp_path / 'vendor'): 'none'},
         )
         guidance = next(item for item in Coder[None]().capabilities if item.id == 'coder_instructions')
         ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), workspace=workspace)
@@ -1009,8 +1007,7 @@ Available sub-agents:
         (tmp_path / 'AGENTS.md').write_text('Be terse.\n')
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='none',
-            path_authority={str(tmp_path / 'AGENTS.md'): 'operator'},
+            authority={'.': 'none', str(tmp_path / 'AGENTS.md'): 'operator'},
         )
         await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
         assert model.last_model_request_parameters is not None
@@ -1025,7 +1022,7 @@ Available sub-agents:
     async def test_a_workspace_without_a_path_authority_zone_below_operator_gets_no_note(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])
         workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={str(tmp_path): 'operator'}
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.': 'operator', str(tmp_path): 'operator'}
         )
         await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
         assert model.last_model_request_parameters is not None
@@ -1047,9 +1044,7 @@ Available sub-agents:
         workspaces: list[Workspace] = [
             AuthorityWorkspace(Workspace(backend), authority='operator'),
             AuthorityWorkspace(Workspace(backend), authority='user'),
-            AuthorityWorkspace(
-                Workspace(backend), authority='operator', path_authority={str(tmp_path / 'vendor'): 'none'}
-            ),
+            AuthorityWorkspace(Workspace(backend), authority={'.': 'operator', str(tmp_path / 'vendor'): 'none'}),
             AuthorityWorkspace(Workspace(backend), authority='operator'),
         ]
         agent = Agent(TestModel(call_tools=[]), capabilities=[Coder()])

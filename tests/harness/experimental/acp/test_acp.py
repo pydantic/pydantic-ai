@@ -1843,8 +1843,8 @@ class TestPermission:
                 assert len(client.permission_requests) == count
                 assert client.permission_requests[-1].title == tool_name
                 assert client.permission_requests[-1].raw_input == {'a': 1, 'b': 2}
-        assert bridges[0] == bridges[2]
-        assert (bridges[0] == bridges[1]) is bool(prefix)
+        # Each gate tool is named for its capability's id, whatever the tools' shared prefix.
+        assert bridges[0] == bridges[2] != bridges[1]
         assert executed == ['one', 'one']
 
     async def test_allow_always_skips_the_prompt_on_later_turns(self) -> None:

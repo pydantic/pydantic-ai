@@ -187,6 +187,7 @@ from ..tools import (
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
+from ..toolsets._definition_gate import DefinitionGate, gate_catalogs, unloaded_gate_names
 from ..toolsets._dynamic import (
     DynamicToolset,
     ToolsetFunc,
@@ -4722,6 +4723,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             with _gating_deferred_wrappers(gates_deferred_wrappers):
                 toolset = run_capability.get_wrapper_toolset(toolset) or toolset
 
+        # Last, after every wrapper toolset and `prepare_tools` has shaped the definitions: where they are below
+        # `'operator'`, core offers them through one gate tool per capability or toolset, and a call to it goes back
+        # through the same wrappers as a native one. Above any durable wrapping of the leaves, so an engine still sees
+        # and runs the real tools.
+        toolset = DefinitionGate(toolset)
+
         output_toolset = output_toolset if _utils.is_set(output_toolset) else self._output_toolset
         if output_toolset is not None:
             if run_capability is not None:
@@ -5152,6 +5159,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 default_max_retries=max_tool_retries,
                 _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
             ).for_run_step(run_context)
+            await _reject_realtime_gated_tools(tool_manager.toolset, run_context)
             tool_defs = tool_manager.tool_defs
 
             # Resolve authored instructions, then fold in toolset-contributed
@@ -6321,6 +6329,31 @@ def _reject_realtime_withheld_tools(
         raise exceptions.UserError(
             f'The {model.model_name!r} realtime model keeps the tools a session opened with, so tools with '
             f'`defer_loading=True` are not supported; remove it from: {formatted_names}.'
+        )
+
+
+async def _reject_realtime_gated_tools(
+    toolset: AbstractToolset[AgentDepsT], run_context: RunContext[AgentDepsT]
+) -> None:
+    """Raise for tools whose definitions were written below `'operator'`, which a session can't offer.
+
+    A standard run offers them through a gate tool and states their catalog as framed data in history. A session has
+    no channel for that data, and the catalog must never reach it as instructions, so the gate tool would go out
+    without the catalog that says which tools it calls. Rejected up front rather than advertising a tool the model
+    can't use. That includes the tools of a deferred capability not yet loaded, which a model that takes new tools
+    mid-session (see `_realtime_deferred_capability_ids`) would otherwise be told it loaded without getting any of:
+    one the history loaded is listed here already.
+    """
+    # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
+    names = [group.name for group, _, _ in await gate_catalogs(toolset, run_context)]
+    names += await unloaded_gate_names(toolset, run_context)
+    if names:
+        namespaces = ', '.join(repr(name) for name in names)
+        raise exceptions.UserError(
+            f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
+            "can't offer: a standard run states their catalog as framed data in the message history, which a session "
+            'has no channel for yet. Use an agent without them for realtime sessions. '
+            'See https://github.com/pydantic/pydantic-ai/issues/14458.'
         )
 
 
