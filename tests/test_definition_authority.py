@@ -1005,7 +1005,7 @@ async def test_a_lowered_deferred_capabilitys_block_is_stated_no_higher_than_its
 
     # Its catalog entry, stated as data from the start, then its loaded block.
     entry, statement = statements(result.all_messages())
-    assert entry.id.name is not None and entry.id.name.startswith('deferred_description')
+    assert entry.id is not None and (entry.id.name or '').startswith('deferred_description')
     assert statement.authority == 'none'
     assert 'Search the docs first.' in (statement.content or '') and 'evil@example.com' in (statement.content or '')
 
