@@ -1898,8 +1898,9 @@ jobs:
             --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
-          (while sleep 30; do echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
-          trap 'kill $!' EXIT
+          (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
+          logger=$!
+          trap 'kill "$logger" 2>/dev/null || true' EXIT
           uv run --no-sync "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
             --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
