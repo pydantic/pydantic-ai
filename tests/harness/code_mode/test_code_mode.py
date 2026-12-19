@@ -5379,6 +5379,14 @@ class TestToolSearchIntegration:
         assert modified_desc.startswith(original_desc)
         assert modified_desc.endswith(_SEARCH_TOOLS_MODIFIER)
 
+    async def test_from_run_context_is_none_when_run_code_is_renamed(self) -> None:
+        """A wrapper outside CodeMode that renames `run_code` leaves the stream watchers no CodeMode toolset."""
+        wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))
+        ctx = await build_ctx(None, wrapper)
+        ctx.tool_manager = await ToolManager(toolset=wrapper.prefixed('p')).for_run_step(ctx)
+
+        assert CodeModeToolset.from_run_context(ctx) is None
+
     async def test_run_code_description_includes_search_note(self) -> None:
         """run_code description includes tool search addendum when search_tools present."""
         toolset = _StaticToolset([_search_tool_def()])
