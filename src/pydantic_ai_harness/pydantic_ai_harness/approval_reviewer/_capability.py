@@ -30,7 +30,6 @@ from pydantic_ai.tools import (
 
 from .._inherited_settings import inherited_run_settings
 from .._judge import (
-    TRANSCRIPT_FORMAT_NOTE,
     JudgeAnswer,
     SerializableToolSelector,
     ask_claimed,
@@ -41,6 +40,7 @@ from .._judge import (
 )
 from .._models import is_request_response_model
 from ..cheap_model import cheap_model
+from ..compaction._shared import HARNESS_HISTORY_NOTE
 from ..permissions._capability import approval_metadata, person_only_request
 
 _REVIEWER_INSTRUCTIONS = """{question}
@@ -148,9 +148,10 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     conversation_window: int = 4_000
     """Token budget for the conversation, when `include_conversation` is set.
 
-    The rendered transcript is clamped to its most recent tokens (estimated at ~4 characters
-    per token), so the reviewer sees the latest turns. The call's own arguments are always sent
-    in full.
+    The rendered transcript is clamped to this many tokens (estimated at ~4 characters per
+    token): the request that started the run, then the most recent turns, so the reviewer sees
+    what was asked even after a long tool result. The call's own arguments are always sent in
+    full.
     """
 
     on_review: Callable[[ApprovalReview], None] | None = field(default=None, repr=False)
@@ -183,7 +184,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             deps_type=type(None),
             instructions=_REVIEWER_INSTRUCTIONS.format(
                 question=self.question,
-                transcript_format=f'\n\n{TRANSCRIPT_FORMAT_NOTE}' if self.include_conversation else '',
+                transcript_format=f'\n\n{HARNESS_HISTORY_NOTE}' if self.include_conversation else '',
             ),
             output_type=JudgeAnswer,
         )

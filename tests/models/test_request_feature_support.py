@@ -282,6 +282,10 @@ DROPPED_BECAUSE: dict[tuple[str, str], str] = {
     ('GitHubCopilotModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('OpenRouterModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('SnowflakeModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
+    ('ClaudeAgentModel', 'cache_point'): (
+        'deliberate: Claude Code places its own cache breakpoints, so the transport drops `cache_control` '
+        '(`profiles/claude_agent.py`)'
+    ),
     ('HuggingFaceModel', 'native_output'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14789',
     ('MCPSamplingModel', 'prompted_output'): f'{MCP_GAP} (rides on `instruction_parts`)',
     ('MCPSamplingModel', 'instruction_parts'): MCP_GAP,

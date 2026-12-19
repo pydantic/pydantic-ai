@@ -191,15 +191,16 @@ Need deterministic, fast tests?
 |----------|--------|---------|
 | OpenAI | `openai:` | `openai:gpt-5.2` |
 | Anthropic | `anthropic:` | `anthropic:claude-sonnet-4-6` |
+| Your own Claude account, through Claude Code (your own use only) | `claude-agent:` | `claude-agent:claude-sonnet-5-5` |
 | Google (Gemini API) | `google:` | `google:gemini-3-pro-preview` |
 | Google Interactions | `google-interactions:` | `google-interactions:gemini-4-hydrogen` |
 | Google Cloud | `google-cloud:` | `google-cloud:gemini-3-pro-preview` |
 | Groq | `groq:` | `groq:llama-3.3-70b-versatile` |
 | Mistral | `mistral:` | `mistral:mistral-large-latest` |
 | Cohere | `cohere:` | `cohere:command-r-plus-08-2024` |
-| TypeSafe (Jev, structured output only) | `typesafe:` | `typesafe:jev-latest` |
+| TypeSafe (Jev, text and image input; structured output only) | `typesafe:` | `typesafe:jev-latest` |
 | OpenAI Decisions API (text and image input; structured output only) | `openai-decisions:` | `openai-decisions:gpt-6-luna` |
-| Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-1` |
+| Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-2` |
 | Decision models on the `/v1/systemone` API (CLM, Laya; structured output only; needs `SYSTEM_ONE_BASE_URL`) | `system-one:` | `system-one:clm-latest` |
 | Cloudflare Workers AI Clef (text and image input; structured output only; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare-decisions:` | `cloudflare-decisions:@cf/cloudflare/clef-flash` |
 | Cloudflare Workers AI Clairic (text, image and PDF input; typed extraction, estimates and forecasts; structured output only; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare-clairic:` | `cloudflare-clairic:@cf/cloudflare/clairic-flash` |
@@ -227,6 +228,8 @@ Need deterministic, fast tests?
 
 For GitHub Copilot device login, use `GitHubCopilotOAuthFlow(client_id=...)` from `pydantic_ai.providers.github_copilot`. Call `start()`, display the returned `verification_uri` and `user_code`, then await `wait_for_authorization()`. Pass its `access_token` to `GitHubCopilotProvider(api_key=...)`. The application must have device flow enabled; GitHub authorization does not establish Copilot entitlement or acceptance of that application's token. Browser opening, credential storage, and renewal stay application-owned. See the [Copilot provider guide](https://pydantic.dev/docs/ai/models/github-copilot/#device-login).
 
+To run an agent on your own Claude subscription instead of an API key, use the `claude-agent:` prefix or `ClaudeAgentModel` from `pydantic_ai.models.claude_agent`, with the `claude-agent` extra. You sign in to Claude Code once with `claude auth login`; Pydantic AI never reads, stores or forwards those credentials. It is for your own use only: Anthropic doesn't let developers offer Claude subscription login in their products, so use `anthropic:` with an API key for anything you offer to other people. See the [Claude Agent guide](https://pydantic.dev/docs/ai/models/claude-agent/).
+
 For an OpenAI Codex (ChatGPT subscription) login on a machine without a browser, use `OpenAICodexDeviceOAuthFlow()` from `pydantic_ai.providers.openai_codex`: call `start()`, show the returned `verification_uri` and `user_code`, then await `wait_for_authorization()` and pass the credentials to `OpenAICodexProvider(credentials=...)`. With a browser, `OpenAICodexOAuthFlow` runs the redirect login.
 
 To let the users of an open-source or local app run it on their own ChatGPT plan, use `OpenAIChatGPTOAuthFlow(app_name=..., host_id=...)` from `pydantic_ai.providers.openai_chatgpt`: open `authorization_url()` in the browser and await `exchange_code_from_callback()`, which listens on `http://127.0.0.1:1455/auth/callback`. Persist the returned credentials, including the issued `client_id` that later sign-ins pass back, and give them to `OpenAIChatGPTProvider` with an `OpenAIResponsesModel`. Credentials without plan usage (`plan_usage_granted` is `False`) are refused. See the [ChatGPT plan usage guide](https://pydantic.dev/docs/ai/models/openai-chatgpt/).
@@ -250,7 +253,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models, but with domain filters set on `WebFetch` only `local=True` does (see [Restrictions and `native=`](https://pydantic.dev/docs/ai/capabilities/overview/#restrictions-and-native)) | Yes |
 | `ImageGeneration` | Image generation — native when supported, direct fallback via an image model name or `ImageGenerator` | Yes |
 | `MCP` | MCP server — runs the server locally by default; `native=True` uses the provider's MCP tool where supported | Yes |
-| `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `path_authority={path: level}` per directory or file | Yes |
+| `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `authority={path: level}` per directory or file | Yes |
 | `FileUnderstanding` | Replaces files the serving model's profile rejects with descriptions written by `fallback_subagent_model`, judged per attempt (each `ModelFallback` candidate by its own profile) | Yes |
 | `PrepareTools` | Filters or modifies tool definitions per step | No |
 | `PrefixTools` | Wraps a capability and prefixes its tool names | Yes |

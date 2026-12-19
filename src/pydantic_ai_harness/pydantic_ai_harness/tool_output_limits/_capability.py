@@ -13,11 +13,11 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic_ai import FunctionToolset, Tool, ToolKind
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import (
@@ -37,7 +37,7 @@ from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, Read
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
 from pydantic_ai_harness._usage import limits_before_parent_request
-from pydantic_ai_harness._warn import renamed_selector
+from pydantic_ai_harness._warn import positional_args_deprecated, renamed_selector
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -165,6 +165,17 @@ class _Unreduced:
     """The band's action."""
 
 
+@positional_args_deprecated(
+    'bands',
+    'per_tool',
+    'tool_filter',
+    'over_tokens',
+    'tokenizer',
+    'store',
+    'strip_ansi',
+    'summary_prompt',
+    'serializer',
+)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -268,13 +279,16 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     _bands: list[Band] = field(init=False, repr=False)
     _per_tool: dict[str, list[Band]] = field(init=False, repr=False)
     _toolset: AgentToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    _spilled_calls: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
-    """Spill name -> the run step that first wrote it, on the per-run instance `for_run` returns.
+
+    # Only `after_tool_execute` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _spilled_calls: ClassVar[CapabilityState[dict[str, int]]] = CapabilityState(dict[str, int])
+    """Spill name -> the run step that first wrote it, held by the run.
 
     A `tool_call_id` is only unique within one response, so a later response can reuse one. The step
     of a name's first spill is what tells the two apart: the call that wrote it first keeps the
     documented `run_id/tool_call_id.retry` handle, and a later call that would land on the same name
-    is parked one level down. Kept on the instance rather than read off the history, which a
+    is parked one level down. Kept on the run rather than read off the history, which a
     capability such as a compaction may rewrite mid-run.
     """
 
@@ -331,12 +345,13 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolOutputLimits[AgentDepsT]:
-        """Return a copy with no spill names recorded, so runs don't share them.
+        """Return a copy, so each registration of one instance records its spill names on its own.
 
-        A shallow copy rather than `replace`, which would rebuild the toolset that `get_toolset`
-        builds once for durable execution.
+        The spill names are per-run capability state, which is kept per instance: without a copy for each
+        registration, two registrations of one instance would share their spill names. A shallow copy rather than
+        `replace`, which would rebuild the toolset that `get_toolset` builds once for durable execution.
         """
-        return replace_no_init(self, _spilled_calls={})
+        return replace_no_init(self)
 
     @property
     def _spills_to_run_workspace(self) -> bool:
@@ -699,7 +714,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         """
         run_id = ctx.run_id or 'run'
         name = f'{call.tool_call_id or "call"}.{ctx.retry}{suffix}'
-        first_step = self._spilled_calls.setdefault(name, ctx.run_step)
+        first_step = self._spilled_calls(ctx).setdefault(name, ctx.run_step)
         if first_step == ctx.run_step:
             return f'{run_id}/{name}'
         return f'{run_id}/{ctx.run_step}/{name}'

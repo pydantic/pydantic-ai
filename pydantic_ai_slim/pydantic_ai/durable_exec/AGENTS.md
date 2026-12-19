@@ -109,8 +109,12 @@ engine stands:
   unit with the same name as the recorded one silently gets that unit's result. Every workspace call is
   recorded as `workspace.call`, so a replay patch on a change that adds or removes workspace calls does not
   protect an in-flight Azure Durable Task orchestration: it can get another workspace call's result.
-- Hatchet replays container code but answers `True` for now: a run it recorded before a gated change
-  replays along the new path.
+- Hatchet records a memo named for the patch at the point it's first asked. Hatchet checks each log entry
+  against the one recorded at its position, so a task recorded past this point without the patch gets a
+  `NonDeterminismError` for the marker: it answers `False`, and the engine writes nothing there, keeping its
+  later entries' positions. The marker or nothing recorded means `True` (`HatchetDurability._patched`). The
+  patch IDs released before it recorded markers keep answering `True` without one
+  (`_PATCHES_TAKEN_BEFORE_VERSIONING`): runs recorded then took them unmarked. A new patch ID is never added there.
 
 [#17467](https://github.com/pydantic/pydantic-ai/issues/17467) tracks answering the hook on the engines that
 answer `True` for now.
@@ -161,13 +165,15 @@ serialized ref. Expected workspace errors cross as data and are re-raised with t
 Temporal lists `WorkspaceError` as a workflow-failure type; an uncaught builtin error keeps Temporal's
 default and fails the workflow task.
 
-Assume a durable unit may execute more than once if the process fails after the side effect but
-before its checkpoint commits. Document the engine's guarantees and require idempotency or expose
-an engine-native at-most-once option where available. Keep workflow-side code deterministic. Enter
-and close toolset resources according to `engine_spec.toolset_lifecycles`, including failure and cancellation
-paths, and verify that resources created inside a durable unit do not escape it. Test replay,
-teardown, control-flow exceptions, persisted-output upgrades, and behavior outside the durable
-context in the engine's own suite.
+Assume a durable unit may execute more than once if the process fails after the side effect but before
+its checkpoint commits. Document the engine's guarantees and require idempotency or expose an
+engine-native at-most-once option where available. Keep workflow-side code deterministic: capability
+hooks that run there, such as `before_run`, `on_activate` and `on_deactivate` (including at a per-step
+`DynamicCapability` drop), run again on replay at the same points. Enter and close toolset resources
+according to `engine_spec.toolset_lifecycles`, including failure and cancellation paths, and verify that
+resources created inside a durable unit do not escape it. Test replay, teardown, control-flow
+exceptions, persisted-output upgrades, and behavior outside the durable context in the engine's own
+suite.
 
 ### Checking an engine
 

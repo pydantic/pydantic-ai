@@ -482,7 +482,7 @@ async def test_unprepared_history_part_is_refused_before_http():
     history: list[ModelMessage] = [
         ModelRequest(parts=[RetryFeedbackPart('Try again', retry=RetryInfo(cause='model_retry')), UserPromptPart('x')])
     ]
-    with pytest.raises(UserError, match=r'Call `model\.prepare_messages'):
+    with pytest.raises(UserError, match=r'call `model\.prepare_messages\(messages\)` first'):
         await captured.model.request(history, None, params({'type': 'object', 'properties': {'x': {'type': 'string'}}}))
     assert captured.requests == []
 
