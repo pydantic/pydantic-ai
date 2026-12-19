@@ -3997,27 +3997,33 @@ async def test_state_goes_before_the_users_prompt_by_default_and_after_it_with_a
     }
 
 
-async def test_an_enqueued_state_part_is_placed_by_its_own_placement_not_the_enqueue_argument():
-    """A `StatePart` enqueued from a hook is recorded with the request's statements, where its `placement` puts it."""
+async def test_an_enqueued_state_part_lands_where_the_enqueue_placement_puts_it():
+    """A `StatePart` enqueued from a hook lands where `ctx.enqueue`'s `placement` puts it, as any enqueued content does.
+
+    Its own `placement` applies to the statements recorded from `get_state()` and the decorators
+    (`test_state_goes_before_the_users_prompt_by_default_and_after_it_with_append`).
+    """
 
     @dataclass
     class Enqueues(AbstractCapability[Any]):
         async def before_model_request(
             self, ctx: RunContext[Any], request_context: ModelRequestContext
         ) -> ModelRequestContext:
-            ctx.enqueue(StatePart(key='first', content='a', source=UserSource()))
+            ctx.enqueue(StatePart(key='appended', content='a', source=UserSource()))
             ctx.enqueue(
-                StatePart(key='later', content='b', placement='append', source=UserSource()), placement='before_prompt'
+                StatePart(key='early', content='b', placement='append', source=UserSource()), placement='before_prompt'
             )
             return request_context
 
     received = Received()
     result = await Agent(recording_model(received), capabilities=[Enqueues(id='enqueues')]).run('One')
 
-    request = result.all_messages()[0]
-    assert isinstance(request, ModelRequest)
-    names = [part.key if isinstance(part, StatePart) else type(part).__name__ for part in request.parts]
-    assert names == ['first', 'UserPromptPart', 'later']
+    names = [
+        [part.key if isinstance(part, StatePart) else type(part).__name__ for part in message.parts]
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+    ]
+    assert names == [['early', 'UserPromptPart'], ['appended']]
 
 
 @pytest.mark.parametrize('authority', ['user', 'operator'])
