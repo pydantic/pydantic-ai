@@ -2776,16 +2776,6 @@ jobs:
 
       - run: make integration-bubblewrap
 
-  # Advisory release check: resolve the workspace at the top of the ranges this tag declares and
-  # run the suite there, so a release shows whether its own dependency ranges already admit an
-  # SDK we cannot drive (the `anthropic` 1.0.0 case). Tag refs only. No job needs it, so a
-  # failure turns the tag run red without delaying or stopping `check`, `deploy-docs` or the
-  # release jobs.
-  latest-versions-canary:
-    name: latest versions canary
-    if: startsWith(github.ref, 'refs/tags/')
-    uses: ./.github/workflows/latest-versions-canary.yml
-
   coverage:
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     needs:

@@ -166,6 +166,12 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    Pass your own `RepoContext` as `repo_context=` to use it in this one's place, or `repo_context=False` to leave
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
+   `Coder`'s guidance keeps its sentences about instruction files at every workspace authority. When the workspace's
+   authority keeps instruction files out of the instructions (below `'operator'`, or with an `authority` mapping entry
+   at another level), a note follows the guidance saying so, as the block `capability:coder_instructions:instruction_files`.
+   A change of authority between runs of one conversation appends the new note, or its withdrawal, to the history as an
+   `InstructionDeltaPart` instead of rewriting the instructions. [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/)
+   describes which files each authority loads.
 5. [`Skills`](https://pydantic.dev/docs/ai/harness/skills/)`('.agents/skills', '.claude/skills')`, offering the Agent Skills the project ships. Only the
    workspace's project folders in its working directory are read, so personal folders such as `~/.agents/skills` are
    not; a missing folder is skipped, and when both define a name, `.agents` wins. Bundled-discovery limits
@@ -178,7 +184,9 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    so an oversized one is read once, counted, then skipped. An explicit `Skills` with the same capability ID replaces the
    bundled one. For a separate ID, pass `skills=False` to avoid overlapping discovery. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
-   `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
+   `load_skill` instead of the catalog the model reads as your instructions. A skill at `'user'` is also listed in the
+   conversation, and its instructions arrive as framed data
+   ([Skills from the user's files](https://pydantic.dev/docs/ai/harness/skills/#skills-from-the-users-files)). Pass your own `Skills` as `skills=` to use it
    in this one's place, such as to add personal folders by absolute path (`~` is not expanded; for a local workspace,
    `str(Path.home() / '.agents/skills')`), or `skills=False` to leave it out.
 6. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True)`, so the agent can hand a self-contained
