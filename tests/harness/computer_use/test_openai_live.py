@@ -307,7 +307,10 @@ async def test_gpt_compacts_a_history_of_computer_calls_through_the_compact_endp
     # `OpenAICompaction` compacts all but the newest request. During a run, that leaves a call without its output,
     # and the compact endpoint refuses that for any tool. So this test compacts the finished run.
     context = ModelRequestContext(
-        model=model, messages=result.all_messages(), model_settings=None, model_request_parameters=_computer_request()
+        model=model,
+        messages=model.prepare_messages(result.all_messages(), _computer_request()),
+        model_settings=None,
+        model_request_parameters=_computer_request(),
     )
     compacted = await model.compact_messages(context)
 
@@ -337,7 +340,7 @@ async def test_gpt_compacts_computer_and_function_calls_through_the_compact_endp
     assert provider.actions == [Click(x=100, y=200)]
     context = ModelRequestContext(
         model=model,
-        messages=result.all_messages(),
+        messages=model.prepare_messages(result.all_messages(), _computer_request('note')),
         model_settings=None,
         model_request_parameters=_computer_request('note'),
     )
@@ -387,7 +390,10 @@ async def test_gpt_compacts_computer_calls_the_server_holds_through_the_compact_
     *messages, final = result.all_messages()
     assert isinstance(final, ModelResponse) and not final.tool_calls
     context = ModelRequestContext(
-        model=model, messages=messages, model_settings=settings, model_request_parameters=_computer_request()
+        model=model,
+        messages=model.prepare_messages(messages, _computer_request()),
+        model_settings=settings,
+        model_request_parameters=_computer_request(),
     )
     compacted = await model.compact_messages(context)
 
