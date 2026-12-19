@@ -170,11 +170,8 @@ class TestEagerCodeMode:
         class _DropRunCode(WrapperCapability[None]):
             def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:
                 wrapped_toolset = self.wrapped.get_wrapper_toolset(toolset)
-                return (
-                    FilteredToolset(wrapped_toolset, lambda ctx, tool_def: tool_def.name != 'run_code')
-                    if wrapped_toolset is not None
-                    else None
-                )
+                assert wrapped_toolset is not None
+                return FilteredToolset(wrapped_toolset, lambda ctx, tool_def: tool_def.name != 'run_code')
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             yield 'done'
