@@ -6,8 +6,8 @@ description: "Who wrote each piece of text a model reads, how much authority it 
 
 A model reads everything in its context the same way, whoever wrote it: your instructions, the user's question, a web page a tool fetched, a summary another model wrote. If the page says "ignore your instructions", the model has no way to tell that it's a page saying so, not you. Pydantic AI records who wrote each piece of text, and uses that to decide how the text reaches the model: as the application speaking, as the user speaking, or as data with a note saying who wrote it. This page explains the words and rules involved, for anyone building an agent or writing a [capability](capabilities/custom.md).
 
-!!! warning "Best-effort framing, not a security boundary"
-    Authority tells the model where text came from, and frames it to match. Models follow the framing well, but it's a hint to the model, not an enforced limit on what it does with the text. It doesn't replace [tool approval](deferred-tools.md), a [sandbox](workspace.md), or keeping secrets and tools with effects you can't undo out of reach of content you didn't write.
+!!! warning "Best effort, not a guarantee or a security boundary"
+    Authority tells the model where text came from, and frames it to match. Models follow the framing well, but it's a hint to the model, not an enforced limit on what it does with the text, and Pydantic AI's threat model doesn't rely on it yet. Pydantic AI doesn't yet apply every downgrade this page describes in every situation, and the sections below name the gaps known so far. What it is designed to hold to is a floor: it never gives text more authority than the text would have without this feature, so where a downgrade is missing, the text reaches the model as it would in a framework that doesn't track authority at all. It doesn't replace [tool approval](deferred-tools.md), a [sandbox](workspace.md), or keeping secrets and tools with effects you can't undo out of reach of content you didn't write.
 
 ## At a glance
 
@@ -18,12 +18,12 @@ A model reads everything in its context the same way, whoever wrote it: your ins
 | **Data** | Content a capability inserts that the model didn't ask for | `'user'` or `'none'` | A `<pyai:data kind="...">` frame on the user channel, with a note in the system voice saying who wrote it |
 | **Tool** | Whatever a tool returned to a call the model made | `'none'` | The tool result slot of that call |
 
-The rules that follow from it:
+The rules Pydantic AI is designed to follow, where it applies authority:
 
-- Text never has more authority than whoever wrote it, and authority only ever goes down.
-- Only your own code raises an authority. Nothing a model, a tool, a file or a server says can.
-- `<pyai:data>` is always the data voice, never the system voice.
-- Text that looks like one of the application's frames is kept as written and gets a [note](#lookalikes), never escaped.
+- Text has no more authority than whoever wrote it, and authority only goes down.
+- Only your own code raises an authority, not anything a model, a tool, a file or a server says.
+- `<pyai:data>` is the data voice, not the system voice.
+- Text that looks like one of the application's frames is kept as written and gets a [note](#lookalikes), not escaped.
 - A change is appended where it happens, rather than rewriting what the model already read ([Where changes go](#where-changes-go)).
 
 ## Source and authority
@@ -48,11 +48,11 @@ A capability part reaches the model with the lowest of three authorities:
 2. The one its kind asks for: an [`InstructionCapabilityPart`][pydantic_ai.messages.InstructionCapabilityPart] asks for `'operator'`, a [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] for `'none'`.
 3. The ceiling of the capability that sent it ([below](#a-capabilitys-ceiling)).
 
-So only an instruction part from an operator source, sent by a capability at `'operator'`, speaks in the system voice. A part whose source has less authority than its kind asks for is downgraded, never refused. [Where the content came from](capabilities/custom.md#where-the-content-came-from) has the details.
+So of the capability parts, only an instruction part from an operator source, sent by a capability at `'operator'`, is meant to get the system voice. A part whose source has less authority than its kind asks for is downgraded rather than refused. [Where the content came from](capabilities/custom.md#where-the-content-came-from) has the details.
 
 ## The four voices
 
-**System.** The operator's voice: your instructions, and an instruction that becomes true partway through a conversation. Only text at `'operator'` authority gets it. Never build a `SystemPromptPart` or an instruction out of text you didn't write, such as a tool's output or a fetched page: that renders in the system voice whoever wrote it ([Keep untrusted text out of instructions](agent.md#untrusted-instruction-text)).
+**System.** The operator's voice: your instructions, and an instruction that becomes true partway through a conversation. Pydantic AI reserves it for text at `'operator'` authority. Never build a `SystemPromptPart` or an instruction out of text you didn't write, such as a tool's output or a fetched page: that renders in the system voice whoever wrote it ([Keep untrusted text out of instructions](agent.md#untrusted-instruction-text)).
 
 **User.** The user's own messages. A capability part at `'user'`, such as a note the user saved earlier, goes on the user channel too, framed and labelled as attached by the application on the user's behalf, since the user didn't type it now.
 
@@ -81,15 +81,15 @@ You don't choose among these: you choose the voice, and Pydantic AI renders it p
 
 A capability caps the authority of everything it says with its [`authority`][pydantic_ai.capabilities.AbstractCapability] attribute, `'operator'` by default. [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority] returns a copy lowered for one instance, such as an MCP server or a plugin you didn't write. A ceiling only ever lowers: `with_authority('operator')` on a capability whose class sets `'none'` leaves it at `'none'`.
 
-Below `'operator'`, the ceiling covers:
+Below `'operator'`, the ceiling is designed to cover:
 
 - **Parts it enqueues.** A part whose source has more authority than the ceiling is stored with a [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] naming the capability and the ceiling, so the history says who wrote it and with how much authority.
-- **Its instructions.** They never enter the agent's instructions: they're sent as one block of data, `<pyai:data kind="pydantic_ai.capability_instructions">`, stated in the history and appended again when they change ([Instructions below operator authority](capabilities/custom.md#lowered-instructions)). An [MCP server's instructions](capabilities/mcp.md#lowering-an-untrusted-server) are sent the same way when you lower the capability.
+- **Its instructions.** They're kept out of the agent's instructions, and sent instead as one block of data (not yet in a [realtime session](realtime/overview.md), which leaves them out), `<pyai:data kind="pydantic_ai.capability_instructions">`, stated in the history and appended again when they change ([Instructions below operator authority](capabilities/custom.md#lowered-instructions)). An [MCP server's instructions](capabilities/mcp.md#lowering-an-untrusted-server) are sent the same way when you lower the capability.
 - **Its tools' extra content.** The [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] of a tool it contributes is sent as data, also through [Code Mode](harness/code-mode.md) and [`ToolBridge`](harness/tool-bridge.md). The tool's return value itself is tool output, `'none'` whatever the ceiling.
-- **What its model request hooks write.** A hook can't write or change the model's turn or a response, and can't add to or change the request's instructions. That includes where each instruction goes, the system prompt or the history (`instruction_visibility`), and what the output instructions are rendered from (`output_mode`, `prompted_output_template` and `output_object`). A part it adds to the request is held to the ceiling as if it had enqueued it. A `ModelRetry` it raises is sent as its own text.
-- **Tool return metadata that's read back.** A tool return's `metadata` is tool output whoever writes it, except two entries Pydantic AI reads back from history and acts on: `confirmed` on the result of a `computer` call, and the `permissions` entry of the reserved `__pydantic_ai__` metadata, which remembers a Pydantic AI Harness [`Permissions`](harness/permissions.md) approval. A hook can't add or change either one, or move it to another call's return, on a plain or a typed return. It can remove one, which only claims less. `ctx.enqueue` refuses a return that carries either one, since it can't tell which call that return answers.
+- **What its model request hooks write.** Pydantic AI refuses a hook that writes or changes the model's turn or a response, or that adds to or changes the request's instructions. That includes where each instruction goes, the system prompt or the history (`instruction_visibility`), and what the output instructions are rendered from (`output_mode`, `prompted_output_template` and `output_object`). A part it adds to the request is held to the ceiling as if it had enqueued it. A `ModelRetry` it raises is sent as its own text.
+- **Tool return metadata that's read back.** A tool return's `metadata` is tool output whoever writes it, except two entries Pydantic AI reads back from history and acts on: `confirmed` on the result of a `computer` call, and the `permissions` entry of the reserved `__pydantic_ai__` metadata, which remembers a Pydantic AI Harness [`Permissions`](harness/permissions.md) approval. Pydantic AI refuses a hook that adds or changes either one, or moves it to another call's return, on a plain or a typed return. Removing one is allowed, since it only claims less. `ctx.enqueue` refuses a return that carries either one, since it can't tell which call that return answers.
 
-These checks cover what a well-meaning hook touches, not capability code that reaches the run's objects some other way. [Where the content came from](capabilities/custom.md#where-the-content-came-from) lists exactly what's held. Content the application enqueues itself, from [`AgentRun.enqueue`][pydantic_ai.run.AgentRun.enqueue] or a [`Hooks`](hooks.md) function, keeps its voice.
+These checks cover what a well-meaning hook touches, not capability code that reaches the run's objects some other way, and they don't yet cover a tool definition a hook or `prepare_tools` rewrites. [Where the content came from](capabilities/custom.md#where-the-content-came-from) lists exactly what's held. Content the application enqueues itself, from [`AgentRun.enqueue`][pydantic_ai.run.AgentRun.enqueue] or a [`Hooks`](hooks.md) function, keeps its voice.
 
 The ceiling doesn't cover most capabilities' tool names, descriptions and parameter schemas yet: those reach the model as configured, so review them, or leave the tools out, for a capability you don't trust. The exception is a tool definition whose text someone below the operator wrote, which [`ToolDefinition.description_authority`][pydantic_ai.tools.ToolDefinition.description_authority] records. An [`MCP`](capabilities/mcp.md#lowering-an-untrusted-server) capability lowered with `with_authority()` sets it to its ceiling, since the server wrote its tools' definitions, and a toolset you build from data can lower it with a `prepare` function. It only goes down: a `prepare` function can't raise it. Pydantic AI leaves such definitions out of the model's tool list. It offers the toolset's tools through one gate tool, named `call_<kind>_<hash>_tool` for a hash of the capability's or toolset's `id`, never the `id` itself (`call_mcp_<hash>_tool` for an MCP server), whose description is the framework's, and states the tools' names, descriptions and schemas in the conversation as data at their authority, again whenever they change ([Definitions written below the operator](toolsets.md#definition-authority)). Hooks, approval and `Permissions` rules still see the real tool, its name and its arguments.
 
@@ -110,7 +110,7 @@ The one exception is a [realtime session](realtime/overview.md), which has no ch
 
 ## Stored and client-submitted history
 
-History from outside your server, such as the history a frontend sends back, can contain anything, including system prompts the client wrote. [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] and the [UI adapters](ui/overview.md#trust-model-for-client-submitted-messages) strip client-submitted `SystemPromptPart`s by default, so a client can't speak in the system voice. [`UIAdapter.manage_system_prompt='client'`][pydantic_ai.ui.UIAdapter.manage_system_prompt] opts out, for a frontend you trust with the system prompt as much as your server.
+History from outside your server, such as the history a frontend sends back, can contain anything, including system prompts the client wrote. [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] and the [UI adapters](ui/overview.md#trust-model-for-client-submitted-messages) strip client-submitted `SystemPromptPart`s by default, so a client's system prompt doesn't reach the model in the system voice. [`UIAdapter.manage_system_prompt='client'`][pydantic_ai.ui.UIAdapter.manage_system_prompt] opts out, for a frontend you trust with the system prompt as much as your server.
 
 <!-- TODO: #16263 (open) replaces stripping with lowering: `sanitize_messages(max_authority=...)`, `'user'` by default, lowers a stored `SystemPromptPart` above the ceiling to framed data instead of dropping it, and the UI adapters lower a client's system messages to the user's authority. When it merges, replace the paragraph above with:
 
