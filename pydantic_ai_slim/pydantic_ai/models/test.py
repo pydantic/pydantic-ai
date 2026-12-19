@@ -548,13 +548,15 @@ class _JsonSchemaTestData:
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
+        seed = self.seed
         try:
             return self._gen_any(self.schema)
         except Exception:
             # A `$ref` that resolves only with its `%XX` escapes decoded can lead into a cycle, to a `$ref` that
             # points at nothing, or to a definition that cannot generate, none of which the schema read as written
             # reaches. The ways a definition can fail to generate are open-ended, so any failure falls back to that
-            # reading, whose result or error is final.
+            # reading, whose result or error is final. The seed moves while generating, so restore it first.
+            self.seed = seed
             self._refs_as_written = True
         return self._gen_any(self.schema)
 

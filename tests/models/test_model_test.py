@@ -898,6 +898,19 @@ def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str
         pytest.param(
             {
                 'type': 'object',
+                'properties': {
+                    'tags': {'type': 'array', 'items': {'type': 'string'}, 'uniqueItems': True, 'minItems': 1},
+                    'v': {'allOf': [{'$ref': '#/$defs/%41'}]},
+                },
+                'required': ['tags', 'v'],
+                '$defs': {'A': {'type': 'file'}},
+            },
+            snapshot({'tags': ['a'], 'v': 'b'}),
+            id='seed-restored-before-fallback',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
                 'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%FFb'}]}},
                 'required': ['v'],
                 '$defs': {

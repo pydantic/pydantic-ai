@@ -1535,6 +1535,9 @@ def test_gpt_oss_strict_untyped_array_behind_percent_encoded_ref():
 
     Before percent-decoding the encoded spelling raised `Could not find $ref definition`; now that it resolves,
     strict mode rejects the array it points at, exactly as it rejects the raw spelling.
+
+    Unit test: strict mode rejects the schema while the transformer walks it, before any request is built, so no
+    recorded exchange is involved.
     """
     for ref in ('#/$defs/a%20b', '#/$defs/a b'):
         schema: dict[str, Any] = {
