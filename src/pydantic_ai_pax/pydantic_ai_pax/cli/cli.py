@@ -14,6 +14,8 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
 
+from pydantic_ai_pax.cli import config_env
+from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loading_after_trust, untrusted_notice
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.ui.rendering.splash import Splash
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
     from pydantic_ai_pax.config.managed import LaunchSettings
     from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.imported_sessions import ImportSource
+    from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
     from pydantic_ai_pax.runtime.worktrees import Worktree
 
 OutputFormat: TypeAlias = Literal['text', 'json']
@@ -148,7 +151,15 @@ def _send_to_live_session(arguments: list[str]) -> None:
     )
     parser.add_argument('target', help='A session ID prefix, as `pax sessions` lists it, or its conversation ID')
     parser.add_argument('text', help='The message; - reads it from stdin')
-    parser.add_argument('--steer', action='store_true', help='Deliver it to a running turn at its next model request')
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument(
+        '--steer', action='store_true', help='Deliver it to a running turn at its next model request (the default)'
+    )
+    timing.add_argument(
+        '--when-idle',
+        action='store_true',
+        help='Deliver it only when the running turn would end, not at its next request',
+    )
     parser.add_argument(
         '--as',
         dest='sender',
@@ -163,7 +174,7 @@ def _send_to_live_session(arguments: list[str]) -> None:
 
     async def send() -> str:
         socket, target = await _live_target(args.target)
-        frame = SendRequest(session=target, text=text, sender=args.sender, steer=args.steer)
+        frame = SendRequest(session=target, text=text, sender=args.sender, steer=not args.when_idle)
         reply = await request(socket, frame)
         return reply.delivered if reply.waiting_for is None else f'{reply.delivered}, waiting for {reply.waiting_for}'
 
@@ -205,7 +216,7 @@ def _days(value: str) -> int:
 
 
 def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
-    """`pax sessions compact`: store each message of step checkpoints saved before Pax 0.58 once, as newer ones are.
+    """`pax sessions compact`: store the repeated parts of step checkpoints saved before Pax 0.81 once, as newer ones do.
 
     The sessions are the ones beside the `settings` database, where Pax opens them.
     """
@@ -217,7 +228,7 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
 
     parser = argparse.ArgumentParser(
         prog='pax sessions compact',
-        description='Shrink the step checkpoints Pax saved in sessions.db before 0.58. Sessions keep running meanwhile.',
+        description='Shrink the step checkpoints Pax saved in sessions.db before 0.81. Sessions keep running meanwhile.',
     )
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
     database = SettingsStore(parser.parse_args(arguments).database).path.with_name('sessions.db')
@@ -229,10 +240,10 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
             raise
         raise SystemExit(f'{database} stayed locked by another Pax; run it again to compact the rest.') from exc
     if not compacted:
-        print('No step checkpoints to compact.')
+        print('Nothing to compact.')
         return
     print(
-        f'Step checkpoints compacted: {compacted}. To return the freed space to the disk, close every Pax '
+        f'Stored checkpoints and messages compacted: {compacted}. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}."
     )
 
@@ -250,7 +261,7 @@ def _unique_prefixes(identifiers: set[str]) -> dict[str, str]:
     return prefixes
 
 
-def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | None = None) -> None:
+def run(*, splash: Splash | None = None) -> None:
     """Parse explicit overrides without replacing persisted preferences."""
     parser = argparse.ArgumentParser(description='Pax: streaming Pydantic AI terminal')
     _add_resume_flags(parser)
@@ -387,7 +398,7 @@ def run(*, splash: Splash | None = None, launcher_env: dict[str, str | None] | N
         else:
             _list_live_sessions()
         return
-    _launch(args, parser, splash, launcher_env=launcher_env)
+    _launch(args, parser, splash)
 
 
 def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> frozenset[str] | None:
@@ -423,23 +434,7 @@ def _import_agent(args: argparse.Namespace) -> 'tuple[AbstractAgent[object, obje
     return imported.agent, imported.deps, imported.spec_model
 
 
-def _restore_acp_launcher_env(args: argparse.Namespace, launcher_env: dict[str, str | None] | None) -> None:
-    """Restore launcher-only variables before `pax acp` builds its settings store, naming those `.env` had set."""
-    if args.command != 'acp' or launcher_env is None:
-        return
-    from pydantic_ai_pax.cli import config_env
-
-    if skipped := config_env.restore_launcher_env(launcher_env):
-        print(f'Ignoring `.env` values `pax acp` takes only from its launcher: {", ".join(skipped)}', file=sys.stderr)
-
-
-def _launch(
-    args: argparse.Namespace,
-    parser: argparse.ArgumentParser,
-    splash: Splash | None,
-    *,
-    launcher_env: dict[str, str | None] | None = None,
-) -> None:
+def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
     """Run the parsed command, or start the session it asks for."""
     try:
         with _frozen_imports(enabled=splash is not None):
@@ -449,11 +444,11 @@ def _launch(
             from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
             from pydantic_ai_pax.config.project_settings import load_project_settings
             from pydantic_ai_pax.config.settings_store import SettingsStore
+            from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
             from pydantic_ai_pax.runtime.worktrees import offer_worktree_cleanup
     finally:
         if splash is not None:
             splash.stop()
-    _restore_acp_launcher_env(args, launcher_env)
     _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     # Popped so tools and later launches never see them, and the model never reads the web token.
@@ -466,6 +461,9 @@ def _launch(
     try:
         store = SettingsStore(args.database, typed_paths=args.database_as_typed)
         store.path = store.path.resolve()
+        # Read before the `.env` loads, so nothing in it can change which decision is read.
+        launch_trust = WorkspaceTrust.saved(store, Path.cwd())
+        dotenv_after_trust = _load_launch_dotenv(args, Path.cwd(), launch_trust)
         if _ran_without_a_session(args, store):
             return
         if args.command:
@@ -542,7 +540,7 @@ def _launch(
             )
             return
         # `chat` relays stderr itself; this also covers the `git` calls around it.
-        with relay_stderr():
+        with relay_stderr(), loading_after_trust(dotenv_after_trust):
             # Before the session, so commits made during it count as changes on exit.
             launched = worktree or _launched_worktree(relaunched=relaunched)
             try:
@@ -666,6 +664,38 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
     finally:
         gc.freeze()
         gc.enable()
+
+
+def _load_launch_dotenv(args: argparse.Namespace, launch: Path, trust: 'WorkspaceTrust') -> Path | None:
+    """Load the launch folder's `.env` when the folder is trusted; `launch` when a Yes at this session's question may.
+
+    It loads at startup, before anything reads the environment, for a folder saved as trusted, whatever the command
+    and wherever the workspace is. The terminal session asks about an undecided folder, and `app._decide_trust` loads
+    its `.env` on Yes when that question is about the launch folder's trust scope. Nowhere else is anyone asked, so
+    there, and for a folder you said you don't trust, the `.env` stays unloaded, with a notice. A restart after
+    `/update` runs where the session moved to, with the environment the first start loaded, so it loads nothing.
+    """
+    if _RELAUNCH_LAUNCH_FOLDER in os.environ:
+        return None
+    if trust.trusted:
+        # An editor starts `pax acp` in whatever checkout is open, so even a trusted `.env` doesn't set these for it.
+        launcher_env = config_env.launcher_env_vars() if args.command == 'acp' else None
+        load_launch_dotenv(launch)
+        if launcher_env is not None and (skipped := config_env.restore_launcher_env(launcher_env)):
+            print(
+                f'Ignoring `.env` values `pax acp` takes only from its launcher: {", ".join(skipped)}', file=sys.stderr
+            )
+        return None
+    sessionless = args.login is not None or args.command or args.update
+    asked = (
+        not trust.decided
+        and not (sessionless or args.prompt is not None or args.web)
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
+    if not asked and (notice := untrusted_notice(launch, undecided=not trust.decided)) is not None:
+        print(notice, file=sys.stderr)
+    return launch if asked else None
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:

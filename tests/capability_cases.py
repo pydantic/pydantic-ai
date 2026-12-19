@@ -31,8 +31,9 @@ import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from unittest.mock import patch
@@ -78,6 +79,7 @@ from pydantic_ai.capabilities import (
     XSearch,
     conformance,
 )
+from pydantic_ai.capabilities._context_state import ContextState
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun
 from pydantic_ai.durable_exec.conformance import Recovery, Support
@@ -417,6 +419,36 @@ def _mcp_server() -> FastMCP[None]:
     return server
 
 
+def lowered(calls: Calls) -> Calls:
+    """`calls` as they run when their capability is lowered to `'none'`, which can offer its tools through a different
+    tool, such as `MCP`'s bridge: the public `CALLS` run them as they're named natively."""
+    return next(
+        (LOWERED_CALLS[name] for name, public in CALLS.items() if public is calls and name in LOWERED_CALLS), calls
+    )
+
+
+def _lowerable_mcp(_: Path) -> list[AbstractCapability[None]]:
+    """`CALLS['MCP']`'s server, with the capability `id` that names its bridge tool at `'none'`."""
+    server: FastMCP[None] = FastMCP('extra', instructions='Extra server instructions.')
+
+    @server.tool()
+    def extra_tool() -> str:
+        return 'extra'
+
+    return [MCP(local=MCPToolset(server, id='extra'), id='extra')]
+
+
+LOWERED_CALLS: dict[str, Calls] = {
+    'MCP': replace(
+        CALLS['MCP'],
+        made=(('call_mcp_c8dee78f_tool', {'tool_name': 'extra_tool', 'args_json': '{}'}),),
+        build=_lowerable_mcp,
+    ),
+}
+"""The public calls that run differently once lowered to `'none'`, by capability: the tests' own, so the public `CALLS`
+stay as they are."""
+
+
 def _no_op_tool() -> str:
     """Do nothing."""
     return 'ok'  # pragma: no cover
@@ -731,6 +763,13 @@ CASES: dict[str, CapabilityCase] = {
             absurd=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             pgtask=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
+    ),
+    'ContextState': CapabilityCase(
+        Anonymous(
+            'internal: `@agent.state` builds one per key; two with different keys state two streams, and with the '
+            'same key the later one wins'
+        ),
+        build=lambda _: ContextState(key='ui_state', value=lambda ctx: {'items': ['milk']}, authority='user'),
     ),
     'Toolset': CapabilityCase(
         Anonymous('one per toolset'),

@@ -26,13 +26,14 @@ from _pytest.mark import ParameterSet
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, PrepareTools
 from pydantic_ai.capabilities.conformance import Calls
-from pydantic_ai.exceptions import SkipToolExecution, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilitySource, ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
 
 from ..append_only import OneCallPerResponse, ToolArgs, ToolCall, drain_events, run_through_ui, ui_imports_successful
+from ..capability_cases import lowered
 from ..conftest import try_import
 from .capability_runs import (
     CASES,
@@ -119,12 +120,6 @@ _DELEGATES_TO_SELF = (
     "`Coder`'s `SubAgents(include_self=True)` delegates to the running agent, so a sub-agent that gets it from "
     '`shared_capabilities`, rather than bound to its `Agent`, is refused as a configuration error'
 )
-_BACKGROUND_SKIP = (
-    "`BackgroundTools` ends the run with `SkipToolExecution` when a `before_tool_execute` hook, such as `Permissions`' "
-    'deny rule, skips a call it runs in the background, instead of delivering the skip result '
-    '(https://github.com/pydantic/pydantic-ai/issues/15919)'
-)
-
 _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
     ('CodeMode', 'code_mode'),
     ('CodeMode', 'ipython_code_mode'),
@@ -137,7 +132,6 @@ KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
-    ('Permissions', 'background_tools'): (_BACKGROUND_SKIP, SkipToolExecution),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
@@ -214,7 +208,7 @@ async def _through(
         return RouteRun(loaded, native.ran)
     capabilities, observer = await build_lowered(calls, directory)
     # A sub-agent's run doesn't stream.
-    script = OneCallPerResponse(calls.made, wrap=_WRAPS.get(route), unstreamed=route == 'sub_agent')
+    script = OneCallPerResponse(lowered(calls).made, wrap=_WRAPS.get(route), unstreamed=route == 'sub_agent')
     if route in ('vercel_ai', 'ag_ui'):
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'
