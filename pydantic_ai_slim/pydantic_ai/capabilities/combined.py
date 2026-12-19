@@ -1922,7 +1922,7 @@ async def _prepare_unloaded_capability_tools(
     others = [d for d in tool_defs if d.capability_id != capability.id]
     cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
     own = [d for d in tool_defs if d.capability_id == capability.id]
-    prepared = await capability.prepare_tools(cap_ctx, own)
+    prepared = await _prepare_tools_held(capability, cap_ctx, own)
     # It sees only its own tools, so it can't bring back one a permission filter removed ahead of it.
     if unknown := {d.name for d in prepared} - {d.name for d in own}:
         raise UserError(
@@ -2146,8 +2146,8 @@ async def _prepare_tools_held(
 ) -> list[ToolDefinition]:
     """`capability`'s `prepare_tools`, held to its authority below `'operator'`.
 
-    A definition whose text it changed, or one it added, is its own writing, so its `description_authority` is lowered
-    to the capability's: the definition gate then offers it as data rather than in the application's voice. Removing a
+    A definition whose text it changed is its own writing, so its `description_authority` is lowered to the
+    capability's: the definition gate then offers it as data rather than in the application's voice. Removing a
     definition, its description or its return schema, or lowering its authority, adds nothing. It's handed copies, so a
     change it makes in place doesn't reach the definitions a toolset gives again next step.
     """
