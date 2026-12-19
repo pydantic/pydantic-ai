@@ -19,6 +19,7 @@ from pydantic_ai import (
     Agent,
     BinaryImage,
     Conversation,
+    ConversationTypeAdapter,
     DeferredToolRequests,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -291,7 +292,11 @@ class ConversationStoreContract:
         assert (await backend.count_entries(), await backend.count_messages()) == (4, 2)
 
     async def test_state_parts_round_trip_and_continuing_does_not_branch(self, backend: Backend) -> None:
-        """`save` matches messages with `==`, so a `StatePart` that came back different would branch on every save."""
+        """`save` matches messages with `==`, so a `StatePart` that came back different would branch on every save.
+
+        Each run continues from a copy passed through `ConversationTypeAdapter`, which drops what `load` remembers about
+        the stored messages, so every `save` compares the loaded `StatePart`s with the stored ones instead of appending.
+        """
         store = backend.store
         items = [f'item {i}: a long product description' for i in range(10)]
         cart: dict[str, list[str]] | None = {'items': items}
@@ -312,11 +317,14 @@ class ConversationStoreContract:
             )
             cart = next_cart
             page = 'Checkout, step two of three, entering the delivery address.'
-            conversation = (await agent.run('Next', conversation=loaded)).conversation
+            unmarked = ConversationTypeAdapter.validate_json(ConversationTypeAdapter.dump_json(loaded))
+            conversation = (await agent.run('Next', conversation=unmarked)).conversation
 
         await store.save(conversation)
         assert await store.load(conversation.conversation_id) == conversation
         assert await backend.count_entries() == len(conversation.messages)
+        record = await store.read_record(conversation.conversation_id)
+        assert record is not None and record.branches == []
         assert [(part.key, part.statement_type) for part in _state_parts(conversation)] == [
             ('cart', 'baseline'),
             ('page', 'baseline'),
