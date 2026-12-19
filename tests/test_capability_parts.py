@@ -4033,6 +4033,35 @@ def test_a_capability_below_operator_cannot_move_a_confirmation_to_another_call(
         Agent(model, capabilities=[capability]).run_sync('Go.', message_history=history)
 
 
+@dataclass
+class _AddsPlainReturn(AbstractCapability[Any]):
+    """Adds `part` to the last request it received, as a return for a call nobody answered."""
+
+    part: ToolReturnPart
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request = request_context.messages[-1]
+        assert isinstance(request, ModelRequest)
+        request.parts = [*request.parts, self.part]
+        return request_context
+
+
+@pytest.mark.parametrize('authority', ['none', 'user'])
+@pytest.mark.parametrize('route', ['added', 'enqueued'])
+def test_a_capability_below_operator_cannot_add_a_plain_return_with_metadata_that_is_acted_on(
+    authority: Literal['none', 'user'], route: Literal['added', 'enqueued'], read_back_metadata: dict[str, Any]
+) -> None:
+    """A new return, for a call no received return answered, can't bring an acted-on entry either."""
+    part = ToolReturnPart('bash', 'ran', tool_call_id='unanswered', metadata=read_back_metadata)
+    capability = _AddsPlainReturn(part, id='plugin') if route == 'added' else Reporter([part], id='plugin')
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    agent = Agent(model, capabilities=[capability.with_authority(authority)])
+    with pytest.raises(UserError, match=f"'{authority}' authority, so it cannot enqueue `ToolReturnPart`"):
+        agent.run_sync('Go.', message_history=_history_with_a_plain_return('bash'))
+
+
 @pytest.mark.parametrize('edit', ['in_place', 'rebuilt'])
 def test_a_capability_below_operator_can_set_confirmed_on_the_return_of_another_tool(
     edit: _PlainMetadataEdit,

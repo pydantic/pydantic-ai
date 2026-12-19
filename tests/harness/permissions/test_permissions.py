@@ -89,11 +89,6 @@ from pydantic_ai_harness.permissions import (
     parse_permission_rules,
     permission_requests,
 )
-from pydantic_ai_harness.permissions._capability import (
-    _Remembered,  # pyright: ignore[reportPrivateUsage]
-    _remembered_in,  # pyright: ignore[reportPrivateUsage]
-    _RememberedMetadata,  # pyright: ignore[reportPrivateUsage]
-)
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import (
     InMemoryTransport,
@@ -823,16 +818,6 @@ class TestRememberedApprovalsInHistory:
         assert _return_metadata(result.all_messages()) == [
             {key: {'permissions': {'conversation_id': 'c', 'subject': 'echo hi'}}}
         ]
-
-    def test_only_plain_data_in_the_reserved_metadata_counts(self) -> None:
-        """A model object there isn't what `Permissions` writes, or what is held to a capability's ceiling."""
-        remembered = _Remembered(conversation_id='c', subject='echo hi')
-        history = _history_with_a_command()
-        [part] = [p for m in history for p in m.parts if isinstance(p, ToolReturnPart)]
-        part.metadata = {'__pydantic_ai__': _RememberedMetadata(permissions=remembered)}
-        assert not _remembered_in(history, remembered, 'run_command')
-        part.metadata = {'__pydantic_ai__': {'permissions': remembered.model_dump()}}
-        assert _remembered_in(history, remembered, 'run_command')
 
 
 class _WindowsBackend:
