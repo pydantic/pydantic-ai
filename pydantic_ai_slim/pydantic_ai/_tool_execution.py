@@ -31,7 +31,7 @@ from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
 from . import _output, exceptions, messages as _messages, result
-from ._deferred import MCP_BRIDGE_KEY, MCP_INVOCATION_KEY, MCP_SERVER_KEY, jsonable_validated_args
+from ._deferred import GATE_NAMESPACE_KEY, GATE_TOOL_KEY, GATED_INVOCATION_KEY, jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
 from ._tool_status import (
@@ -55,7 +55,7 @@ from .tools import (
     ToolDefinitionKind,
     ToolDenied,
 )
-from .toolsets._mcp_bridge import bridge_tool_of, project_bridge_call
+from .toolsets._definition_gate import gate_group_of, project_gated_call
 
 if TYPE_CHECKING:
     from ._agent_graph import GraphAgentDeps, GraphAgentState
@@ -607,7 +607,7 @@ def _reject_unloaded_capability_reveals(
 
 
 def _prune_duplicate_tool_reveals(
-    parts_by_index: dict[int, _FunctionCallParts], discovered_tool_names: set[str]
+    parts_by_index: dict[int, _FunctionCallParts], discovered_tool_names: set[str], removed_tool_names: set[str]
 ) -> None:
     """Keep only the first emitted-history reveal of each tool name across a step's tool calls.
 
@@ -617,16 +617,21 @@ def _prune_duplicate_tool_reveals(
     (index) order — the first call to name a tool in history owns its reveal, later duplicates
     are dropped, and already-discovered names from earlier steps are removed the same way.
     `discovered_tool_names` is updated here so the durable set always matches the emitted deltas
-    deterministically. Must run exactly once per executor pass: it is not idempotent (a second
-    pass would see every name as already discovered and drop the deltas it just kept).
+    deterministically. A tool a capability's unload recorded as removed isn't already discovered: a reveal of it, from
+    the capability's reload, is recorded again, and `removed_tool_names` (which this updates) forgets it. Must run
+    exactly once per executor pass: it is not idempotent (a second pass would see every name as already discovered
+    and drop the deltas it just kept).
     """
     for index in sorted(parts_by_index):
         parts = parts_by_index[index]
         for i, part in enumerate(parts):
             if not isinstance(part, _messages.ToolAvailabilityDeltaPart):
                 continue
-            newly_discovered = [name for name in part.tools_added if name not in discovered_tool_names]
+            newly_discovered = [
+                name for name in part.tools_added if name not in discovered_tool_names or name in removed_tool_names
+            ]
             discovered_tool_names.update(newly_discovered)
+            removed_tool_names.difference_update(newly_discovered)
             if not newly_discovered:
                 del parts[i]
             elif newly_discovered != part.tools_added:
@@ -1251,18 +1256,18 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
-    def _bridge_binding(self, call: _messages.ToolCallPart) -> str | None:
+    def _gate_binding(self, call: _messages.ToolCallPart) -> str | None:
         tool = (self.tool_manager.tools or {}).get(call.tool_name)
-        if tool is None or (bridge := bridge_tool_of(tool)) is None:
+        if tool is None or (group := gate_group_of(tool)) is None:
             return None
         history = self.ctx.state.message_history
         index = last_response_index(history)
         assert index is not None
         response = history[index]
         assert isinstance(response, _messages.ModelResponse)
-        # A shared tool prefix can give distinct servers the same bridge name.
+        # Distinct capabilities or toolsets can be offered through gate tools of the same name.
         invocation = (
-            bridge.bridge.server,
+            group.namespace,
             response.run_id,
             response.timestamp.isoformat(),
             call.tool_call_id,
@@ -1272,26 +1277,26 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         return hashlib.sha256(json.dumps(invocation, sort_keys=True).encode()).hexdigest()
 
     async def _present_requests(self, requests: DeferredToolRequests) -> DeferredToolRequests:
-        # Keep the original bridge calls in the execution queue and history. Only project the request sent to the app.
+        # Keep the original gate calls in the execution queue and history. Only project the request sent to the app.
         metadata = requests.metadata.copy()
         validated = requests.validated_args.copy()
 
         async def present(call: _messages.ToolCallPart, *, approval: bool) -> _messages.ToolCallPart:
-            binding = self._bridge_binding(call)
+            binding = self._gate_binding(call)
             if binding is None:
                 return call
             assert self.tool_manager.tools is not None and self.tool_manager.ctx is not None
             tool = self.tool_manager.tools[call.tool_name]
-            bridge = bridge_tool_of(tool)
-            assert bridge is not None
+            group = gate_group_of(tool)
+            assert group is not None
             if approval:
                 metadata[call.tool_call_id] = {
                     **metadata.get(call.tool_call_id, {}),
-                    MCP_INVOCATION_KEY: binding,
-                    MCP_BRIDGE_KEY: call.tool_name,
-                    MCP_SERVER_KEY: bridge.bridge.server,
+                    GATED_INVOCATION_KEY: binding,
+                    GATE_TOOL_KEY: call.tool_name,
+                    GATE_NAMESPACE_KEY: group.namespace,
                 }
-            projected, server_args = project_bridge_call(
+            projected, server_args = project_gated_call(
                 call,
                 tool,
                 self.tool_manager._deferred_inner_args.get(call.tool_call_id),  # pyright: ignore[reportPrivateUsage]
@@ -1319,19 +1324,19 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
         Shared by the upfront function-call validation and the inline deferred-resolution path.
         """
-        binding = self._bridge_binding(call)
-        supplied = (metadata or {}).get(MCP_INVOCATION_KEY)
+        binding = self._gate_binding(call)
+        supplied = (metadata or {}).get(GATED_INVOCATION_KEY)
         # An approval built from the request carries its binding, which must match: it can't move to a changed call
-        # or another server. One built by ID alone is the application's, as it is for any tool.
+        # or another capability or toolset. One built by ID alone is the application's, as it is for any tool.
         if supplied is not None and supplied != binding:
             raise exceptions.UserError(
-                'The approval was built for a different MCP call: the call in the history, or the server it reaches, '
-                'changed since the request was built.'
+                'The approval was built for a different gated call: the call in the history, or the capability or '
+                'toolset it reaches, changed since the request was built.'
             )
         if binding is not None and approved.override_args is not None:
             raise exceptions.UserError(
-                "`override_args` isn't supported for a call to an MCP server lowered to `'none'` authority: "
-                'approve or deny the call as the model made it.'
+                "`override_args` isn't supported for a call through a gate tool: approve or deny the call as the "
+                'model made it.'
             )
         validate_call = call
         if approved.override_args is not None:
@@ -1520,7 +1525,19 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     def _prune_reveals(self, results: _CallResults) -> None:
         """Drop the duplicate reveals in `results`, unless that was already done."""
         if not results.reveals_pruned:
-            _prune_duplicate_tool_reveals(results.function_parts, self.ctx.deps.discovered_tool_names)
+            # Imported here: the toolsets package imports this module's dependencies.
+            from .toolsets._tool_search import removed_tool_names
+
+            revealing = any(
+                isinstance(part, _messages.ToolAvailabilityDeltaPart)
+                for parts in results.function_parts.values()
+                for part in parts
+            )
+            _prune_duplicate_tool_reveals(
+                results.function_parts,
+                self.ctx.deps.discovered_tool_names,
+                removed_tool_names(self.ctx.state.message_history) if revealing else set(),
+            )
             results.reveals_pruned = True
 
     async def _call_tools(

@@ -384,8 +384,11 @@ Gotchas:
   A run that never had a listed name ends with a
   `UserWarning` naming it, and every run with a `tool_call_judge coverage` span carrying
   `pydantic_ai.tool_call_judge.matched_calls`.
-- The default sends only the tool name and validated arguments. `include_conversation=True` adds a
-  recent transcript but widens the judge's prompt-injection surface.
+- The default sends only the tool name and validated arguments. `include_conversation=True` adds the
+  conversation as one `<conversation_entry>` element per part, with its `role` and `authority`
+  (`render_history_as_data`): the request that started the run kept whole, then the newest elements
+  within `conversation_window`, with `role="elided"` markers where elements were left out. It still
+  widens the judge's prompt-injection surface.
 - Selected calls and their arguments leave the process for the judge provider, including calls the
   judge blocks. Do not select tools whose arguments the provider must not receive.
 - `on_uncertain='ask'` needs `DeferredToolRequests` in the outer agent's output type. A tool with

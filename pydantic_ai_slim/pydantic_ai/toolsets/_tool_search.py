@@ -77,7 +77,6 @@ from ..tools import (
     matches_tool_selector,
 )
 from ._capability_owned import is_gated_by_deferred_capability
-from ._mcp_bridge import bridge_tool_of, fold_bridged_tools
 from .abstract import ToolsetTool
 from .wrapper import WrapperToolset
 
@@ -236,6 +235,21 @@ def parse_discovered_tools(messages: Sequence[ModelMessage]) -> set[str]:
     return set(discovered_tool_names_in_order(messages))
 
 
+def removed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
+    """The tool names the post-compaction window's [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s withdraw and nothing has revealed again.
+
+    Kept apart from `parse_discovered_tools`, which is what the model was *shown*: a removed tool stays declared
+    to the model, so the cached prefix holds, and calls to it are refused instead.
+    """
+    removed: set[str] = set()
+    for message in post_compaction_window(messages):
+        for part in message.parts:
+            if isinstance(part, ToolAvailabilityDeltaPart):
+                removed.update(part.tools_removed)
+                removed.difference_update(part.tools_added)
+    return removed
+
+
 def discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[str, ...]:
     """Return discovered names in first-appearance order for byte-stable provider tool segments.
 
@@ -362,15 +376,17 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
     )
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        # A lowered MCP server's tools are searched as its bridge, so no server definition reaches the model.
-        all_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self)
+        all_tools = await self.wrapped.get_tools(ctx)
 
         deferred: dict[str, ToolsetTool[AgentDepsT]] = {}
         visible: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in all_tools.items():
-            if bridge_tool_of(tool) is not None and not is_gated_by_deferred_capability(ctx, tool.tool_def):
-                # A bridge's catalog states its server's tools whether or not it's deferred, and search would only
-                # see the bridge's fixed description, so it's offered from the start, as `ToolBridge` offers its own.
+            if tool.tool_def.description_authority != 'operator' and not is_gated_by_deferred_capability(
+                ctx, tool.tool_def
+            ):
+                # The gate's catalog lists a tool below `'operator'` whether or not it's deferred, and its definition
+                # never reaches the native search corpus, so only the local `search_tools`, which steps aside for
+                # native search, could reveal it. It's offered from the start instead, through its gate tool.
                 visible[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=False))
             elif tool.tool_def.defer_loading:
                 deferred[name] = tool

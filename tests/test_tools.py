@@ -469,6 +469,7 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -516,6 +517,7 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -571,6 +573,7 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -674,6 +677,7 @@ def test_google_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -727,6 +731,7 @@ def test_sphinx_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -786,6 +791,7 @@ def test_numpy_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -832,6 +838,7 @@ def test_only_returns_type():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -870,6 +877,7 @@ def test_docstring_unknown():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -926,6 +934,7 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1006,6 +1015,7 @@ def test_takes_just_model():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1064,6 +1074,7 @@ def test_takes_model_and_int():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1467,6 +1478,7 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1651,6 +1663,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1679,6 +1692,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1867,6 +1881,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1894,6 +1909,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1944,6 +1960,7 @@ def test_tool_parameters_with_attribute_docstrings():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -6250,6 +6267,29 @@ def test_tool_annotations_serialization_round_trip():
     dumped_unannotated = ta.dump_python(unannotated)
     assert dumped_unannotated['annotations'] is None
     assert ta.validate_python(dumped_unannotated) == unannotated
+
+
+def test_tool_definition_description_authority_is_dumped_only_below_operator():
+    """A `ToolDefinition` at the default `'operator'` authority dumps without `description_authority`, so stored runs and
+    durable payloads keep their shape; a lowered one keeps it.
+
+    Not a VCR test: no request is made; this pins the serialized shape. `pydantic_core.to_json` on the dataclass skips
+    the field's `exclude_if`, which is why the docstring snapshots above, built with it, show `'operator'`.
+    """
+    ta = TypeAdapter(ToolDefinition)
+
+    operator = ToolDefinition(name='t')
+    assert 'description_authority' not in ta.dump_python(operator)
+    assert 'description_authority' not in ta.dump_python(operator, mode='json')
+    assert 'description_authority' not in json.loads(ta.dump_json(operator))
+    assert ta.validate_json(ta.dump_json(operator)) == operator
+
+    lowered = ToolDefinition(name='t', description_authority='none')
+    assert ta.dump_python(lowered)['description_authority'] == 'none'
+    assert json.loads(ta.dump_json(lowered))['description_authority'] == 'none'
+    assert ta.validate_json(ta.dump_json(lowered)) == lowered
+
+    assert json.loads(pydantic_core.to_json(operator))['description_authority'] == 'operator'
 
 
 def test_tool_annotations_do_not_leak_to_wire():
