@@ -158,7 +158,8 @@ class TestAnnounceWorkingDirectory:
     ) -> None:
         """The workspace reports the path, and the loaded block is the capability's own instructions, so it isn't there.
 
-        `AnnounceWorkingDirectory` states it as data instead, at the workspace's authority.
+        Nor is it stated anywhere else: a deferred `Shell` or `FileSystem` doesn't bring `AnnounceWorkingDirectory`, so
+        add `AnnounceWorkingDirectory()` to state it as data, at the workspace's authority.
         """
         asked: list[str] = []
 
