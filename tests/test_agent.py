@@ -3891,6 +3891,90 @@ def test_structured_dict_validate_checks_patterns_in_linear_time(monkeypatch: py
     )
 
 
+class _CountingList(list[Any]):
+    """A list that counts the `in` checks made against it."""
+
+    lookups = 0
+
+    def __contains__(self, value: object) -> bool:  # pragma: no cover
+        type(self).lookups += 1
+        return super().__contains__(value)
+
+
+def test_structured_dict_validate_checks_unevaluated_items_and_properties_in_linear_time(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`unevaluatedItems` and `unevaluatedProperties` look each item and key up in a set, not a list.
+
+    `jsonschema` tests every item against a list of the evaluated ones, which made 40,000 items take seconds: here
+    that list counts its lookups, and none happen. Timing would be flaky, and it validates directly, as crafted output
+    this large is what's being checked, so this is a unit test.
+    """
+    import jsonschema._keywords
+    import jsonschema._utils
+
+    def counting(find: Callable[..., Any]) -> Callable[..., _CountingList]:
+        return lambda *args: _CountingList(find(*args))
+
+    # `jsonschema._keywords` imported its own references to these when it loaded.
+    for name in ('find_evaluated_item_indexes_by_schema', 'find_evaluated_property_keys_by_schema'):
+        found = counting(getattr(jsonschema._utils, name))
+        for module in (jsonschema._utils, jsonschema._keywords):
+            monkeypatch.setattr(module, name, found)
+    adapter = TypeAdapter(
+        StructuredDict(
+            {
+                'type': 'object',
+                'properties': {
+                    'items': {'type': 'array', 'allOf': [{'items': True}], 'unevaluatedItems': False},
+                    'tags': {
+                        'type': 'object',
+                        'allOf': [{'additionalProperties': True}],
+                        'unevaluatedProperties': False,
+                    },
+                },
+            },
+            validate=True,
+        )
+    )
+    value = {'items': [0] * 40_000, 'tags': {f'tag{i}': 0 for i in range(40_000)}}
+
+    assert adapter.validate_python(value) == value
+    assert _CountingList.lookups == 0
+
+
+@pytest.mark.parametrize(
+    ('schema', 'value', 'error'),
+    [
+        pytest.param(
+            {'prefixItems': [True], 'unevaluatedItems': False}, [1, 2, 3], '(2, 3 were unexpected)', id='items'
+        ),
+        pytest.param(
+            {'properties': {'a': True}, 'unevaluatedProperties': False},
+            {'a': 1, 'c': 1, 'b': 1},
+            "('b', 'c' were unexpected)",
+            id='properties-false',
+        ),
+        pytest.param(
+            {'unevaluatedProperties': {'type': 'string'}},
+            {'a': 1},
+            "not valid under the given schema ('a' was unevaluated and invalid)",
+            id='properties-schema',
+        ),
+    ],
+)
+def test_structured_dict_validate_refuses_unevaluated_items_and_properties(
+    schema: dict[str, Any], value: Any, error: str
+):
+    """What is refused, and its message, are `jsonschema`'s own."""
+    adapter = TypeAdapter(StructuredDict({'type': 'object', 'properties': {'value': schema}}, validate=True))
+
+    with pytest.raises(ValidationError, match=re.escape(error)):
+        adapter.validate_python({'value': value})
+    # A value of another type is left to the other keywords, as in `jsonschema`.
+    assert adapter.validate_python({'value': 'text'}) == {'value': 'text'}
+
+
 def test_output_type_structured_dict_accepts_output_matching_patterns():
     """Pattern keywords pass values they don't apply to, and descend into the subschemas of matching keys.
 
