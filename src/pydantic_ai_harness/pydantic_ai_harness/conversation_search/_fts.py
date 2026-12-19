@@ -37,28 +37,48 @@ import anyio.to_thread
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
+    AudioUrl,
     BinaryContent,
+    CachePoint,
+    CapabilityLoadDeltaPart,
+    CompactionPart,
+    DocumentUrl,
     FilePart,
     ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionId,
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    ModelSettingsDeltaPart,
     NativeToolCallPart,
     NativeToolReturnPart,
+    NativeToolSearchCallPart,
+    NativeToolSearchReturnPart,
+    OperatorSource,
     RetryFeedbackPart,
     RetryInfo,
+    SpeechPart,
+    StructuredContent,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ThinkingPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
+    ToolSearchCallPart,
+    ToolSearchReturnPart,
+    UnknownCapabilityPart,
+    UploadedFile,
     UserPromptPart,
+    VideoUrl,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
@@ -82,7 +102,7 @@ _logger = logging.getLogger(__name__)
 
 
 def _keys_fingerprint() -> str:
-    """A digest of the keys `message_hash`, `part_hashes` and `delta_keys` give fixed messages of every part kind.
+    """Fingerprint fixed messages covering every current request and response part kind.
 
     The keys hash each message's serialization, which a pydantic-ai release can change. Keys derived before and
     after such a change would not match, so inherited history would count as new and be found twice.
@@ -93,7 +113,32 @@ def _keys_fingerprint() -> str:
         ModelRequest(
             parts=[
                 SystemPromptPart(content='probe', timestamp=at),
-                UserPromptPart(content=['probe', data, ImageUrl(url='https://example.com/probe.png')], timestamp=at),
+                UserPromptPart(
+                    content=[
+                        'probe',
+                        data,
+                        TextContent(content='probe'),
+                        StructuredContent(value=1),
+                        ImageUrl(url='https://example.com/probe.png'),
+                        DocumentUrl(url='https://example.com/probe.pdf'),
+                        AudioUrl(url='https://example.com/probe.wav'),
+                        VideoUrl(url='https://example.com/probe.mp4'),
+                        UploadedFile(file_id='probe.pdf', provider_name='openai'),
+                        CachePoint(),
+                    ],
+                    timestamp=at,
+                ),
+                SpeechPart(speaker='user', transcript='probe'),
+                ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='probe', timestamp=at),
+                LoadCapabilityReturnPart(content={'message': 'probe'}, tool_call_id='probe', timestamp=at),
+                ToolAvailabilityDeltaPart(tools_added=['probe']),
+                CapabilityLoadDeltaPart(loaded=['probe']),
+                ModelSettingsDeltaPart(settings={}),
+                InstructionBaselinePart(instructions=[]),
+                CompactionPart(content='probe'),
+                UnknownCapabilityPart(
+                    kind='probe.event', source=OperatorSource(), content='probe', timestamp=at, record_id='probe'
+                ),
                 ToolReturnPart(tool_name='probe', content={'probe': 1}, tool_call_id='probe', timestamp=at),
                 RetryFeedbackPart(content='probe', retry=RetryInfo('model_retry'), timestamp=at),
                 InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='probe'), content='probe'),
@@ -102,6 +147,14 @@ def _keys_fingerprint() -> str:
         ModelResponse(
             parts=[
                 TextPart(content='probe'),
+                SpeechPart(speaker='assistant', transcript='probe'),
+                CompactionPart(content='probe'),
+                ToolSearchCallPart(args={'queries': ['probe']}, tool_call_id='probe'),
+                LoadCapabilityCallPart(args={'id': 'probe'}, tool_call_id='probe'),
+                NativeToolSearchCallPart(args={'queries': ['probe']}, tool_call_id='probe', provider_name='probe'),
+                NativeToolSearchReturnPart(
+                    content={'discovered_tools': []}, tool_call_id='probe', provider_name='probe', timestamp=at
+                ),
                 ThinkingPart(content='probe', signature='probe'),
                 ToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe'),
                 NativeToolCallPart(tool_name='probe', args={'probe': 1}, tool_call_id='probe', provider_name='probe'),
@@ -115,20 +168,14 @@ def _keys_fingerprint() -> str:
         ),
     ]
     keys = [[message_hash(probe), *part_hashes(probe), *delta_keys(probe)] for probe in probes]
-    return hashlib.sha256(json.dumps(keys).encode()).hexdigest()[:16]
+    # The dedup keys intentionally omit instruction bookkeeping. Include its wire representation too.
+    digest = hashlib.sha256(ModelMessagesTypeAdapter.dump_json(probes))
+    digest.update(json.dumps(keys).encode())
+    return digest.hexdigest()[:16]
 
 
-_KEYS_FINGERPRINT = _keys_fingerprint()
-"""Computed at import, so a release that serializes messages differently has another `_FORMAT_VERSION`."""
-
-_FORMAT_VERSION = f'4-{_KEYS_FINGERPRINT}'
-"""Stored with each indexed run and in `conversation_search_meta`; a change rebuilds the index.
-
-Bump the number when the rows, the rendering, the tokenizer or the dedup keys change. It leaves out the package
-versions: each stored message's keys are derived once and kept, so processes on different releases sharing a
-database read the same keys instead of re-indexing each other's runs. It holds `_KEYS_FINGERPRINT` instead, so a
-release that changes the keys a message gets clears the kept keys and derives them again, once.
-"""
+# Bump for changes to rows, rendering, tokenization or keys not reflected by the fixed probes.
+_FORMAT_VERSION = '4'
 
 _RECORD_VERSION = '2'
 """How a run's record is rebuilt from the store's snapshots; a change re-indexes every run, keeping stored keys.
@@ -136,9 +183,6 @@ _RECORD_VERSION = '2'
 Bump it when the rebuild changes but a stored message's keys do not. Version 2 reads snapshots that
 `SqliteStepStore` keeps as deltas of newer ones, which version 1 skipped, so a run it indexed could miss messages.
 """
-
-_RUN_FORMAT = f'{_FORMAT_VERSION}.{_RECORD_VERSION}'
-"""Stored with each indexed run. A run indexed under another `_FORMAT_VERSION` has its documents rendered again."""
 
 _State = tuple[str, int, int]
 """A run's registration (conversation, registration id, start), max `complete` snapshot `seq`, and their count."""
@@ -556,7 +600,7 @@ class _StoredRecords:
         return items
 
     def _remember(self, sha256: str, keys: _Keys) -> _Keys:
-        if len(self._keys) >= _MAX_REMEMBERED_KEYS:
+        if len(self._keys) >= _MAX_REMEMBERED_KEYS:  # pragma: no cover - production cache limit
             self._keys.clear()
         self._keys[sha256] = keys
         return keys
@@ -695,7 +739,7 @@ class _StoredRecords:
         """Keep the keys and words `_assemble` found for `message`, stored as `sha256`."""
         self.fresh_keys[sha256], self.fresh_words[sha256], shell, keys = self._assembled.pop(id(message))
         self._layouts[sha256] = (shell, keys)
-        while len(self._layouts) > _MAX_LAYOUTS:
+        while len(self._layouts) > _MAX_LAYOUTS:  # pragma: no cover - production cache limit
             self._layouts.popitem(last=False)
 
     def _reassembled(self, sha256: str) -> ModelMessage | None:
@@ -703,7 +747,7 @@ class _StoredRecords:
         if (layout := self._layouts.get(sha256)) is None:
             return None
         shell, keys = layout
-        if any(key not in self._parts for key in keys):
+        if any(key not in self._parts for key in keys):  # pragma: no cover - production cache limit
             return None
         return replace(shell, parts=[self._parts[key].part for key in keys])
 
@@ -732,7 +776,7 @@ class _StoredRecords:
             words.extend(part_words)
             if part_hash is not None:
                 hashes.append(part_hash)
-        while len(self._parts) > _MAX_PARTS:
+        while len(self._parts) > _MAX_PARTS:  # pragma: no cover - production cache limit
             self._parts.popitem(last=False)
         self._assembled[id(message)] = (_keys(message, hashes or None), words, replace(shell, parts=[]), keys)
         return message
@@ -890,6 +934,8 @@ class _SqliteSearchIndex:
     def __init__(self, store: SqliteStepStore) -> None:
         self._store = store
         self._ready = False
+        self._format_version = f'{_FORMAT_VERSION}-{_keys_fingerprint()}'
+        self._run_format = f'{self._format_version}.{_RECORD_VERSION}'
         self._rendered = set[tuple[str, str]]()
         self.records = _StoredRecords(store)
         self._busy = anyio.Lock()
@@ -904,16 +950,16 @@ class _SqliteSearchIndex:
                     (_ids(_SCHEMA_OBJECTS),),
                 ).fetchone()
                 # Checked first so a reader takes no write lock once the index exists.
-                if present != len(_SCHEMA_OBJECTS) or self._format(conn) != _FORMAT_VERSION:
+                if present != len(_SCHEMA_OBJECTS) or self._format(conn) != self._format_version:
                     with _transaction(conn, 'BEGIN IMMEDIATE'):
                         for statement in (*_TABLES, _CREATE_FTS_TABLE, *_TRIGGERS):
                             conn.execute(statement)
-                        if self._format(conn) != _FORMAT_VERSION:
+                        if self._format(conn) != self._format_version:
                             # Keys derived by another format; runs re-index on their own `format_version`.
                             conn.execute('DELETE FROM conversation_search_stored')
                             conn.execute(
                                 "INSERT OR REPLACE INTO conversation_search_meta (key, value) VALUES ('format', ?)",
-                                (_FORMAT_VERSION,),
+                                (self._format_version,),
                             )
                 self._ready = True
             yield conn
@@ -988,9 +1034,9 @@ class _SqliteSearchIndex:
                 )
             }
         return {
-            run_id: (state, run_id in indexed and indexed[run_id][3].partition('.')[0] != _FORMAT_VERSION)
+            run_id: (state, run_id in indexed and indexed[run_id][3].partition('.')[0] != self._format_version)
             for run_id, state in current.items()
-            if indexed.get(run_id) != (*state, _RUN_FORMAT)
+            if indexed.get(run_id) != (*state, self._run_format)
         }
 
     async def _load(self, run_id: str, rerender: bool) -> _Loaded:
@@ -1061,7 +1107,7 @@ class _SqliteSearchIndex:
             current = conn.execute(_CURRENT_STATE, (_ids([run_id]),)).fetchone()
             if current is None or current[1] != state[0]:
                 return
-            if indexed in ((*state, _RUN_FORMAT), (*current[1:], _RUN_FORMAT)):
+            if indexed in ((*state, self._run_format), (*current[1:], self._run_format)):
                 return
             _store_derived(conn, loaded.stored)
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
@@ -1092,7 +1138,7 @@ class _SqliteSearchIndex:
             conn.execute(
                 'INSERT OR REPLACE INTO conversation_search_runs '
                 '(run_id, registration, snapshot_seq, snapshot_count, format_version) VALUES (?, ?, ?, ?, ?)',
-                (run_id, *state, _RUN_FORMAT),
+                (run_id, *state, self._run_format),
             )
 
     async def read(self, query: Callable[[_IndexReader], T]) -> T:
