@@ -242,23 +242,33 @@ def secure_socket(path: Path) -> int:
     return info.st_ino
 
 
-def prepare_directory(directory: Path) -> None:
+def prepare_directory(directory: Path) -> Path:
+    """The resolved group directory, once every directory above it and the directory itself have passed the checks.
+
+    The network uses the resolved path from here on, so a symlink in the given path cannot route around the walk.
+    """
     if not directory.is_absolute():
         raise UserError(f'Peer directory {directory} must be an absolute path.')
-    with suppress(FileExistsError):  # Not a directory: the check below reports it.
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = directory.lstat()
-    mode = stat.S_IMODE(info.st_mode) & ~stat.S_ISGID  # Linux hands a setgid parent's bit to a new directory.
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or mode != 0o700:
-        raise UserError(f'Peer directory {directory} must be a directory only this user can access (mode 0700).')
-    for parent in directory.resolve().parents:
+    resolved = directory.resolve()
+    for parent in resolved.parents:
+        if not parent.exists():
+            continue
         above = parent.stat()
         sticky_root = above.st_uid == 0 and above.st_mode & stat.S_ISVTX
         if above.st_uid not in (os.geteuid(), 0) or (above.st_mode & 0o022 and not sticky_root):
             raise UserError(
-                f'{parent}, above peer directory {directory}, can be changed by another user: '
+                f'{parent}, above peer directory {directory}, can be changed by another user or group: '
                 'use a directory under one only you can change.'
             )
+    for missing in reversed([resolved, *resolved.parents]):
+        if not missing.exists():
+            with suppress(FileExistsError):  # Not a directory: the check below reports it.
+                missing.mkdir(mode=0o700)
+    info = resolved.lstat()
+    mode = stat.S_IMODE(info.st_mode) & ~stat.S_ISGID  # Linux hands a setgid parent's bit to a new directory.
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or mode != 0o700:
+        raise UserError(f'Peer directory {directory} must be a directory only this user can access (mode 0700).')
+    return resolved
 
 
 def stage_record(directory: Path, record: Record) -> tuple[Path, int]:
@@ -545,9 +555,8 @@ class LocalSocketPeerNetwork:
             raise UserError('Peer handle must not be empty.')
         if len((handle + workspace + title).encode('utf-8')) > 512:
             raise UserError('A peer handle, workspace and title must total at most 512 UTF-8 bytes.')
-        transport = self._transport
-        directory = self.directory
-        await run_sync(prepare_directory, directory)
+        directory = await run_sync(prepare_directory, self.directory)
+        transport = replace(self._transport, directory=directory)
         record = Record(
             id=secrets.token_hex(8),
             handle=handle,

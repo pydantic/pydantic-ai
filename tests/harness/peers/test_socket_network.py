@@ -435,6 +435,25 @@ class TestLocalSocketPeerNetwork:
         async with LocalSocketPeerNetwork(above / 'peers').join(handle='alice'):
             pass
 
+    async def test_missing_parents_are_created_private_under_a_group_writable_umask(self, group: Path) -> None:
+        previous = os.umask(0o002)
+        try:
+            async with LocalSocketPeerNetwork(group / 'a' / 'b' / 'peers').join(handle='alice'):
+                assert stat.S_IMODE((group / 'a').lstat().st_mode) == 0o700
+        finally:
+            os.umask(previous)
+
+    async def test_a_symlink_in_the_path_is_resolved_before_the_ancestors_are_checked(self, group: Path) -> None:
+        shared = group / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        link = group / 'link'
+        link.symlink_to(shared)
+        with pytest.raises(UserError, match=r'above peer directory'):
+            async with LocalSocketPeerNetwork(link / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert not (shared / 'peers').exists()
+
     async def test_a_socket_swapped_for_a_symlink_is_not_chmodded(
         self, group: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
