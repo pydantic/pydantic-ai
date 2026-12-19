@@ -296,6 +296,8 @@ orchestrator = Agent(
   `DelegationTasks(one_shot=...)` does by name for an owner the application binds).
 - Without a bound `DelegationTasks`, each run opens its own owner: background reports arrive as
   `<pyai:data kind="subagents.task_output">` data and questions as `<pyai:data kind="subagents.task_question">` data, and tasks still running when it ends are cancelled.
+  Reports of tasks the model started in the same response arrive in the order it started them: a task that
+  finishes first waits for the ones started before it.
   Bind a `DelegationTasks` to keep tasks across runs; its observer then gets every task event as
   `DelegationTaskEvent(event=...)`.
 - Each task is `kind='delegation'` work in the delegating run's `ctx.in_flight`. Run-owned and task runs wait for
@@ -606,7 +608,8 @@ Gotchas:
 ## BackgroundTools
 
 Selected tools start, return a "running in background (task id)" message immediately, and deliver the
-result as a follow-up message when done.
+result as a follow-up message when done. Results of calls the model made in the same response arrive in the
+order it made them: a call that finishes first waits for the ones made before it.
 
 Each follow-up, including a handled failure notification, is a `BackgroundToolResultPart` (a
 `DataCapabilityPart` from `pydantic_ai_harness.background_tools`, with `tool_name`, `tool_call_id` and
