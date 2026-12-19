@@ -1306,6 +1306,12 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
 
         # The refusal and the tool call in the history count as steps of the script.
         agent = Agent(scripted(respond, respond, respond))
+
+        # The history's tool, so the run doesn't record it as withdrawn and tell the model so.
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'found'  # pragma: no cover
+
         await agent.run(
             'Continue.',
             message_history=history,

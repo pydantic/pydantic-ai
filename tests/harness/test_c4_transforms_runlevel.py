@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
+    ToolAvailabilityDeltaPart,
     ToolReturnPart,
 )
 from pydantic_ai_harness.compaction import ResetNoticePart
@@ -40,6 +41,14 @@ _PROBE = next(iter(PROBES))
 
 def _signatures(messages: Sequence[ModelMessage]) -> list[Signature]:
     return [signature(part) for message in messages if isinstance(message, ModelRequest) for part in message.parts]
+
+
+def _without_withdrawals(message: ModelMessage) -> ModelMessage:
+    """`message` without the `ToolAvailabilityDeltaPart` a run that doesn't define its tools records on it."""
+    if not isinstance(message, ModelRequest):
+        return message
+    parts = [part for part in message.parts if not isinstance(part, ToolAvailabilityDeltaPart)]
+    return message if len(parts) == len(message.parts) else replace(message, parts=parts)
 
 
 async def _transformed(transformation: Transformation, directory: Path) -> tuple[NativeRun, list[ModelMessage]]:
@@ -87,6 +96,8 @@ async def test_summarizing_replaces_history_with_a_summary(tmp_path: Path) -> No
 async def test_the_sliding_window_keeps_the_opening_prompt_and_the_newest_message(tmp_path: Path) -> None:
     """The tool call and its result make way for a receipt naming what was dropped; the first prompt stays."""
     native, output = await _transformed('sliding_window', tmp_path)
+    # The compacting agent defines none of the probe's tools, so its run records them as withdrawn on a kept request.
+    output = [_without_withdrawals(message) for message in output]
     assert native.messages[0] in output and output[-1] == native.messages[-1]
     assert native.messages[1] not in output and native.messages[2] not in output
     receipts = [
