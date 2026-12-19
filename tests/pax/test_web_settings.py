@@ -1,7 +1,7 @@
 """Commands' own menus in the web UI: `/set`, `/theme`, `/spinner`, and `/mcp` shown in the page instead of the terminal."""
 
 import io
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -15,6 +15,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info, run_action, set_row
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     AuxiliaryUsageEntry,
@@ -35,6 +36,7 @@ from pydantic_ai_pax.mcp import MCPPlugin, MCPSettings, MCPStore
 from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime import session_runtime
+from tests.pax.dialog_script import ScriptedDialogs
 from tests.pax.test_web import TOKEN, MakeWeb, Web, make_web as make_web, receive_until
 
 SOCKET = f'/ws?token={TOKEN}&protocol={PROTOCOL}'
@@ -388,3 +390,70 @@ def test_the_about_menu_shows_the_version_and_asks_before_updating(
         assert (notice.command, notice.text) == ('/update now', 'Pretended to update.')
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
+
+
+class Sizes:
+    """One `size` row, kept in memory, that rejects anything but a positive number."""
+
+    title = 'Sizes'
+
+    def __init__(self) -> None:
+        self.size = '2'
+
+    def rows(self) -> Sequence[FieldRow]:
+        return (FieldRow(key='size', label='Size', description='How big.', default='2'),)
+
+    def current(self, row: FieldRow) -> str:
+        return self.size
+
+    def problem(self, row: FieldRow, text: str) -> str | None:
+        return None if text.isdigit() and int(text) > 0 else 'A positive number.'
+
+    def apply(self, row: FieldRow, raw: str) -> str:
+        self.size = raw
+        return f'Saved {row.label}.'
+
+    def reset(self, row: FieldRow) -> str:
+        self.size = '2'
+        return f'Reset {row.label}.'
+
+
+async def test_a_page_edit_opens_each_menu_on_its_path_and_closes_it_even_when_rejected() -> None:
+    events: list[str] = []
+
+    def hook(event: str) -> Callable[[], Awaitable[Sequence[str]]]:
+        async def run() -> Sequence[str]:
+            events.append(event)
+            return [event]
+
+        return run
+
+    async def fail(dialogs: Dialogs) -> Sequence[str]:
+        raise RuntimeError('the action failed')
+
+    inner = Sizes()
+    submenu = SettingsMenu(
+        source=inner, actions={'fail': fail}, on_open=hook('open inner'), on_close=hook('close inner')
+    )
+    menu = SettingsMenu(
+        source=Sizes(), menus={'more': lambda: submenu}, on_open=hook('open outer'), on_close=hook('close outer')
+    )
+    nested = ['open outer', 'open inner', 'close inner', 'close outer']
+    messages = await set_row(menu, path=['more'], key='size', value='5')
+    assert (messages, inner.size) == (['open outer', 'open inner', 'Saved Size.', 'close inner', 'close outer'], '5')
+    assert events == nested
+    # A rejected value saves nothing through the row, but each menu still closes.
+    events.clear()
+    with pytest.raises(ValueError, match=r'A positive number\.'):
+        await set_row(menu, path=['more'], key='size', value='0')
+    assert (events, inner.size) == (nested, '5')
+    # So does a failed action.
+    events.clear()
+    with pytest.raises(RuntimeError, match='the action failed'):
+        await run_action(menu, path=['more'], key='fail', dialogs=ScriptedDialogs([]), owner='sizes')
+    assert events == nested
+    # Only showing the rows opens no menu.
+    events.clear()
+    assert [field.value for field in menu_info(menu, ['more']).fields] == ['5']
+    assert events == []
+    assert await set_row(menu, path=['more'], key='size', value='') == [*nested[:2], 'Reset Size.', *nested[2:]]

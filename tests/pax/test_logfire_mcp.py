@@ -4,6 +4,7 @@ import inspect
 import io
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -36,6 +37,7 @@ from pydantic_ai_harness.skills import Skills
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session
 from pydantic_ai_pax.builtin_plugins.logfire_destination import OTHER, REGIONS, Destination, remember, remembered
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import SETUP, LogfireMCPPlugin, LogfireMCPSource
+from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info, set_row
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey
@@ -725,6 +727,22 @@ async def test_without_a_terminal_the_menu_neither_opens_nor_switches_logfire(tm
         'Enabled logfire_mcp.\nConfigure Logfire from a terminal: /plugins configure logfire_mcp'
     )
     assert shell.saved() == {}
+
+
+async def test_the_web_ui_switches_logfire_on_an_edit_not_on_showing_the_menu(tmp_path: Path) -> None:
+    remember(REGIONS['Logfire EU'])
+    shell = Shell(tmp_path)
+    await shell.loader.enable('logfire_mcp')
+    menu = shell.loader.settings_menu('logfire_mcp')
+    assert menu is not None
+    await anyio.to_thread.run_sync(menu_info, menu, ())
+    assert shell.saved() == {}, 'showing the rows saves nothing'
+    messages = await shell.loader.edit_settings('logfire_mcp', partial(set_row, path=(), key='oauth', value=''))
+    assert messages == [
+        'Logfire tools connect to Logfire EU, the Logfire you last set up. Change it under Which Logfire.',
+        'Reset Browser sign-in.',
+    ]
+    assert shell.saved()['url'] == LOGFIRE_EU_MCP_URL
 
 
 async def test_the_same_logfire_remembered_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1509,6 +1509,7 @@ from collections.abc import Callable
 from typing import Literal
 
 import asyncio
+import os
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -1621,7 +1622,17 @@ class Declared(Plugin[DeclaredSettings]):
         super().__init__(host, settings)
 
     def settings_menu(self):
-        return SettingsMenu(source=DeclaredSource(self.host), actions={'token': self._token})
+        return SettingsMenu(
+            source=DeclaredSource(self.host),
+            actions={'token': self._token},
+            on_open=lambda: self._hook('open'),
+            on_close=lambda: self._hook('close'),
+        )
+
+    async def _hook(self, moment):
+        # Beside this file, so the test reads what ran whichever build of the plugin ran it.
+        await asyncio.to_thread(_log, moment)
+        return []
 
     async def _token(self, dialogs):
         how = await dialogs.choose(
@@ -1653,6 +1664,11 @@ class Declared(Plugin[DeclaredSettings]):
             return ['Kept the token.']
         self.host.save_settings(self.host.settings(DeclaredSettings).model_copy(update={'token': typed}))
         return ['Saved the token.']
+
+
+def _log(moment):
+    with open(os.path.join(os.path.dirname(__file__), 'hooks.log'), 'a') as log:
+        log.write(moment + '\\n')
 """
 
 
@@ -2186,6 +2202,9 @@ def test_a_declared_settings_menu_edits_from_the_browser(make_web: 'MakeWeb', tm
         'button': '',
     }
     assert (fields['size']['note'], fields['token']['secret'], fields['token']['action']) == ('a note', True, True)
+    hooks = tmp_path / 'hooks.log'
+    # Showing the rows opens no menu: it runs neither hook, so it saves nothing.
+    assert not hooks.exists()
     with web_.client.websocket_connect(
         f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
     ) as socket:
@@ -2194,11 +2213,14 @@ def test_a_declared_settings_menu_edits_from_the_browser(make_web: 'MakeWeb', tm
         rejected = web_.post('/api/plugins/declared/fields/size', {'value': '0'})
         assert (rejected.status_code, rejected.json()['detail']) == (400, 'Input should be greater than or equal to 1')
         assert loaded_plugin(web_, 'declared') is first
+        # Each edit opens and closes the menu around it, a rejected one too.
+        assert hooks.read_text().split() == ['open', 'close']
         edited = web_.post('/api/plugins/declared/fields/size', {'value': '5'})
         assert edited.status_code == 200
         body = edited.json()
         assert body['messages'] == ['Saved Size.']
         assert [field['value'] for field in body['menu']['fields']] == ['red', '5', '(not set)']
+        assert hooks.read_text().split() == ['open', 'close'] * 2
         receive_until(socket, PluginsChanged)
         # The plugin loaded again with what it saved.
         again = loaded_plugin(web_, 'declared')

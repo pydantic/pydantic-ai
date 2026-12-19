@@ -110,17 +110,10 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
     def settings_menu(self) -> SettingsMenu:
         source = LogfireMCPSource(self.host)
         return SettingsMenu(
-            source=source, actions={'key': partial(_pick_key, source=source), URL: partial(_pick_url, source=source)}
+            source=source,
+            actions={'key': partial(_pick_key, source=source), URL: partial(_pick_url, source=source)},
+            on_open=partial(_seed, source),
         )
-
-    async def _configure(self) -> str:
-        # Only the terminal menu has a moment it opens, so only it switches to the Logfire last set up; see `_seed`.
-        source = LogfireMCPSource(self.host)
-        seeded = await anyio.to_thread.run_sync(_seed, source) if self.host.console.is_terminal else None
-        shown = await super()._configure()
-        if seeded is None:
-            return shown
-        return seeded if shown == f'{source.title}: nothing changed.' else f'{seeded}\n{shown}'
 
     async def on_session_start(self, event: SessionStart) -> None:
         # A worker thread: `/keys` takes a lock another Pax process can hold, and the keyring can block.
@@ -325,8 +318,14 @@ async def _pick_url(dialogs: Dialogs, /, *, source: LogfireMCPSource) -> list[st
 _THEN = "The agent's Logfire tools connect to the\nchosen one, with the API key or browser\nsign-in set in this menu."
 
 
-def _seed(source: LogfireMCPSource) -> str | None:
-    """Before the terminal menu opens, connect to the Logfire last set up, if this plugin has no saved setting yet.
+async def _seed(source: LogfireMCPSource) -> list[str]:
+    """The menu's `on_open`: in the terminal as it opens, in the web UI before an edit, never when it only shows the rows."""
+    seeded = await anyio.to_thread.run_sync(_switch_to_last, source)
+    return [] if seeded is None else [seeded]
+
+
+def _switch_to_last(source: LogfireMCPSource) -> str | None:
+    """Connect to the Logfire last set up, if this plugin has no saved setting yet.
 
     Only a hosted region is switched to: any other Logfire is only highlighted in the picker, so the key this
     plugin already has never reaches a server the user did not confirm for it. Blocking: reads a file, saves.
