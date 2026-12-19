@@ -1,4 +1,7 @@
-"""`LocalSocketPeerNetwork` joins agents of one user on one machine through a private directory of Unix sockets."""
+"""`LocalSocketPeerNetwork` joins agents of one user on one machine through a private directory of Unix sockets.
+
+None of these is a VCR test: the subject is a local socket transport, so there is no provider exchange to record.
+"""
 
 from __future__ import annotations
 
@@ -523,6 +526,13 @@ class TestStaleRegistrations:
                 await alice.send(DEAD_ID, 'hi', key='k')
             with pytest.raises(LookupError):
                 await alice.send(DEAD_ID, 'x' * 16_385, key='k')
+
+    async def test_a_socket_others_can_open_is_not_sent_to(self, group: Path) -> None:
+        network = LocalSocketPeerNetwork(group, timeout=0.05)
+        async with serve_raw(group, DEAD_ID, None) as path, network.join(handle='alice') as alice:
+            path.chmod(0o666)
+            with pytest.raises(LookupError, match='No peer'):
+                await alice.send(DEAD_ID, 'hi', key='k')
 
     async def test_a_peer_answering_with_the_wrong_frame_is_unreachable(
         self, network: LocalSocketPeerNetwork, group: Path
