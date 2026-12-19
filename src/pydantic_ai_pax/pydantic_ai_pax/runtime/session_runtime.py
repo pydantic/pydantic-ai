@@ -58,6 +58,7 @@ from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
+from pydantic_ai_pax.builtin_plugins.coder import CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, delete_work_logs
@@ -225,6 +226,12 @@ _MidTurnAction: TypeAlias = str | Callable[[], Awaitable[None]]
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
 _PLUGINS_WAIT = 'Plugin changes wait for delegated tasks. Stop them in /tasks or wait for completion.'
+
+
+def _operator_paths(loader: SessionPlugins[DepsT]) -> list[str]:
+    """Your home files an untrusted folder keeps at `'operator'`, from the `coder` settings in use now."""
+    coder = loader.loaded_settings(CoderSettings)
+    return operator_paths(coder if coder is not None else CoderSettings(), home=Path.home())
 
 
 def _delegate_tool(capabilities: Sequence[AgentCapability[DepsT]]) -> str:
@@ -604,6 +611,8 @@ def create_shell(
     updates.resume = lambda: saved_id(shell.session)
     models.plugins = loader.model_providers
     models.logins = loader.logins
+    # Your home's own files stay at `'operator'` authority in a folder you do not trust.
+    session.operator_paths = partial(_operator_paths, loader)
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
@@ -1649,6 +1658,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         child.folder_trust = self.session.folder_trust
         child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
+        # Your own files are kept no higher than in the parent: the same paths, capped by the same untrusted paths.
+        child.operator_paths = self.session.operator_paths
         child.untrusted_paths = self.session.untrusted_paths
         child.global_instruction_files = self.session.global_instruction_files
         child.project_instructions = self.session.project_instructions
