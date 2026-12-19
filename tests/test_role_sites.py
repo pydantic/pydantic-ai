@@ -102,7 +102,7 @@ ROLE_SITES: dict[Site, str] = {
         '`model_request_parameters.instruction_parts`, the same prefix the request already sends, which holds only '
         "'operator' instructions, since a capability's instructions below 'operator' go into history as framed data"
     ),
-    (CORE + 'models/__init__.py', '_tool_change_announcements', SYSTEM_PART): (
+    (CORE + 'models/__init__.py', '_tool_change_announcement', SYSTEM_PART): (
         "the framework's fixed announcement of removed tools: only names matching `[A-Za-z0-9_-]{1,64}` (#15747) are "
         'stated, so no toolset- or server-chosen text beyond an identifier reaches system voice'
     ),
