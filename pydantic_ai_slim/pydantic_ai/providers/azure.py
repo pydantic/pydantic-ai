@@ -204,7 +204,12 @@ class AzureProvider(_OpenAISDKProvider):
                 # `gpt-6.2-sol`: https://github.com/pydantic/pydantic-ai/issues/13923). Like OpenAI, this matches
                 # the deployment name, so a deployment named differently from its model opts in with `profile=`.
                 OpenAIModelProfile(
-                    openai_responses_stable_instructions_as_input=model_name.startswith(_GPT_6_2_MODEL_PREFIXES)
+                    openai_responses_stable_instructions_as_input=model_name.startswith(_GPT_6_2_MODEL_PREFIXES),
+                    # Set here, as in `OpenAIProvider.model_profile`, since `openai_model_profile` is shared with
+                    # endpoints that may not implement it. Without it a deferred tool is withheld while
+                    # `ToolSearchTool` is still sent, which the API rejects with a 400 (#18216).
+                    # `tool_addition_mode` stays unset: it isn't verified on Azure.
+                    tool_deferral_mode='with_tool_search',
                 ),
             )
 

@@ -661,3 +661,24 @@ async def test_azure_mistral_family_sends_max_tokens(allow_model_requests: None,
     kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
     assert kwargs['max_tokens'] == 100
     assert 'max_completion_tokens' not in kwargs
+
+
+@pytest.mark.parametrize('model_name', ['gpt-5.4', 'gpt-5.6', 'prod-chat'])
+def test_azure_openai_fallback_defers_tools_with_tool_search(model_name: str):
+    """The unprefixed OpenAI fallback sets `tool_deferral_mode`, which `openai_model_profile` leaves to its first-party callers.
+
+    Without it `ToolSearchTool` was sent with every deferred tool withheld, which Azure rejects with a 400
+    (https://github.com/pydantic/pydantic-ai/issues/18216). `tool_addition_mode` stays unset: unverified on Azure.
+    """
+    profile = AzureProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('tool_deferral_mode') == 'with_tool_search'
+    assert 'tool_addition_mode' not in profile
+
+
+@pytest.mark.parametrize('model_name', ['gpt-oss-120b', 'kimi-k2', 'deepseek-v3', 'grok-4', 'Mistral-Large'])
+def test_azure_non_openai_models_keep_no_tool_deferral_mode(model_name: str):
+    """Foundry families and the prefix table never inherit the OpenAI fallback's tool-search deferral."""
+    profile = AzureProvider.model_profile(model_name)
+    assert profile is not None
+    assert 'tool_deferral_mode' not in profile
