@@ -26,8 +26,10 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import urlsplit
 
 import anyio
+import httpx2
 import pydantic_core
 from pydantic import AnyUrl, Field, TypeAdapter
 from typing_extensions import TypedDict
@@ -40,7 +42,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefin
 # importing a family that the other generation's installs don't ship.
 from ._context_size import context_input_tokens
 from ._genai_prices import fill_response_cost
-from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
+from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets.abstract import AbstractToolset, ToolsetTool
@@ -78,6 +80,7 @@ from mcp import types as mcp_types
 # (`fastmcp-slim[client]`) does NOT ship, so guard that import separately — `MCPToolsetClient` widens to `Any`
 # for it, and code that takes an in-process server is unreachable in that environment.
 if TYPE_CHECKING:
+    import httpx
     from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
 else:
@@ -95,6 +98,13 @@ from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from ._usage_reservations import RequestReservation
 from .settings import ModelSettings
+
+# fastmcp 3 raises legacy `httpx`'s `HTTPStatusError`, fastmcp 4 `httpx2`'s; legacy `httpx` may not be installed.
+_HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusError]] = (
+    httpx2.HTTPStatusError,
+    # Without legacy `httpx` the second entry repeats the first, which an `except` clause accepts.
+    httpx2.HTTPStatusError if legacy_httpx is None else legacy_httpx.HTTPStatusError,  # pyright: ignore[reportAssignmentType]
+)
 
 
 class _MCPSDKServer(Protocol):
@@ -1505,7 +1515,19 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # once initialization fully succeeds, so `_initialized` can't see stale data from a
         # session that got torn down mid-setup.
         async with AsyncExitStack() as exit_stack:
-            keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            try:
+                keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            except _HTTP_STATUS_ERRORS as e:
+                # The text of an HTTP status error carries the server's full URL, path and query included,
+                # and an error's text can reach logs and UI clients: report only the status and the origin.
+                # `type(e)` is one of two HTTPX families' errors, and pyright can't pair it with its own
+                # `request` and `response`, so it flags the arguments below as the other family's.
+                origin = urlsplit(str(e.request.url))
+                raise type(e)(
+                    f'HTTP status {e.response.status_code} from {origin.scheme}://{origin.netloc.rpartition("@")[2]}',
+                    request=e.request,  # pyright: ignore[reportArgumentType]
+                    response=e.response,  # pyright: ignore[reportArgumentType]
+                ) from e
             # A modern (sessionless) session has no `initialize` handshake, so server
             # metadata comes from era-neutral client properties; older clients only populate
             # `initialize_result`.

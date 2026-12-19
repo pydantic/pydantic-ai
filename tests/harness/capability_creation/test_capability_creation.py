@@ -1409,6 +1409,58 @@ class TestLoadActive:
         assert len(await creation.load_active(named)) == 1
         assert (tmp_path / 'ran').exists()
 
+    async def test_refuses_a_module_file_below_operator_authority(self, tmp_path: Path) -> None:
+        # The directory is the operator's, but the one file the code runs from isn't.
+        creation = CapabilityCreation[None](_stored_without_validation(tmp_path))
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={'store/authored.py': 'none'},
+        )
+        with pytest.raises(UserError, match=r"has `'none'` authority in the workspace\. Give the file, and any path"):
+            await creation.load_active(workspace)
+        assert not (tmp_path / 'ran').exists()
+
+    async def test_refuses_a_module_file_that_links_to_a_lower_path(self, tmp_path: Path) -> None:
+        store = _stored_without_validation(tmp_path)
+        (tmp_path / 'vendor').mkdir()
+        (store / 'authored.py').rename(tmp_path / 'vendor' / 'authored.py')
+        (store / 'authored.py').symlink_to(tmp_path / 'vendor' / 'authored.py')
+        creation = CapabilityCreation[None](store)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'vendor': 'none'}
+        )
+        with pytest.raises(UserError, match="has `'none'` authority"):
+            await creation.load_active(workspace)
+        assert not (tmp_path / 'ran').exists()
+
+    async def test_a_disabled_module_file_is_not_checked(self, tmp_path: Path) -> None:
+        # Only modules `load_active` would import are asked about: a disabled one can't run, so it doesn't refuse.
+        store = _stored_without_validation(tmp_path)
+        assert await anyio.to_thread.run_sync(CapabilityStore(store).disable, 'authored')
+        creation = CapabilityCreation[None](store)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority='operator',
+            path_authority={'store/authored.py': 'none'},
+        )
+        assert await creation.load_active(workspace) == []
+        assert not (tmp_path / 'ran').exists()
+
+    async def test_an_entry_outside_the_directory_is_still_skipped_not_refused(self, tmp_path: Path) -> None:
+        # The store refuses to import a module file outside `directory` itself, so the authority check leaves it be.
+        store = _stored_without_validation(tmp_path)
+        record = AuthoredCapability(name='outside', module_file='../outside.py', class_name='Authored')
+        manifest = (store / 'manifest.json').read_text(encoding='utf-8')
+        (store / 'manifest.json').write_text(
+            manifest.replace(']}', f', {record.model_dump_json()}]}}'), encoding='utf-8'
+        )
+        creation = CapabilityCreation[None](store)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'outside.py': 'none'}
+        )
+        assert [type(capability).__name__ for capability in await creation.load_active(workspace)] == ['Authored']
+
 
 def _stored_without_validation(tmp_path: Path) -> Path:
     """A store holding the `_author_call` module, written without running it, so only a load can leave `ran`."""
