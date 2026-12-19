@@ -412,9 +412,11 @@ class SessionChannel:
         """The files and folders in the session's folder that best match `query`, the text after an `@`."""
         return await self.service.files.find(self.session.directory, query)
 
-    def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
-        """Answer one of the session's open questions, or decline it with `None`."""
-        self.service.answerer.reply(request_id, answers, session=self.id)
+    def answer(
+        self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, answering_agent: str | None = None
+    ) -> None:
+        """Answer one of the session's open questions, or decline it with `None`; as `answering_agent` when given."""
+        self.service.answerer.reply(request_id, answers, session=self.id, answering_agent=answering_agent)
 
 
 def _entered(text: str, *, images: Sequence[BinaryContent] = ()) -> str:

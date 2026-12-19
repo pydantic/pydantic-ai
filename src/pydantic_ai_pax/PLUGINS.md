@@ -2316,13 +2316,16 @@ A bare command that declares its menu (`host.command_menu`), such as `/set`, wou
 in a page, so `send` raises `ValueError` for it and nothing runs; send it with arguments instead.
 
 `SessionView(client)` follows the stream as the page does: `items` (the transcript, the running turn
-included), `turn_items` (the items since the last turn the view saw start), `running`, `queue` (the
+included), `turn_items` (the items since the last turn the view saw start; after a snapshot of the same
+conversation that follows that turn's end, still that turn's items, also as `ended_turn`), `running`, `queue` (the
 input the server holds for later), `questions`, `dialogs`, `notices` (command results, the latest 100), `last_turn` (how
 it ended, with its usage), and `session`. `wait(timeout=)` returns `'idle'` once no turn runs, nothing
 sent through the view is still queued, and the server's queue is empty, `'asking'` while a question
 or dialog waits (question requests whose IDs are in `ignoring=` do not count, though the view is not
 `'idle'` while one is open), `'timeout'`, or `'closed'` once the connection ended. `send`, `answer`,
-and `answer_dialog` go through the view so `wait` counts what they started or closed.
+and `answer_dialog` go through the view so `wait` counts what they started or closed. A program that
+delivers a message to the session itself, with `LiveSession.send_message`, passes what it returned to
+`sent_message(delivery)`, so `wait` counts a turn the message starts.
 
 ### `worktrees`: checkouts for sessions of their own
 
@@ -2421,7 +2424,7 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `workspace_create(kind, repo='', ref='')` | a new workspace; nothing runs in it yet |
 | `workspace_destroy(workspace)` | stop following its session and remove it, closing its sessions when the checkout goes, only once the user confirmed (below) |
 | `session_start(workspace, prompt)` | open its session, starting one in the checkout if it has none, and send `prompt` |
-| `session_send(workspace, text)` | another prompt, queued behind a running turn, never steering it |
+| `session_send(workspace, text)` | another prompt, which a running turn reads before it ends; one that is interrupted or fails first leaves it for the next turn |
 | `session_read(workspace, last=5)` | in short: whether a turn runs, how the last one ended, what is asked, and the last items, each cut to 600 characters |
 | `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer, or its error), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
@@ -2443,10 +2446,17 @@ counts for nothing.
 A workspace's session can write the saved chat file and the
 registry like any file of yours, so outside `/permissions full` a session's write to either asks you
 first, and under `full` it does not.
-`session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
-session with no one there to confirm it (`/worktrees destroy` there, for one), and a `!` shell line
-runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
-to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
+**It speaks as itself.** `session_start` and `session_send` deliver the prompt with
+`LiveSession.send_message` as a message from the peer `orchestrator`, as `pax sessions send` does,
+never as your typed input, and `session_answer` answers with `AskUserResponse.answering_agent` set,
+so the session's model reads both as the orchestrator's words, not yours, and never as your consent or
+approval. A prompt is at most 16 KiB of UTF-8, and a session holds at most 50 unread messages. A
+session with `sessions.accept_messages` off takes none of its prompts: the tool says so, and the
+orchestrator asks you to turn it on or prompt the session yourself. Its prompts don't
+title the session, and the session's page doesn't show them yet; its terminal does.
+`session_start` and `session_send` send prompts only: a `/command` or a `!` shell line would reach the
+session's model as the orchestrator's text, never run, so the tools refuse both before starting a
+session, and the model asks you to run it yourself. A settings dialog you open in the page never shows to the orchestrator.
 
 **Approving is yours.** An approval a workspace's session asks for waits for you in that
 session's page or the terminal: a tool call `/permissions` holds, a `requires_approval=True` tool's
