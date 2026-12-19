@@ -225,8 +225,9 @@ def _interleave(monkeypatch: pytest.MonkeyPatch, statement: str, action: Callabl
         *,
         isolation_level: Literal['DEFERRED', 'EXCLUSIVE', 'IMMEDIATE'] | None = 'DEFERRED',
         timeout: float = 5.0,
+        check_same_thread: bool = True,
     ) -> sqlite3.Connection:
-        conn = connect(database, isolation_level=isolation_level, timeout=timeout)
+        conn = connect(database, isolation_level=isolation_level, timeout=timeout, check_same_thread=check_same_thread)
 
         def trace(sql: str) -> None:
             # Called as the statement starts, before it reads or takes a lock.
@@ -897,6 +898,22 @@ class TestStoredMessages:
         await _seed_run(store, 'r1', [_user('a long OTTER note that the store keeps outside the message')], minute=1)
 
         assert 'a long OTTER note' in await _search(_toolset(store), 'otter')
+
+    async def test_a_sqlite_error_reading_externalized_text_propagates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = SqliteStepStore(database=tmp_path / 'sessions.db', media_threshold_bytes=8)
+        await _seed_run(store, 'r1', [_user('a long BADGER note that the store keeps outside the message')], minute=1)
+
+        async def fail() -> None:
+            raise RuntimeError('the media read is interrupted')
+
+        _interleave(monkeypatch, 'SELECT bytes FROM', fail)
+
+        with pytest.raises(sqlite3.OperationalError, match='interrupted'):
+            await _search(_toolset(store), 'badger')
+        # Neither skipped as undecodable nor indexed without the message: the next search finds it.
+        assert 'a long BADGER note' in await _search(_toolset(store), 'badger')
 
     async def test_a_document_dropped_while_loading_leaves_the_run_for_the_next_search(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

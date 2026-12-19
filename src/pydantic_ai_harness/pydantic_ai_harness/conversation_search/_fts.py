@@ -273,8 +273,12 @@ _SCHEMA_OBJECTS = (
     'conversation_search_stored_delete',
 )
 
-_MAX_REMEMBERED_KEYS = 1_000_000
-"""How many stored messages' keys one source keeps in memory, a few hundred bytes each, before starting over."""
+_MAX_REMEMBERED_KEYS = 2_000_000
+"""How many keys of stored messages one source keeps in memory before starting over.
+
+Each message counts once, plus once per part hash: a request that collects a part per event holds thousands of
+them, at roughly 80 bytes each, so counting messages alone would not bound the memory.
+"""
 
 _MAX_PARTS = 20_000
 """How many decoded parts one source keeps, with their hashes and words, for the next version of their message."""
@@ -502,6 +506,8 @@ class _StoredRecords:
     def __init__(self, store: SqliteStepStore) -> None:
         self._store = store
         self._keys: dict[str, _Keys] = {}
+        self._remembered = 0
+        """The size of `_keys`, counted as `_MAX_REMEMBERED_KEYS` counts it."""
         self._undecodable: set[str] = set()
         self.unsaved: dict[str, tuple[_Keys, list[str]]] = {}
         """Keys and words decoded here that `conversation_search_stored` does not hold yet."""
@@ -517,6 +523,9 @@ class _StoredRecords:
     def forget(self) -> None:
         """Drop what is kept in memory between loads; `conversation_search_stored` keeps the keys."""
         self._keys.clear()
+        self._remembered = 0
+        # A message that failed to decode is tried again by the next search, in case the failure was transient.
+        self._undecodable.clear()
         self.unsaved.clear()
         self.fresh_words.clear()
         self.fresh_keys.clear()
@@ -573,10 +582,13 @@ class _StoredRecords:
         return items
 
     def _remember(self, sha256: str, keys: _Keys) -> _Keys:
+        size = 1 + len(keys.parts)
         # A production cache limit.
-        if len(self._keys) >= _MAX_REMEMBERED_KEYS:  # pragma: no cover
+        if self._remembered + size > _MAX_REMEMBERED_KEYS:  # pragma: no cover
             self._keys.clear()
+            self._remembered = 0
         self._keys[sha256] = keys
+        self._remembered += size
         return keys
 
     def derive(self, conn: sqlite3.Connection, shas: Sequence[str]) -> dict[str, _Keys]:
@@ -672,6 +684,9 @@ class _StoredRecords:
             )
         try:
             decoded = self._decode([texts[sha256] for sha256 in wanted], instructions=instructions)
+        except sqlite3.Error:
+            # From the media store: not the message's fault.
+            raise
         except Exception as error:
             if len(wanted) == 1:
                 self._undecodable.add(wanted[0])
@@ -748,9 +763,9 @@ class _StoredRecords:
         message = replace(shell, parts=[self._parts[key].part for key in keys])
         hashes: list[str] = []
         words: list[str] = []
-        for key in keys:
+        for index, key in enumerate(keys):
             self._parts.move_to_end(key)
-            part_hash, part_words = self._part_keys(self._parts[key], message)
+            part_hash, part_words = self._part_keys(self._parts[key], message, index)
             words.extend(part_words)
             if part_hash is not None:
                 hashes.append(part_hash)
@@ -761,18 +776,22 @@ class _StoredRecords:
         return message
 
     @staticmethod
-    def _part_keys(cached: _Part, message: ModelMessage) -> tuple[str | None, list[str]]:
-        """A part's `part_hashes` entry (`None` for instruction bookkeeping) and words, kept on a request's part."""
+    def _part_keys(cached: _Part, message: ModelMessage, index: int) -> tuple[str | None, list[str]]:
+        """The `part_hashes` entry (`None` for instruction bookkeeping) and words of `message`'s part `index`.
+
+        `cached` is that part's cache entry, which keeps them for a request's part.
+        """
         if not isinstance(message, ModelRequest):
             # A response's part is hashed with the rest of its response.
-            single = replace(message, parts=[cached.part])
+            single = replace(message, parts=[message.parts[index]])
             if cached.words is None:
                 cached.words = _words(single)
             return message_hash(single), cached.words
-        single = ModelRequest(parts=[cached.part])  # pyright: ignore[reportArgumentType]
+        part = message.parts[index]
+        single = ModelRequest(parts=[part])
         if cached.words is None:
             cached.words = _words(single)
-        if _is_bookkeeping(cached.part):  # pyright: ignore[reportArgumentType]
+        if _is_bookkeeping(part):
             return None, cached.words
         if cached.hash is None:
             cached.hash = message_hash(single)
