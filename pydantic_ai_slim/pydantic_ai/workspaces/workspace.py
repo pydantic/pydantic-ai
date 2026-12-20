@@ -27,7 +27,14 @@ from pydantic_ai._telemetry import core_span_records_content, open_core_span, tr
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, BinaryContent
 
-from ._authority_paths import AuthorityLayer, is_within, layer_authority, lowest_authority, merge_path_authority
+from ._authority_paths import (
+    AuthorityLayer,
+    is_within,
+    is_within_any_spelling,
+    layer_authority,
+    lowest_authority,
+    merge_path_authority,
+)
 from .protocol import (
     CommandResult,
     FileEntry,
@@ -680,7 +687,7 @@ class Workspace(WorkspaceBackend):
                     other: other_level for other, other_level in written.items() if other != key
                 }
                 sep = self.paths.sep
-                in_workspace = any(is_within(key, zone, sep=sep) for zone in (root, *others))
+                in_workspace = any(is_within_any_spelling(key, zone, sep=sep) for zone in (root, *others))
                 cap = layer_authority(key, (level, others), sep=sep) if in_workspace else key_level
                 resolved.append((real_key, lowest_authority((key_level, cap))))
         return merge_path_authority(resolved)
@@ -730,7 +737,10 @@ class Workspace(WorkspaceBackend):
             for part in rest.split(paths.sep)[1:]:
                 location = paths.join(parent, part)
                 parent = await self.realpath(location)
-                if parent != location and any(is_within(location, zone, sep=paths.sep) for zone in zones):
+                # Any spelling of a zone counts, so a link written in another one is still seen.
+                if parent != location and any(
+                    is_within_any_spelling(location, zone, sep=paths.sep) for zone in zones
+                ):
                     locations.append(location)
         return lowest_authority(
             layer_authority(location, layer, sep=paths.sep) for location in locations for layer in layers

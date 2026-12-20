@@ -83,6 +83,16 @@ def is_within(path: str, directory: str, *, sep: str = '/') -> bool:
     return path == directory or path.startswith(directory.rstrip(sep) + sep)
 
 
+def is_within_any_spelling(path: str, directory: str, *, sep: str = '/') -> bool:
+    """Whether `path` is `directory` or in it, as written or ignoring case and Unicode normalization.
+
+    Only for checks where matching more paths can lower a level, never raise one.
+    """
+    return is_within(path, directory, sep=sep) or is_within(
+        _normalize_caseless(path), _normalize_caseless(directory), sep=sep
+    )
+
+
 def longest_match(
     location: str, path_authority: Mapping[str, Authority], default: Authority, *, sep: str = '/'
 ) -> Authority:
