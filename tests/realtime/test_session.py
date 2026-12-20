@@ -13173,17 +13173,14 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
     async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
         return 'done'
 
-    session = RealtimeSession(
-        BlockingRealtimeConnection(
-            [
-                ToolCall(tool_call_id='c1', tool_name='noop', args='{}', response_usage_follows=True),
-                SessionUsage(usage=RequestUsage(input_tokens=1), finish_reason='tool_call'),
-            ],
-            after_input=True,
-        ),
-        runner,
-        usage_limits=UsageLimits(request_limit=1),
+    conn = BlockingRealtimeConnection(
+        [
+            ToolCall(tool_call_id='c1', tool_name='noop', args='{}', response_usage_follows=True),
+            SessionUsage(usage=RequestUsage(input_tokens=1), finish_reason='tool_call'),
+        ],
+        after_input=True,
     )
+    session = RealtimeSession(conn, runner, usage_limits=UsageLimits(request_limit=1))
     with pytest.raises(UsageLimitExceeded):
         async with session:
             await session.send('Go.')
@@ -13191,8 +13188,34 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
             with anyio.fail_after(_LIVENESS_TIMEOUT):
                 await session.wait_for_reply()
             await events
+    # The tool returned, so history records what it returned, as a standard run does, and no failure is sent for it.
     returns = [part for message in session.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
-    assert [part.outcome for part in returns] == ['failed']
+    assert [(part.content, part.outcome) for part in returns] == [('done', 'success')]
+    assert not any(isinstance(item, ToolResult) for item in conn.sent)
+
+
+async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() -> None:
+    """A tool that returned isn't recorded as failed because the link dropped as its result went out."""
+
+    async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
+        return 'charged, receipt 123'
+
+    class _DropsOnResult(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            if isinstance(content, ToolResult):
+                raise ConnectionResetError('link dropped')
+            await super().send_input(content)
+
+    conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
+    session = RealtimeSession(conn, runner)
+    with anyio.fail_after(_LIVENESS_TIMEOUT), pytest.raises(RealtimeError, match='failed while sending'):
+        async with session:
+            await drain_events(session)
+    returns = [part for message in session.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.content, part.outcome) for part in returns] == [('charged, receipt 123', 'success')]
+    assert not any(isinstance(item, ToolResult) for item in conn.sent)
 
 
 # --- context window ----------------------------------------------------------------------------

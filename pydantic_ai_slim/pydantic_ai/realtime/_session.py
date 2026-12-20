@@ -583,6 +583,21 @@ def _chain_context(error: BaseException, context: BaseException) -> None:
         tail.__context__ = context
 
 
+class _ResultNotSent(Exception):
+    """A settled tool result that couldn't be delivered, raised from the error that stopped it."""
+
+    def __init__(
+        self,
+        result_part: ToolReturnPart,
+        user_content: str | Sequence[UserContent] | None,
+        user_parts: list[ModelRequestPart],
+    ) -> None:
+        super().__init__('The tool result could not be sent.')
+        self.result_part = result_part
+        self.user_content = user_content
+        self.user_parts = user_parts
+
+
 def _unsettled_call_return(call: ToolCallPart, error: BaseException) -> ToolReturnPart:
     """The return a session records when a tool call couldn't settle normally.
 
@@ -3054,21 +3069,27 @@ class RealtimeSession:
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
             return result_part, user_content, user_parts, []
-        if not response_usage_follows:
-            # A message the tool enqueued goes out ahead of its result. A response that went on past the call isn't
-            # waited for: the result ends it.
-            await self._drain_pending_messages('asap', ending=call_part.tool_call_id if response_continues else None)
-        failed = result_part.outcome in ERROR_OUTCOMES
-        # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
-        await self._refresh_instructions()
-        if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
-            await self._send_tool_result(call_part, output, wire_content, failed=failed)
-            return result_part, user_content, user_parts, []
-        # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
-        # yet.
-        async with self._reveal_lock:
-            recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
-            await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
+        try:
+            if not response_usage_follows:
+                # A message the tool enqueued goes out ahead of its result. A response that went on past the call
+                # isn't waited for: the result ends it.
+                await self._drain_pending_messages(
+                    'asap', ending=call_part.tool_call_id if response_continues else None
+                )
+            failed = result_part.outcome in ERROR_OUTCOMES
+            # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
+            await self._refresh_instructions()
+            if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
+                await self._send_tool_result(call_part, output, wire_content, failed=failed)
+                return result_part, user_content, user_parts, []
+            # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't
+            # call yet.
+            async with self._reveal_lock:
+                recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
+                await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
+        except Exception as e:
+            # The tool settled; only its delivery failed. History records what it returned, not a failure.
+            raise _ResultNotSent(result_part, user_content, user_parts) from e
         return result_part, user_content, user_parts, recorded
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
@@ -3347,6 +3368,15 @@ class RealtimeSession:
         except asyncio.CancelledError:
             # Whatever cancelled it settled the call (see `_stop_tool_calls`).
             raise
+        except _ResultNotSent as e:
+            # The tool returned, but its result didn't go out: history records what it returned, as a standard run
+            # does, and the connection is told the call is unanswered. No failure is sent in its place: the tool
+            # didn't fail.
+            self._complete_tool_call(call_part, e.result_part, e.user_content, e.user_parts)
+            self._connection._tool_call_unanswered(call_part.tool_call_id)  # pyright: ignore[reportPrivateUsage]
+            assert e.__cause__ is not None
+            self._park_error(e.__cause__)
+            return
         except BaseException as e:
             result_part = _unsettled_call_return(call_part, e)
             # Sent before the call is recorded as settled, so the core takes it as a result that went out.
