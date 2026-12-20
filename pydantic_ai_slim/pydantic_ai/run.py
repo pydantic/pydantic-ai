@@ -30,7 +30,6 @@ from ._compaction_requests import RequestedCompaction
 from ._enqueue import (
     EnqueueContent,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
 )
@@ -43,6 +42,7 @@ from ._run_context import (
 from ._run_conversation import conversation_from_state, full_history, keep_full_history
 from .capabilities._pending_messages import drain_pending_messages_at_end
 from .conversation import Conversation
+from .messages import PendingMessagePlacement as PendingMessagePlacement
 from .output import OutputDataT
 from .tools import AgentDepsT, DeferredToolRequests
 
@@ -533,7 +533,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         try:
             task = [self._node_to_task(node)]
             try:
-                task = await self._graph_run.next(task)
+                # The tasks of the model request and tool call nodes, and the function tool tasks the latter starts,
+                # claim the step's run work (`claim_run_work()`), so a `RunContext.cancel()` from them lands at the
+                # caller's next `await`; other tasks they start are left alone.
+                with self.ctx.deps.cancellation.running_work():
+                    task = await self._graph_run.next(task)
             except StopAsyncIteration:
                 pass
             return self._task_to_node(task)

@@ -59,7 +59,9 @@ from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
 if TYPE_CHECKING:
+    from ._cancel import RunCancellation
     from .capabilities.abstract import AbstractCapability
+
 
 ParallelExecutionMode = Literal['parallel', 'sequential', 'parallel_ordered_events']
 """How tool calls from a single model response are executed — see
@@ -457,8 +459,12 @@ class _UnknownTool(ModelRetry):
         self.may_be_unloaded = may_be_unloaded
 
 
+_TOOL_WITHDRAWN_REFUSAL = "Tool {name!r} is no longer available, so it wasn't run."
+"""What a call to a tool that history records as withdrawn gets back, in place of the tool's result."""
+
+
 class _ToolUnavailable(ModelRetry):
-    """A `ModelRetry` refusing a call because the tool is not available yet.
+    """A `ModelRetry` refusing a call because the tool is not available yet, or no longer.
 
     A distinct type only so `_make_validation_failure` can recognise it and the retried result can
     record `cause='unavailable_tool'`. It reaches the model as an ordinary retry, exactly like the
@@ -466,12 +472,21 @@ class _ToolUnavailable(ModelRetry):
 
     Carries the tool it refused: the refusal is raised while resolving, before the caller has
     bound the resolved tool, and the budget this failure is charged against is the tool's own
-    `max_retries` — not the manager's default, which is all an unresolved name could offer.
+    `max_retries` — not the manager's default, which is all an unresolved name could offer. A
+    withdrawn tool that has left the run's tools carries `None`, and is charged against the default.
     """
 
-    def __init__(self, message: str, tool: ToolsetTool[Any]):
+    def __init__(self, message: str, tool: ToolsetTool[Any] | None):
         super().__init__(message)
         self.tool = tool
+
+
+class _ToolWithdrawn(_ToolUnavailable):
+    """A `_ToolUnavailable` refusing a call to a tool that history records as withdrawn.
+
+    Distinct so `validate_tool_call` can let a durable engine run the call as it recorded it before the refusal existed,
+    when the tool is still defined (`AbstractCapability._refuses_calls_to_withdrawn_tools`).
+    """
 
 
 def _retry_cause(error: Exception) -> _messages.ToolRetryCause:
@@ -585,6 +600,8 @@ class ToolManager(Generic[AgentDepsT]):
         default_factory=dict[str, dict[str, Any]], init=False, repr=False
     )
     """The validated arguments of a call deferred inside a gate or bridge call this step, by that call's ID."""
+    _withdrawn_tool_names: frozenset[str] | None = field(default=None, init=False, repr=False)
+    """The tools history records as withdrawn, worked out once for the step: see `_withdrawn`."""
 
     @classmethod
     @contextmanager
@@ -979,6 +996,10 @@ class ToolManager(Generic[AgentDepsT]):
         args = _copy_args(validated.validated_args)
 
         async def do_execute(args: dict[str, Any]) -> Any:
+            # Read via `__dict__`, like `RunContext.cancel()`: the controller never crosses a durable boundary.
+            cancellation: RunCancellation | None = ctx.__dict__.get('_cancellation')
+            if cancellation is not None:
+                await cancellation.deliver_requested()
             # Execute with potentially modified args
             modified_validated = replace(validated, validated_args=args)
             return await self._raw_execute(
@@ -1068,6 +1089,9 @@ class ToolManager(Generic[AgentDepsT]):
 
         name = call.tool_name
         tool = self.tools.get(name)
+        if tool is not None and (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
+            raise _ToolUnavailable(unavailable, tool)
+        self._refuse_if_withdrawn(name, tool)
         if tool is None:
             # Name only what the model can call this turn, the same `is_tool_available` gate the unavailable-tool
             # check applies, so a name that tool search or `load_capability` has yet to reveal stays out of
@@ -1083,9 +1107,51 @@ class ToolManager(Generic[AgentDepsT]):
             if unloaded:
                 msg += _UNLOADED_HINT.format(ids=', '.join(f'{capability_id!r}' for capability_id in unloaded))
             raise _UnknownTool(f'Unknown tool name: {name!r}. {msg}', may_be_unloaded=bool(unloaded))
-        if (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
-            raise _ToolUnavailable(unavailable, tool)
         return name, tool
+
+    async def _resolve_called_tool(self, call: ToolCallPart) -> tuple[str, ToolsetTool[AgentDepsT]]:
+        """`_resolve_tool`, except that a still-defined withdrawn tool resolves where the root capability says the run recorded calling it."""
+        try:
+            return self._resolve_tool(call)
+        except _ToolWithdrawn as e:
+            # Asked only for a tool that's still defined, so a durable engine probes its patch marker only where the
+            # refusal is new: a call to a tool that's gone was never run.
+            if e.tool is None or self.root_capability is None or self.ctx is None:
+                raise
+            if await self.root_capability._refuses_calls_to_withdrawn_tools(self.ctx):  # pyright: ignore[reportPrivateUsage]
+                raise
+            return call.tool_name, e.tool
+
+    def _refuse_if_withdrawn(self, name: str, tool: ToolsetTool[AgentDepsT] | None) -> None:
+        """Raise `_ToolWithdrawn` if history records `name` as withdrawn.
+
+        Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it is
+        refused even where a `before_model_request` hook only left it out of the request. An output tool is never
+        recorded as withdrawn, so it isn't checked.
+        """
+        if name not in self._withdrawn():
+            return
+        if tool is not None and (isinstance(tool.toolset, OutputToolset) or self._relocates_tools()):
+            return
+        raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
+
+    def _relocates_tools(self) -> bool:
+        """Whether the run's capabilities move its tools behind their own: see `_relocates_tools`."""
+        # Imported here: `capabilities.abstract` imports this module.
+        from .capabilities.abstract import _relocates_tools  # pyright: ignore[reportPrivateUsage]
+
+        root = self.root_capability
+        return root is not None and _relocates_tools(root)
+
+    def _withdrawn(self) -> frozenset[str]:
+        """The tools history records as withdrawn, worked out once per step: what history holds of them only changes between steps."""
+        if self._withdrawn_tool_names is None:
+            assert self.ctx is not None
+            # Imported here: `_tool_search` imports the toolsets that import this module.
+            from .toolsets._tool_search import removed_tool_names
+
+            self._withdrawn_tool_names = frozenset(removed_tool_names(self.ctx.messages))
+        return self._withdrawn_tool_names
 
     def _unloaded_capability_ids(self) -> list[str]:
         """The deferred capabilities that aren't loaded yet. Their tools aren't listed, so an unknown name may be theirs."""
@@ -1255,7 +1321,7 @@ class ToolManager(Generic[AgentDepsT]):
         call = self._with_tool_kind_and_visibility(call, approved=approved)
 
         try:
-            _name, tool = self._resolve_tool(call)
+            _name, tool = await self._resolve_called_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
             # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
             # without a `RunContext` find the call they belong to, as in the execute phase.

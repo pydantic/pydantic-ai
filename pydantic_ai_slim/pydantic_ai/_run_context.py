@@ -40,12 +40,12 @@ from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
     QueueChangeMethod,
     delivers_unit_events_live,
     hand_built_capability_speech,
+    record_hook_enqueue,
     recorded_unit_side_effects,
     remove_pending,
     set_pending_priority,
@@ -55,6 +55,7 @@ from ._run_durability import RunDurability
 from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
+from .messages import PendingMessagePlacement
 
 _DurableOperationDispatch = Callable[
     ['RunContext[Any]', tuple[Any, ...], dict[str, Any]],
@@ -1567,6 +1568,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     system prompts keep `'append'`, since a model with sealed system blocks reads a
                     request's own system prompts after the user's words, and so does plain user content,
                     which ahead of the user's prompt would read as the user speaking.
+                A [`StatePart`][pydantic_ai.messages.StatePart] can be placed `'before_prompt'` too. This
+                argument decides where an enqueued one lands; its own
+                [`placement`][pydantic_ai.messages.StatePart.placement] applies to the statements recorded from
+                `get_state()` and the `state` decorators.
 
         Returns:
             The `enqueue_id` of the queued message, echoed on the
@@ -1666,6 +1671,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         capability_id, hand_built = self._stamp_as_caller(pending)
         queue = self.pending_messages
         assert queue is not None
+        record_hook_enqueue(queue, pending.enqueue_id)
         if call_order is not None and isinstance(queue, PendingMessageQueue):
             queue.append_in_call_order(pending, call_order)
         else:
@@ -1970,15 +1976,19 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Safe to call from anywhere a `RunContext` is available — tools, `event_stream_handler`s,
         and capability hooks. This *requests* cancellation: it returns normally, and the calling
         code keeps running until its next `await`, where the cancellation is delivered — so the
-        caller can still do cleanup, but its return value (e.g. a tool's result) is discarded. The
-        run then stops what it is doing (the in-flight model request is torn down, sibling tool
-        tasks are cancelled and drained, a suspended server-side job is best-effort cancelled) and
-        ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], preserving everything that
+        caller can still do cleanup, but its return value (e.g. a tool's result) is discarded
+        whether or not it awaits. A caller that returns without awaiting finishes normally, and
+        the model request or tool call it would reach next in that task isn't dispatched. The run
+        then stops what it is doing (the in-flight model request is torn down, sibling tool tasks
+        are cancelled and drained, a suspended server-side job is best-effort cancelled) and ends
+        with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], preserving everything that
         completed before the cancellation took effect in message history. Idempotent; a no-op once
         the run has finished. Cancellation is terminal: capability hooks may observe it and clean
-        up, but cannot recover the run to success. Cancellation cannot forcibly stop synchronous
-        code running in a worker thread; it may continue and perform side effects, although its
-        result is discarded.
+        up, but cannot recover the run to success. Tasks the caller starts itself aren't cancelled
+        by it. Work started with [`in_flight.start()`][pydantic_ai.in_flight.InFlightRegistry.start]
+        keeps running until the ending run cancels or drains it. Cancellation cannot forcibly stop
+        synchronous code running in a worker thread; it may continue and perform side effects,
+        although its result is discarded.
 
         Raises:
             UserError: If this `RunContext` isn't backed by a running agent (e.g. the synthetic
@@ -1997,7 +2007,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 'or capability hooks) in the same process as the run itself. '
                 'This `RunContext` has no run to cancel.'
             )
-        cancellation.cancel()
+        cancellation.cancel_from_run_work()
 
     @property
     def in_flight(self) -> InFlightRegistry:

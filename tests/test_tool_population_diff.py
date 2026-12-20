@@ -61,9 +61,9 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic, openai or fastmcp not installed')
 
 
-def _deltas(messages: list[ModelMessage]) -> list[list[str]]:
+def _delta_parts(messages: list[ModelMessage]) -> list[ToolAvailabilityDeltaPart]:
     return [
-        part.tools_added
+        part
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
@@ -189,7 +189,7 @@ async def test_newcomer_is_recorded_once_where_it_appears(make_agent: Callable[[
         result = await agent.run('go')
 
     assert result.output == 'done'
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     delta_request = result.all_messages()[2]
     assert isinstance(delta_request, ModelRequest)
     assert [type(part).__name__ for part in delta_request.parts] == ['ToolReturnPart', 'ToolAvailabilityDeltaPart']
@@ -274,7 +274,7 @@ async def test_nothing_changes_means_no_delta_and_no_rebuild():
 
     result = await agent.run('go')
 
-    assert _deltas(result.all_messages()) == []
+    assert _delta_parts(result.all_messages()) == []
     assert [params.introduced_tool_names for params in seen] == [set(), set(), set()]
     assert [params.tool_visibility for params in seen] == [{'unlock': 'visible', 'later': 'visible'}] * 3
 
@@ -294,7 +294,7 @@ async def test_newcomer_is_not_re_announced_on_a_later_run_over_the_same_history
     )
     second = await agent.run('once more', message_history=first.all_messages())
 
-    assert _deltas(second.all_messages()) == [['later']]
+    assert _delta_parts(second.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     assert seen[0].introduced_tool_names == {'later'}
     assert seen[0].revealed_tool_names == {'later'}
 
@@ -315,7 +315,7 @@ async def test_newcomer_is_not_re_announced_on_retry():
     result = await agent.run('go')
 
     assert attempts == 2
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
 
 
 def _with_request_only_reminder(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -377,7 +377,7 @@ async def test_newcomer_is_persisted_when_a_hook_ends_the_request_in_a_request_o
 
     # The delta stays where it was first sent, so the prefix the next request extends is unchanged.
     assert sent == [[], [(2, ['later'])], [(2, ['later'])]]
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
 
 
 @pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
@@ -444,7 +444,10 @@ async def test_newcomer_is_re_announced_after_compaction_drops_its_delta():
     result = await _add_function_agent(FunctionModel(compact_after_later)).run('go')
 
     assert result.output == 'done'
-    assert _deltas(result.all_messages()) == [['later'], ['later']]
+    assert _delta_parts(result.all_messages()) == [
+        ToolAvailabilityDeltaPart(tools_added=['later']),
+        ToolAvailabilityDeltaPart(tools_added=['later']),
+    ]
 
 
 def _strip_deltas(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -558,7 +561,7 @@ async def test_hook_filtered_tool_is_diffed_as_sent():
 
     result = await agent.run('go')
 
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     assert seen[1].tool_visibility == {'unlock': 'visible', 'later': 'via_history'}
 
 
@@ -581,13 +584,14 @@ async def _deferred_on_first_step_only(ctx: RunContext[object], tool_def: ToolDe
     [
         pytest.param(
             _deferred_from_second_step,
-            snapshot([['search_tools']]),
+            snapshot([ToolAvailabilityDeltaPart(tools_added=['search_tools'])]),
             snapshot([set(), {'search_tools'}]),
             id='deferred-newcomer-left-to-tool-search',
         ),
         pytest.param(
             _deferred_on_first_step_only,
-            snapshot([['later']]),
+            # `search_tools`, offered while `later` was deferred, leaves with it and is recorded as removed.
+            snapshot([ToolAvailabilityDeltaPart(tools_added=['later'], tools_removed=['search_tools'])]),
             snapshot([set(), {'later'}]),
             id='deferred-tool-made-immediate',
         ),
@@ -596,7 +600,7 @@ async def _deferred_on_first_step_only(ctx: RunContext[object], tool_def: ToolDe
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_deferred_status_decides_what_is_a_newcomer(
     prepare: ToolPrepareFunc[object],
-    expected_deltas: list[list[str]],
+    expected_deltas: list[ToolAvailabilityDeltaPart],
     expected_introduced: list[set[str]],
 ):
     """Only immediately available tools count: a deferred tool appearing mid-run is left to tool search, and a deferred tool that becomes immediate is a newcomer."""
@@ -607,7 +611,7 @@ async def test_deferred_status_decides_what_is_a_newcomer(
 
     result = await agent.run('go')
 
-    assert _deltas(result.all_messages()) == expected_deltas
+    assert _delta_parts(result.all_messages()) == expected_deltas
     assert [params.introduced_tool_names for params in seen] == expected_introduced
 
 
@@ -644,7 +648,7 @@ async def test_continuation_establishes_fresh_tools_and_keeps_announced_ones_on_
     result = await agent.run(message_history=history)
 
     assert result.output == 'done'
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     assert [params.introduced_tool_names for params in seen] == [{'later'}, {'later'}]
     assert [params.tool_visibility for params in seen] == [
         {'unlock': 'visible', 'later': 'via_history', 'fresh': 'visible'}
@@ -654,21 +658,25 @@ async def test_continuation_establishes_fresh_tools_and_keeps_announced_ones_on_
 @pytest.mark.parametrize(
     ('native_tools', 'expected_deltas'),
     [
-        pytest.param([], [], id='no-native-tools'),
+        pytest.param([], [ToolAvailabilityDeltaPart(tools_removed=['unlock'])], id='no-native-tools'),
         # Anthropic doesn't support X search, so the optional tool is left out of the request: it must not
         # count as the plainly declared tool that would let the newcomer go deferred. The agent graph can't
         # tell it apart from a supported one, so it records the newcomer, which is harmless: the record
         # names a tool the request declares anyway.
-        pytest.param([XSearchTool(optional=True)], [['later']], id='unsupported-optional-native-tool'),
+        pytest.param(
+            [XSearchTool(optional=True)],
+            [ToolAvailabilityDeltaPart(tools_added=['later'], tools_removed=['unlock'])],
+            id='unsupported-optional-native-tool',
+        ),
     ],
 )
 async def test_rotating_out_every_visible_tool_establishes_the_newcomers(
-    allow_model_requests: None, native_tools: list[AbstractNativeTool], expected_deltas: list[list[str]]
+    allow_model_requests: None, native_tools: list[AbstractNativeTool], expected_deltas: list[ToolAvailabilityDeltaPart]
 ):
     """When every established tool leaves, the tools present establish a new `tools` section instead of all going deferred.
 
     Otherwise a revealed newcomer on Anthropic would be the request's only tool, with `defer_loading=True`,
-    which Anthropic rejects.
+    which Anthropic rejects. The tool that left is still recorded as withdrawn.
     """
     usage = BetaUsage(input_tokens=1, output_tokens=1)
     client = MockAnthropic.create_mock(
@@ -698,7 +706,7 @@ async def test_rotating_out_every_visible_tool_establishes_the_newcomers(
     result = await agent.run('go')
 
     assert result.output == 'done'
-    assert _deltas(result.all_messages()) == expected_deltas
+    assert _delta_parts(result.all_messages()) == expected_deltas
     assert [
         [(tool['name'], tool.get('defer_loading', False)) for tool in kwargs['tools']]
         for kwargs in get_mock_chat_completion_kwargs(client)
@@ -843,7 +851,7 @@ async def test_anthropic_tool_choice_excluding_a_newcomer_does_not_reveal_it(all
     result = await _add_function_agent(model, RestrictToUnlock()).run('go')
 
     assert result.output == 'done'
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     requests = get_mock_chat_completion_kwargs(client)
     assert [[tool['name'] for tool in kwargs['tools']] for kwargs in requests] == [['unlock'], ['unlock']]
     assert not [node for node in _walk(requests[1]['messages']) if node.get('type') == 'tool_addition']
@@ -911,7 +919,7 @@ async def test_openai_responses_newcomer_before_a_compaction_is_added_again_afte
     model = OpenAIResponsesModel('gpt-5.6', provider=OpenAIProvider(openai_client=client))
     agent = _add_function_agent(model)
     first = await agent.run('go')
-    assert _deltas(first.all_messages()) == [['later']]
+    assert _delta_parts(first.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
 
     compaction = ModelResponse(
         parts=[
@@ -921,7 +929,7 @@ async def test_openai_responses_newcomer_before_a_compaction_is_added_again_afte
     )
     second = await agent.run('again', message_history=[*first.all_messages(), compaction])
 
-    assert _deltas(second.new_messages()) == [['later']]
+    assert _delta_parts(second.new_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     request = get_mock_responses_kwargs(client)[-1]
     assert [tool['name'] for tool in request['tools']] == ['unlock']
     assert [item.get('type') or item.get('role') for item in request['input']] == snapshot(
@@ -965,7 +973,7 @@ async def test_openai_responses_tool_choice_naming_a_newcomer(allow_model_reques
     result = await _add_function_agent(model, _ForceLaterUntilCalled()).run('go')
 
     assert result.output == 'done'
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     assert [
         {
             'tool_choice': kwargs.get('tool_choice'),
@@ -1125,7 +1133,7 @@ async def test_anthropic_accepts_the_newcomer_live(
     )
     result = await _add_function_agent(model).run(_LIVE_PROMPT)
 
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     assert [part.tool_name for part in result.all_messages()[-2].parts if isinstance(part, ToolReturnPart)] == ['later']
     bodies = request_capture.bodies('/v1/messages')
     assert len(bodies) == 3
@@ -1147,7 +1155,7 @@ async def test_openai_responses_accepts_the_newcomer_live(
     )
     result = await _add_function_agent(model).run(_LIVE_PROMPT)
 
-    assert _deltas(result.all_messages()) == [['later']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['later'])]
     assert [part.tool_name for part in result.all_messages()[-2].parts if isinstance(part, ToolReturnPart)] == ['later']
     bodies = request_capture.bodies('/responses')
     assert len(bodies) == 3
@@ -1216,7 +1224,7 @@ async def test_newcomer_left_out_for_its_native_tool_is_not_announced(
 
     result = await agent.run('go')
 
-    assert _deltas(result.all_messages()) == [['local_search']]
+    assert _delta_parts(result.all_messages()) == [ToolAvailabilityDeltaPart(tools_added=['local_search'])]
     assert [
         part.content
         for message in seen[1]

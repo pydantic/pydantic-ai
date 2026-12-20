@@ -10,6 +10,7 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import anyio
@@ -39,6 +40,7 @@ from pydantic_ai.capabilities import (
     Capability,
     CapabilityOrdering,
     Hooks,
+    LocalWorkspace,
     NodeResult,
     SetToolMetadata,
     ValidatedToolArgs,
@@ -48,6 +50,7 @@ from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelRetry,
+    SkipToolExecution,
     ToolFailed,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -101,6 +104,7 @@ from pydantic_ai.tools import (
     RunContext,
     ToolApproved,
     ToolDefinition,
+    ToolDenied,
 )
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import (
@@ -112,6 +116,8 @@ from pydantic_ai_harness import (
     SubAgents,
 )
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
+from pydantic_ai_harness.permissions import PermissionRule, Permissions
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgent
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -707,6 +713,101 @@ The user wants you to delete X.\
 
         result = await agent.run('go')
 
+        assert result.usage.tool_calls == 1
+
+    async def test_skipped_background_call_delivers_skip_result_and_counts_once(
+        self, instrumented: Instrumented
+    ) -> None:
+        ran: list[bool] = []
+        instrumentation, exporter = instrumented(False)
+        guard = _ExecuteHookGuard[object](stage='before', error_factory=lambda: SkipToolExecution('skipped by hook'))
+        agent = Agent(_model_calling('guarded'), capabilities=[BackgroundTools(tools='all'), guard, instrumentation])
+
+        @agent.tool_plain
+        async def guarded() -> str:
+            # The guard skips every call, so this never runs.
+            ran.append(True)  # pragma: no cover
+            return 'value'  # pragma: no cover
+
+        result = await agent.run('go')
+
+        assert _follow_up_seen(result.all_messages(), 'skipped by hook')
+        assert ran == []
+        assert result.output == 'done'
+        assert result.usage.tool_calls == 1
+        span = _summary(_span(exporter, 'background_tools execute guarded'))
+        assert (span['attributes'][_OUTCOME], span['status']) == ('success', 'UNSET')
+
+    async def test_skipped_background_call_resets_retry_count(self) -> None:
+        release = asyncio.Event()
+        retries: list[int] = []
+        seen: list[bool] = []
+
+        class _SkipSecondCall(AbstractCapability[object]):
+            async def before_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+            ) -> ValidatedToolArgs:
+                seen.append(True)
+                if len(seen) == 2:
+                    # Wait out the issuing step like the tool body does, so the skip lands after it.
+                    await release.wait()
+                    release.clear()
+                    raise SkipToolExecution('skipped by hook')
+                return args
+
+        agent = Agent(
+            _model_recalling('flaky', release, calls=3),
+            capabilities=[BackgroundTools(tools='all'), _SkipSecondCall()],
+        )
+
+        @agent.tool(metadata={'background': True}, retries=1)
+        async def flaky(ctx: RunContext[object]) -> str:
+            retries.append(ctx.retry)
+            await release.wait()
+            release.clear()
+            raise ModelRetry('try again')
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        # The first failure spends the one retry; the skipped second call resets the count, so the
+        # third call's body still runs with its full budget instead of exhausting it.
+        assert retries == [0, 0]
+
+    async def test_permissions_denied_background_call_delivers_denial(
+        self, tmp_path: Path, instrumented: Instrumented
+    ) -> None:
+        instrumentation, exporter = instrumented(False)
+        agent = Agent(
+            _model_calling('run_command', args='{"command": "git push"}'),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('auto', rules=[PermissionRule('deny', command='git push')]),
+                BackgroundTools(tools='all'),
+                instrumentation,
+            ],
+        )
+
+        result = await agent.run('go')
+
+        assert _follow_up_seen(
+            result.all_messages(), 'A permission rule denied this command, so it did not run. Do not retry it.'
+        )
+        assert [part.outcome for part in _results(result.all_messages())] == ['denied']
+        reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        assert [part.outcome for part in _results(reloaded)] == ['denied']
+        assert _results(reloaded) == _results(result.all_messages())
+        span = _summary(_span(exporter, 'background_tools execute run_command'))
+        assert (span['attributes'][_OUTCOME], span['status']) == ('denied', 'UNSET')
+        # The denied `git push` never reached `Shell`: in this non-repository directory it would have failed there.
+        assert not any('not a git repository' in text for text in _prompt_texts(result.all_messages()))
+        assert result.output == 'done'
         assert result.usage.tool_calls == 1
 
     async def test_pending_background_call_counts_toward_tool_call_limit(self) -> None:
@@ -4438,6 +4539,57 @@ class TestRunningCalls:
             assert completion.invocation is not None
             assert completion.part.outcome is None
             assert 'detached-result' in str(completion.part.content)
+
+    async def test_detached_call_skipped_by_hook_delivers_skip_result(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        completed_event = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            completed_event.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        guard = _ExecuteHookGuard[object](
+            stage='after', error_factory=lambda: SkipToolExecution(ToolDenied('denied by guard hook'))
+        )
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if _ack_seen(messages):
+                return ModelResponse(parts=[TextPart(content='turn-ended-early')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='slow', args='{}', tool_call_id='det_skip')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=[], calls=calls), guard])
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            await release.wait()
+            return 'value'
+
+        with no_leaked_tasks():
+            run_task = asyncio.create_task(agent.run('go', run_id='run-det-skip', conversation_id='conv-skip'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [snap] = calls.live(conversation_id='conv-skip')
+            assert calls.background(snap) is True
+
+            result = await asyncio.wait_for(run_task, timeout=READINESS_WAIT_TIMEOUT)
+            assert result.output == 'turn-ended-early'
+            assert completions == []
+
+            release.set()
+            await asyncio.wait_for(completed_event.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert calls.live() == ()
+            assert len(completions) == 1
+            completion = completions[0]
+            assert completion.call_id == 'det_skip'
+            assert completion.outcome == 'ok'
+            assert completion.part.outcome == 'denied'
+            assert 'denied by guard hook' in str(completion.part.content)
+            # As core counts a sequential after-hook skip: the body once, plus once in the skip catch.
+            assert result.usage.tool_calls == 2
 
     async def test_detached_running_calls_errors_collision_and_aclose(self) -> None:
         completions: list[BackgroundCallCompletion] = []
