@@ -66,7 +66,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - A `CustomEvent` is forwarded only when its class allows it. An event whose class this process never imported is not forwarded, since its opt-out travels on the class.
 - A side channel carries no more than the visible text beside it (see the retry feedback rule below).
 - Of a `ToolAvailabilityDeltaPart`, only the tools that arrive are sent. A removal stays on the server, and a `'private'` tool is left out of a reveal by name. The stream knows a tool is private from the `ui_visibility` stamps in the run's history, so a tool that was private in an earlier run stays hidden (#16804).
-- AG-UI carries each `TextPart` and `ToolCallPart`'s `provider_details`, such as Gemini thought signatures. Text parts dumped into one `AssistantMessage` reload as one part. That part keeps provider fields only when every part that has any agrees on them, since combining them would send one part's data as another's. Computer calls never carry them (#14473).
+- From `ag_ui_version='0.1.11'`, AG-UI carries each `TextPart` and `ToolCallPart`'s `provider_name` and the `provider_details` keys `sanitize_messages` keeps on `encrypted_value`, such as Gemini thought signatures. Below 0.1.11 they are dropped (see the version drift section). Text parts dumped into one `AssistantMessage` reload as one part. That part keeps provider fields only when every part that has any agrees on them, since combining them would send one part's data as another's. Computer calls never carry them (#14473).
 
 ### Server-held history
 
