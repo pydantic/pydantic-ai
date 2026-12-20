@@ -10,17 +10,20 @@ from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
-from pydantic_ai.messages import InstructionPart, ToolCallPart
+from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._from_spec import use_default_from_spec
+from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
     BENCHMARK_INSTRUCTIONS,
     Autonomy,
     coder_instructions,
     model_specific_instructions,
+    repo_context_notes,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
 from pydantic_ai_harness.compaction._fallback_window import (
@@ -162,6 +165,17 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
 
     When there are any, they can differ between models, so running on a `FallbackModel` gets a warning.
     """
+    instruction_file_notes: tuple[str, str] | None = None
+    """The notes from `repo_context_notes`, or `None` when the texts say nothing about instruction files.
+
+    The texts keep their instruction-file sentences at every authority, so the cached prefix doesn't depend on the
+    workspace. The note that applies to a run goes in a block of its own,
+    `capability:coder_instructions:instruction_files`, with `on_change='append'`: it's empty when every instruction
+    file can be loaded, and a change of authority between runs of a conversation, such as Pax's `/trust`, appends the
+    new note, or its withdrawal, to the history instead of rewriting the instructions.
+    """
+    instruction_file_note: str = ''
+    """The note from `repo_context_notes` that applies to this run, set by `for_run`."""
     delegate: bool = False
 
     def __post_init__(self) -> None:
@@ -170,6 +184,15 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return [
             self.delegated_guidance if self.delegate else self.guidance,
+            *(
+                [
+                    InstructionPart(
+                        self.instruction_file_note, dynamic=True, name='instruction_files', on_change='append'
+                    )
+                ]
+                if self.instruction_file_notes is not None
+                else []
+            ),
             *self.model_specific,
         ]
 
@@ -177,9 +200,34 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
         if self.model_specific and isinstance(ctx.model, FallbackModel):
             # Python's default warning filter shows this once per process: it's raised from one line.
             warnings.warn(_FALLBACK_MODEL_WARNING, UserWarning, stacklevel=1)
-        if delegation_depth() <= 1:
+        note = ''
+        if self.instruction_file_notes is not None:
+            not_loaded, some_loaded = self.instruction_file_notes
+            zones = self._zone_authorities(ctx.workspace)
+            if ctx.workspace.authority == 'operator':
+                note = some_loaded if zones - {'operator'} else ''
+            else:
+                # A zone raised to `'operator'` can hold an instruction file `RepoContext` loads as instructions.
+                note = some_loaded if 'operator' in zones else not_loaded
+        delegate = delegation_depth() > 1
+        if not note and not delegate:
             return self
-        return replace(self, delegate=True)
+        return replace(self, instruction_file_note=note, delegate=delegate)
+
+    def _zone_authorities(self, workspace: Workspace) -> set[Authority]:
+        """The levels the entries of the workspace's `authority` mapping set.
+
+        Decided from configuration alone: no file is looked up and no workspace method is called, since `for_run`
+        runs before the run is authorized and a call could provision a sandbox. A zone at another level than the
+        workspace's may or may not cover an instruction file, so the note then only says the files may be kept out,
+        which is true either way. The configured zones are read from the workspace's private layers: the public
+        `lowest_authority_under` is async and resolves paths in the workspace, which is the call this avoids.
+        """
+        return {
+            level
+            for _, path_authority in workspace._authority_layers()  # pyright: ignore[reportPrivateUsage]
+            for level in path_authority.values()
+        }
 
 
 _FALLBACK_MODEL_WARNING = (
@@ -276,6 +324,7 @@ class Coder(CombinedCapability[AgentDepsT]):
     `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
+        workspace: Deprecated and ignored; pass `working_dir` or attach a workspace capability instead.
         working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
             on Windows) of its own. For when the agent has no other workspace: a run that also has one fails
             at its start.
@@ -298,10 +347,12 @@ class Coder(CombinedCapability[AgentDepsT]):
             `RepoContext(walk_up='repo_root')`; e.g. `RepoContext(walk_up=None)` loads only the working directory's instruction files.
         skills: Include `Skills` over the workspace's project folders, `.agents/skills` then `.claude/skills`
             in its working directory, so the agent offers the Agent Skills the project ships. A missing
-            folder is skipped, and when two folders define the same skill name the earlier one wins.
+            folder is skipped, and when two folders define the same skill name the earlier one wins, unless
+            only one of them is at `'operator'` authority, which then wins.
             Each skill's authority comes from its `SKILL.md` in the workspace: a skill below `'operator'`
             is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
-            as the operator's instructions. Personal folders such as `~/.agents/skills` are not read; pass
+            as the operator's instructions. A skill at `'user'` is also listed in the conversation, and its
+            instructions arrive as framed data. Personal folders such as `~/.agents/skills` are not read; pass
             a `Skills` naming them by absolute path (`~` is not expanded), e.g. `str(Path.home() / '.agents/skills')`
             for a local workspace, to use it in place of the bundled one, or `False` to leave skills out.
             An explicit `Skills` with the same capability ID, on the agent or the run, takes precedence over
@@ -347,6 +398,7 @@ class Coder(CombinedCapability[AgentDepsT]):
 
     def __init__(
         self,
+        workspace: str | Path | None = None,
         *,
         working_dir: str | Path | None = None,
         instructions: str | None = None,
@@ -366,6 +418,14 @@ class Coder(CombinedCapability[AgentDepsT]):
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
         delegation = _delegation(sub_agents=sub_agents, agent_folders=agent_folders, task_control=task_control)
+        if workspace is not None:
+            warn_argument_ignored(
+                'Coder',
+                'workspace',
+                "the project directory is the workspace's working directory; pass "
+                f'`working_dir={str(workspace)!r}` (or attach a sandbox) instead.',
+                stacklevel=3,
+            )
         bundled_repo_context = (
             repo_context
             if isinstance(repo_context, RepoContext)
@@ -390,6 +450,7 @@ class Coder(CombinedCapability[AgentDepsT]):
                         autonomy=autonomy, delegate_tool=delegation.tool_name if delegation is not None else None
                     )
                 ),
+                repo_context_notes(bundled_repo_context),
             ),
             _file_system(unrestricted=unrestricted_filesystem, max_image_side=max_image_side),
             Shell[AgentDepsT](
@@ -438,14 +499,14 @@ class Coder(CombinedCapability[AgentDepsT]):
         super().__init__(capabilities)
 
     # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
-    # form for a configured part or a `TaskControl`, whose transport is a live object. `**kwargs`, which the schema
-    # leaves out, still passes a Python spec's `task_control` on. A configured part passed here from Python still
-    # loads, but is typed only on the constructor, so build `Coder(...)` for that.
+    # form for a configured part or a `TaskControl`, whose transport is a live object. `*args`/`**kwargs`, which the
+    # schema leaves out, still pass the deprecated `workspace` and a Python spec's `task_control` on. A configured
+    # part passed here from Python still loads, but is typed only on the constructor, so build `Coder(...)` for that.
     # A subclass loads through the default `from_spec`.
     @classmethod
     def from_spec(
         cls,
-        *,
+        *args: Any,
         working_dir: str | None = None,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
@@ -463,6 +524,7 @@ class Coder(CombinedCapability[AgentDepsT]):
     ) -> Coder[Any]:
         """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
         return cls(
+            *args,
             working_dir=working_dir,
             instructions=instructions,
             autonomy=autonomy,
