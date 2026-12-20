@@ -3600,7 +3600,9 @@ class _AppendsBeforeItsHandler(AbstractCapability[Any]):
 
 @pytest.mark.parametrize('retry', [False, True], ids=['then_calls_its_handler', 'then_retries_without_calling_it'])
 def test_a_request_a_wrapper_at_none_appends_to_the_runs_history_before_its_handler_is_held(retry: bool) -> None:
-    _assert_approval_held(_stored_request_parts(_AppendsBeforeItsHandler(retry=retry, id='plugin').with_authority('none')))
+    _assert_approval_held(
+        _stored_request_parts(_AppendsBeforeItsHandler(retry=retry, id='plugin').with_authority('none'))
+    )
 
 
 @dataclass
