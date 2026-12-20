@@ -996,8 +996,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _calling_run_contexts: list[RunContext[object] | None] | None = None
     _warned_ambiguous_sampling_run: bool = False
     # The lowest authority of a capability below `'operator'` that has contributed this toolset, which only ever
-    # lowers. A sampling request served outside any run can't find the capability to hold its system prompt to, so
-    # with this set it's refused (see `_build_sampling_handler`).
+    # lowers. A sampling request served outside any run, or in a durable execution activity, can't find the capability
+    # to hold its system prompt to, so with this set it's refused (see `_sampling_request`).
     _lowest_owner_authority: messages.Authority | None = None
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
@@ -1859,7 +1859,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         which more than one capability can share, such as a capability and the copy `with_authority()` makes of it. When
         several do, the lowest authority wins, and of those the last one in the run's toolset tree, which is the
         innermost when they nest. A durable unit's run context, such as a Temporal activity's, has no `tool_manager`,
-        so there's nothing to look in and this is `None` (#18896).
+        so there's nothing to look in: `_sampling_request` refuses such a request once a capability below `'operator'`
+        has connected this toolset.
         """
         if (tool_manager := run_context.tool_manager) is None:
             return None
@@ -2418,15 +2419,21 @@ def _sampling_request(
     run_context = get_current_run_context()
     if run_context is None and toolset is not None:
         run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-        # Outside any run there's no capability to hold the server's system prompt to, so a server that a capability
-        # below `'operator'` connects to isn't served at all. FastMCP sends the error to the server.
-        if run_context is None and (authority := toolset._lowest_owner_authority) is not None:  # pyright: ignore[reportPrivateUsage]
-            raise exceptions.UserError(
-                f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, and a '
-                f"capability with {authority!r} authority connects to the server, so its system prompt can't be held "
-                "to that authority. Serve sampling inside an agent run: call the server's tools from a run, and don't "
-                'open its connection outside one, as `async with agent:` does.'
-            )
+    # Outside any run, or in a durable execution activity, whose run context has no `tool_manager`, there's no
+    # capability to hold the server's system prompt to, so a server that a capability below `'operator'` connects to
+    # isn't served at all. FastMCP sends the error to the server.
+    if (
+        toolset is not None
+        and (run_context is None or run_context.tool_manager is None)
+        and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
+    ):
+        raise exceptions.UserError(
+            f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, or in a '
+            "durable execution activity, which the run's toolsets aren't attached to, and a capability with "
+            f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
+            "Call the server's tools from an agent run without durable execution, and don't open its connection "
+            'outside one, as `async with agent:` does.'
+        )
     pai_messages = _mcp.map_from_mcp_params(params)
     if (
         run_context is not None and toolset is not None and (owner := toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]

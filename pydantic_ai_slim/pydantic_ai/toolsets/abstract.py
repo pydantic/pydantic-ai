@@ -325,7 +325,8 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
         """Record that a capability below `'operator'`, at `authority`, contributes this leaf toolset.
 
         Called by `lower_definitions` on each leaf of such a capability's toolset. Most toolsets have no use for it;
-        `MCPToolset` keeps the lowest so it can refuse what it can't hold to that authority outside a run.
+        `MCPToolset` keeps the lowest so it can refuse what it can't hold to that authority outside a run
+        or in a durable execution activity.
         """
 
     def filtered(

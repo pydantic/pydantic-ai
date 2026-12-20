@@ -3818,8 +3818,9 @@ class TestSamplingSystemPromptAuthority:
         assert isinstance(result, str)
         assert result.startswith('Refused: ')
         assert (
-            'refused a sampling request from its server: it arrived outside any agent run, and a capability with '
-            f'{authority!r} authority connects to the server'
+            'refused a sampling request from its server: it arrived outside any agent run, or in a durable execution '
+            f"activity, which the run's toolsets aren't attached to, and a capability with {authority!r} authority "
+            'connects to the server'
         ) in result
 
     async def test_a_toolset_an_operator_and_a_lowered_capability_share_is_refused_sampling_outside_a_run(self):
