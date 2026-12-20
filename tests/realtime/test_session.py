@@ -9931,7 +9931,7 @@ async def test_realtime_session_executes_an_approval_gated_tool_once_approved() 
     # blocks rather than breaks the tool.
     agent, executed = _approval_agent()
 
-    def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
         return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
 
     conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='transfer_funds', args='{}'), ResponseDone()])
