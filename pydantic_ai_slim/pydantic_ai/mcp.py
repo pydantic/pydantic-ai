@@ -2381,10 +2381,6 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         if stop_sequences is not None:  # pragma: no branch
             model_settings['stop_sequences'] = stop_sequences
 
-        # A kept-alive stdio connection task calls this without a run, so the model request runs in the run
-        # making requests on the session, or the one that opened it (see `_sampling_run_context`), as it runs in
-        # the calling run on every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's
-        # own limiter, whose slot that run holds.
         run_context, pai_messages = _sampling_request(toolset_ref(), params)
         # The server picks how many requests to make and their `max_tokens`, so each one is checked against the run's
         # limits and counted in its usage, like the run's own model requests.
