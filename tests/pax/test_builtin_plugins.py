@@ -657,15 +657,14 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
     clearing one result at a time frees less than a quarter of the history, so `ClearToolResults` is asked and declines,
     and nothing compacts until the summarizer's threshold.
     """
-    declined: list[str] = []
+    asked: list[tuple[str, bool]] = []
     compact_history = ClearToolResults.compact_history
 
     async def recording(
         self: ClearToolResults[object], ctx: RunContext[object], request: CompactionRequest
     ) -> CompactionResult | None:
         result = await compact_history(self, ctx, request)
-        if result is None:
-            declined.append(request.reason)
+        asked.append((request.reason, result is None))
         return result
 
     monkeypatch.setattr(ClearToolResults, 'compact_history', recording)
@@ -704,4 +703,4 @@ async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, mon
     )
     assert 'summarizing' in recorded.handlers
     assert 'clear_tool_results' not in recorded.handlers[: recorded.handlers.index('summarizing')]
-    assert 'threshold' in declined, '`ClearToolResults` was asked at a threshold and declined the small clear'
+    assert ('threshold', True) in asked, '`ClearToolResults` was asked at a threshold and declined the small clear'
