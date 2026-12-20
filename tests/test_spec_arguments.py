@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Dict, Literal  # noqa: UP035
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PydanticUserError
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent
@@ -39,7 +39,7 @@ class _NoSchema:
 
     @classmethod
     def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
-        raise TypeError('no schema for this type')
+        raise PydanticUserError('no schema for this type', code='schema-for-unknown-type')
 
 
 @dataclass
@@ -92,6 +92,22 @@ class _DirectlyStructured(AbstractCapability[Any]):
     @classmethod
     def from_spec(cls, settings: _Settings, options: _Options, limits: _Limits) -> '_DirectlyStructured':
         return cls(received={'settings': settings, 'options': options, 'limits': limits})
+
+
+@dataclass
+class _Templates(AbstractCapability[Any]):
+    @classmethod
+    def from_spec(
+        cls, lines: Sequence[TemplateStr[Any] | str], named: Mapping[str, TemplateStr[Any] | str]
+    ) -> '_Templates':
+        return cls()  # pragma: no cover
+
+
+@dataclass
+class _Variadic(AbstractCapability[Any]):
+    @classmethod
+    def from_spec(cls, flag: bool = False, *rest: bool, **metadata: Any) -> '_Variadic':
+        return cls()  # pragma: no cover
 
 
 @dataclass
@@ -200,7 +216,7 @@ def test_a_structured_value_is_checked_but_passed_on_as_given() -> None:
 
 
 def test_a_directly_structured_value_is_checked_but_passed_on_as_given() -> None:
-    """A model, dataclass or `TypedDict` hint outside a union is validated too, though such types set their own config."""
+    """A model, dataclass or `TypedDict` hint outside a union is validated too, though such a type sets its config."""
     given = {'settings': {'depth': 1}, 'options': {'depth': 2}, 'limits': {'depth': 3}}
     assert _load(_DirectlyStructured, given).received == given
 
@@ -211,32 +227,19 @@ def test_a_directly_structured_value_is_checked_but_passed_on_as_given() -> None
 
 def test_templates_compile_in_abstract_containers() -> None:
     """A `Sequence` or `Mapping` of templates gets its strings compiled, as a `list` or `dict` of them does."""
-
-    @dataclass
-    class Templates(AbstractCapability[Any]):
-        @classmethod
-        def from_spec(
-            cls, lines: Sequence[TemplateStr[Any] | str], named: Mapping[str, TemplateStr[Any] | str]
-        ) -> 'Templates':
-            return cls()  # pragma: no cover
-
     arguments = {'lines': ['Hi {{name}}'], 'named': {'a': 'Hi {{name}}'}}
-    _, kwargs = validate_from_spec_args(Templates, (), arguments, {})
+    _, kwargs = validate_from_spec_args(_Templates, (), arguments, {})
     assert isinstance(kwargs['lines'][0], TemplateStr)
     assert isinstance(kwargs['named']['a'], TemplateStr)
 
 
 def test_keywords_for_a_var_keyword_parameter_are_passed_on() -> None:
     """A keyword that goes to `**kwargs` isn't checked against a hint, even one that names a `*args` or `return`."""
-
-    @dataclass
-    class Variadic(AbstractCapability[Any]):
-        @classmethod
-        def from_spec(cls, *rest: bool, **metadata: Any) -> 'Variadic':
-            return cls()  # pragma: no cover
-
     metadata = {'rest': 'text', 'metadata': 'text', 'return': 'text'}
-    assert validate_from_spec_args(Variadic, (), metadata, {}) == ((), metadata)
+    assert validate_from_spec_args(_Variadic, (), metadata, {}) == ((), metadata)
+    # The named parameter is still checked, so the hints did resolve.
+    with pytest.raises(ValueError, match='invalid value for `flag`'):
+        validate_from_spec_args(_Variadic, (), {'flag': 'false', **metadata}, {})
 
 
 def test_unresolved_hints_pass_arguments_on_as_given() -> None:
@@ -246,13 +249,9 @@ def test_unresolved_hints_pass_arguments_on_as_given() -> None:
 
 def test_positional_arguments_past_the_named_parameters_are_passed_on() -> None:
     """Values for a `*args` have no per-value hint, so they're passed on as given."""
-
-    @dataclass
-    class Variadic(AbstractCapability[Any]):
-        @classmethod
-        def from_spec(cls, first: bool, *rest: Any) -> 'Variadic':
-            return cls()  # pragma: no cover
-
-    args, kwargs = validate_from_spec_args(Variadic, (True, 'false', 2), {}, {})
+    args, kwargs = validate_from_spec_args(_Variadic, (True, 'false', 2), {}, {})
     assert args == (True, 'false', 2)
     assert kwargs == {}
+    # The named parameter is still checked, so the hints did resolve.
+    with pytest.raises(ValueError, match='invalid value for `flag`'):
+        validate_from_spec_args(_Variadic, ('false',), {}, {})
