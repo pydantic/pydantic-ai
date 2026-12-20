@@ -738,9 +738,7 @@ class Workspace(WorkspaceBackend):
                 location = paths.join(parent, part)
                 parent = await self.realpath(location)
                 # Any spelling of a zone counts, so a link written in another one is still seen.
-                if parent != location and any(
-                    is_within_any_spelling(location, zone, sep=paths.sep) for zone in zones
-                ):
+                if parent != location and any(is_within_any_spelling(location, zone, sep=paths.sep) for zone in zones):
                     locations.append(location)
         return lowest_authority(
             layer_authority(location, layer, sep=paths.sep) for location in locations for layer in layers

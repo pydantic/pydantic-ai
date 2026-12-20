@@ -167,11 +167,13 @@ class CapabilityStore:
                     manifest.capabilities[manifest.capabilities.index(previous)] = record
                 # Capability names start with a letter, so no candidate is named like the backup.
                 backup = staging / '.previous'
-                replaced = live.exists()
-                if replaced:
+                replaced = live.is_symlink() or live.exists()
+                if live.is_symlink():
                     # A link is backed up as the link, so restoring it can't turn whatever it points at into a file
                     # in `directory`, where `load_active` would no longer see where it came from.
-                    shutil.copy2(live, backup, follow_symlinks=False)
+                    backup.symlink_to(live.readlink())
+                elif replaced:
+                    shutil.copy2(live, backup)
                 os.replace(candidate, live)
                 try:
                     self._save_manifest(manifest)
