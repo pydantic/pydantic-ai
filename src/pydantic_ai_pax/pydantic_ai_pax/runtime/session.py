@@ -353,6 +353,16 @@ def local_workspace_backend(directory: str | Path) -> LocalBackend:
 
 
 @dataclass
+class _RunStarted(AbstractCapability[DepsT]):
+    """Calls `started` once the run has bound every capability, so each has taken the input pending for it."""
+
+    started: Callable[[], None]
+
+    async def before_run(self, ctx: RunContext[DepsT]) -> None:
+        self.started()
+
+
+@dataclass
 class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
 
@@ -1816,6 +1826,8 @@ class Session(Generic[DepsT, OutputT]):
         self.plugins: Sequence[AgentCapability[DepsT]] = tuple(plugins)
         self.usage_limits = usage_limits
         self.on_stream_event = on_stream_event
+        self.on_run_start: Callable[[], None] | None = None
+        """Called when a prompt's run starts, after its capabilities took their pending input, before its first request."""
         self._messages: list[ModelMessage] = list(message_history)
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
@@ -3110,6 +3122,8 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(self.tool_reports())
         if self.usage_limits is not None:
             capabilities.append(_FallbackWrapUp[DepsT]())
+        if self.on_run_start is not None:
+            capabilities.append(_RunStarted[DepsT](self.on_run_start))
 
     def _run_workspace(self, previous: Sequence[ModelMessage], *, added_local: bool) -> Literal['new'] | None:
         """A run's `workspace`: `'new'` when `previous` last worked in a local directory none of its roots are.

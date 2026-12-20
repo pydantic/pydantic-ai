@@ -558,6 +558,57 @@ async def test_timer_firing_before_the_run_starts_leaves_no_wake_turn(
     assert [part.content for part in received_wakeups] == ['Background check']
 
 
+async def test_wake_while_waiting_for_the_first_response_starts_a_turn(tmp_path: Path) -> None:
+    """A plugin's wake-up after the run started, while its first response is still pending, gets its own turn."""
+    calls = 0
+    woken_turn_done = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert plugin.host.wake()
+        else:
+            woken_turn_done.set()
+        return ModelResponse(parts=[TextPart(f'reply-{calls}')])
+
+    agent = Agent(_streaming_model(respond))
+    store = SettingsStore(tmp_path / 'settings.db')
+    timers_decl = PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers')
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(timers_decl,),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    shell.shown_in(None)
+    await shell.loader.load_all()
+    plugin = _timers_plugin(shell)
+    shell.send_input('user message')
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await woken_turn_done.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert calls == 2
+
+
 async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> None:
     """A wake-up turn failing with a `UserError` starts no other: the wake-up waits for the next prompt.
 
