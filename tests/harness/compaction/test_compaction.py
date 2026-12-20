@@ -3377,7 +3377,10 @@ class TestDeduplicateFileReads:
         assert _return_contents(result.messages) == ['[superseded file read]', 'b body', 'second a']
 
     async def test_a_key_that_is_not_a_string_counts_as_not_a_file_read(self):
-        """A model can send a list as the path, and a `file_key` that passes it through doesn't fail the compaction."""
+        """A model can send a list as the path, and a `file_key` that passes it through doesn't fail the compaction.
+
+        Not a VCR test: no recorded exchange has a model sending a list as the path, so the history is built directly.
+        """
 
         def raw_path(call: ToolCallPart) -> str | None:
             return call.args_as_dict().get('path') if call.tool_name == 'read_file' else None
