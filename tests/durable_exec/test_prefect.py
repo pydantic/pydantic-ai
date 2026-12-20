@@ -16,7 +16,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, cast
@@ -3605,10 +3605,10 @@ def test_cache_policy_keys_a_file_item_apart_from_a_dict_with_its_fields(item: I
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
 
-    def key_for(value: Any) -> str | None:
+    def key_for(value: object) -> str | None:
         return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
 
-    same_fields = {f.name: getattr(item, f.name) for f in fields(item)}
+    same_fields = asdict(item)
     projection = dict(_cacheable_value(item))
     assert key_for(item) == key_for(replace(item))
     assert key_for(item) not in {key_for(same_fields), key_for(projection)}
