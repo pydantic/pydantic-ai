@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 import json
 import warnings
+from collections.abc import Callable
 
 import httpx2
 import pytest
@@ -16,6 +17,7 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer
 from pydantic_ai.tools import ToolDefinition
 
+from ..._inline_snapshot import snapshot
 from ...cassette_utils import sse_event
 from ...conftest import RequestCapture, try_import
 
@@ -839,32 +841,40 @@ def test_walk_restores_literal_types_under_simulated_sdk_2x(monkeypatch: pytest.
         'required': ['device_class', 'kind'],
     }
     transformed = AnthropicJsonSchemaTransformer(schema, strict=True).walk()
-    assert transformed == {
-        'type': 'object',
-        'properties': {
-            'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]},
-            'kind': {'type': 'string', 'enum': ['a']},
-        },
-        'additionalProperties': False,
-        'required': ['device_class', 'kind'],
-    }
+    assert transformed == snapshot(
+        {
+            'type': 'object',
+            'properties': {
+                'device_class': {'anyOf': [{'enum': ['1', '2', '3'], 'type': 'string'}, {'type': 'null'}]},
+                'kind': {'enum': ['a'], 'type': 'string'},
+            },
+            'additionalProperties': False,
+            'required': ['device_class', 'kind'],
+        }
+    )
 
 
-@pytest.mark.parametrize('client_name', ['plain', 'bedrock', 'vertex'])
+@pytest.mark.parametrize(
+    'client_factory',
+    [
+        pytest.param(lambda: AsyncAnthropic(api_key='test'), id='plain'),
+        pytest.param(lambda: AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1'), id='bedrock'),
+        pytest.param(
+            lambda: AsyncAnthropicVertex(project_id='p', region='us-east5', access_token='x'),
+            id='vertex',
+        ),
+    ],
+)
 def test_prepare_request_preserves_literal_type_under_simulated_sdk_2x(
-    monkeypatch: pytest.MonkeyPatch, client_name: str
+    monkeypatch: pytest.MonkeyPatch,
+    client_factory: Callable[[], AsyncAnthropic | AsyncAnthropicBedrock | AsyncAnthropicVertex],
 ):
     """`AnthropicModel.prepare_request()` preserves `type` beside `enum` in strict tools and `NativeOutput` across clients.
 
     Unit (not VCR): simulates SDK 2.x's literal-type drop on the locked 1.x SDK.
     """
     _simulate_sdk_2x_transform_schema(monkeypatch)
-    client = {
-        'plain': lambda: AsyncAnthropic(api_key='test'),
-        'bedrock': lambda: AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1'),
-        'vertex': lambda: AsyncAnthropicVertex(project_id='p', region='us-east5', access_token='x'),
-    }[client_name]()
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=client))
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=client_factory()))
     schema: JsonSchema = {
         'type': 'object',
         'properties': {'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]}},
@@ -878,7 +888,14 @@ def test_prepare_request_preserves_literal_type_under_simulated_sdk_2x(
             output_object=OutputObjectDefinition(json_schema=schema, strict=True),
         ),
     )
-    expected_prop: JsonValue = {'anyOf': [{'enum': ['1', '2', '3'], 'type': 'string'}, {'type': 'null'}]}
-    assert prepared.function_tools[0].parameters_json_schema['properties'] == {'device_class': expected_prop}
     assert prepared.output_object is not None
-    assert prepared.output_object.json_schema['properties'] == {'device_class': expected_prop}
+    expected_schema = snapshot(
+        {
+            'type': 'object',
+            'properties': {'device_class': {'anyOf': [{'enum': ['1', '2', '3'], 'type': 'string'}, {'type': 'null'}]}},
+            'additionalProperties': False,
+            'required': ['device_class'],
+        }
+    )
+    assert prepared.function_tools[0].parameters_json_schema == expected_schema
+    assert prepared.output_object.json_schema == expected_schema
