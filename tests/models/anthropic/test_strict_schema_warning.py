@@ -762,6 +762,12 @@ def test_removed_keywords_type_beside_literals(before: JsonValue, after: JsonVal
             id='one-of-with-any-of-none',
         ),
         pytest.param(
+            {'anyOf': [{'enum': ['a']}], 'oneOf': [{'type': 'integer', 'enum': [1]}]},
+            {'anyOf': [{'enum': ['a']}]},
+            {'anyOf': [{'enum': ['a']}]},
+            id='one-of-beside-any-of-list',
+        ),
+        pytest.param(
             {'type': ['string', 'null'], 'enum': ['1', None]},
             {'enum': ['1', None]},
             {'enum': ['1', None]},
@@ -772,6 +778,18 @@ def test_removed_keywords_type_beside_literals(before: JsonValue, after: JsonVal
             {'const': None},
             {'const': None, 'type': 'null'},
             id='const-null',
+        ),
+        pytest.param(
+            {'type': 'number', 'const': 0.5},
+            {'const': 0.5},
+            {'const': 0.5, 'type': 'number'},
+            id='number',
+        ),
+        pytest.param(
+            {'type': 'boolean', 'const': True},
+            {'const': True},
+            {'const': True, 'type': 'boolean'},
+            id='boolean',
         ),
     ],
 )
