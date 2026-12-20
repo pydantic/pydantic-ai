@@ -9027,6 +9027,43 @@ async def test_session_enqueue_empty_call_is_noop() -> None:
         assert session.enqueue() is None
 
 
+async def test_session_enqueue_failed_send_loses_only_its_own_message() -> None:
+    """A message leaves the queue only as its own send is attempted, so a failed send doesn't take the others along."""
+
+    class _FailsFirstSend(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+        failed = False
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            if not self.failed:
+                self.failed = True
+                raise ConnectionResetError('link dropped')
+            await super().send_input(content)
+
+    conn = _FailsFirstSend([])
+    agent: Agent[None, str] = Agent()
+    still_queued: list[str] = []
+
+    with anyio.fail_after(5), pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            enqueue_ids: dict[str, str] = {}
+            for text in ('one', 'two', 'three'):
+                enqueue_id = session.enqueue(text)
+                assert enqueue_id is not None
+                enqueue_ids[text] = enqueue_id
+            while not conn.failed:
+                await asyncio.sleep(0)
+            # Let the other drains the enqueues started run too.
+            for _ in range(20):
+                await asyncio.sleep(0)
+            still_queued = [text for text, enqueue_id in enqueue_ids.items() if session.dequeue(enqueue_id)]
+
+    sent = [item for item in conn.sent if isinstance(item, str)]
+    # The message whose send failed is gone; each of the others was delivered by a later drain or is still queued.
+    assert 'one' not in sent and 'one' not in still_queued
+    assert sorted(sent + still_queued) == ['three', 'two']
+
+
 async def test_session_enqueue_after_close_raises() -> None:
     agent: Agent[None, str] = Agent()
     async with agent.realtime(FakeRealtimeModel(FakeRealtimeConnection([]))).session() as session:
