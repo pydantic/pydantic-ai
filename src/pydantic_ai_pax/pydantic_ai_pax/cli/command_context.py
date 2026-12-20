@@ -245,7 +245,7 @@ class CommandContext:
         return chains(self.store, self.settings)
 
     def rename_model(self, old: str, new: str) -> str:
-        """Move a provider ID with its settings, following saved and live references; warn about project pins."""
+        """Move a provider ID with its settings, following saved and live references; refuse project pins."""
         if old == new:
             return ''
         self.validate('model', new)
@@ -276,6 +276,11 @@ class CommandContext:
                 )
                 if renamed_references(context.project.overrides, old=old, new=new):
                     projects.add(terminal_text(str(context.project.path or 'project settings'), keep=''))
+            if projects:
+                raise ValueError(
+                    f'Cannot change {old}: {", ".join(sorted(projects))} still pins {old}. '
+                    'Update the project file first, then /reload. Nothing was changed.'
+                )
             self.store.rename_model(
                 old=old,
                 new=new,
@@ -286,11 +291,7 @@ class CommandContext:
             for context, changed, settings in updates:
                 for key in changed:
                     context._apply(key, settings)
-        return (
-            f'Update {", ".join(sorted(projects))}: it still pins {old} and will restore it at next start.'
-            if projects
-            else ''
-        )
+        return ''
 
     def models(self) -> list[str]:
         """The saved `/model` list, then the `chains` setting's chains it does not hold."""

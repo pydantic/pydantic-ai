@@ -545,7 +545,7 @@ def test_model_picker_search_still_accepts_d(tmp_path: Path, monkeypatch: pytest
     assert result.item is not None and result.item.value == 'unused:model'
 
 
-@pytest.mark.parametrize('key', ['ctrl-d', 'delete', 'ctrl-e', 'ctrl-r'])
+@pytest.mark.parametrize('key', ['ctrl-d', 'delete', 'ctrl-e', 'ctrl-r', 'ctrl-y'])
 def test_picker_management_keys_ignore_status_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
     context, _ = make_context(tmp_path)
     pressed = iter(['end', key, 'escape'])

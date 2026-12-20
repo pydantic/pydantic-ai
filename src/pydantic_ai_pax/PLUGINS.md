@@ -3596,8 +3596,9 @@ Choose **Custom model...** to enter a provider, its model ID, and an optional
 display label without inline command syntax. The terminal opens the new model's
 settings for its endpoint, API key, and request parameters before selecting it.
 Cancelling before creation saves nothing. **Ctrl+E** in `/model` edits an ordinary
-model's settings; **Ctrl+R** edits its display label. Chain rows keep their chain
-editing and renaming actions.
+model's settings; **Ctrl+R** edits its display label; **Ctrl+Y** copies its saved
+settings to a new model under a new ID and opens the copy's settings (terminal
+picker only). Chain rows keep their chain editing and renaming actions.
 
 The list persists across sessions. The currently configured model is retained
 when upgrading; `/set model NAME` also saves the model in this list.
@@ -3662,7 +3663,8 @@ provider-qualified ID. The terminal's **Provider model ID** moves the saved mode
 without overwriting an existing entry. Saved defaults, decision and naming models, fallback chains,
 and live sessions in the same process follow the new ID. Provider-ID edits wait for every live turn,
 fork and delegated task in this Pax to finish; labels and request settings remain editable. Project
-files and historical messages keep their IDs; Pax warns about project pins. Explicit plugin pins in
+files and historical messages keep their IDs. A project file pinning `model` to the
+old ID refuses the change before saving anything. Explicit plugin pins in
 `coder.delegate_models[*].model` or `compaction.summarization_model` refuse an ID change before
 saving anything. Update those plugin settings with `/plugins configure NAME`. If the plugin has no settings menu, remove
 its saved declaration with `/plugins remove NAME`, then add the revised declaration

@@ -1,5 +1,6 @@
-"""`/model`: select, add, delete, or configure models, and create, edit, rename, or delete fallback chains."""
+"""`/model`: select, add, delete, duplicate, or configure models, and create, edit, rename, or delete fallback chains."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -20,7 +21,7 @@ from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit
 from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import model_label
+from pydantic_ai_pax.ui.menus.model_identity import model_id_problem, model_label
 from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -65,6 +66,13 @@ class EditModel:
     label_only: bool = False
 
 
+@dataclass(frozen=True, kw_only=True)
+class DuplicateModel:
+    """`Ctrl+Y` on an ordinary model: copy its saved settings to a new model."""
+
+    name: str
+
+
 MODEL_SUBCOMMANDS = ('add', 'decision', 'settings', 'chains')
 """`/model` subcommands; model names normally start with `PROVIDER:`, so none is called like one."""
 
@@ -74,7 +82,13 @@ _USAGE = (
 _DELETE_DETAILS = (
     'Remove this saved model and its\nper-model settings.\n\nProvider credentials are kept.\nThis cannot be undone.'
 )
-_HINTS = ('Enter select', 'Ctrl+E settings/edit chain', 'Ctrl+R label/rename chain', 'Ctrl+D/Del delete')
+_HINTS = (
+    'Enter select',
+    'Ctrl+E settings/edit chain',
+    'Ctrl+R label/rename chain',
+    'Ctrl+Y duplicate',
+    'Ctrl+D/Del delete',
+)
 
 
 def model_completions(context: CommandContext, args: list[str]) -> list[str]:
@@ -148,6 +162,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
         'delete': _delete_key,
         'ctrl-e': partial(_chain_key, EditChain),
         'ctrl-r': partial(_chain_key, RenameChain),
+        'ctrl-y': _duplicate_key,
     }
     footer = fit_hints(_HINTS, width=terminal_size()[0] - 1 - len(SEARCH_HINT), last='Esc close')
     return slash_search(builder, footer=footer, key_source=menu_key, hotkeys=hotkeys)
@@ -167,6 +182,12 @@ def _delete_key(menu: Menu, item: MenuItem) -> MenuResult | None:
     if not item.disabled and isinstance(item.value, str):
         return MenuResult(item=MenuItem(item.label, value=DeleteModel(name=item.value)))
     return None
+
+
+def _duplicate_key(menu: Menu, item: MenuItem) -> MenuResult | None:
+    if item.disabled or not isinstance(item.value, str) or chain_name(item.value) is not None:
+        return None
+    return MenuResult(item=MenuItem(item.label, value=DuplicateModel(name=item.value)))
 
 
 def _chain_key(action: type[EditChain] | type[RenameChain], menu: Menu, item: MenuItem) -> MenuResult | None:
@@ -192,7 +213,7 @@ def _picker_details(item: MenuItem, *, chains: dict[str, list[str]], protected: 
             lines = [item.value, '', *chain_details(chains.get(chain)), '', 'Enter selects this chain.']
             lines += ['Ctrl+E changes its models, Ctrl+R renames it.', '', deletion]
             return '\n'.join(lines)
-        return f'{item.label}\n\nEnter selects this model\nfor the next prompt.\n\nCtrl+E opens /model settings.\nCtrl+R changes its display label.\n\n{deletion}'
+        return f'{item.label}\n\nEnter selects this model\nfor the next prompt.\n\nCtrl+E opens /model settings.\nCtrl+R changes its display label.\nCtrl+Y copies its settings to a new model.\n\n{deletion}'
     if item.value is ModelPickerAction.NEW_CHAIN:
         return 'Create a fallback chain: models tried in order, each taking over when the one before it fails.'
     if item.value is ModelPickerAction.DECISION:
@@ -299,12 +320,21 @@ async def model_command(
         result, changes = await run_worker(lambda: _run_model_picker(context, runners=runners, focus=focus))
         messages += changes
         value = None if result.cancelled or result.item is None else result.item.value
-        if isinstance(value, EditModel):
-            focus, edited = await _edit_model(context, value, runners)
-            messages += edited
+        if (edited := await _edited_model(context, value, runners)) is not None:
+            focus, more = edited
+            messages += more
             continue
         messages += await _selection(context, value, console=console, runners=runners)
         return '\n'.join(messages) or 'No changes.'
+
+
+async def _edited_model(context: CommandContext, value: object, runners: Runners) -> tuple[str, list[str]] | None:
+    """Run a picker edit or duplicate request, returning the next focus and its messages."""
+    if isinstance(value, EditModel):
+        return await _edit_model(context, value, runners)
+    if isinstance(value, DuplicateModel):
+        return await _duplicate_model(context, value, runners)
+    return None
 
 
 async def _edit_model(context: CommandContext, request: EditModel, runners: Runners) -> tuple[str, list[str]]:
@@ -323,6 +353,41 @@ async def _edit_model(context: CommandContext, request: EditModel, runners: Runn
         description='Changes the label in menus. Requests still use the provider model ID. Leave empty to use the ID.',
     )
     return request.name, [] if label is None else [await to_thread.run_sync(source.apply, row, label)]
+
+
+async def _duplicate_model(context: CommandContext, request: DuplicateModel, runners: Runners) -> tuple[str, list[str]]:
+    """Copy a saved model's settings to a new model, then open the copy's settings editor.
+
+    Cancelling the name prompt, or a name another session took first, creates nothing and
+    leaves the source selected. Deletion protection never blocks copying a model.
+    """
+    from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
+    from pydantic_ai_pax.ui.menus.model_menu import edit_model_settings
+
+    def problem(text: str) -> str | None:
+        if chain_name(text) is not None:
+            return 'Name the copy as a model, not a fallback chain.'
+        if text in context.models():
+            return f'{text} already has a saved entry or settings. Edit it with /model settings.'
+        return model_id_problem(context.store, text, text, validate=partial(context.validate, 'model'))
+
+    name = await TerminalDialogs(runners).text(
+        title=f'Duplicate model - {request.name}',
+        label='New model ID',
+        check=problem,
+        description='The copy gets every saved setting of the source model, then opens for editing.',
+    )
+    if name is None:
+        return request.name, []
+    if error := problem(name):
+        return request.name, [error]
+    settings = deepcopy(context.store.model_settings(request.name))
+    try:
+        context.store.add_model(name=name, settings=settings)
+    except ValueError as exc:
+        return request.name, [str(exc)]
+    focus, edited = await edit_model_settings(context, name, runners)
+    return focus, [f'Duplicated {request.name} as {name}.', *edited]
 
 
 async def _selection(context: CommandContext, value: object, *, console: Console, runners: Runners) -> list[str]:

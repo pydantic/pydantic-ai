@@ -1096,7 +1096,9 @@ opens settings for the endpoint, API key, and request parameters, then selects
 the model when you leave settings. Existing catalog and inline-name paths still work.
 
 In `/model`, **Ctrl+E** opens an ordinary model's settings and **Ctrl+R** edits its
-display label. These keys still edit and rename fallback chains on chain rows.
+display label. **Ctrl+Y** copies an ordinary model's saved settings to a new model
+under a new ID, then opens the copy's settings; the terminal picker only has this
+shortcut. These keys still edit and rename fallback chains on chain rows.
 **Display label** is cosmetic: menus show it alongside the provider-qualified ID,
 and requests keep using that ID. Clear or reset the label to show the ID alone.
 
@@ -1111,8 +1113,9 @@ and API-key references first. Provider-ID edits wait until every live turn, fork
 in this Pax process finishes. Only provider-ID edits are unavailable; labels and request
 settings remain editable. Pax checks activity again before the rename transaction commits.
 If work has started, the rename is refused without changing saved data or live model
-selections. Project files and historical messages keep their original IDs. Pax names project files that still pin the old ID, so you can
-update them before restarting. Explicit plugin pins in `coder.delegate_models[*].model` or
+selections. Project files and historical messages keep their original IDs. A project file that
+pins `model` to the old ID refuses the change before saving anything; update the project file
+first, then `/reload`. Explicit plugin pins in `coder.delegate_models[*].model` or
 `compaction.summarization_model` refuse an ID change before saving anything. Update those plugin
 settings with `/plugins configure NAME`. If the plugin has no settings menu, remove
 its saved declaration with `/plugins remove NAME`, then add the revised declaration

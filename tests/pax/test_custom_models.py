@@ -30,7 +30,13 @@ from pydantic_ai_pax.ui.menus.model_identity import (
     model_label,
 )
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, add_model
-from pydantic_ai_pax.ui.menus.model_picker import EditModel, build_model_picker, model_command
+from pydantic_ai_pax.ui.menus.model_picker import (
+    DuplicateModel,
+    EditModel,
+    ModelPickerAction,
+    build_model_picker,
+    model_command,
+)
 from tests.pax import test_forks
 from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
@@ -306,6 +312,68 @@ async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:
     assert 'openai:old' in SettingsStore(context.store.path).models()
 
 
+async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    # The source is the current, delete-protected model; copying it is still allowed.
+    context.set_setting(['model', 'openai:source'])
+    saved: dict[str, JsonValue] = {
+        'display_name': 'Source',
+        'base_url': 'https://gateway.example/v1',
+        'api_key': 'WORK_KEY',
+        'max_tokens': 64,
+        'custom_params': {'extra_body.flag': True},
+        'future_field': {'value': 3},
+    }
+    context.store.save_model_settings('openai:source', saved)
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), pick('max_tokens'), CLOSE, CLOSE],
+        choices=[],
+        texts=[typed('openai:copy'), typed('128')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'Duplicated openai:source as openai:copy.' in result
+    # The copy's editor opened and changed only the copy.
+    assert context.store.model_settings('openai:copy') == {**saved, 'max_tokens': 128}
+    assert context.store.model_settings('openai:source') == saved
+    assert 'openai:copy' in context.store.models()
+
+
+@pytest.mark.parametrize(
+    ('name', 'expected'),
+    [('openai:taken', 'already has a saved entry or settings'), ('chain:team', 'not a fallback chain')],
+)
+async def test_duplicate_model_refuses_taken_names_and_creates_nothing(
+    tmp_path: Path, name: str, expected: str
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.set_setting(['models.chains', '{"team": ["openai:source", "openai:backup"]}'])
+    context.store.add_model(name='openai:taken')
+    context.store.save_model_settings('openai:taken', {'max_tokens': 5})
+    before = context.store.models()
+    script = Script(lists=[pick(DuplicateModel(name='openai:source')), CLOSE], choices=[], texts=[typed(name)])
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert expected in result
+    assert context.store.models() == before
+    assert context.store.model_settings('openai:taken') == {'max_tokens': 5}
+    assert 'chain:team' not in context.store.models()
+
+
+async def test_duplicate_model_cancel_creates_nothing(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+    before = context.store.models()
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
+        choices=[],
+        texts=[TextInputResult(cancelled=True)],
+    )
+    assert await model_command(context, [], console=QUIET, runners=script.runners) == 'No changes.'
+    assert context.store.models() == before
+    assert context.store.model_settings('openai:source') == {'max_tokens': 64}
+
+
 def test_renaming_preserves_unknown_database_rows(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.add_model(name='openai:old')
@@ -348,9 +416,13 @@ def test_live_model_references_and_project_pins(tmp_path: Path, running: bool) -
         assert other.settings.model == 'openai:old'
         assert context.store.load().model == 'openai:old'
     else:
-        assert other.settings.model == 'openai:new'
-        assert other.project.overrides == {'model': 'openai:old'}
+        # A project file pinning `model` refuses the rename before anything changes.
         assert str(other.project.path) in message and 'still pins openai:old' in message
+        assert 'Nothing was changed' in message
+        assert other.settings.model == 'openai:old'
+        assert context.store.load().model == 'openai:old'
+        assert 'openai:new' not in context.store.models()
+        assert other.project.overrides == {'model': 'openai:old'}
 
 
 @pytest.mark.parametrize('shortcut', ['ctrl-e', 'ctrl-r'])
@@ -362,6 +434,20 @@ def test_picker_keys_on_an_ordinary_model(tmp_path: Path, monkeypatch: pytest.Mo
     result = build_model_picker(context).run()
     assert result.item is not None
     assert result.item.value == EditModel(name='openai:deployment', label_only=shortcut == 'ctrl-r')
+
+
+def test_picker_duplicate_key_only_acts_on_ordinary_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:deployment'])
+    context.store.save_chain(name='best', models=['openai:deployment'])
+    for focus in ('openai:deployment', 'chain:best', ModelPickerAction.ADD, ModelPickerAction.NEW_CHAIN):
+        pressed = iter(['ctrl-y', 'escape'])
+        monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
+        result = build_model_picker(context, focus=focus).run()
+        if focus == 'openai:deployment':
+            assert result.item is not None and result.item.value == DuplicateModel(name='openai:deployment')
+        else:
+            assert result.cancelled
 
 
 async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(

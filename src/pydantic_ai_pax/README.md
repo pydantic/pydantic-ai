@@ -498,8 +498,9 @@ then configure its endpoint, API key, and request settings in the same flow.
 Each model keeps its own settings. `/model settings` also edits its display label and
 provider model ID; changing the ID keeps its saved settings. Provider-ID changes are
 unavailable while a turn, fork, or delegated task runs in this Pax process. Labels and
-request settings remain editable. In `/model`, <kbd>Ctrl+E</kbd> opens model settings and
-<kbd>Ctrl+R</kbd> changes the display label. Or use the shortcuts: `/effort high` sets
+request settings remain editable. In `/model`, <kbd>Ctrl+E</kbd> opens model settings,
+<kbd>Ctrl+R</kbd> changes the display label, and <kbd>Ctrl+Y</kbd> copies a model's saved
+settings to a new model. Or use the shortcuts: `/effort high` sets
 reasoning effort, and `/fast` picks the speed of Codex models, ultrafast by default on the
 models that offer it.
 
