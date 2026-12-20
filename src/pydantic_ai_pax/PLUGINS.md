@@ -1714,8 +1714,9 @@ hides harness's run-start warning about them. A skill directory or `SKILL.md`
 that cannot be read is skipped with a notice, and the other skills still load.
 Any other error reading the folders when `coder` loads prints
 `Skills are off: ...` and leaves skills out of runs in the launch directory; a
-run elsewhere still loads its own, and if those fail it warns `Skills are off:
-...` and leaves skills out of that run only. The
+run elsewhere still loads its own, and if those fail it emits a Python warning
+(`Skills are off: ...`, written to `pax.log` during an interactive session when
+warnings are enabled) and leaves skills out of that run only. The
 setting is tagged `coder-skill-folders`, so a Pax build without it
 ignores a saved value instead of failing to load `coder`.
 

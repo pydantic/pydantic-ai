@@ -701,6 +701,10 @@ _COMPACTION_REQUEST = (
 _PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet (#17374)"
 
 TRANSFORM_EXEMPT: dict[str, str] = {
+    'pydantic_ai._capability_loads.keep_surviving_parts': (
+        'PENDING: restores the latest dropped part per key after local or provider compaction. A run-level case '
+        'must compare the original and compacted histories and account for pending tool enqueues (#17374).'
+    ),
     # The messages type adapter's validator: points equal `instructions` at one string, changing no content.
     'pydantic_ai.messages._share_instructions': 'interns equal instructions strings when history is loaded; the content is unchanged',
     **dict.fromkeys(
@@ -786,6 +790,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._replace_tool_search_exchanges_with_deltas',
             'pydantic_ai.models._announce_tool_availability_delta_messages',
             'pydantic_ai.models._synthesize_tool_availability_delta_messages',
+            'pydantic_ai.models._announce_tool_removal_messages',
+            'pydantic_ai.models._project_tool_availability_deltas',
             'pydantic_ai.models.anthropic._compaction.without_unanswered_tool_calls',
             'pydantic_ai.models.claude_agent.ClaudeAgentModel.prepare_messages',
             'pydantic_ai.models.decision.DecisionModel.prepare_messages',

@@ -9,6 +9,7 @@ from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
+    PendingMessagePlacement,
     StatePart,
     StructuredContent,
     _check_state_key,  # pyright: ignore[reportPrivateUsage]
@@ -90,6 +91,9 @@ class ContextState(AbstractCapability[AgentDepsT]):
     on_change: Literal['append', 'rewrite'] = 'append'
     """How the history keeps a changed value: see [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change]."""
 
+    placement: PendingMessagePlacement = 'before_prompt'
+    """Where in its request a statement is recorded: see [`StatePart.placement`][pydantic_ai.messages.StatePart.placement]."""
+
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | Awaitable[Mapping[str, Any]]:
         value = self.value(ctx)
         if inspect.isawaitable(value):
@@ -112,19 +116,24 @@ class ContextState(AbstractCapability[AgentDepsT]):
         if value is None:
             # Stated with no value, rather than left out, so the withdrawal follows this capability's `on_change`,
             # also when an override relays it through `get_state()`.
-            if self.on_change == 'append':
+            if self._has_defaults:
                 return {self.key: None}
-            return {self.key: StatePart(content='', withdrawn=True, on_change=self.on_change)}
+            return {self.key: StatePart(content='', withdrawn=True, on_change=self.on_change, placement=self.placement)}
         stated = value if self.render is None else self.render(value)
-        if self.description is None and self.on_change == 'append':
+        if self.description is None and self._has_defaults:
             return {self.key: stated}
         return {self.key: self._as_statement(stated)}
 
-    def _as_statement(self, value: Any) -> Any:
-        """`value` as a statement with this function's `description` and `on_change`, so a relay keeps them.
+    @property
+    def _has_defaults(self) -> bool:
+        """Whether `on_change` and `placement` are a plain value's, so a value needs no `StatePart` to carry them."""
+        return self.on_change == 'append' and self.placement == 'before_prompt'
 
-        A `StatePart` the function returns keeps its own `on_change`, and a description of its own if it has one. A
-        value holding a `BinaryContent` is left as it is, for recording to reject it before it's serialized.
+    def _as_statement(self, value: Any) -> Any:
+        """`value` as a statement with this function's `description`, `on_change` and `placement`, so a relay keeps them.
+
+        A `StatePart` the function returns keeps its own `on_change` and `placement`, and a description of its own if it
+        has one. A value holding a `BinaryContent` is left as it is, for recording to reject it before it's serialized.
         """
         from pydantic_ai._state_parts import holds_binary, statement_content
 
@@ -137,7 +146,9 @@ class ContextState(AbstractCapability[AgentDepsT]):
         content = statement_content(value)
         assert content is not None  # `None` withdraws the key, and is stated before this
         # A `str` (an `OperatorText` read from a workspace included) is kept as it is, so it keeps its source.
-        return StatePart(content=content, description=self.description, on_change=self.on_change)
+        return StatePart(
+            content=content, description=self.description, on_change=self.on_change, placement=self.placement
+        )
 
     @property
     def _state_on_change(self) -> Literal['append', 'rewrite']:
@@ -167,6 +178,7 @@ def add_state_function(
     description: str | None,
     render: Callable[[Any], StructuredContent] | None,
     on_change: Literal['append', 'rewrite'],
+    placement: PendingMessagePlacement,
 ) -> None:
     """Add the state capability that `@agent.state` or `@capability.state` builds from `func` to `states`.
 
@@ -192,5 +204,11 @@ def add_state_function(
 
         value = call_without_ctx
     states[key] = ContextState(
-        key, value=value, authority=authority, description=description, render=render, on_change=on_change
+        key,
+        value=value,
+        authority=authority,
+        description=description,
+        render=render,
+        on_change=on_change,
+        placement=placement,
     )
