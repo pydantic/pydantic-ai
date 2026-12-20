@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -150,7 +150,22 @@ class _ContainerTemplateCap(AbstractCapability[Any]):
         return cls()  # pragma: no cover
 
 
+@dataclass
+class _CallableOrTemplateCap(AbstractCapability[Any]):
+    """Test capability whose `from_spec` takes a template or a callable for the same parameter."""
+
+    @classmethod
+    def from_spec(cls, prompt: TemplateStr[Any] | str | Callable[..., str] = '') -> _CallableOrTemplateCap:
+        return cls()  # pragma: no cover
+
+
 class TestValidateFromSpecArgs:
+    def test_resolves_template_beside_a_callable(self) -> None:
+        """A `Callable` member keeps other values as given, but a string is still compiled into a template."""
+        ctx: dict[str, Any] = {'deps_type': MyDeps}
+        _args, kwargs = validate_from_spec_args(_CallableOrTemplateCap, (), {'prompt': 'Hello {{name}}'}, ctx)
+        assert isinstance(kwargs['prompt'], TemplateStr)
+
     def test_resolves_templates_in_abstract_containers(self) -> None:
         """A `Sequence` or `Mapping` of templates gets its strings compiled, as a `list` or `dict` of them does."""
         ctx: dict[str, Any] = {'deps_type': MyDeps}

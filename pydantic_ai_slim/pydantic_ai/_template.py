@@ -123,7 +123,8 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
         # which the published schema can't describe either.
         return value
     else:
-        return validated if _passes_validated(hint) else value
+        # A compiled template is kept even beside a type whose value is passed on as given, such as a `Callable`.
+        return validated if _passes_validated(hint) or isinstance(validated, TemplateStr) else value
     if not _raises_on_mismatch(hint):
         # The capability converts such data itself, and its `from_spec` explains a bad value in its own terms.
         return value

@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, PydanticUserError
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import Thinking, WebFetch
+from pydantic_ai.capabilities import Thinking, WebFetch, WebSearch
 from pydantic_ai.capabilities.abstract import AbstractCapability
 
 if TYPE_CHECKING:
@@ -142,7 +142,7 @@ def test_a_bool_is_strict(arguments: Any, parameter: str) -> None:
 
 
 def test_valid_values_load_and_whole_numbers_convert() -> None:
-    """Booleans load as given, an `int` loads into a `float` and a whole `float` into an `int`, as JSON Schema allows."""
+    """Booleans load as given, an `int` into a `float` and a whole `float` into an `int`, as JSON Schema allows."""
     capability = _load(
         _Flags,
         {
@@ -244,14 +244,14 @@ def test_keywords_for_a_var_keyword_parameter_are_passed_on() -> None:
 
 def test_a_hint_pydantic_cant_build_is_passed_on_as_given() -> None:
     """`local` includes a generic `Tool[AgentDepsT]`, which Pydantic can't build a validator for once it's needed."""
-    for capability, local in (('WebFetch', True), ('WebSearch', 'duckduckgo')):
-        agent = Agent.from_spec({'model': 'test', 'capabilities': [{capability: {'local': local}}]})
-        [loaded] = [c for c in agent.root_capability.capabilities if type(c).__name__ == capability]
+    for capability_type, local in ((WebFetch, True), (WebSearch, 'duckduckgo')):
+        agent = Agent.from_spec({'model': 'test', 'capabilities': [{capability_type.__name__: {'local': local}}]})
+        [loaded] = [c for c in agent.root_capability.capabilities if isinstance(c, capability_type)]
         assert loaded.get_toolset() is not None
 
 
-def test_numbers_are_strict_but_an_integral_float_loads_as_an_int() -> None:
-    """A numeric string or a boolean is refused for a number, as the schema does, but `3.0` loads as the `int` `3`."""
+def test_numeric_strings_booleans_and_fractions_are_refused_for_numbers() -> None:
+    """A numeric string or a boolean is refused for a number, and a fraction for an `int`, as the schema does."""
     for arguments, parameter in (
         ({'count': '3'}, 'count'),
         ({'count': True}, 'count'),
