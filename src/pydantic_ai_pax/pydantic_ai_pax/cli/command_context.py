@@ -244,10 +244,23 @@ class CommandContext:
 
         return chains(self.store, self.settings)
 
-    def rename_model(self, old: str, new: str) -> str:
+    def live_model_references(self) -> set[str]:
+        """Every model ID referenced by this session, the other live sessions, or their projects."""
+        referenced: set[str] = set()
+        for context in (self, *self.model_contexts()):
+            referenced.update(model_references(context.project.overrides))
+            referenced.update(
+                model_references(
+                    {key: context.setting(key) for key in MODEL_REFERENCES},
+                    plugins=(plugin.settings for plugin in context.project.plugins),
+                )
+            )
+        return referenced
+
+    def rename_model(self, old: str, new: str) -> None:
         """Move a provider ID with its settings, following saved and live references; refuse project pins."""
         if old == new:
-            return ''
+            return
         self.validate('model', new)
         projects: set[str] = set()
 
@@ -260,20 +273,12 @@ class CommandContext:
         with self.edits:
             check_activity()
             contexts = [self, *self.model_contexts()]
-            live_models: set[str] = set()
             project_plugin_pins: list[tuple[str, str]] = []
             for context in contexts:
-                changed, _settings, pins = _renamed_model_settings(context, old=old, new=new)
+                changed, pins = _renamed_model_settings(context, old=old, new=new)
                 for key in changed:
                     context._refuse_managed(key)
                 project_plugin_pins.extend(pins)
-                live_models.update(model_references(context.project.overrides))
-                live_models.update(
-                    model_references(
-                        {key: context.setting(key) for key in MODEL_REFERENCES},
-                        plugins=(plugin.settings for plugin in context.project.plugins),
-                    )
-                )
                 if renamed_references(context.project.overrides, old=old, new=new):
                     projects.add(terminal_text(str(context.project.path or 'project settings'), keep=''))
             if projects:
@@ -284,7 +289,7 @@ class CommandContext:
             self.store.rename_model(
                 old=old,
                 new=new,
-                live_models=live_models,
+                live_models=self.live_model_references(),
                 project_plugin_pins=project_plugin_pins,
                 before_commit=check_activity,
             )
@@ -295,11 +300,13 @@ class CommandContext:
         for context in self.model_contexts():
             with context.edits:
                 context._apply_renamed(old=old, new=new)
-        return ''
 
     def _apply_renamed(self, *, old: str, new: str) -> None:
         """Apply a completed rename to this context's current settings, renamed keys only."""
-        changed, settings, _pins = _renamed_model_settings(self, old=old, new=new)
+        changed, _pins = _renamed_model_settings(self, old=old, new=new)
+        updated = self.settings.model_dump(exclude_unset=True)
+        updated.update({SETTING_FIELDS[key]: value for key, value in changed.items()})
+        settings = Settings.model_validate(updated)
         for key in changed:
             self._apply(key, settings)
 
@@ -423,7 +430,7 @@ PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
 
 def _renamed_model_settings(
     context: CommandContext, *, old: str, new: str
-) -> tuple[dict[str, JsonValue], Settings, list[tuple[str, str]]]:
+) -> tuple[dict[str, JsonValue], list[tuple[str, str]]]:
     """Prepare validated live preferences and blocking project pins before the stored model is moved."""
     pins: list[tuple[str, str]] = [
         (str(context.project.path or 'project settings'), pin)
@@ -431,9 +438,7 @@ def _renamed_model_settings(
         for pin in plugin_model_pins(plugin.id, plugin.settings, model=old)
     ]
     changed = renamed_references({key: context.setting(key) for key in MODEL_REFERENCES}, old=old, new=new)
-    updated = context.settings.model_dump(exclude_unset=True)
-    updated.update({SETTING_FIELDS[key]: value for key, value in changed.items()})
-    return changed, Settings.model_validate(updated), pins
+    return changed, pins
 
 
 def _one_line(path: Path) -> str:

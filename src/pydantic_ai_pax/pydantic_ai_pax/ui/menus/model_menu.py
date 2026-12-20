@@ -69,7 +69,7 @@ class ModelSettingsSource:
         *,
         settings_as: str | None = None,
         offer_keys: bool = False,
-        rename_model: Callable[[str, str], str] | None = None,
+        rename_model: Callable[[str, str], None] | None = None,
         validate_model: Callable[[str], object] = lambda model: None,
     ) -> None:
         """Edits are saved under `model`, offering and validating the controls of `settings_as` (default `model`).
@@ -210,13 +210,13 @@ class ModelSettingsSource:
                 return 'No changes.'
             assert self._rename_model is not None
             try:
-                warning = self._rename_model(old, new)
+                self._rename_model(old, new)
             except ValueError as exc:
                 return str(exc)
             if self._settings_as == old:
                 self._settings_as = new
             self.model = new
-            return f'Saved provider model ID: {new}. Applies to the next prompt.' + (f' {warning}' if warning else '')
+            return f'Saved provider model ID: {new}. Applies to the next prompt.'
         saved = self._store.model_settings(self.model)
         if raw.strip():
             saved['display_name'] = raw.strip()
@@ -712,7 +712,7 @@ def model_settings_menu(
     model: str,
     *,
     settings_as: str | None = None,
-    rename_model: Callable[[str, str], str] | None = None,
+    rename_model: Callable[[str, str], None] | None = None,
     validate_model: Callable[[str], object] = lambda model: None,
 ) -> SettingsMenu:
     """One model's settings, as `/model settings NAME`, the `/model add` list's `Tab`, and the web UI show them.

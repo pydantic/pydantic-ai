@@ -448,89 +448,6 @@ async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:
     assert 'openai:old' in SettingsStore(context.store.path).models()
 
 
-async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
-    # The source is the current, delete-protected model; copying it is still allowed.
-    context.set_setting(['model', 'openai:source'])
-    saved: dict[str, JsonValue] = {
-        'display_name': 'Source',
-        'base_url': 'https://gateway.example/v1',
-        'api_key': 'WORK_KEY',
-        'max_tokens': 64,
-        'custom_params': {'extra_body.flag': True},
-        'future_field': {'value': 3},
-    }
-    context.store.save_model_settings('openai:source', saved)
-    script = Script(
-        lists=[pick(DuplicateModel(name='openai:source')), pick('max_tokens'), CLOSE, CLOSE],
-        choices=[],
-        texts=[typed('openai:copy'), typed('128')],
-    )
-    result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'Duplicated openai:source as openai:copy.' in result
-    # The copy's editor opened and changed only the copy.
-    assert context.store.model_settings('openai:copy') == {**saved, 'max_tokens': 128}
-    assert context.store.model_settings('openai:source') == saved
-    assert 'openai:copy' in context.store.models()
-
-
-@pytest.mark.parametrize(
-    ('name', 'expected'),
-    [
-        ('openai:taken', 'already has a saved entry or settings'),
-        ('chain:team', 'not a fallback chain'),
-        ('openai@Invalid:copy', 'must be 1 to 32 lowercase'),
-        ('barename', 'full provider model ID'),
-        ('openai:', 'full provider model ID'),
-        (':copy', 'full provider model ID'),
-        ('chain@work:copy', 'not a fallback chain'),
-    ],
-)
-async def test_duplicate_model_refuses_taken_names_and_creates_nothing(
-    tmp_path: Path, name: str, expected: str
-) -> None:
-    context, _ = make_context(tmp_path)
-    context.set_setting(['model', 'openai:source'])
-    context.set_setting(['models.chains', '{"team": ["openai:source", "openai:backup"]}'])
-    context.store.add_model(name='openai:taken')
-    context.store.save_model_settings('openai:taken', {'max_tokens': 5})
-    before = context.store.models()
-    script = Script(lists=[pick(DuplicateModel(name='openai:source')), CLOSE], choices=[], texts=[typed(name)])
-    result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert expected in result
-    assert context.store.models() == before
-    assert context.store.model_settings('openai:taken') == {'max_tokens': 5}
-    assert 'chain:team' not in context.store.models()
-
-
-async def test_duplicate_model_carries_inherited_connection_settings(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
-    context.store.save_model_settings('openai:my-vllm', {'base_url': 'https://vllm.internal/v1', 'api_key': 'WORK_KEY'})
-    script = Script(
-        lists=[pick(DuplicateModel(name='openai@work:my-vllm')), CLOSE, CLOSE],
-        choices=[],
-        texts=[typed('openai@work:my-vllm-2')],
-    )
-    result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'Duplicated openai@work:my-vllm as openai@work:my-vllm-2.' in result
-    # base_url inherits from the plain row; api_key does not cross profiles, matching rename.
-    assert context.store.model_settings('openai@work:my-vllm-2') == {'base_url': 'https://vllm.internal/v1'}
-
-
-async def test_duplicate_model_refuses_a_destination_inheriting_a_different_endpoint(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
-    context.store.save_model_settings('openai:dest', {'base_url': 'https://other.example/v1'})
-    script = Script(
-        lists=[pick(DuplicateModel(name='openai@work:src')), CLOSE],
-        choices=[],
-        texts=[typed('openai@work:dest')],
-    )
-    result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'inherits a different base_url' in result
-    assert 'openai@work:dest' not in context.store.models()
-    assert context.store.model_settings('openai@work:dest') == {}
-
-
 async def test_rename_without_connection_settings_writes_no_rename_record(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:gpt-5', settings={'max_tokens': 10})
@@ -551,59 +468,6 @@ def test_duplicate_model_store_refuses_a_taken_name_and_copies_settingless_model
     store.duplicate_model(source='openai:taken', name='openai:copy')
     assert 'openai:copy' in store.models()
     assert store.model_settings('openai:copy') == {}
-
-
-async def test_duplicate_model_refuses_when_a_dependent_would_change_endpoint(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
-    context.store.add_model(name='openai:proxy', settings={'base_url': 'https://proxy.example/v1'})
-    context.store.add_model(name='openai@work:dest')
-    script = Script(
-        lists=[pick(DuplicateModel(name='openai:proxy')), CLOSE],
-        choices=[],
-        texts=[typed('openai:dest')],
-    )
-    result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'dependent model' in result and 'would use different connection settings' in result
-    assert 'openai:dest' not in context.store.models()
-    assert context.store.model_settings('openai:dest') == {}
-
-
-async def test_duplicate_model_name_taken_at_save_creates_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    context, _ = make_context(tmp_path)
-    context.set_setting(['model', 'openai:source'])
-    context.store.save_model_settings('openai:source', {'max_tokens': 64})
-
-    def taken(*, source: str, name: str, live_models: Iterable[str] = ()) -> None:
-        raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
-
-    monkeypatch.setattr(context.store, 'duplicate_model', taken)
-    script = Script(
-        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
-        choices=[],
-        texts=[typed('openai:copy')],
-    )
-    result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'already has a saved entry or settings. Nothing was changed.' in result
-    assert 'openai:copy' not in context.store.models()
-    assert context.store.model_settings('openai:source') == {'max_tokens': 64}
-
-
-@pytest.mark.parametrize('answer', [TextInputResult(cancelled=True), typed('')])
-async def test_duplicate_model_cancel_creates_nothing(tmp_path: Path, answer: TextInputResult) -> None:
-    context, _ = make_context(tmp_path)
-    context.set_setting(['model', 'openai:source'])
-    context.store.save_model_settings('openai:source', {'max_tokens': 64})
-    before = context.store.models()
-    script = Script(
-        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
-        choices=[],
-        texts=[answer],
-    )
-    assert await model_command(context, [], console=QUIET, runners=script.runners) == 'No changes.'
-    assert context.store.models() == before
-    assert context.store.model_settings('openai:source') == {'max_tokens': 64}
 
 
 def test_renaming_preserves_unknown_database_rows(tmp_path: Path) -> None:
@@ -859,7 +723,7 @@ def test_project_plugin_pin_is_a_visible_refusal(
     with closing(sqlite3.connect(context.store.path)) as database:
         before = tuple(database.iterdump())
     live_before = context.settings, context.project, applied.copy()
-    assert context.rename_model('openai:old', 'openai:old') == ''
+    assert context.rename_model('openai:old', 'openai:old') is None
     source = model_menu.ModelMenu(context).settings_menu('openai:old').source
     assert isinstance(source, ModelSettingsSource)
     row = next(row for row in source.rows() if row.key == 'model_id')

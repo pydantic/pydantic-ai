@@ -389,7 +389,12 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
         return request.name, [error]
     try:
         await to_thread.run_sync(
-            partial(context.store.duplicate_model, source=request.name, name=name, live_models=context.models())
+            partial(
+                context.store.duplicate_model,
+                source=request.name,
+                name=name,
+                live_models=context.live_model_references(),
+            )
         )
     except ValueError as exc:
         return request.name, [str(exc)]
