@@ -27,6 +27,7 @@ from pydantic_ai.template import TemplateStr
 _VALIDATED_LEAVES: tuple[type, ...] = (bool, int, float, str, type(None))
 """The types whose validated value is passed on, alone or in containers. Any other value passes through as given."""
 
+
 def _integral_float_to_int(value: Any) -> Any:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
