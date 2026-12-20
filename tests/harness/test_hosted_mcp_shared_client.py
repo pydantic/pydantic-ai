@@ -10,13 +10,14 @@ from typing import Protocol
 import anyio
 import pytest
 from fastmcp import Client
-from fastmcp.client.transports import FastMCPTransport
-from fastmcp.client.transports.base import SessionKwargs, TransportOptions
+from fastmcp.client.transports import FastMCPTransport, StdioTransport
+from fastmcp.client.transports.base import SessionKwargs
 from mcp import ClientSession
 from typing_extensions import Unpack
 
 from pydantic_ai.mcp import MCPToolsetClient
 from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai_harness._mcp import own_session
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.posthog import PostHog
 from pydantic_ai_harness.stackone import StackOne
@@ -46,16 +47,17 @@ class DroppingTransport(FastMCPTransport):
         session.cancel()
 
     @asynccontextmanager
-    async def connect_session(
-        self, *, transport_options: TransportOptions | None = None, **session_kwargs: Unpack[SessionKwargs]
+    async def connect_session(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, **session_kwargs: Unpack[SessionKwargs]
     ) -> AsyncGenerator[ClientSession]:
+        # Forwards whatever the client passes: FastMCP 4 adds `transport_options`, which FastMCP 3 doesn't take.
         dropped, ended = anyio.Event(), anyio.Event()
         self._open.append((dropped, ended))
 
         try:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(self._close_on, dropped, tg.cancel_scope)
-                async with super().connect_session(transport_options=transport_options, **session_kwargs) as session:
+                async with super().connect_session(**session_kwargs) as session:
                     yield session
         finally:
             ended.set()
@@ -97,3 +99,10 @@ async def test_a_run_connects_while_another_holds_a_dropped_session(server: MCPS
         await transport.drop()
         async with child:
             assert [tool.name for tool in await child.client.list_tools()] == ['read']
+
+
+async def test_a_client_that_cannot_open_a_session_of_its_own_is_kept(server: MCPServer) -> None:
+    stdio = Client(StdioTransport('python', []))
+    assert own_session(stdio) is stdio
+    async with Client(server) as connected:
+        assert own_session(connected) is connected
