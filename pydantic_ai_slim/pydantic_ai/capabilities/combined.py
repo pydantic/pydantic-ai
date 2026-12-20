@@ -7,7 +7,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import anyio
 from pydantic import ValidationError
@@ -75,7 +75,6 @@ from .abstract import (
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
     _state_context,  # pyright: ignore[reportPrivateUsage]
     _StateSource,  # pyright: ignore[reportPrivateUsage]
-    _ToolOrOutputHook,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
     merged_state,
 )
@@ -96,10 +95,6 @@ if TYPE_CHECKING:
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
     from pydantic_graph import End
-
-_T = TypeVar('_T')
-_HandlerInT = TypeVar('_HandlerInT')
-_HandlerOutT = TypeVar('_HandlerOutT')
 
 
 @dataclass
@@ -1172,12 +1167,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> str | dict[str, Any]:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                args = await _hook_held(
-                    'before_tool_validate',
-                    capability,
-                    cap_ctx,
-                    partial(capability.before_tool_validate, cap_ctx, call=call, tool_def=tool_def, args=args),
-                )
+                args = await capability.before_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
 
     async def after_tool_validate(
@@ -1190,12 +1180,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> dict[str, Any]:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                args = await _hook_held(
-                    'after_tool_validate',
-                    capability,
-                    cap_ctx,
-                    partial(capability.after_tool_validate, cap_ctx, call=call, tool_def=tool_def, args=args),
-                )
+                args = await capability.after_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
 
     async def wrap_tool_validate(
@@ -1227,13 +1212,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await _hook_held(
-                    'on_tool_validate_error',
-                    capability,
-                    cap_ctx,
-                    partial(
-                        capability.on_tool_validate_error, cap_ctx, call=call, tool_def=tool_def, args=args, error=error
-                    ),
+                return await capability.on_tool_validate_error(
+                    cap_ctx, call=call, tool_def=tool_def, args=args, error=error
                 )
             except (ValidationError, ModelRetry) as new_error:
                 error = new_error
@@ -1253,12 +1233,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> dict[str, Any]:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                args = await _hook_held(
-                    'before_tool_execute',
-                    capability,
-                    cap_ctx,
-                    partial(capability.before_tool_execute, cap_ctx, call=call, tool_def=tool_def, args=args),
-                )
+                args = await capability.before_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args)
         return args
 
     async def after_tool_execute(
@@ -1272,13 +1247,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                result = await _hook_held(
-                    'after_tool_execute',
-                    capability,
-                    cap_ctx,
-                    partial(
-                        capability.after_tool_execute, cap_ctx, call=call, tool_def=tool_def, args=args, result=result
-                    ),
+                result = await capability.after_tool_execute(
+                    cap_ctx, call=call, tool_def=tool_def, args=args, result=result
                 )
         return result
 
@@ -1312,18 +1282,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 if cap_ctx is None:
                     continue
                 try:
-                    return await _hook_held(
-                        'on_tool_execute_error',
-                        capability,
-                        cap_ctx,
-                        partial(
-                            capability.on_tool_execute_error,
-                            cap_ctx,
-                            call=call,
-                            tool_def=tool_def,
-                            args=args,
-                            error=error,
-                        ),
+                    return await capability.on_tool_execute_error(
+                        cap_ctx, call=call, tool_def=tool_def, args=args, error=error
                     )
                 except Exception as new_error:
                     error = new_error
@@ -1343,12 +1303,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> RawOutput:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await _hook_held(
-                    'before_output_validate',
-                    capability,
-                    cap_ctx,
-                    partial(capability.before_output_validate, cap_ctx, output_context=output_context, output=output),
-                )
+                output = await capability.before_output_validate(cap_ctx, output_context=output_context, output=output)
         return output
 
     async def after_output_validate(
@@ -1360,12 +1315,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await _hook_held(
-                    'after_output_validate',
-                    capability,
-                    cap_ctx,
-                    partial(capability.after_output_validate, cap_ctx, output_context=output_context, output=output),
-                )
+                output = await capability.after_output_validate(cap_ctx, output_context=output_context, output=output)
         return output
 
     async def wrap_output_validate(
@@ -1395,17 +1345,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await _hook_held(
-                    'on_output_validate_error',
-                    capability,
-                    cap_ctx,
-                    partial(
-                        capability.on_output_validate_error,
-                        cap_ctx,
-                        output_context=output_context,
-                        output=output,
-                        error=error,
-                    ),
+                return await capability.on_output_validate_error(
+                    cap_ctx, output_context=output_context, output=output, error=error
                 )
             except (ValidationError, ModelRetry) as new_error:
                 error = new_error
@@ -1425,12 +1366,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await _hook_held(
-                    'before_output_process',
-                    capability,
-                    cap_ctx,
-                    partial(capability.before_output_process, cap_ctx, output_context=output_context, output=output),
-                )
+                output = await capability.before_output_process(cap_ctx, output_context=output_context, output=output)
         return output
 
     async def after_output_process(
@@ -1442,12 +1378,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                output = await _hook_held(
-                    'after_output_process',
-                    capability,
-                    cap_ctx,
-                    partial(capability.after_output_process, cap_ctx, output_context=output_context, output=output),
-                )
+                output = await capability.after_output_process(cap_ctx, output_context=output_context, output=output)
         return output
 
     async def wrap_output_process(
@@ -1477,17 +1408,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if cap_ctx is None:
                 continue
             try:
-                return await _hook_held(
-                    'on_output_process_error',
-                    capability,
-                    cap_ctx,
-                    partial(
-                        capability.on_output_process_error,
-                        cap_ctx,
-                        output_context=output_context,
-                        output=output,
-                        error=error,
-                    ),
+                return await capability.on_output_process_error(
+                    cap_ctx, output_context=output_context, output=output, error=error
                 )
             except Exception as new_error:
                 error = new_error
@@ -1683,13 +1605,8 @@ def _make_tool_validate_wrap(
     inner: Callable[[str | dict[str, Any]], Awaitable[dict[str, Any]]],
 ) -> Callable[[str | dict[str, Any]], Awaitable[dict[str, Any]]]:
     async def wrapped(args: str | dict[str, Any]) -> dict[str, Any]:
-        cap_ctx = _ctx_for_cap(cap, ctx)
-        return await _wrap_hook_held(
-            'wrap_tool_validate',
-            cap,
-            cap_ctx,
-            inner,
-            lambda handler: cap.wrap_tool_validate(cap_ctx, call=call, tool_def=tool_def, args=args, handler=handler),
+        return await cap.wrap_tool_validate(
+            _ctx_for_cap(cap, ctx), call=call, tool_def=tool_def, args=args, handler=inner
         )
 
     return wrapped
@@ -1722,13 +1639,8 @@ def _make_tool_execute_wrap(
     inner: Callable[[dict[str, Any]], Awaitable[Any]],
 ) -> Callable[[dict[str, Any]], Awaitable[Any]]:
     async def wrapped(args: dict[str, Any]) -> Any:
-        cap_ctx = _ctx_for_cap(cap, ctx)
-        return await _wrap_hook_held(
-            'wrap_tool_execute',
-            cap,
-            cap_ctx,
-            inner,
-            lambda handler: cap.wrap_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args, handler=handler),
+        return await cap.wrap_tool_execute(
+            _ctx_for_cap(cap, ctx), call=call, tool_def=tool_def, args=args, handler=inner
         )
 
     return wrapped
@@ -1741,15 +1653,8 @@ def _make_output_validate_wrap(
     inner: Callable[[RawOutput], Awaitable[Any]],
 ) -> Callable[[RawOutput], Awaitable[Any]]:
     async def wrapped(output: RawOutput) -> Any:
-        cap_ctx = _ctx_for_cap(cap, ctx)
-        return await _wrap_hook_held(
-            'wrap_output_validate',
-            cap,
-            cap_ctx,
-            inner,
-            lambda handler: cap.wrap_output_validate(
-                cap_ctx, output_context=output_context, output=output, handler=handler
-            ),
+        return await cap.wrap_output_validate(
+            _ctx_for_cap(cap, ctx), output_context=output_context, output=output, handler=inner
         )
 
     return wrapped
@@ -1762,76 +1667,11 @@ def _make_output_process_wrap(
     inner: Callable[[Any], Awaitable[Any]],
 ) -> Callable[[Any], Awaitable[Any]]:
     async def wrapped(output: Any) -> Any:
-        cap_ctx = _ctx_for_cap(cap, ctx)
-        return await _wrap_hook_held(
-            'wrap_output_process',
-            cap,
-            cap_ctx,
-            inner,
-            lambda handler: cap.wrap_output_process(
-                cap_ctx, output_context=output_context, output=output, handler=handler
-            ),
+        return await cap.wrap_output_process(
+            _ctx_for_cap(cap, ctx), output_context=output_context, output=output, handler=inner
         )
 
     return wrapped
-
-
-async def _hook_held(
-    hook: _ToolOrOutputHook,
-    capability: AbstractCapability[AgentDepsT],
-    cap_ctx: RunContext[AgentDepsT],
-    run: Callable[[], Awaitable[_T]],
-) -> _T:
-    """Run `capability`'s tool or output `hook` with `run`, holding what it adds to the history below `'operator'`.
-
-    The hook's `ctx.messages` is the history list itself, so a message it adds there, or one it changes in place, is
-    stored with the run and sent from then on: it's held as if the capability had enqueued it, whether the hook
-    returns or raises.
-    """
-    held = _held_to_ceiling(cap_ctx, hook)
-    history = (
-        _RunHistory.of(cap_ctx, held)
-        if held is not None and getattr(type(capability), hook) is not getattr(AbstractCapability, hook)
-        else None
-    )
-    try:
-        return await run()
-    finally:
-        # An error hook's `run` holds the error, whose traceback holds this frame: dropping it keeps the two from
-        # holding `ctx.deps` in a cycle.
-        del run
-        if history is not None:
-            history.hold_added()
-
-
-async def _wrap_hook_held(
-    hook: _ToolOrOutputHook,
-    capability: AbstractCapability[AgentDepsT],
-    cap_ctx: RunContext[AgentDepsT],
-    inner: Callable[[_HandlerInT], Awaitable[_HandlerOutT]],
-    run: Callable[[Callable[[_HandlerInT], Awaitable[_HandlerOutT]]], Awaitable[_T]],
-) -> _T:
-    """Run `capability`'s tool or output wrap `hook` with `run`, as `_hook_held` does the others.
-
-    What it adds to the history before calling its handler, or after the handler returns, is held; what the handler
-    adds isn't the capability's own.
-    """
-    held = _held_to_ceiling(cap_ctx, hook)
-    if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
-        return await run(inner)
-    history = _RunHistory.of(cap_ctx, held)
-
-    async def handler(value: _HandlerInT) -> _HandlerOutT:
-        history.hold_added()
-        try:
-            return await inner(value)
-        finally:
-            history.snapshot_again()
-
-    try:
-        return await run(handler)
-    finally:
-        history.hold_added()
 
 
 def bind_capabilities_tier(
