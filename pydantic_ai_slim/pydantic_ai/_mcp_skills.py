@@ -27,7 +27,6 @@ from typing_extensions import TypeIs
 
 from . import exceptions, messages
 from .capabilities.abstract import AbstractCapability
-from .capabilities.combined import CombinedCapability
 from .mcp import MCPToolset
 from .tools import AgentDepsT, RunContext, Tool
 from .toolsets import AbstractToolset, FunctionToolset
@@ -35,6 +34,8 @@ from .toolsets import AbstractToolset, FunctionToolset
 if TYPE_CHECKING:
     import yaml
     from fastmcp.skills import Skill, SkillResource, SkillsClientExtension
+
+    from .messages import Authority
 
 
 SKILLS_EXTENSION_ID = 'io.modelcontextprotocol/skills'
@@ -91,36 +92,29 @@ def skill_key(uri: str) -> str:
     return unquote(parts.netloc + parts.path).removesuffix('SKILL.md').strip('/')
 
 
-class MCPSkills(AbstractCapability[AgentDepsT]):
-    """The skills of one MCP server, listed at the start of each run, each a deferred capability.
+async def skill_capabilities(
+    toolset: MCPToolset[Any], *, server_id: str, tool_prefix: str | None, authority: Authority
+) -> list[AbstractCapability[Any]]:
+    """The skills one MCP server lists for a run, each a deferred capability, and the tool that reads their files.
 
-    `MCP(include_skills=True)` adds it, with the server's `id` and tool prefix.
+    `toolset` is the run's own copy, the one its tools use, so the skills read over the run's session.
     """
-
-    def __init__(self, toolset: MCPToolset[Any], *, server_id: str, tool_prefix: str | None) -> None:
-        self.toolset = toolset
-        self.server_id = server_id
-        self.tool_prefix = tool_prefix
-
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        # The copy the run connects with, so `headers` or `auth` given as a function of the run apply.
-        toolset = await self.toolset.for_run(ctx)
-        async with toolset:
-            published = SKILLS_EXTENSION_ID in (toolset.capabilities.extensions or {})
-            listed = await toolset.client.list_skills() if published else []
-        # A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline it.
-        # Sorted, so the catalog doesn't change when the server lists the same skills in another order.
-        skills = sorted((s for s in listed if isinstance(s.resources, list)), key=lambda s: skill_key(s.uri))
-        if not skills:
-            return CombinedCapability([])
-        server = _Server(toolset, {f'{self.server_id}/{skill_key(skill.uri)}': skill for skill in skills})
-        name = f'{self.tool_prefix}_{READ_FILE_TOOL_NAME}' if self.tool_prefix else READ_FILE_TOOL_NAME
-        children: list[AbstractCapability[AgentDepsT]] = [
-            _SkillFiles(server, server_id=self.server_id, tool_name=name),
-            *(_MCPSkill(server, capability_id) for capability_id in server.skills),
-        ]
-        # New objects, so they're lowered here to the authority this capability was lowered to.
-        return CombinedCapability([child.with_authority(self._effective_authority) for child in children])
+    async with toolset:
+        published = SKILLS_EXTENSION_ID in (toolset.capabilities.extensions or {})
+        listed = await toolset.client.list_skills() if published else []
+    # A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline it.
+    # Sorted, so the catalog doesn't change when the server lists the same skills in another order.
+    skills = sorted((s for s in listed if isinstance(s.resources, list)), key=lambda s: skill_key(s.uri))
+    if not skills:
+        return []
+    server = _Server(toolset, {f'{server_id}/{skill_key(skill.uri)}': skill for skill in skills})
+    name = f'{tool_prefix}_{READ_FILE_TOOL_NAME}' if tool_prefix else READ_FILE_TOOL_NAME
+    children: list[AbstractCapability[Any]] = [
+        _SkillFiles(server, server_id=server_id, tool_name=name),
+        *(_MCPSkill(server, capability_id) for capability_id in server.skills),
+    ]
+    # New objects, so they're lowered here to the authority of the `MCP` capability they come from.
+    return [child.with_authority(authority) for child in children]
 
 
 @dataclass
@@ -140,6 +134,7 @@ class _Server:
         skill = self.skills[capability_id]
         resource = _listed_file(skill, path)
         try:
+            # Joins the session the run holds for its tools, so a read doesn't connect again.
             async with self.toolset:
                 contents = await self.toolset.client.read_resource(resource.uri)
         except McpError as e:
@@ -242,7 +237,7 @@ class _SkillFiles(AbstractCapability[Any]):
 
 def _listed_file(skill: Skill, path: str) -> SkillResource:
     """The skill's listing of `path`, with the size and digest the file must have."""
-    assert isinstance(skill.resources, list)  # `MCPSkills.for_run` leaves out "dynamic" skills.
+    assert isinstance(skill.resources, list)  # `skill_capabilities` leaves out "dynamic" skills.
     root = skill.uri.removesuffix('SKILL.md')
     # Only files inside the skill's folder, so a listing can't point a read at another of the server's resources.
     files = {unquote(r.uri.removeprefix(root)): r for r in skill.resources if r.uri.startswith(root)}
@@ -277,6 +272,13 @@ def _frontmatter_loader() -> type[yaml.SafeLoader]:
     import yaml
 
     class Loader(yaml.SafeLoader):
+        def compose_node(self, parent: yaml.Node | None, index: object) -> yaml.Node | None:
+            # A listing's frontmatter is JSON, which has no aliases, and expanding them can take memory exponential in
+            # the frontmatter's length.
+            if self.check_event(yaml.AliasEvent):  # pyright: ignore[reportUnknownMemberType]
+                raise yaml.YAMLError('aliases are not allowed')
+            return super().compose_node(parent, index)  # pyright: ignore[reportArgumentType]
+
         yaml_implicit_resolvers = {
             first: [
                 (tag, _YAML_12_SCALARS.get(tag, regexp))
