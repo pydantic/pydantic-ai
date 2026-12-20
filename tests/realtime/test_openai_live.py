@@ -490,6 +490,21 @@ def test_seeding_projects_history_to_text() -> None:
     )
 
 
+def test_seeding_renders_an_empty_summary_as_an_empty_frame_with_its_note() -> None:
+    """An empty summary isn't skipped: it seeds as an empty frame with its note, as on a standard request."""
+    messages = [ModelRequest(parts=[CompactionPart(content=''), UserPromptPart(content='Go on.')])]
+
+    items = seed_input_items(messages, provider_name='openai')
+
+    assert items[0] == {
+        'role': 'user',
+        'content': [{'type': 'input_text', 'text': '<pyai:conversation_summary>\n\n</pyai:conversation_summary>'}],
+    }
+    assert items[1]['role'] == 'user'
+    assert items[1]['content'][0]['text'].startswith('<system>The earlier conversation was compacted')
+    assert items[2] == {'role': 'user', 'content': [{'type': 'input_text', 'text': 'Go on.'}]}
+
+
 def test_seeding_renders_a_summary_as_data_with_its_note() -> None:
     """A summary that replaced earlier history seeds framed, followed by the note a standard request gives it."""
     messages = [
