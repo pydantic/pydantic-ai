@@ -765,6 +765,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return False
 
     @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        """Whether `get_wrapper_toolset` moves the agent's tools behind tools it adds, which stay callable through them.
+
+        Code mode and a tool bridge do, subclasses included. A moved tool leaves the tools the model is sent without
+        leaving the run, so core records no withdrawal of a tool under such a capability.
+
+        Private: a core contract with the harness capabilities that declare it.
+        """
+        return False
+
+    @property
     def _has_prepare_model_request(self) -> bool:
         return type(self).prepare_model_request is not AbstractCapability.prepare_model_request
 
@@ -819,6 +830,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Asked only when a handler can run. A durability capability answers `False` for a run its engine recorded
         while `run_stream()` ended there, so the run replays as recorded.
+        """
+        return True
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a call to a tool history records as withdrawn is refused even though the tool is still defined.
+
+        Asked only for such a tool, like one a `before_model_request` hook left out of the request. A durability
+        capability answers `False` for a run its engine recorded running that call, so the run replays as recorded.
         """
         return True
 
@@ -2564,6 +2583,20 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         from .prefix_tools import PrefixTools
 
         return PrefixTools(wrapped=self, prefix=prefix)
+
+
+def _relocates_tools(root_capability: AbstractCapability[Any]) -> bool:  # pyright: ignore[reportUnusedFunction]
+    """Whether a capability in the tree moves the agent's tools behind tools it adds, as code mode and a tool bridge do.
+
+    A tool it moves leaves the tools the model is sent but stays callable through the tool that took it, so leaving the
+    list isn't a withdrawal. Nothing tells a moved tool from one that left, so under such a capability, loaded or not,
+    no withdrawal is recorded and a still-defined tool's earlier withdrawal isn't enforced: a call to a tool that really
+    left is refused as unknown.
+    """
+    return any(
+        capability._moves_tools_behind_its_own  # pyright: ignore[reportPrivateUsage]
+        for capability in leaf_capabilities(root_capability)
+    )
 
 
 def leaf_capabilities(capability: AbstractCapability[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:

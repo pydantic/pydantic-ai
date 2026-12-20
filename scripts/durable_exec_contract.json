@@ -4008,6 +4008,19 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._realtime_uncalled_hooks"
       ]
     },
+    "AbstractCapability._refuses_calls_to_withdrawn_tools": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability._refuses_calls_to_withdrawn_tools",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._refuses_calls_to_withdrawn_tools"
+      ]
+    },
     "AbstractCapability._refuses_output_while_pending": {
       "engines": [
         "dbos",
@@ -6108,6 +6121,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
+      ]
+    },
+    "CapabilityPart.compaction_survival": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
       ]
     },
     "CapabilitySource": {
@@ -9756,7 +9780,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_tool_definition_fields"
       ]
     },
     "ToolDefinition.capability_id": {
@@ -9782,7 +9806,7 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_tool_definition_fields"
       ]
     },
     "ToolDefinition.durable": {

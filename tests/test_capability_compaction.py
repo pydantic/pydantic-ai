@@ -7,10 +7,12 @@ provider, and the event types and run-context guards, which make no provider req
 from __future__ import annotations
 
 import copy
+import operator
 import pickle
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import Any
 
 import pydantic
@@ -26,6 +28,7 @@ from pydantic_ai import (
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
+    CompactionSurvival,
     InstructionId,
     ModelMessage,
     ModelRequest,
@@ -74,7 +77,9 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     CapabilityLoadDeltaEvent,
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CapabilitySource,
+    DataCapabilityPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionPart,
@@ -82,6 +87,7 @@ from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
     ModelRequestPart,
+    OperatorSource,
     ToolAvailabilityDeltaEvent,
     sanitize_messages,
 )
@@ -4027,3 +4033,339 @@ async def test_a_run_without_a_compaction_part_records_nothing():
             ['TextPart'],
         ]
     )
+
+
+# Capability parts that survive compaction
+
+
+@dataclass(kw_only=True)
+class _BoardStatePart(
+    DataCapabilityPart[str],
+    namespace='test_capability_compaction',
+    name='board',
+    tag='board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board',)),
+):
+    board: str
+
+
+@dataclass(kw_only=True)
+class _NotePart(DataCapabilityPart[str], namespace='test_capability_compaction', name='note', tag='note'):
+    pass
+
+
+@dataclass(kw_only=True)
+class _SingletonPart(
+    DataCapabilityPart[str],
+    namespace='test_capability_compaction',
+    name='singleton',
+    tag='singleton',
+    compaction_survival=CompactionSurvival(keep_latest_by=()),
+):
+    pass
+
+
+def _board(board: str, content: str) -> _BoardStatePart:
+    return _BoardStatePart(content=content, source=OperatorSource(), board=board)
+
+
+def _board_history() -> list[ModelMessage]:
+    """Two boards with two states each, and a part whose kind has no survival policy."""
+    return [
+        ModelRequest(
+            parts=[
+                UserPromptPart('one'),
+                _board('a', 'a v1'),
+                _board('b', 'b v1'),
+                _NotePart(content='a note', source=OperatorSource()),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('two'), _board('a', 'a v2'), _board('b', 'b v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+
+
+def _capability_contents(messages: Sequence[ModelMessage]) -> list[object]:
+    return [part.model_content() for message in messages for part in message.parts if isinstance(part, CapabilityPart)]
+
+
+async def test_the_latest_part_per_key_survives_a_compaction():
+    """After a compaction drops them, the latest part of each key is added again right after the summary."""
+    seen: list[list[ModelMessage]] = []
+    history = _board_history()
+    agent = Agent(seen_by(seen), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('three', message_history=history)
+
+    messages = result.all_messages()
+    assert [[type(part).__name__ for part in message.parts] for message in messages] == snapshot(
+        [
+            ['CompactionPart'],
+            ['_BoardStatePart', '_BoardStatePart'],
+            ['TextPart'],
+            ['UserPromptPart'],
+            ['TextPart'],
+        ]
+    )
+    # Only the latest state of each board, as stored; the note's kind has no policy, so it's summarized away.
+    assert _capability_contents(messages) == ['a v2', 'b v2']
+    assert all(map(operator.is_, messages[1].parts, history[2].parts[1:]))
+    # The model gets them rendered, as text items of a user prompt.
+    [sent] = seen
+    assert 'a v2' in repr(sent) and 'b v2' in repr(sent)
+    assert 'a v1' not in repr(sent) and 'a note' not in repr(sent)
+    [record] = result.compactions
+    assert (record.messages_before, record.messages_after, record.kept_from) == (5, 4, 2)
+
+
+async def test_only_a_kind_with_compaction_survival_survives_a_compaction():
+    """A kind without `compaction_survival` is compacted away; `keep_latest_by=()` keeps the latest part of its kind."""
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('one'),
+                _NotePart(content='a note', source=OperatorSource()),
+                _SingletonPart(content='singleton v1', source=OperatorSource()),
+                _SingletonPart(content='singleton v2', source=OperatorSource()),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('two', message_history=history)
+
+    assert _capability_contents(result.all_messages()) == ['singleton v2']
+
+
+async def test_a_part_before_an_earlier_compaction_does_not_survive_the_next():
+    """Only the parts in the post-compaction window count: one an earlier compaction summarized away stays gone."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), _board('a', 'a v1'), _board('c', 'c v1')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[CompactionPart(content='earlier summary')]),
+        ModelRequest(parts=[UserPromptPart('two'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('three', message_history=history)
+
+    messages = result.all_messages()
+    assert sum(isinstance(part, CompactionPart) for message in messages for part in message.parts) == 1
+    assert _capability_contents(messages) == ['a v2']
+
+
+async def test_a_part_the_compaction_kept_is_not_added_again():
+    def keep_the_states(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[2:]], part=part, handler='h')
+
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Returns(keep_the_states)])
+    result = await agent.run('three', message_history=_board_history())
+
+    assert _capability_contents(result.all_messages()) == ['a v2', 'b v2']
+
+
+async def test_a_loaded_history_keeps_the_policy_of_a_kind_this_process_does_not_define():
+    """The policy is stored on each part, so a part loaded as an `UnknownCapabilityPart` still survives compaction."""
+    dumped = ModelMessagesTypeAdapter.dump_python(_board_history(), mode='json')
+    for message in dumped:
+        for part in message['parts']:
+            if part.get('kind') == 'test_capability_compaction.board':
+                part['kind'] = 'elsewhere.board'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.board'"):
+        history = ModelMessagesTypeAdapter.validate_python(dumped)
+
+    agent = Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()])
+    result = await agent.run('three', message_history=history)
+
+    assert _capability_contents(result.all_messages()) == ['a v2', 'b v2']
+
+
+async def test_the_latest_part_survives_an_in_request_provider_compaction():
+    """Added again once, on the request after the compaction response, where the load records go."""
+    provider = _InRequestCompaction(then_calls=2)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    messages = (await agent.run('hi', message_history=history)).all_messages()
+
+    compacted_at = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CompactionPart) for part in message.parts)
+    )
+    assert _capability_contents(messages[compacted_at:]) == ['a v2']
+    after = messages[compacted_at + 1]
+    assert [type(part).__name__ for part in after.parts] == snapshot(
+        [
+            'ToolReturnPart',
+            '_BoardStatePart',
+            'CapabilityLoadDeltaPart',
+            'ToolAvailabilityDeltaPart',
+            'InstructionBaselinePart',
+            'InstructionDeltaPart',
+        ]
+    )
+    assert recorded_load_ids(messages) == ['weather']
+
+
+@pytest.mark.parametrize('timestamps', ['distinct', 'same', 'naive'])
+async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_older_one(timestamps: str):
+    """A compaction that keeps an older part of a key but drops the latest one leaves the restored one the latest.
+
+    It's added again ahead of the older part, so a later compaction tells which is latest by when they were created,
+    also when the clock gave both the same timestamp, and when the caller gave one a naive timestamp, read as UTC.
+    """
+
+    def keep_the_first_request(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[0], *request.messages[-2:]],
+            part=part,
+            handler='keep_first',
+        )
+
+    older, latest = _board('a', 'a v1'), _board('a', 'a v2')
+    if timestamps == 'same':
+        latest.timestamp = older.timestamp
+    elif timestamps == 'naive':
+        latest.timestamp = (older.timestamp + timedelta(seconds=1)).replace(tzinfo=None)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('one'), older]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('two'), latest]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    first = await Agent(seen_by([]), capabilities=[RequestOnce(), Returns(keep_the_first_request)]).run(
+        'three', message_history=history
+    )
+    assert _capability_contents(first.all_messages()) == ['a v2', 'a v1']
+
+    second = await Agent(seen_by([]), capabilities=[RequestOnce(), Summarize()]).run(
+        'four', message_history=first.all_messages()
+    )
+
+    assert _capability_contents(second.all_messages()) == ['a v2']
+
+
+def _after_the_compaction(messages: Sequence[ModelMessage]) -> Sequence[ModelMessage]:
+    """The messages from the latest one holding a `CompactionPart` on."""
+    [*_, compacted_at] = (
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CompactionPart) for part in message.parts)
+    )
+    return messages[compacted_at:]
+
+
+def _supersede_board_a(content: str) -> CompactionBuilder:
+    """A hook that summarizes the history and writes a part of its own for board `a`, as a redaction would."""
+
+    def build(request: CompactionRequest) -> CompactionResult:
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), ModelRequest(parts=[_board('a', content)]), request.messages[-1]],
+            part=part,
+            handler='supersede',
+        )
+
+    return build
+
+
+async def test_a_fresher_part_from_the_hook_is_not_preceded_by_the_one_it_supersedes():
+    """A compaction that writes a newer part of a key keeps it the only one; only the other keys are added again."""
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(seen_by(seen), capabilities=[RequestOnce(), Returns(_supersede_board_a('a fresh'))])
+    result = await agent.run('three', message_history=_board_history())
+
+    assert _capability_contents(result.all_messages()) == ['b v2', 'a fresh']
+    [sent] = seen
+    assert 'a fresh' in repr(sent) and 'b v2' in repr(sent)
+    assert 'a v2' not in repr(sent)
+
+
+async def test_a_redacted_part_from_the_hook_keeps_the_original_out():
+    """The original of a part a compaction replaced with a redacted one is neither sent nor stored again."""
+    seen: list[list[ModelMessage]] = []
+    agent = Agent(seen_by(seen), capabilities=[RequestOnce(), Returns(_supersede_board_a('[redacted]'))])
+    result = await agent.run('three', message_history=_board_history())
+
+    assert _capability_contents(result.all_messages()) == ['b v2', '[redacted]']
+    [sent] = seen
+    assert 'a v2' not in repr(sent) and 'a v1' not in repr(sent)
+
+
+async def test_a_newer_part_after_an_in_request_provider_compaction_is_not_preceded_by_an_older_one():
+    """A tool that writes a newer part of a key on the request after the compaction response keeps it the only one."""
+
+    def get_forecast(ctx: RunContext[None], city: str) -> str:
+        if city == 'Paris':
+            ctx.enqueue(_board('a', 'a fresh'))
+        return f'Sunny in {city}'
+
+    forecaster = Capability[None](
+        id='weather',
+        description='Weather forecasts.',
+        instructions='Weather runbook.',
+        tools=[Tool(get_forecast, name='get_forecast')],
+        defer_loading=True,
+    )
+    provider = _InRequestCompaction(then_calls=2)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[forecaster])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    messages = (await agent.run('hi', message_history=history)).all_messages()
+
+    assert _capability_contents(_after_the_compaction(messages)) == ['a fresh']
+    sent = repr(_after_the_compaction(provider.sent[-1]))
+    assert 'a fresh' in sent and 'a v2' not in sent
+
+
+@pytest.mark.parametrize('answers', [True, False])
+async def test_resuming_on_an_in_request_compaction_response_restores_the_latest_part(answers: bool):
+    """A history that ends on the compaction response adds the latest part again on the next run."""
+    provider = _InRequestCompaction(answers=answers, then_calls=0)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    before: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    history = (await agent.run('hi', message_history=before)).all_messages()[:6]
+    assert isinstance(history[-1], ModelResponse) and isinstance(history[-1].parts[0], CompactionPart)
+    assert _capability_contents(_after_the_compaction(history)) == []
+
+    resumed = len(provider.offered)
+
+    result = await agent.run('again' if answers else None, message_history=history)
+
+    assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v2']
+    assert 'a v2' in repr(_after_the_compaction(provider.sent[resumed]))
+
+
+async def test_a_history_stored_without_run_id_restores_the_latest_part():
+    """A store that drops message metadata loses `run_id`, but keeps the parts: the next run adds the latest again.
+
+    A UI adapter also drops `run_id`, but it keeps capability parts on the server, so its history has none to add.
+    """
+    provider = _InRequestCompaction(answers=True, then_calls=0)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    before: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    history = (await agent.run('hi', message_history=before)).all_messages()[:6]
+    for message in history:
+        message.run_id = None
+    assert isinstance(history[-1], ModelResponse) and isinstance(history[-1].parts[0], CompactionPart)
+    assert _capability_contents(_after_the_compaction(history)) == []
+
+    resumed = len(provider.offered)
+
+    result = await agent.run('again', message_history=history)
+
+    assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v2']
+    assert 'a v2' in repr(_after_the_compaction(provider.sent[resumed]))

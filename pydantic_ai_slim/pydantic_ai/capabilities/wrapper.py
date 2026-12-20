@@ -261,6 +261,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._hands_streamed_deferred_calls_to_handlers(ctx)
 
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._refuses_calls_to_withdrawn_tools(ctx)
+
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._refuses_output_while_pending(ctx)
 
@@ -499,6 +502,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             type(self).get_wrapper_toolset is WrapperCapability.get_wrapper_toolset
             and self.wrapped._wrapper_toolset_only_relocates_tools
         )
+
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A wrapper capability, like `prefix_tools()`, stands in for the capability it wraps in the run's tree.
+        return self.wrapped._moves_tools_behind_its_own
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # Every hook here delegates to `wrapped`, which the session asks for itself.
