@@ -427,17 +427,14 @@ async def test_an_instruction_refresh_that_fails_ahead_of_a_tool_result_keeps_th
     """The refresh ahead of a result is part of delivering it too."""
     conn = _QueuedConnection()
     session: _RealtimeSession
-    returned = False
 
     async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
-        nonlocal returned
         await _until(lambda: session._core.speaking_part() is not None)  # pyright: ignore[reportPrivateUsage]
-        returned = True
         return 'result'
 
+    # A runner session refreshes only ahead of a tool's result: it has no instructions to refresh after a response.
     async def refresh() -> None:
-        if returned:
-            raise RuntimeError('lookup failed')
+        raise RuntimeError('lookup failed')
 
     session = RealtimeSession(conn, runner)
     monkeypatch.setattr(session, '_refresh_instructions', refresh)

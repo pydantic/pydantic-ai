@@ -13207,9 +13207,9 @@ async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() ->
         transport_errors = (ConnectionResetError,)
 
         async def send_input(self, content: RealtimeInput) -> None:
+            # The tool's result is the only input this session sends.
             await super().send_input(content)
-            if isinstance(content, ToolResult):
-                raise ConnectionResetError('link dropped')
+            raise ConnectionResetError('link dropped')
 
     conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
     history: list[ModelMessage] = []

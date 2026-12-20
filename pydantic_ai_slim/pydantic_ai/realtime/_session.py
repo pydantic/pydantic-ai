@@ -3103,8 +3103,7 @@ class RealtimeSession:
         records what it returned. A reveal the session refuses, such as a load that would give tools a gate tool, isn't
         a delivery failure: it's raised as it is, and fails the call.
         """
-        revealing = False
-        recorded: list[str] = []
+        failed = result_part.outcome in ERROR_OUTCOMES
         try:
             if not response_usage_follows:
                 # A message the tool enqueued goes out ahead of its result. A response that went on past the call
@@ -3112,26 +3111,24 @@ class RealtimeSession:
                 await self._drain_pending_messages(
                     'asap', ending=call_part.tool_call_id if response_continues else None
                 )
-            failed = result_part.outcome in ERROR_OUTCOMES
             # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
             await self._refresh_instructions()
             if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
                 await self._send_tool_result(call_part, output, wire_content, failed=failed)
                 return []
-            # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't
-            # call yet.
-            async with self._reveal_lock:
-                revealing = True
-                recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
-                revealing = False
-                await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
         except Exception as e:
-            if revealing:
-                raise
-            # The session already counts these as revealed, so history records them, as a standard run continuing it
-            # needs them.
-            unsent.tools_added = recorded
             raise unsent from e
+        # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
+        # yet. A reveal the session refuses is raised as it is, outside the delivery.
+        async with self._reveal_lock:
+            recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
+            try:
+                await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
+            except Exception as e:
+                # The session already counts these as revealed, so history records them, as a standard run continuing
+                # it needs them.
+                unsent.tools_added = recorded
+                raise unsent from e
         return recorded
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
