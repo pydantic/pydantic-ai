@@ -213,7 +213,8 @@ def _coder_host(
 async def test_recalls_same_repo_worktree_subdir_and_removed_excludes_archived_and_other_repos(tmp_path: Path) -> None:
     """Repo recall includes main, subdir, verified worktrees, submodules, and verified removed checkouts; excludes archived, other, nested, and forged repos."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    steps = step_store(store, search_index=open_search_index(store.database))
+    steps = step_store(store)
+    steps.search_index = open_search_index(store.database)
     catalog = _StoreCatalog(store)
 
     repo = _init_repo(tmp_path / 'repo')
@@ -1074,7 +1075,8 @@ async def test_conversation_search_setting_disables_tool_when_false(tmp_path: Pa
 async def test_same_model_default_excludes_other_models_and_imports_until_opted_in(tmp_path: Path) -> None:
     """Unsaved `session_recall` restricts recall to the active model and skips unrun imports; saving `true` recalls all models."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    steps = step_store(store, search_index=open_search_index(store.database))
+    steps = step_store(store)
+    steps.search_index = open_search_index(store.database)
     catalog = _StoreCatalog(store)
     repo = _init_repo(tmp_path / 'repo')
 

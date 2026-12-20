@@ -27,7 +27,7 @@ from pydantic_ai_pax.plugins import SessionEnd, SessionStart
 from pydantic_ai_pax.runtime import search_index as search_index_module
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.search_index import SearchIndex, open_search_index
-from pydantic_ai_pax.runtime.session import SessionStepStore, step_store
+from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_coder_recall import (
     _coder_host,  # pyright: ignore[reportPrivateUsage]
@@ -44,7 +44,9 @@ _OWNER = object()
 
 def _indexed_steps(store: SqliteSessionStore) -> SessionStepStore:
     """The step store a session of a `PaxProcess` over `store` gets, carrying the process's search index."""
-    return step_store(store, search_index=open_search_index(store.database))
+    steps = step_store(store)
+    steps.search_index = open_search_index(store.database)
+    return steps
 
 
 async def _built(index: SearchIndex) -> None:
@@ -389,5 +391,7 @@ async def test_each_process_holds_the_index_its_sessions_share(tmp_path: Path) -
         assert first.search_index is not None and second.search_index is not None
         assert first.search_index is not second.search_index
         assert first.search_index.database == first.conversations.database
-        steps = step_store(first.conversations, search_index=first.search_index)
-        assert search_index(steps) is first.search_index
+        session = Session(
+            Agent(TestModel()), deps=None, conversations=first.conversations, search_index=first.search_index
+        )
+        assert search_index(session.step_store) is first.search_index

@@ -275,7 +275,10 @@ class SessionStepStore(SqliteStepStore):
     """
 
     search_index: SearchIndex | None = None
-    """The process's search index over this `sessions.db`, which conversation search uses; set by `step_store`."""
+    """The process's search index over this `sessions.db` (`PaxProcess.search_index`), which conversation search uses.
+
+    `Session` sets it from its `search_index` argument.
+    """
 
     async def register_run(self, record: RunRecord) -> None:
         await _unless_locked('run', super().register_run(record))
@@ -302,14 +305,9 @@ async def _unless_locked(
         logging.getLogger(__name__).info('Skipped saving a %s: %s', kind, exc)
 
 
-def step_store(conversations: SqliteSessionStore, *, search_index: SearchIndex | None = None) -> SessionStepStore:
-    """Where runs over `conversations`, delegated tasks' included, capture their steps.
-
-    `search_index` is the process's index over the same database (`PaxProcess.search_index`), if it has one.
-    """
-    store = SessionStepStore(database=conversations.database, max_snapshots_per_run=8)
-    store.search_index = search_index
-    return store
+def step_store(conversations: SqliteSessionStore) -> SessionStepStore:
+    """Where runs over `conversations`, delegated tasks' included, capture their steps."""
+    return SessionStepStore(database=conversations.database, max_snapshots_per_run=8)
 
 
 FamilyDefaults = Callable[[str], ModelSettings | None]
