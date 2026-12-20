@@ -379,8 +379,12 @@ class IndexedHistorySource:
         limit: int,
         context_lines: int,
     ) -> Sequence[HistoryMatch]:
-        """Matches from the index once it is built; until then, from scanning the fallback."""
-        if not self._index.ready:
+        """Matches from the index; for a search of every conversation, from scanning the fallback until it is built.
+
+        A search of one conversation asks the index right away, which first indexes only that conversation's runs
+        that changed, while the build of every conversation goes on.
+        """
+        if not self._index.ready and conversation_id is None:
             return await _scan(
                 self._fallback,
                 query,

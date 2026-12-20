@@ -727,8 +727,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             await anyio.to_thread.run_sync(partial(folder.mkdir, mode=0o700, parents=True, exist_ok=True))
         await self._inherit_work_log()
         if self.settings.search_history and (index := search_index(self.host.conversation.step_store)) is not None:
-            # `search_history` scans the conversation's steps until the index is built, which `coder` builds only
-            # with its own `conversation_search` on; the session's plugins share one build, stopped by the last.
+            # `search_history` asks the index for this conversation alone, which indexes its changed runs first;
+            # `coder` builds the rest only with its own `conversation_search` on. The session's plugins share one
+            # build, stopped by the last.
             index.start(self)
 
     def _tasks_folder(self, conversation_id: str) -> Path | None:

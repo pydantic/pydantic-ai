@@ -17,9 +17,10 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
-from pydantic_ai_harness.step_persistence import InMemoryStepStore
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins import coder_recall
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
@@ -421,3 +422,27 @@ async def test_each_process_holds_the_index_its_sessions_share(tmp_path: Path) -
             Agent(TestModel()), deps=None, conversations=first.conversations, search_index=first.search_index
         )
         assert search_index(session.step_store) is first.search_index
+
+
+async def test_a_conversation_scoped_search_asks_the_index_before_it_is_built(tmp_path: Path) -> None:
+    """Searching one conversation indexes just its runs, so it never scans, even while the full build is pending."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    await _save(store, steps, 'here', tmp_path)
+    await _save(store, steps, 'there', tmp_path)
+    index = search_index(steps)
+    assert index is not None and not index.ready
+
+    class NeverScanned:
+        async def list_runs(self) -> list[RunRecord]:
+            raise AssertionError('a conversation-scoped search does not scan')
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            raise AssertionError('a conversation-scoped search does not scan')  # pragma: no cover
+
+    source = IndexedHistorySource(index, NeverScanned())
+    matches = await source.search('garnet', conversation_id='here', run_id=None, limit=10, context_lines=0)
+    assert [match.conversation_id for match in matches] == ['here']
+    assert not index.ready
+    with pytest.raises(AssertionError, match='does not scan'):
+        await source.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0)
