@@ -196,7 +196,7 @@ it's in scope. At `Coder`'s own threshold alone, clearing waits until enough old
 Requests with other reasons ignore the fraction. Past
 90% of the model's known context window (as `CompactionThreshold` measures it) the fraction never applies
 and it clears whatever it can, so the history stays bounded; with a default `CompactionThreshold()` at
-85%, a small clear hands over between 85% and 90%. With an unknown window it applies at any size. Core `search_tools` /
+85%, a small clear hands over between 85% and 90%. With an unknown window the ceiling is 90% of 200,000 tokens. Core `search_tools` /
 `load_capability` returns are never cleared.
 
 ### `DeduplicateFileReads`

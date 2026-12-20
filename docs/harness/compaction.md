@@ -455,9 +455,9 @@ Each clear also leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart]
 
 A history held at a [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) crosses it again after a few requests, and each time only the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` applies to every `'threshold'` request. With `min_clear_fraction=0.25`, clearing must reclaim at least a quarter of the history's estimated tokens. Otherwise `ClearToolResults` declines. If another capability can serve the request, like a summarizer, it gets a turn. Requests with another reason, like a `/compact` command or a context overflow, ignore the fraction.
 
-Past 90% of the serving model's context window, as `CompactionThreshold` measures it, the fraction no longer applies: the next request may overflow, so `ClearToolResults` clears whatever it can. With an unknown window the fraction applies at any size.
+Past 90% of the serving model's context window, as `CompactionThreshold` measures it, the fraction no longer applies: the next request may overflow, so `ClearToolResults` clears whatever it can. When the window isn't known, the ceiling is 90% of 200,000 tokens, the window `CompactionThreshold` falls back to.
 
-[`Coder`](coder.md) sets `min_clear_fraction=0.25`. Only its own `ClearToolResults` serves its 70% threshold, so a small clear waits until the old results add up to a quarter of the history or the history passes 90% of a known window. A summarizer next to `Coder` keeps its own threshold.
+[`Coder`](coder.md) sets `min_clear_fraction=0.25`. Only its own `ClearToolResults` serves its 70% threshold, so a small clear waits until the old results add up to a quarter of the history or the history passes 90% of the window. A summarizer next to `Coder` keeps its own threshold.
 
 ## `DeduplicateFileReads`: drop superseded reads
 

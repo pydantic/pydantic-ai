@@ -201,7 +201,7 @@ Then capabilities that shape the run without adding tools:
 
 7. A private [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) at 70% of the
    model's context window, or of 200,000 tokens when the model's window is unknown, and
-   [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`(min_clear_fraction=0.25)`, the only capability that serves that threshold. To avoid rewriting the prompt cache for a few results, it waits until clearing old results frees at least a quarter of the history's estimated tokens. Past 90% of a known window it clears whatever it can. When the window is unknown, there's no such ceiling. A summarizer next to `Coder` keeps its own threshold, even when `ClearToolResults` declines.
+   [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`(min_clear_fraction=0.25)`, the only capability that serves that threshold. To avoid rewriting the prompt cache for a few results, it waits until clearing old results frees at least a quarter of the history's estimated tokens. Past 90% of the window it clears whatever it can, using 200,000 tokens when the model's window is unknown, as the threshold does. A summarizer next to `Coder` keeps its own threshold, even when `ClearToolResults` declines.
 8. A private [`ToolOutputLimits`](tool-output-limits.md) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker

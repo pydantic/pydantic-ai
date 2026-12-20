@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 
-from pydantic_ai._context_size import recorded_context_window
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
+from pydantic_ai_harness.compaction._context_window import target_window
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     handler_result,
@@ -131,8 +131,8 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
 
     It never applies once the history is past 90% of the serving model's context window, as
     `CompactionThreshold` measures both, since the next request may overflow before a later capability compacts:
-    there it clears whatever it can. When the model's window isn't known, it applies at any size. `None` always
-    clears.
+    there it clears whatever it can. When the model's window isn't known, the ceiling is 90% of 200,000 tokens, the
+    window `CompactionThreshold` and `Coder` fall back to. `None` always clears.
     """
 
     tokenizer: Callable[[str], int] | None = None
@@ -181,7 +181,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
 
         Returns `None` when there's nothing to clear, or it would reclaim less than `min_clear_tokens`, or, for a
         `'threshold'` request, less than `min_clear_fraction` of the history. The fraction stops applying past
-        90% of a known context window.
+        90% of the context window, 200,000 tokens when unknown.
         """
         return await traced_compaction(
             ctx,
@@ -232,14 +232,11 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         return min_fraction is not None and reclaimed < before * min_fraction
 
     def _near_window(self, request: CompactionRequest) -> bool:
-        """Whether the history is past `_FRACTION_CEILING` of the serving model's window, when that window is known."""
+        """Whether the history is past `_FRACTION_CEILING` of the serving model's window, or of the fallback window."""
         model = request.conversation_request.model
-        # The window and the size as `CompactionThreshold` reads them: a durable request's recorded window first.
-        window = recorded_context_window(request.messages, model.model_name)
-        if window is None:
-            window = model.context_window
-        if window is None:
-            return False
+        # The window and the size as `CompactionThreshold` reads them: a durable request's recorded window first, then
+        # the model's, then `DEFAULT_CONTEXT_WINDOW`, which `Coder`'s own threshold falls back to as well.
+        window = target_window(request.messages, model)
         size = estimate_context_tokens(
             request.messages, self.tokenizer, model_request_parameters=request.conversation_request.parameters
         )

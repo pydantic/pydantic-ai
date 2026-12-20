@@ -3323,20 +3323,22 @@ class TestClearToolResults:
         assert _return_contents(result) == (['[tool result cleared]'] if clears else ['tiny'])
 
     @pytest.mark.parametrize(
-        ('context_window', 'recorded_window', 'clears'),
+        ('context_window', 'recorded_window', 'prompt_chars', 'clears'),
         [
-            pytest.param(None, None, False, id='unknown-window-declines'),
-            pytest.param(100_000, None, False, id='under-ceiling-declines'),
-            pytest.param(1_100, None, True, id='past-ceiling-clears'),
-            pytest.param(100_000, 1_100, True, id='past-recorded-ceiling-clears'),
+            pytest.param(None, None, 4_000, False, id='unknown-window-under-fallback-ceiling-declines'),
+            pytest.param(None, None, 2_000_000, True, id='unknown-window-past-fallback-ceiling-clears'),
+            pytest.param(100_000, None, 4_000, False, id='under-ceiling-declines'),
+            pytest.param(1_100, None, 4_000, True, id='past-ceiling-clears'),
+            pytest.param(100_000, 1_100, 4_000, True, id='past-recorded-ceiling-clears'),
         ],
     )
     async def test_min_clear_fraction_stops_applying_near_the_window(
-        self, context_window: int | None, recorded_window: int | None, clears: bool
+        self, context_window: int | None, recorded_window: int | None, prompt_chars: int, clears: bool
     ):
         """Past 90% of the serving model's window a small clear still clears: no later handler may be left in time.
 
-        A window a durable request recorded is read first, as `CompactionThreshold` reads it.
+        A window a durable request recorded is read first, as `CompactionThreshold` reads it, and an unknown window
+        falls back to the 200,000 tokens `Coder`'s threshold measures against, so the ceiling always holds.
         """
         cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
         model = TestModel(profile=ModelProfile(context_window=context_window))
@@ -3345,7 +3347,7 @@ class TestClearToolResults:
         mark_context_window(call, model.model_name, recorded_window)
         request = CompactionRequest(
             reason='threshold',
-            messages=[_user('x' * 4_000), call, tool_return],
+            messages=[_user('x' * prompt_chars), call, tool_return],
             conversation_request=CompactionModelRequest(
                 model=model, settings=None, parameters=ModelRequestParameters()
             ),

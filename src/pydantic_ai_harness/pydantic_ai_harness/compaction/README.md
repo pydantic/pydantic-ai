@@ -950,11 +950,11 @@ command or a context overflow, ignore the fraction.
 
 Past 90% of the serving model's context window, as `CompactionThreshold` measures it, the fraction
 no longer applies: the next request may overflow, so `ClearToolResults` clears whatever it can.
-With an unknown window the fraction applies at any size.
+When the window isn't known, the ceiling is 90% of 200,000 tokens, the window `CompactionThreshold` falls back to.
 
 `Coder` sets `min_clear_fraction=0.25`. Only its own `ClearToolResults` serves its 70% threshold,
 so a small clear waits until the old results add up to a quarter of the history or the history
-passes 90% of a known window. A summarizer next to `Coder` keeps its own threshold.
+passes 90% of the window. A summarizer next to `Coder` keeps its own threshold.
 
 ## `WarnNearLimits` thresholds
 

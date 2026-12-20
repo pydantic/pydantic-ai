@@ -1459,6 +1459,48 @@ async def test_coder_clears_past_a_threshold_only_in_large_batches(
 
 
 @pytest.mark.parametrize(
+    ('input_tokens', 'clears'),
+    [
+        pytest.param(145_000, False, id='under-fallback-ceiling-small-clear-skipped'),
+        pytest.param(185_000, True, id='past-fallback-ceiling-clears', marks=_COMPACTS),
+    ],
+)
+async def test_coder_small_clear_ceiling_with_an_unknown_window(
+    tmp_path: Path, input_tokens: int, clears: bool, cleared_for: list[str]
+) -> None:
+    """With no known window, the 90% ceiling falls back to the 200,000 tokens Coder's own threshold measures against.
+
+    So a small clear still waits under it, and clears past it, as with a known 200,000-token window.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == 'now' for m in messages for part in m.parts
+        ):
+            return ModelResponse(
+                parts=[ToolCallPart('lookup', {}, tool_call_id='now')], usage=RequestUsage(input_tokens=input_tokens)
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    model = FunctionModel(respond, model_name='primary', profile=ModelProfile(context_window=None))
+    agent = _coder_agent(model, tmp_path)
+    # An earlier turn whose oldest result is the only one outside the 3 newest once `lookup` returns.
+    earlier: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('earlier ' * 2_000)])]
+    for tool_call_id in ('a', 'b', 'c'):
+        earlier += [
+            ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=tool_call_id)]),
+            ModelRequest(parts=[ToolReturnPart('lookup', 'found', tool_call_id=tool_call_id)]),
+        ]
+    earlier.append(ModelResponse(parts=[TextPart('ok')]))
+
+    result = await agent.run('go', message_history=earlier)
+
+    assert result.output == 'done'
+    assert 'primary' in cleared_for, "Coder's threshold asked its `ClearToolResults` against the fallback window"
+    assert [record.handler for record in result.compactions] == (['clear_tool_results'] if clears else [])
+
+
+@pytest.mark.parametrize(
     ('ask', 'input_tokens', 'summarizes'),
     [
         pytest.param(False, 135_000, False, id='under-coders-threshold'),

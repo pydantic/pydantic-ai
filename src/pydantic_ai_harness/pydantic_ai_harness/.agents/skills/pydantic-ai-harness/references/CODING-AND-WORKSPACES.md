@@ -179,7 +179,7 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
   own threshold. Only `Coder`'s `ClearToolResults` serves its 70% threshold. It waits until clearing
-  frees at least a quarter of the history or the history passes 90% of a known window. To give your
+  frees at least a quarter of the history or the history passes 90% of the window. To give your
   `TieredCompaction` or `SummarizingCompaction` the first turn at a threshold both can serve, list it
   before `Coder`. `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
