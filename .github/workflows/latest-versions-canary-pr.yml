@@ -55,7 +55,9 @@ jobs:
     if: needs.authorize.result == 'success'
     # Distinct from the callee's `latest-versions-canary-${{ github.ref }}` group so caller
     # and callee never cancel each other, and scoped to this job so unrelated labels and
-    # unauthorized requests cannot cancel a running canary.
+    # unauthorized requests cannot cancel a running canary. On a PR that edits
+    # `latest-versions-canary.yml`, the callee's group still resolves to `refs/pull/<n>/merge`
+    # and shares that slot with the `paths:` self-test.
     concurrency:
       group: latest-versions-canary-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: true
