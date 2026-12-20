@@ -151,7 +151,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
 
 async def test_lowered_authority_states_the_skill_as_data(server: FastMCP):
-    """Below `'operator'`, the skill's catalog entry and its `SKILL.md` go out as framed data, not as instructions."""
+    """Below `'operator'`, the catalog entries, `SKILL.md` and the file tool's gate catalog go out as framed data."""
     seen: list[AgentInfo] = []
     model = calls_then_text(load())
     respond = model.function
@@ -171,6 +171,10 @@ async def test_lowered_authority_states_the_skill_as_data(server: FastMCP):
         if isinstance(part, InstructionDeltaPart)
     ] == snapshot(
         [
+            (
+                '{"gate_tool": "call_toolset_702220fa_tool", "toolset": "docs.skill_files", "tools": [{"name": "read_mcp_skill_file", "description": "Read a file of an MCP server skill you loaded with `load_capability`, such as one its instructions mention. Give the skill\'s id and the file\'s path relative to the skill, such as \'references/GUIDE.md\'.", "input_schema": {"additionalProperties": false, "properties": {"path": {"description": "The file\'s path relative to the skill.", "type": "string"}, "skill": {"description": "The id of the skill, as loaded with `load_capability`.", "type": "string"}}, "required": ["skill", "path"], "type": "object"}}]}',
+                'user',
+            ),
             ('docs/csv-tools: Clean CSV files.', 'user'),
             ('docs/pdf-processing: Fill in PDF forms.', 'user'),
             (

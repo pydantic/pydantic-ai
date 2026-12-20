@@ -135,7 +135,7 @@ The skills are listed at the start of each run. Pydantic AI checks each file bef
 - The frontmatter of `SKILL.md` must match the one the server listed.
 - A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered.
 
-These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored. The skills' instructions carry the capability's authority, so for a server you don't trust, [lower the capability](#lowering-an-untrusted-server): below `'operator'`, the catalog entries and each `SKILL.md` go out as framed data rather than in the system prompt.
+These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored. The skills' instructions carry the capability's authority, so for a server you don't trust, [lower the capability](#lowering-an-untrusted-server): below `'operator'`, the catalog entries and each `SKILL.md` go out as framed data rather than in the system prompt, and `read_mcp_skill_file` is offered through the gate tool, like the server's tools.
 
 !!! warning
     A skill can tell the model to run scripts or commands. If the agent has tools that run code or shell commands or write files, put them behind [tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) or in a sandbox when `include_skills=True` is on.
