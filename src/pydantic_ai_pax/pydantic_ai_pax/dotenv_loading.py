@@ -31,7 +31,7 @@ PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'H
 """
 
 BROWSER_AND_TELEMETRY_VARIABLES = ('CHROME_PATH', 'LOGFIRE_BASE_URL')
-"""The browser binary the `cdp_browser` plugin launches, and the Logfire endpoint the `observability` plugin sends to."""
+"""The browser binary the `browser` plugin launches, and the Logfire endpoint the `observability` plugin sends to."""
 
 IGNORED_VARIABLES = (*PATH_VARIABLES, *BROWSER_AND_TELEMETRY_VARIABLES)
 """What a `.env` cannot set: your environment still can."""
