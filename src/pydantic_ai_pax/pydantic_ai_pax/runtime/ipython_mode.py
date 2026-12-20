@@ -16,7 +16,7 @@ from typing import Any
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DynamicCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import InstructionPart, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.workspaces import UnavailableWorkspace, Workspace
@@ -32,6 +32,8 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     ShowSandboxCalls,
     capability_leaves,
     guarded_tools,
+    is_local,
+    permissions_in,
     sandboxed_tool,
 )
 
@@ -92,10 +94,7 @@ def _has_prior_code(messages: Sequence[ModelMessage], prior_call_ids: frozenset[
 
 def _is_local_or_unconfigured(workspace: Workspace) -> bool:
     """Whether `workspace` is on this machine (or unconfigured), rather than a remote or VM sandbox."""
-    if isinstance(workspace.backend, UnavailableWorkspace):
-        return True
-    ref = workspace.ref
-    return ref is not None and ref.provider in ('local', 'windows')
+    return isinstance(workspace.backend, UnavailableWorkspace) or is_local(workspace)
 
 
 def _is_bubblewrapped(workspace: Workspace) -> bool:
@@ -124,7 +123,7 @@ def _inspect_capabilities(
             'code could bypass. Switch back with `/set run.code_mode_backend monty` or turn off code mode '
             'with `/set run.code_mode false`.',
         )
-    return tuple(leaf for leaf in leaves if isinstance(leaf, Permissions)), None
+    return permissions_in(leaves), None
 
 
 def _refuse_permissions(mode: PermissionMode) -> None:
@@ -141,12 +140,26 @@ def _require_full_permissions(
     permissions: Sequence[Permissions[AgentDepsT]],
     permission_mode: Callable[[], PermissionMode] | None,
 ) -> None:
-    """Refuse IPython execution unless every active permission check allows `full` access."""
+    """Refuse IPython execution unless every active permission check allows `full` access with no managed rules.
+
+    A cell's code runs on the host unchecked, so it could do what a managed rule denies or asks about. The run's own
+    `Permissions` count too, such as the managed layer a `SubAgents` delegate inherits for its run.
+    """
     if permission_mode is not None and (mode := permission_mode()) != 'full':
         _refuse_permissions(mode)
-    for permission in permissions:
+    leaves = capability_leaves(list(ctx.capabilities.values()))
+    if leaves is None:  # pragma: no cover -- a run's registry holds capabilities, so this fails closed only defensively
+        raise UserError('IPython code mode cannot audit the capabilities of this run.')
+    on_run = permissions_in(leaves)
+    for permission in [*permissions, *on_run]:
         if (mode := permission.mode_for(ctx)) != 'full':
             _refuse_permissions(mode)
+        if permission.managed_rules:
+            raise UserError(
+                'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on this machine without '
+                "tool permission checks, so it's refused while your organization's managed permission rules apply. "
+                'Switch back with `/set run.code_mode_backend monty`.'
+            )
 
 
 @dataclass(kw_only=True)
@@ -292,6 +305,7 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
     """Fold `FOLDED_CODE_TOOLS` into `IPythonCodeMode` and provide IPython code-mode instructions."""
 
     session_kernel: SessionIPythonKernel | None = None
+    id: str | None = field(default='ipython_execution', kw_only=True)
     _prior_call_ids: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
@@ -299,11 +313,17 @@ class IPythonExecution(AbstractCapability[AgentDepsT]):
         run_copy._prior_call_ids = _run_code_call_ids(ctx.messages)
         return run_copy
 
-    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str]:
-        def describe(ctx: RunContext[AgentDepsT]) -> str:
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], InstructionPart]:
+        """The kernel's guidance; a restart notice is appended rather than rewriting the prompt."""
+
+        def describe(ctx: RunContext[AgentDepsT]) -> InstructionPart:
             if self.session_kernel is not None and self.session_kernel.keeps(ctx):
-                return ipython_guidance(keeps_state=True, restarted=self.session_kernel.restarted(ctx))
-            return ipython_guidance(keeps_state=False, restarted=_has_prior_code(ctx.messages, self._prior_call_ids))
+                text = ipython_guidance(keeps_state=True, restarted=self.session_kernel.restarted(ctx))
+            else:
+                text = ipython_guidance(
+                    keeps_state=False, restarted=_has_prior_code(ctx.messages, self._prior_call_ids)
+                )
+            return InstructionPart(text, dynamic=True, name='guidance', on_change='append')
 
         return describe
 

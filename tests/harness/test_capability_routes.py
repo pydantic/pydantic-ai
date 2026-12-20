@@ -1,7 +1,9 @@
 """C1, the route matrix: each case's calls reach the model the same on every route a tool call can take.
 
 Each case's `calls` run with every capability it builds lowered to `with_authority('none')`, once as plain tool calls
-(the native route) and once through each other route in `ROUTES`. What a call returns travels in a carrier of the
+(the native route) and once through each other route in `ROUTES`. A lowered capability's tools are offered through its
+gate tool, which `run_code` and `ToolBridge` never wrap, so on those routes (`OPERATOR_ROUTES`) both runs keep the
+capabilities at `'operator'` instead. What a call returns travels in a carrier of the
 route's own, such as the `run_code` result or a background result, so the check compares everything else the calls
 put in the history: each part's type, source, capability id, authority, frame and scope must be the native route's,
 and for `PROBES`, whose calls put fixed content there, its content too. The same tools must run, so a call a route
@@ -26,8 +28,15 @@ from _pytest.mark import ParameterSet
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, PrepareTools
 from pydantic_ai.capabilities.conformance import Calls
-from pydantic_ai.exceptions import SkipToolExecution, UserError
-from pydantic_ai.messages import CapabilitySource, ModelMessage, ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    Authority,
+    CapabilitySource,
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
@@ -43,6 +52,7 @@ from .capability_runs import (
     SUBJECTS,
     RouteRun,
     build_lowered,
+    calls_at,
     case_calls,
     run_native,
     tools_ran,
@@ -81,6 +91,14 @@ Temporal and DBOS are durable routes, which D1 covers per case.
 
 ROUTES: tuple[Route, ...] = get_args(Route)
 
+OPERATOR_ROUTES: frozenset[Route] = frozenset({'code_mode', 'ipython_code_mode', 'tool_bridge'})
+"""Routes that only dispatch tools whose definitions are the operator's: a capability below `'operator'` offers its
+tools through its gate tool, which the route leaves native, so the calls run with the capabilities at `'operator'`."""
+
+
+def _authority(route: Route) -> Authority:
+    return 'operator' if route in OPERATOR_ROUTES else 'none'
+
 
 def _python_call(name: str, args: ToolArgs) -> str:
     return f'{name}({", ".join(f"{key}={value!r}" for key, value in args.items())})'
@@ -100,8 +118,6 @@ _WRAPS: dict[Route, Callable[[str, ToolArgs, AgentInfo], ToolCall]] = {
 """How a route that dispatches calls itself makes one, given what the model is offered."""
 
 
-_PULL = 'https://github.com/pydantic/pydantic-ai/pull/'
-_CONTENT = f"{_PULL}14327: a nested call's `ToolReturn.content` is attributed to the route's own tool"
 _ISSUE = 'https://github.com/pydantic/pydantic-ai/issues/'
 _BACKGROUND_NAME = (
     f'{_ISSUE}12391: `BackgroundTools` folds `ToolReturn.content` into its result frame, which keeps the frame but drops the '
@@ -116,12 +132,6 @@ _DELEGATES_TO_SELF = (
     "`Coder`'s `SubAgents(include_self=True)` delegates to the running agent, so a sub-agent that gets it from "
     '`shared_capabilities`, rather than bound to its `Agent`, is refused as a configuration error'
 )
-_BACKGROUND_SKIP = (
-    "`BackgroundTools` ends the run with `SkipToolExecution` when a `before_tool_execute` hook, such as `Permissions`' "
-    'deny rule, skips a call it runs in the background, instead of delivering the skip result '
-    '(https://github.com/pydantic/pydantic-ai/issues/15919)'
-)
-
 _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
     ('CodeMode', 'code_mode'),
     ('CodeMode', 'ipython_code_mode'),
@@ -132,10 +142,6 @@ _CODE_MODE_PAIRS: tuple[tuple[str, Route], ...] = (
 KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
-    ('Permissions', 'background_tools'): (_BACKGROUND_SKIP, SkipToolExecution),
-    ('probe:tool_return_content', 'code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
-    ('probe:tool_return_content', 'tool_bridge'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
@@ -166,6 +172,18 @@ INAPPLICABLE: dict[tuple[str, Route], str] = {
     ),
     ('SummarizingCompaction', 'vercel_ai'): _UI_COMPACTS,
     ('SummarizingCompaction', 'ag_ui'): _UI_COMPACTS,
+    # Lowered, its call goes through a gate tool whose catalog is in the first request, which the summary replaces
+    # with less, so the compaction it requests is kept.
+    ('CompactOnRequest', 'vercel_ai'): _UI_COMPACTS,
+    ('CompactOnRequest', 'ag_ui'): _UI_COMPACTS,
+    **{
+        (probe, route): (
+            "a probe's capability is at `'none'` to show what its content says, and a capability below `'operator'` "
+            'offers its tools through its gate tool, which this route leaves native'
+        )
+        for probe in PROBES
+        for route in OPERATOR_ROUTES
+    },
 }
 """A route that a case's calls can't be compared on, with why."""
 
@@ -185,6 +203,7 @@ async def _rebuild_definitions(ctx: RunContext[None], tool_defs: list[ToolDefini
             strict=tool_def.strict,
             sequential=tool_def.sequential,
             kind=tool_def.kind,
+            tool_kind=tool_def.tool_kind,
             metadata=tool_def.metadata,
             timeout=tool_def.timeout,
             durable=tool_def.durable,
@@ -204,15 +223,22 @@ def _has_prompt(message: ModelMessage) -> bool:
 
 
 async def _through(
-    route: Route, calls: Calls, native: RouteRun, directory: Path, kernel: IPythonKernel | None = None
+    route: Route,
+    calls: Calls,
+    native: RouteRun,
+    directory: Path,
+    kernel: IPythonKernel | None = None,
+    authority: Authority = 'none',
 ) -> RouteRun:
-    """What the calls do on `route`, given what they did natively."""
+    """What the calls do on `route`, given what they did natively, with the capabilities at `authority`."""
     if route == 'type_adapter':
         loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(native.messages))
         return RouteRun(loaded, native.ran)
-    capabilities, observer = await build_lowered(calls, directory)
+    capabilities, observer = await build_lowered(calls, directory, authority)
     # A sub-agent's run doesn't stream.
-    script = OneCallPerResponse(calls.made, wrap=_WRAPS.get(route), unstreamed=route == 'sub_agent')
+    script = OneCallPerResponse(
+        calls_at(calls, authority).made, wrap=_WRAPS.get(route), unstreamed=route == 'sub_agent'
+    )
     if route in ('vercel_ai', 'ag_ui'):
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'
@@ -283,14 +309,19 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
             yield pytest.param(name, route, marks=marks, id=f'{name}-{route}')
 
 
-async def _assert_same(name: str, route: Route, directory: Path, kernel: IPythonKernel | None = None) -> None:
+async def _assert_same(
+    name: str, route: Route, directory: Path, kernel: IPythonKernel | None = None, authority: Authority | None = None
+) -> None:
     calls = case_calls(name)
-    native = await run_native(calls, directory / 'native')
+    authority = _authority(route) if authority is None else authority
+    native = await run_native(calls, directory / 'native', authority)
     assert native.ran, 'the calls ran no tool'
-    routed = await _through(route, calls, native, directory / route, kernel)
+    routed = await _through(route, calls, native, directory / route, kernel, authority)
     with_content = name in PROBES
-    expected = typed_history(native.messages, with_content=with_content)
-    actual = typed_history(routed.messages, with_content=with_content)
+    expected = typed_history(native.messages, with_content=with_content, root=directory / 'native')
+    # A file's path is compared under the directory its run built the capabilities in.
+    routed_root = directory / ('native' if route == 'type_adapter' else route)
+    actual = typed_history(routed.messages, with_content=with_content, root=routed_root)
     if route == 'background_tools':
         # Background tasks run concurrently, so they end, and report, in any order.
         native.ran.sort()
@@ -320,6 +351,11 @@ async def test_calls_reach_the_model_the_same_through_ipython_code_mode(
     name: str, route: Route, tmp_path: Path, ipython_kernel: IPythonKernel
 ) -> None:
     await _assert_same(name, route, tmp_path, ipython_kernel)
+
+
+async def test_a_hook_skipping_an_operator_call_run_in_the_background(tmp_path: Path) -> None:
+    """At `'operator'`, as the matrix runs it below `'operator'` the deny rule skips the call the gate tool dispatches."""
+    await _assert_same('Permissions', 'background_tools', tmp_path, authority='operator')
 
 
 def test_every_known_entry_names_a_case_and_route() -> None:

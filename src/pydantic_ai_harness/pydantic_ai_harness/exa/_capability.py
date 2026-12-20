@@ -256,6 +256,10 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         """Exa's `web_search` on its own, configured from this capability, to pass as `WebSearch(local=...)`."""
         return Tool[AgentDepsT](self.get_toolset().web_search, name='web_search')
 
+    def web_fetch_tool(self) -> Tool[AgentDepsT]:
+        """Exa's `get_page` as a `web_fetch` tool, configured from this capability, to pass as `WebFetch(local=...)`."""
+        return Tool[AgentDepsT](self.get_toolset().get_page, name='web_fetch')
+
     @classmethod
     def from_spec(
         cls,

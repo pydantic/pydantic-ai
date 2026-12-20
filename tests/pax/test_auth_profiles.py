@@ -30,12 +30,12 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.auth import CodexAuth, CodexCredentials, login_command
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.api_keys import KeyReference, key_users, save_key, save_key_connection
+from pydantic_ai_pax.config.api_keys import KeyReference, key_users, load_keys, save_key, save_key_connection
 from pydantic_ai_pax.config.credential_store import (
     credentials_path,
-    load_codex_credentials,
+    load_credentials,
     profile_accounts,
-    save_codex_credentials,
+    save_credentials,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import SignInCancelled, compatible, github_copilot, key_profiles, openrouter
@@ -48,6 +48,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginLogin
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, model_settings_summary
+from tests.pax.dialog_script import Answer, Back, Confirm, Pick, Type, script_command_dialogs
 from tests.pax.test_app_edges import inputs
 from tests.pax.test_auth import fake_browser, never_pasted
 
@@ -111,7 +112,7 @@ async def test_codex_profiles_sign_in_and_run_on_separate_accounts(monkeypatch: 
     message = await login_command(['codex@work'], codex=auth)
     assert 'Codex connected as openai-codex@work; use openai-codex@work:MODEL.' in message
     assert 'ChatGPT/Codex for profile work' in output.getvalue()
-    assert load_codex_credentials() is None  # the default account is untouched
+    assert load_credentials() is None  # the default account is untouched
     assert await CodexCredentials(account='openai-codex@work').load() == CREDENTIALS
     with pytest.raises(UserError, match='Run /login openai-codex@home'):
         await CodexCredentials(account='openai-codex@home').load()
@@ -160,54 +161,47 @@ async def test_a_plugin_login_signs_in_profiles_when_it_offers_them(tmp_path: Pa
 
 @pytest.mark.parametrize('answer', ['typed', 'saved', 'cancel', 'empty'])
 async def test_a_core_provider_profile_saves_a_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, store: SettingsStore
 ) -> None:
     save_key(name='OPENAI_WORK', value='sk-saved')
-    replies: dict[str, str | KeyReference | None] = {
-        'typed': '  sk-typed  ',
-        'saved': KeyReference(name='OPENAI_WORK'),
-        'cancel': None,
-        'empty': ' ',
+    replies: dict[str, list[Answer]] = {
+        'typed': [Pick(value='enter'), Type(text='  sk-typed  '), Confirm(yes=True)],
+        'saved': [Pick(value='OPENAI_WORK')],
+        'cancel': [Back()],
+        'empty': [Pick(value='enter'), Type(text=' ')],
     }
-    labels: list[str] = []
-
-    async def prompt_api_key(*, prompt: object, label: str) -> str | KeyReference | None:
-        labels.append(label)
-        return replies[answer]
-
-    monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
+    dialogs = script_command_dialogs(monkeypatch, replies[answer])
     codex = CodexAuth(Console(file=io.StringIO()))
     if answer == 'empty':
         with pytest.raises(ValueError, match='An API key is required for openai@work'):
             await login_command(['openai@work'], codex=codex)
+        assert load_credentials(account='openai@work') is None
         return
     message = await login_command(['openai@work'], codex=codex)
-    assert labels == ['openai API key for openai@work: ']
+    assert dialogs.asked[0].title == 'openai API key for openai@work'
     if answer == 'cancel':
         assert message == 'Sign-in cancelled.'
         assert isinstance(message, SignInCancelled)
-        assert load_codex_credentials(account='openai@work') is None
+        assert load_credentials(account='openai@work') is None
         return
-    assert message == 'openai@work connected, saved in the OS credential store. Use openai@work:MODEL.'
+    assert message == 'openai@work connected. Credentials saved in the OS credential store. Use openai@work:MODEL.'
     assert 'openai@work' in profile_accounts()
     model = key_profiles.model('openai@work:gpt-5')
     assert isinstance(model, OpenAIResponsesModel)
     assert model.model_name == 'gpt-5'
     assert model.client.api_key == ('sk-typed' if answer == 'typed' else 'sk-saved')
-    assert key_users(name='OPENAI_WORK') == ([] if answer == 'typed' else ['openai@work'])
+    assert key_users(name='OPENAI_WORK', store=store) == ['openai@work'], 'a typed key is saved in /keys'
 
 
 async def test_a_key_profile_for_a_provider_missing_other_settings_is_not_saved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def prompt_api_key(*, prompt: object, label: str) -> str:
-        return 'sk-typed'
-
-    monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
+    script_command_dialogs(monkeypatch, [Type(text='sk-typed'), Type(text='sk-typed')])
     monkeypatch.delenv('OLLAMA_BASE_URL', raising=False)
     with pytest.raises(UserError, match=r'ollama@work was not saved: Set the `OLLAMA_BASE_URL`'):
         await login_command(['ollama@work'], codex=CodexAuth(Console(file=io.StringIO())))
-    assert load_codex_credentials(account='ollama@work') is None
+    assert load_credentials(account='ollama@work') is None
+    assert 'OLLAMA_WORK' not in load_keys(), 'a key the provider rejects is not saved in /keys'
     # With the server configured, the same sign-in is saved and runs.
     monkeypatch.setenv('OLLAMA_BASE_URL', 'http://localhost:11434/v1')
     assert (await login_command(['ollama@work'], codex=CodexAuth(Console(file=io.StringIO())))).startswith(
@@ -218,7 +212,7 @@ async def test_a_key_profile_for_a_provider_missing_other_settings_is_not_saved(
 
 def test_a_gateway_profile_keeps_the_gateway_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv('PYDANTIC_AI_GATEWAY_API_KEY', raising=False)
-    save_codex_credentials(account='gateway/openai@work', value=json.dumps({'token': 'pylf_v1_us_work'}))
+    save_credentials(account='gateway/openai@work', value=json.dumps({'token': 'pylf_v1_us_work'}))
     model = key_profiles.model('gateway/openai@work:gpt-5')
     assert isinstance(model, OpenAIResponsesModel)
     assert model.client.api_key == 'pylf_v1_us_work'
@@ -242,7 +236,7 @@ async def test_core_providers_need_a_profile_and_an_api_key(monkeypatch: pytest.
         key_profiles.model('openai@work:gpt-5')
     # An empty or missing key would let the provider fall back to the environment's key.
     for stored in ('not json', '{}', '{"token": ""}'):
-        save_codex_credentials(account='openai@work', value=stored)
+        save_credentials(account='openai@work', value=stored)
         with pytest.raises(UserError, match='Stored openai@work credentials are invalid'):
             key_profiles.model('openai@work:gpt-5')
     with pytest.raises(UserError, match=r'no longer exists\. Select a saved key again through /login openai@work'):
@@ -256,12 +250,14 @@ async def test_connection_profiles_reuse_the_connection_prompt(
 ) -> None:
     shell = Console(file=io.StringIO())
 
-    async def openrouter_prompt(*, console: Console) -> openrouter.Connection | None:
+    async def openrouter_prompt(*, console: Console, account: str) -> openrouter.Connection | None:
         assert console is shell, 'the sign-in prints through the shell console, into the transcript'
+        assert account == 'openrouter@lab'
         return None if cancel else openrouter.Connection(token=SecretStr('or-key'))
 
-    async def compatible_prompt(name: str) -> compatible.Connection | None:
+    async def compatible_prompt(name: str, *, account: str) -> compatible.Connection | None:
         assert name == ('anthropic-compatible' if provider == 'anthropic-compatible' else 'openai-compatible')
+        assert account == f'{provider}@lab', 'a typed token is saved under the profile key name'
         return None if cancel else compatible.Connection(url='http://lab:8000/v1', token=SecretStr('lab-key'))
 
     monkeypatch.setattr(openrouter, 'prompt_connection', openrouter_prompt)
@@ -272,7 +268,7 @@ async def test_connection_profiles_reuse_the_connection_prompt(
         assert isinstance(message, SignInCancelled)
         return
     assert message.startswith(f'{provider}@lab connected')
-    assert load_codex_credentials(account=provider) is None
+    assert load_credentials(account=provider) is None
     build = openrouter.model if provider == 'openrouter' else compatible.model
     built = build(f'{provider}@lab:openai/x')
     assert isinstance(built, AnthropicModel if provider == 'anthropic-compatible' else OpenAIChatModel)
@@ -281,12 +277,33 @@ async def test_connection_profiles_reuse_the_connection_prompt(
     assert built.client.api_key == ('or-key' if provider == 'openrouter' else 'lab-key')
 
 
+@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible'])
+async def test_a_connection_profiles_typed_key_is_saved_under_its_own_name(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """A profile's typed key is saved as `PROVIDER_PROFILE`. Not a VCR test: no provider request runs; the claim is local key naming and storage."""
+    if provider == 'openrouter':
+        script_command_dialogs(monkeypatch, [Type(text='lab-key')])
+        method = iter(['down', 'enter'])
+        monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
+    else:
+        script_command_dialogs(monkeypatch, [Type(text='http://lab:8000/v1'), Type(text='lab-key')])
+    message = await login_command([f'{provider}@lab'], codex=CodexAuth(Console(file=io.StringIO())))
+    assert message.startswith(f'{provider}@lab connected')
+    name = f'{provider.replace("-", "_").upper()}_LAB'
+    assert load_keys()[name].get_secret_value() == 'lab-key'
+    build = openrouter.model if provider == 'openrouter' else compatible.model
+    built = build(f'{provider}@lab:openai/x')
+    assert isinstance(built.client, AsyncAnthropic if provider == 'anthropic-compatible' else AsyncOpenAI)
+    assert built.client.api_key == 'lab-key'
+
+
 @pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm'])
 def test_connection_profile_errors_name_the_profile_login(provider: str) -> None:
     build = openrouter.model if provider == 'openrouter' else compatible.model
     with pytest.raises(UserError, match=f'Connect first through /login {provider}@lab'):
         build(f'{provider}@lab:x')
-    save_codex_credentials(account=f'{provider}@lab', value='not json')
+    save_credentials(account=f'{provider}@lab', value='not json')
     with pytest.raises(UserError, match=f'Reconfigure through /login {provider}@lab'):
         build(f'{provider}@lab:x')
 
@@ -298,7 +315,7 @@ def test_copilot_profiles_use_their_own_login() -> None:
         credentials=GitHubCopilotCredentials(access_token='work-token', token_type='bearer', scope=''),
         issued_at=time.time(),
     )
-    save_codex_credentials(account='github-copilot@work', value=connection.model_dump_json())
+    save_credentials(account='github-copilot@work', value=connection.model_dump_json())
     model = github_copilot.model('github-copilot@work:gpt-5')
     assert model.model_name == 'gpt-5'
     assert model.client.api_key == 'work-token'
@@ -319,7 +336,7 @@ async def test_copilot_profile_login_saves_to_the_profile(monkeypatch: pytest.Mo
     message = await github_copilot.login(console=Console(file=io.StringIO()), account='github-copilot@work')
     assert message.startswith('GitHub login saved as github-copilot@work.')
     assert github_copilot.token('github-copilot@work') == 'work-token'
-    assert load_codex_credentials(account='github-copilot') is None
+    assert load_credentials(account='github-copilot') is None
 
 
 def fails(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -610,16 +627,16 @@ async def test_shell_chain_falls_back_with_its_settings(
     assert tiers == [('openai-codex:test', 'priority'), ('openai-codex@work:test', 'priority')]
 
 
-def test_key_users_cover_profile_connections() -> None:
+def test_key_users_cover_profile_connections(store: SettingsStore) -> None:
     save_key(name='SHARED', value='sk-shared')
     value = json.dumps({'token': {'name': 'SHARED'}})
     save_key_connection(account='anthropic@work', token=KeyReference(name='SHARED'), value=value)
-    save_codex_credentials(account='openai-codex@work', value=CREDENTIALS_JSON)
+    save_credentials(account='openai-codex@work', value=CREDENTIALS_JSON)
     save_key_connection(account='gateway/openai@work', token=KeyReference(name='SHARED'), value=value)
     # A gateway profile is one file beside the others, so it is found like them.
     assert credentials_path(account='gateway/openai@work').parent == credentials_path(account='openai').parent
     assert profile_accounts() == ['anthropic@work', 'gateway/openai@work', 'openai-codex@work']
-    assert key_users(name='SHARED') == ['anthropic@work', 'gateway/openai@work']
+    assert key_users(name='SHARED', store=store) == ['anthropic@work', 'gateway/openai@work']
 
 
 CREDENTIALS_JSON = json.dumps({'access_token': 'a', 'refresh_token': 'r', 'account_id': 'x'})

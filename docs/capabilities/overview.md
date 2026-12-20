@@ -49,6 +49,7 @@ Where the agent runs commands and keeps files: this machine, a container, or a s
 | [E2B Sandbox](https://pydantic.dev/docs/ai/harness/e2b-sandbox/) | Harness | Commands and files in an isolated [E2B](https://e2b.dev) cloud sandbox |
 | [Daytona Sandbox](https://pydantic.dev/docs/ai/harness/daytona-sandbox/) | Harness | Commands and files in an isolated [Daytona](https://www.daytona.io) cloud sandbox |
 | [Render Sandboxes](https://pydantic.dev/docs/ai/harness/render-sandboxes/) | Harness | Commands and files in an isolated [Render](https://render.com/docs/sandboxes) sandbox |
+| [Agent37 Sandbox](../harness/agent37-sandbox.md) | Harness | Commands and files in a persistent [Agent37](https://www.agent37.com/docs/) instance |
 | [Sprites Sandbox](https://pydantic.dev/docs/ai/harness/sprites-sandbox/) | Harness | Commands and files in a persistent [Fly.io Sprite](https://sprites.dev) |
 | [boxd Sandbox](https://pydantic.dev/docs/ai/harness/boxd-sandbox/) | Harness | Commands and files in an isolated [boxd](https://boxd.sh) cloud machine |
 | [Bedrock AgentCore Sandbox](https://pydantic.dev/docs/ai/harness/bedrock-agentcore-sandbox/) | Harness | Commands and files in an [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/) Code Interpreter session in your AWS account |
@@ -201,7 +202,7 @@ Outside the loop: how runs persist, survive failures, and get observed and confi
 
 | Capability | Package | What it does |
 |---|---|---|
-| [Durable execution](../durable_execution/overview.md) | Core | Runs that survive restarts and failures on [Temporal](../durable_execution/temporal.md), [DBOS](../durable_execution/dbos.md), or [Prefect](../durable_execution/prefect.md), with [Restate](../durable_execution/restate.md), [Hatchet](../durable_execution/hatchet.md) and [Airflow](../durable_execution/airflow.md) integrations |
+| [Durable execution](../durable_execution/overview.md) | Core | Runs that survive restarts and failures on [Temporal](../harness/temporal.md), [DBOS](../harness/dbos.md), or [Prefect](../harness/prefect.md), with [Restate](../durable_execution/restate.md), [Hatchet](../durable_execution/hatchet.md) and [Airflow](../durable_execution/airflow.md) integrations |
 | [AWS Lambda durability](https://pydantic.dev/docs/ai/harness/aws-lambda/) | Harness | Checkpoint model requests and tool calls into AWS Lambda durable function steps |
 | [Absurd durability](https://pydantic.dev/docs/ai/harness/absurd/) | Harness | Checkpoint model requests, MCP calls, and tool calls into Absurd steps on PostgreSQL |
 | [pgtask durability](https://pydantic.dev/docs/ai/harness/pgtask/) | Harness | Checkpoint model requests, MCP calls, and tool calls into pgtask steps on PostgreSQL |
@@ -223,6 +224,7 @@ Core also ships capabilities for customizing the agent loop itself, mostly for p
 | [Select Model](select-model.md) | Core | Select a static or per-step model with a callable |
 | [Model Instructions](model-instructions.md) | Core | Add instructions per model, matched by name or with a callable |
 | [Model Fallback](model-fallback.md) | Core | Attempt other models when a request fails or its response is rejected |
+| [Model From Credentials](model-from-credentials.md) | Core | Pick the model from the provider credentials set when a run starts, falling back across them |
 | [Retry On Model Errors](retry-on-model-errors.md) | Core | Attempt the same model again when a request fails with a transient error |
 | [Resolve Model ID](resolve-model-id.md) | Core | Resolve custom, application-specific model IDs with a callable |
 | [Prepare Tools / Prepare Output Tools](prepare-tools.md) | Core | Filter or modify function and [output tool][pydantic_ai.output.ToolOutput] definitions per step |
@@ -320,7 +322,7 @@ Keep the namespace in a module-level constant and give it the capability's name 
 
 A capability publishes capability events specifically, and emitting an application [`CustomEvent`][pydantic_ai.messages.CustomEvent] from one raises a [`UserError`][pydantic_ai.exceptions.UserError]; see [Which event type do I use?](../agent.md#which-event-type) for the split. The payload cannot use the field names the envelope needs for itself: `data`, `capability_id`, `tool_call_id`, `tool_name`, and `event_kind` are rejected when the class is defined.
 
-Pydantic AI stamps the emitting capability's run id as `capability_id`. For a capability you gave an `id`, that is the `id`. For one you did not, it is a handle the framework mints for that run — `'<file_reader:4f3a9c>'` — which differs every run and must not be matched on; give the capability an explicit `id` if a subscriber needs to recognize it. Events emitted by its tools also receive `tool_call_id` and `tool_name`. They surface on the [agent run event stream](../agent.md#streaming-all-events) but are internal coordination signals, so UI adapters do not forward them by default. A protocol adapter can override [`handle_capability_event()`][pydantic_ai.ui.UIEventStream.handle_capability_event] to map one onto its own protocol, building the payload itself as `CapabilityEvent` has no `to_payload()`. An application that wants to expose one to a frontend can instead listen for it with [`@agent.on_event`][pydantic_ai.agent.Agent.on_event] and emit an application `CustomEvent` carrying the public payload:
+When `capability_id` is unset, Pydantic AI stamps it with the emitting capability's run id. For a capability you gave an `id`, that is the `id`. For one you did not, it is a handle the framework mints for that run — `'<file_reader:4f3a9c>'` — which differs every run and must not be matched on; give the capability an explicit `id` if a subscriber needs to recognize the capability an event is attributed to. A capability can set `capability_id` itself to emit on another's behalf, so it records attribution, not a verified emitter: don't use it to decide what an event is allowed to do. Events emitted by its tools also receive `tool_call_id` and `tool_name`. They surface on the [agent run event stream](../agent.md#streaming-all-events) but are internal coordination signals, so UI adapters do not forward them by default. A protocol adapter can override [`handle_capability_event()`][pydantic_ai.ui.UIEventStream.handle_capability_event] to map one onto its own protocol, building the payload itself as `CapabilityEvent` has no `to_payload()`. An application that wants to expose one to a frontend can instead listen for it with [`@agent.on_event`][pydantic_ai.agent.Agent.on_event] and emit an application `CustomEvent` carrying the public payload:
 
 ```python {title="republish_capability_event.py"}
 from dataclasses import dataclass

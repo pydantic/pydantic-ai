@@ -74,10 +74,11 @@ import pytest
 
 from pydantic_ai import UnsupportedSettingWarning, models
 from pydantic_ai.direct import model_request
-from pydantic_ai.messages import BinaryContent, ModelRequest, UserContent, UserPromptPart
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, UserContent, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.cloudflare_decisions import CloudflareDecisionsModel
 from pydantic_ai.models.system_one import SystemOneModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.providers.system_one import SystemOneProvider
 from pydantic_ai.settings import ModelSettings
@@ -119,6 +120,12 @@ with try_import() as anthropic_available:
 
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
+
+with try_import() as claude_agent_available:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModel
+    from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
+
+    from .claude_code_fake import FakeClaudeCode, FakeResponse
 
 with try_import() as google_available:
     from google.genai.types import HttpRetryOptions
@@ -233,6 +240,29 @@ DOCUMENT_PROMPT: ProbePrompt = (
 )
 """The prompt `citations` is probed with: Anthropic and Bedrock only change a request that has a document to cite."""
 
+
+def _no_history(model: Model) -> list[ModelMessage]:
+    return []
+
+
+@dataclass(frozen=True)
+class RequestShape:
+    """What a probe request carries besides its settings."""
+
+    prompt: ProbePrompt = PROBE_PROMPT
+    """The content of the final user prompt."""
+    history: Callable[[Model], list[ModelMessage]] = _no_history
+    """The messages before the final prompt, built for the probed model so a replayed part can name its provider."""
+    parameters: ModelRequestParameters | None = None
+    """The request parameters, or `None` for the probe's own: `PROBE_TOOL`, or a decision model's output tool."""
+
+
+PLAIN_REQUEST = RequestShape()
+"""The one plain text request every field but those in `DOCUMENT_PROBE_VALUES` is probed with."""
+
+DOCUMENT_REQUEST = RequestShape(DOCUMENT_PROMPT)
+"""The request `citations` is probed with."""
+
 DOCUMENT_PROBE_VALUES: dict[str, tuple[object, ...]] = {'citations': (True,)}
 """Like `PROBE_VALUES`, for the fields probed with `DOCUMENT_PROMPT` instead of `PROBE_PROMPT`."""
 
@@ -336,6 +366,10 @@ class Observed:
     """The settings the model declares it ignores."""
     warned: frozenset[str]
     """The settings an `UnsupportedSettingWarning` named while the request was made."""
+    error: Exception | None
+    """The exception the request ended with: a probe's own abort or error response, or an error raised before it."""
+    profile: ModelProfile
+    """The profile of the probed model, so a check can compare what the profile claims with what the wire shows."""
     warning_messages: tuple[str, ...]
     """Every warning message recorded while the request was made.
 
@@ -360,12 +394,13 @@ async def _observe(model: Model, request: Awaitable[object]) -> Observed:
     Recording `UnsupportedSettingWarning`s instead of letting the suite's `filterwarnings = error` raise them lets the
     request still reach the wire, so a probe sees both what the model sends and what it warns about.
     """
+    error: Exception | None = None
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always', UnsupportedSettingWarning)
         try:
             await request
-        except Exception:
-            pass
+        except Exception as e:
+            error = e
     warned = {
         match.group(1)
         for warning in caught
@@ -375,19 +410,21 @@ async def _observe(model: Model, request: Awaitable[object]) -> Observed:
     return Observed(
         unsupported=model._unsupported_settings(),  # pyright: ignore[reportPrivateUsage]
         warned=frozenset(warned),
+        error=error,
+        profile=model.profile,
         warning_messages=tuple(str(warning.message) for warning in caught),
     )
 
 
-async def run_probe_request(model: Model, settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> Observed:
+async def run_probe_request(model: Model, settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> Observed:
     """Make the one request the recorder is there to capture, swallowing its inevitable failure."""
     return await _observe(
         model,
         model_request(
             model,
-            [ModelRequest(parts=[UserPromptPart(prompt)])],
+            [*shape.history(model), ModelRequest(parts=[UserPromptPart(shape.prompt)])],
             model_settings=settings,
-            model_request_parameters=ModelRequestParameters(function_tools=[PROBE_TOOL]),
+            model_request_parameters=shape.parameters or ModelRequestParameters(function_tools=[PROBE_TOOL]),
         ),
     )
 
@@ -417,10 +454,10 @@ BEDROCK_VOLATILE = HTTP_VOLATILE | {
 
 
 class Probe(Protocol):
-    """Takes the settings and prompt to probe with, returns the canonical payload the model sent (or `None`) and what
-    it declared."""
+    """Takes the settings and request shape to probe with, returns the canonical payload the model sent (or `None`)
+    and what it declared."""
 
-    def __call__(self, settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT, /) -> Awaitable[ProbeResult]: ...
+    def __call__(self, settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST, /) -> Awaitable[ProbeResult]: ...
 
 
 def _request_payload(
@@ -452,7 +489,7 @@ def _request_payload(
 def http_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
     """Probe any model whose provider takes the preferred HTTPX2 `http_client`, recording the whole request."""
 
-    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
+    async def probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
         recorder = Recorder()
 
         def handle(request: httpx2.Request) -> httpx2.Response:
@@ -464,12 +501,45 @@ def http_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
 
         client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
         try:
-            observed = await run_probe_request(build(client), settings, prompt)
+            observed = await run_probe_request(build(client), settings, shape)
         finally:
             await client.aclose()
         return ProbeResult(recorder.first, observed)
 
     return probe
+
+
+async def claude_agent_probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
+    """Probe `ClaudeAgentModel` by what reaches Claude Code: the options its session starts with and the frames it's
+    sent. Its Messages API request never leaves the process, and the transport keeps only what Claude Code takes, so
+    a diff of the HTTP body would credit it with settings it drops."""
+    fake = FakeClaudeCode([FakeResponse(error='invalid_request')])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    observed = await run_probe_request(ClaudeAgentModel('claude-sonnet-4-5', provider=provider), settings, shape)
+    recorder = Recorder()
+    for session in fake.sessions:
+        options = session.options
+        recorder.record(
+            {
+                'model': options.model,
+                # The prompt file's path is random per session: record what Claude Code read from it.
+                'system_prompt': session.system_prompt,
+                'thinking': options.thinking,
+                'effort': options.effort,
+                'env': options.env,
+                # Function and output tools reach Claude Code only as the tools Pydantic AI's MCP server lists, and
+                # native output only as the session's output format. The server and hooks hold callables, whose
+                # `repr` would differ on every probe, so the tool names stand in for them.
+                'tool_names': session.tool_names,
+                'tools': options.tools,
+                'allowed_tools': options.allowed_tools,
+                'disallowed_tools': options.disallowed_tools,
+                'output_format': options.output_format,
+                'frames': session.frames,
+            }
+        )
+    return ProbeResult(recorder.first, observed)
 
 
 def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
@@ -479,7 +549,7 @@ def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
     the migration warnings the migrated providers raise applies here.
     """
 
-    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
+    async def probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
         recorder = Recorder()
 
         def handle(request: httpx.Request) -> httpx.Response:
@@ -491,7 +561,7 @@ def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
         try:
-            observed = await run_probe_request(build(client), settings, prompt)
+            observed = await run_probe_request(build(client), settings, shape)
         finally:
             await client.aclose()
         return ProbeResult(recorder.first, observed)
@@ -499,10 +569,16 @@ def legacy_http_probe(build: Callable[[httpx.AsyncClient], Model]) -> Probe:
     return probe
 
 
+@pytest.fixture(autouse=True)
+def no_bedrock_bearer_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`BedrockProvider` prefers this token to the probe's dummy access keys, so a real one would be signed into the probe."""
+    monkeypatch.delenv('AWS_BEARER_TOKEN_BEDROCK', raising=False)
+
+
 def botocore_probe(build: Callable[[], BedrockConverseModel]) -> Probe:
     """Probe Bedrock through botocore's `before-send` event — there is no httpx client to inject."""
 
-    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
+    async def probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
         recorder = Recorder()
         model = build()
 
@@ -520,7 +596,7 @@ def botocore_probe(build: Callable[[], BedrockConverseModel]) -> Probe:
 
         for operation in ('Converse', 'ConverseStream'):
             model.client.meta.events.register_last(f'before-send.bedrock-runtime.{operation}', handle)
-        observed = await run_probe_request(model, settings, prompt)
+        observed = await run_probe_request(model, settings, shape)
         return ProbeResult(recorder.first, observed)
 
     return probe
@@ -534,14 +610,16 @@ bedrock_probe = botocore_probe(
 )
 
 
-async def huggingface_probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
+async def huggingface_probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
     """Probe HuggingFace at the SDK call — its provider rejects `http_client` outright."""
     recorder = MockHuggingFace(completions=[ProbeAborted()])
+    # A Qwen 3.5 id, whose profile sets `supports_json_schema_output`, so `test_request_feature_support.py` sees what HF
+    # does with native output. The settings checks here run against this profile too.
     model = HuggingFaceModel(
-        'probe-model',
+        'Qwen/Qwen3.5-397B-A17B',
         provider=HuggingFaceProvider(api_key=PROBE_KEY, hf_client=cast(AsyncInferenceClient, recorder)),
     )
-    observed = await run_probe_request(model, settings, prompt)
+    observed = await run_probe_request(model, settings, shape)
     return ProbeResult(
         canonical(recorder.chat_completion_kwargs[0]) if recorder.chat_completion_kwargs else None, observed
     )
@@ -550,9 +628,9 @@ async def huggingface_probe(settings: ModelSettings, prompt: ProbePrompt = PROBE
 def xai_sdk_probe(build: Callable[[AsyncXaiClient], Model]) -> Probe:
     """Probe xAI at the SDK call — its transport is gRPC, so there is no HTTP request to read."""
 
-    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
+    async def probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
         recorder = MockXai(responses=[ProbeAborted()])
-        observed = await run_probe_request(build(cast(AsyncXaiClient, recorder)), settings, prompt)
+        observed = await run_probe_request(build(cast(AsyncXaiClient, recorder)), settings, shape)
         return ProbeResult(canonical(recorder.chat_create_kwargs[0]) if recorder.chat_create_kwargs else None, observed)
 
     return probe
@@ -562,17 +640,30 @@ def xai_sdk_probe(build: Callable[[AsyncXaiClient], Model]) -> Probe:
 xai_probe = xai_sdk_probe(lambda client: XaiModel('grok-4.20-non-reasoning', provider=XaiProvider(xai_client=client)))
 
 
-async def mcp_sampling_probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
-    """Probe MCP sampling at the session call — the payload is an MCP message, not an HTTP request."""
+async def mcp_sampling_probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
+    """Probe MCP sampling at the session call — the payload is an MCP message, not an HTTP request.
+
+    `MCPSamplingModel` raises on function tools before it sends anything, so the payload comes from a request without
+    tools, and the warnings from the request with one, since `parallel_tool_calls` only warns when there are function tools.
+    """
     recorder = Recorder()
 
     class _Session:
         async def create_message(self, messages: Any, **kwargs: Any) -> Any:
-            recorder.record(kwargs)
+            recorder.record({'messages': messages, **kwargs})
             raise ProbeAborted
 
     model = MCPSamplingModel(session=cast(ServerSession, _Session()))
-    observed = await run_probe_request(model, settings, prompt)
+    await _observe(
+        model,
+        model_request(
+            model,
+            [*shape.history(model), ModelRequest(parts=[UserPromptPart(shape.prompt)])],
+            model_settings=settings,
+            model_request_parameters=shape.parameters,
+        ),
+    )
+    observed = await run_probe_request(model, settings, shape)
     return ProbeResult(recorder.first, observed)
 
 
@@ -583,7 +674,7 @@ def decision_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
     `run_probe_request`, which carries `PROBE_TOOL` and no output tool, would never reach the wire.
     """
 
-    async def probe(settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT) -> ProbeResult:
+    async def probe(settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST) -> ProbeResult:
         recorder = Recorder()
 
         def handle(request: httpx2.Request) -> httpx2.Response:
@@ -595,7 +686,7 @@ def decision_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
 
         client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
         try:
-            observed = await run_decision_probe_request(build(client), settings, prompt)
+            observed = await run_decision_probe_request(build(client), settings, shape)
         finally:
             await client.aclose()
         return ProbeResult(recorder.first, observed)
@@ -604,7 +695,7 @@ def decision_probe(build: Callable[[httpx2.AsyncClient], Model]) -> Probe:
 
 
 async def run_decision_probe_request(
-    model: Model, settings: ModelSettings, prompt: ProbePrompt = PROBE_PROMPT
+    model: Model, settings: ModelSettings, shape: RequestShape = PLAIN_REQUEST
 ) -> Observed:
     """Make a decision model's one request, swallowing its inevitable failure like `run_probe_request`."""
     output_tool = ToolDefinition(
@@ -614,11 +705,10 @@ async def run_decision_probe_request(
         model,
         model_request(
             model,
-            [ModelRequest(parts=[UserPromptPart(prompt)])],
+            [*shape.history(model), ModelRequest(parts=[UserPromptPart(shape.prompt)])],
             model_settings=settings,
-            model_request_parameters=ModelRequestParameters(
-                output_mode='tool', output_tools=[output_tool], allow_text_output=False
-            ),
+            model_request_parameters=shape.parameters
+            or ModelRequestParameters(output_mode='tool', output_tools=[output_tool], allow_text_output=False),
         ),
     )
 
@@ -647,7 +737,7 @@ class Case:
     """Whether the model maps the citations its API returns without being asked, so it ignores `citations` without
     declaring it: `settings.py` says "Providers that always cite ignore this setting"."""
     takes_documents: bool = True
-    """Whether the model can send `DOCUMENT_PROMPT`; one that can't is probed for `citations` with `PROBE_PROMPT`."""
+    """Whether the model can send `DOCUMENT_REQUEST`; one that can't is probed for `citations` with `PLAIN_REQUEST`."""
 
 
 def _openai_chat(client: httpx2.AsyncClient) -> Model:
@@ -716,6 +806,14 @@ def _openrouter(client: httpx2.AsyncClient) -> Model:
 def _snowflake(client: httpx2.AsyncClient) -> Model:
     return SnowflakeModel(
         'openai-gpt-4.1', provider=SnowflakeProvider(account='probe', token=PROBE_KEY, http_client=client)
+    )
+
+
+def _snowflake_without_tools(client: httpx2.AsyncClient) -> Model:
+    """A Cortex model family whose profile turns `supports_tools` off, which `SnowflakeProvider.model_profile` does for
+    every id that isn't an OpenAI or Claude one."""
+    return SnowflakeModel(
+        'llama3.1-70b', provider=SnowflakeProvider(account='probe', token=PROBE_KEY, http_client=client)
     )
 
 
@@ -819,6 +917,7 @@ CASES = [
         _needs(openai_available, 'openai'),
         cites_unasked=True,
     ),
+    Case('ClaudeAgentModel', ('Claude Agent',), claude_agent_probe, _needs(claude_agent_available, 'claude-agent-sdk')),
     # `temperature`/`top_p` provoke the reasoning-model sampling warning, which the suite's
     # `filterwarnings = error` would otherwise turn into a request that never sends.
     Case(
@@ -978,6 +1077,17 @@ CASES = [
     ),
 ]
 
+SNOWFLAKE_WITHOUT_TOOLS = Case(
+    'SnowflakeModel (no tools)',
+    ('Snowflake',),
+    http_probe(_snowflake_without_tools),
+    _needs(openai_available, 'openai'),
+    cites_unasked=True,
+)
+"""A second `SnowflakeModel` for `test_request_feature_support.py`, whose profile turns `supports_tools` and the JSON
+schema output flag off: it adds the flag-off side for a model that goes over HTTP, which `MCPSamplingModel`, the only
+other case with `supports_tools` off, doesn't. It isn't in `CASES`, so the settings checks keep one case per class."""
+
 
 SUPPORTED_BY_LISTS = parse_supported_by_lists()
 """Every field's documented list, parsed once from `settings.py`."""
@@ -990,7 +1100,7 @@ async def _forwarded_fields(
     case: Case,
     baseline: str,
     probe_values: dict[str, tuple[object, ...]] = PROBE_VALUES,
-    prompt: ProbePrompt = PROBE_PROMPT,
+    shape: RequestShape = PLAIN_REQUEST,
 ) -> tuple[set[str], set[str]]:
     """The fields whose presence changes what `case` puts on the wire, and those it warned about ignoring."""
     forwarded: set[str] = set()
@@ -998,7 +1108,7 @@ async def _forwarded_fields(
     for field_name, values in probe_values.items():
         for value in values:
             settings: ModelSettings = {field_name: value}  # pyright: ignore[reportAssignmentType]
-            result = await case.probe(settings, prompt)
+            result = await case.probe(settings, shape)
             # A probe that recorded nothing means the request died before the recorder ran; scoring
             # that as "not forwarded" would let a harness failure quietly agree with a stale list.
             assert result.payload is not None, f'{case.id} sent no request while probing {field_name}'
@@ -1024,11 +1134,11 @@ async def test_supported_by_lists_match_the_wire(case: Case, allow_model_request
 
     forwarded, warned = await _forwarded_fields(case, baseline)
 
-    document_prompt = DOCUMENT_PROMPT if case.takes_documents else PROBE_PROMPT
-    document_baseline = (await case.probe({}, document_prompt)).payload
+    document_shape = DOCUMENT_REQUEST if case.takes_documents else PLAIN_REQUEST
+    document_baseline = (await case.probe({}, document_shape)).payload
     assert document_baseline is not None, f'{case.id} sent nothing for a request with a document'
     document_forwarded, document_warned = await _forwarded_fields(
-        case, document_baseline, DOCUMENT_PROBE_VALUES, document_prompt
+        case, document_baseline, DOCUMENT_PROBE_VALUES, document_shape
     )
     forwarded |= document_forwarded
     warned |= document_warned
@@ -1220,6 +1330,14 @@ def _anthropic_vertex(client: httpx2.AsyncClient) -> Model:
     return AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=vertex))
 
 
+def _claude_agent_with_client(client: httpx2.AsyncClient) -> Model:
+    """`ClaudeAgentModel` retries through its Anthropic client, as Claude Code itself is set not to: count that client's
+    attempts. `test_a_failed_request_is_retried` in `test_claude_agent.py` covers the retry reaching a new session."""
+    provider = ClaudeAgentProvider()
+    provider._client = provider.client.with_options(http_client=client)  # pyright: ignore[reportPrivateUsage]
+    return ClaudeAgentModel('claude-sonnet-4-5', provider=provider)
+
+
 def _no_backoff(response: object, retries: int) -> float:
     return 0
 
@@ -1282,6 +1400,13 @@ RETRY_CASES = [
         marks=_OPENAI,
     ),
     RetryCase('AnthropicModel', ('Anthropic',), _anthropic, (3, 1, 2), marks=_needs(anthropic_available, 'anthropic')),
+    RetryCase(
+        'ClaudeAgentModel',
+        ('Claude Agent',),
+        _claude_agent_with_client,
+        (3, 1, 2),
+        marks=_needs(claude_agent_available, 'claude-agent-sdk'),
+    ),
     # Below anthropic 2.6, a copy of `AsyncAnthropicBedrock` builds its own HTTP client unless handed this one, which
     # would send the retries past the mock transport; `AsyncAnthropicVertex` has to keep its region and project.
     RetryCase(

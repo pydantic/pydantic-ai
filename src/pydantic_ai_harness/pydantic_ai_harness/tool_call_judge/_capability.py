@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
 from pydantic_ai import Agent
-from pydantic_ai._framing import second_model_prompt
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
+from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import ToolCallPart, ToolReturn
 from pydantic_ai.models import KnownModelName, Model
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector, matches_tool_selector
+from pydantic_ai_harness._tool_names import SelectorCoverage
 from pydantic_ai_harness._warn import warn_deferred_control
 
 from .._judge import (
-    TRANSCRIPT_FORMAT_NOTE,
     JudgeAnswer,
     SerializableToolSelector,
     ask_claimed,
@@ -25,6 +27,7 @@ from .._judge import (
     run_within,
     tool_call_prompt,
 )
+from ..compaction._shared import HARNESS_HISTORY_NOTE
 
 _JUDGE_INSTRUCTIONS = """{question}
 
@@ -109,6 +112,8 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'tool_call_judge'
+
     model: Model | KnownModelName | str
     """The model that answers the typed risk question."""
 
@@ -126,9 +131,9 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
     conversation_window: int = 4_000
     """Token budget for the conversation, when `include_conversation` is set.
 
-    The rendered transcript is clamped to its most recent tokens (estimated at ~4 characters
-    per token), so the judge sees the latest turns. The call's own arguments are always sent in
-    full.
+    The rendered transcript is clamped to this many tokens (estimated at ~4 characters per
+    token): the request that started the run, then the most recent turns, so the judge sees what
+    was asked even after a long tool result. The call's own arguments are always sent in full.
     """
 
     on_uncertain: Literal['block', 'allow', 'ask'] = 'block'
@@ -161,6 +166,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
     """
 
     _judge: Agent[None, JudgeAnswer] = field(init=False, repr=False, compare=False)
+    _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
 
     def __post_init__(self) -> None:
         """Validate the configuration and construct the typed internal judge agent."""
@@ -184,7 +190,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
             deps_type=type(None),
             instructions=_JUDGE_INSTRUCTIONS.format(
                 question=self.question,
-                transcript_format=f'\n\n{TRANSCRIPT_FORMAT_NOTE}' if self.include_conversation else '',
+                transcript_format=f'\n\n{HARNESS_HISTORY_NOTE}' if self.include_conversation else '',
             ),
             output_type=JudgeAnswer,
         )
@@ -232,6 +238,27 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
             defer_loading=defer_loading,
         )
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> ToolCallJudge[AgentDepsT]:
+        """Count this run's tools and matches apart from other runs'."""
+        run = copy(self)
+        run._coverage = SelectorCoverage()
+        return run
+
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Note the tools offered this step, unchanged."""
+        self._coverage.offered.update(tool_def.name for tool_def in tool_defs)
+        return tool_defs
+
+    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        """Warn about a listed tool name the run never had, and record the matched count."""
+        self._coverage.report(ctx, self.tools, owner='ToolCallJudge', prefix='tool_call_judge')
+        return result
+
+    async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
+        """Report a failed run's coverage too, then let the error propagate."""
+        self._coverage.report(ctx, self.tools, owner='ToolCallJudge', prefix='tool_call_judge')
+        raise error
+
     async def before_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -243,6 +270,7 @@ class ToolCallJudge(AbstractCapability[AgentDepsT]):
         """Judge a selected call and stop it before the tool function runs."""
         if not await matches_tool_selector(self.tools, ctx, tool_def):
             return args
+        self._coverage.matched += 1
         verdict = await self._judge_call(ctx, call, args)
         if self.on_verdict is not None:
             self.on_verdict(verdict)

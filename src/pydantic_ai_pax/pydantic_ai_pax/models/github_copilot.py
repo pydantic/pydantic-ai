@@ -15,7 +15,7 @@ from rich.console import Console
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.github_copilot import GitHubCopilotModel
 from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials, GitHubCopilotOAuthFlow, GitHubCopilotProvider
-from pydantic_ai_pax.config.credential_store import credentials_path, load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials, storage_summary
 from pydantic_ai_pax.models import SignInCancelled
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
@@ -68,13 +68,8 @@ async def login(*, console: Console, account: str = ACCOUNT, dialogs: Dialogs | 
             return CANCELLED
         credentials = authorized[0]
     connection = Connection(credentials=credentials, issued_at=time.time())
-    await to_thread.run_sync(lambda: save_codex_credentials(account=account, value=connection.model_dump_json()))
-    path = credentials_path(account=account)
-    storage = (
-        f'No OS keyring is available; credentials are saved in plaintext at {path}.'
-        if await to_thread.run_sync(path.exists)
-        else 'Credentials saved in the OS credential store.'
-    )
+    await to_thread.run_sync(lambda: save_credentials(account=account, value=connection.model_dump_json()))
+    storage = await to_thread.run_sync(partial(storage_summary, account=account))
     if account != ACCOUNT:
         return f'GitHub login saved as {account}. {storage} Use {account}:MODEL.'
     return f'GitHub login saved. {storage}'
@@ -82,7 +77,7 @@ async def login(*, console: Console, account: str = ACCOUNT, dialogs: Dialogs | 
 
 def token(account: str = ACCOUNT) -> str:
     """Prefer the saved login; the default profile also takes Copilot-specific environment tokens."""
-    raw = load_codex_credentials(account=account)
+    raw = load_credentials(account=account)
     if raw is not None:
         try:
             connection = Connection.model_validate_json(raw)

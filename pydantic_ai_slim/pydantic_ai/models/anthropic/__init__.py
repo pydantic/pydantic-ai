@@ -14,6 +14,7 @@ from ..._context_size import mark_context_input_tokens
 from ..._file_input import file_input_feature, registered_media_type
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
+from ..._media_types import guess_media_type
 from ..._run_context import RunContext
 from ..._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from ..._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
@@ -28,6 +29,7 @@ from ...exceptions import (
     UserError,
     _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
+from ...images._media_type import image_media_type_from_bytes
 from ...messages import (
     ERROR_OUTCOMES,
     AudioUrl,
@@ -111,6 +113,7 @@ from .. import (
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
+    _fit_tool_call_ids,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
@@ -1163,6 +1166,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         where the rejection it avoids is verified, and off for every other client, its subclasses included, and for
         other models served over the same API, unless the provider's profile already sets it.
 
+        `restricts_tool_call_id_characters` is on for the `AsyncAnthropic` client itself, where the rejection it avoids
+        is verified, and off for every other client, its subclasses included, unless the provider's profile already
+        sets it.
+
         `deprecation` is dropped for the Bedrock, Bedrock Mantle and Vertex AI clients, whose platforms retire Claude
         models on their own schedules.
 
@@ -1248,6 +1255,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         if type(client) is AsyncAnthropic and profile.get('json_schema_transformer') is AnthropicJsonSchemaTransformer:
             profile = merge_profile(
                 profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
+            )
+
+        if 'restricts_tool_call_id_characters' not in profile:
+            profile = merge_profile(
+                profile,
+                # Absent from `DEFAULT_PROFILE` on purpose: the `not in profile` check above needs it unset.
+                # The rejection of a `tool_use.id` outside `^[a-zA-Z0-9_-]+$` was reproduced on the Claude API,
+                # directly and through the Gateway, and not on the other clients:
+                # https://github.com/pydantic/pydantic-ai/issues/14062
+                AnthropicModelProfile(restricts_tool_call_id_characters=type(client) is AsyncAnthropic),
             )
         return profile
 
@@ -1510,10 +1527,16 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             self,
             model_settings,
             model_request_parameters,
-            supports_strict_tools=lambda: self.profile.get('supports_json_schema_output', False),
+            supports_strict_tools=self._sends_strict_tools,
             sent_tools=lambda settings, params: self._tool_choice_declarations(
                 cast(AnthropicModelSettings, settings or {}), params
             )[0].values(),
+        )
+
+    def _sends_strict_tools(self) -> bool:
+        """Whether a tool with `strict=True` is sent with `strict`."""
+        return self.profile.get('supports_json_schema_output', False) and self.profile.get(
+            'anthropic_supports_strict_tool_definition', True
         )
 
     def _warn_lossy_strict_tools(
@@ -1533,7 +1556,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         transformer = self.profile.get('json_schema_transformer')
         if (
             PREPARE_WARNINGS_SUPPRESSED.get()
-            or not self.profile.get('supports_json_schema_output', False)
+            or not self._sends_strict_tools()
             or transformer is None
             or not issubclass(transformer, AnthropicJsonSchemaTransformer)
         ):
@@ -3263,6 +3286,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         results in `messages` name the toolset.
         """
         messages = self._trim_before_compaction(messages)
+        # `Model.prepare_messages` fits the IDs first, and this pass then changes nothing. A request it didn't
+        # prepare, like the continuation of a suspended response or a direct `Model.request`, is fitted here.
+        messages = _fit_tool_call_ids(messages, self.profile)
         declared_tools = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
         sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         map_context = _MapMessagesContext(
@@ -4365,8 +4391,22 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_image_url(self, item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
             downloaded = await _download_item(item, data_format='bytes')
+            # A media type the caller passed that the URL doesn't imply wins, as in `download_item`'s override check.
+            media_type = item._media_type  # pyright: ignore[reportPrivateUsage]
+            if media_type == guess_media_type(item.url):
+                media_type = None
+            # Otherwise label the bytes with the type they sniff to, which covers the four types Claude reads
+            # (`BetaBase64ImageSourceParam.media_type` in the SDK). The shared sniffer doesn't know GIF. Bytes Claude
+            # can't read are rejected whatever the label, so they keep the type the URL implies.
+            data = downloaded['data']
+            media_type = (
+                media_type
+                or image_media_type_from_bytes(data)
+                or ('image/gif' if data[:6] in (b'GIF87a', b'GIF89a') else None)
+                or item.media_type
+            )
             return self._map_binary_data(  # pyright: ignore[reportReturnType]
-                downloaded['data'], item.media_type, include_citations=include_citations
+                downloaded['data'], media_type, include_citations=include_citations
             )
         return BetaImageBlockParam(source={'type': 'url', 'url': item.url}, type='image')
 
@@ -4534,7 +4574,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             'description': f.description or '',
             'input_schema': f.parameters_json_schema,
         }
-        if f.strict and self.profile.get('supports_json_schema_output', False):
+        if f.strict and self._sends_strict_tools():
             tool_param['strict'] = f.strict
         if model_settings.get('anthropic_eager_input_streaming'):
             tool_param['eager_input_streaming'] = True

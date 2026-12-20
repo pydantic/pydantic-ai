@@ -183,7 +183,9 @@ class InstrumentationSettings:
                     - `gen_ai.system_instructions` for instructions passed to the agent, one text part per instruction.
                     - `gen_ai.input.messages` and `gen_ai.output.messages` on model request spans.
                     - `pydantic_ai.all_messages` on agent run spans.
-                Version 3 is the same as version 2, with additional support for thinking tokens.
+                Version 3 is the same as version 2, but names spans `invoke_agent {agent_name}` and
+                    `execute_tool {tool_name}` (output functions included), and tool attributes
+                    `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`.
                 Version 4 is the same as version 3, with GenAI semantic conventions for multimodal content:
                     URL-based media uses type='uri' with uri and mime_type fields (and modality for image/audio/video).
                     Inline binary content uses type='blob' with mime_type and content fields (and modality for image/audio/video).
@@ -291,20 +293,27 @@ class InstrumentationSettings:
         for message in messages:
             match message:
                 case ModelRequest():
-                    result.extend(self._request_otel_messages(message))
+                    result.extend(self._request_otel_messages(message, mcp_url_ids))
                 case ModelResponse():
                     result.append(self._response_otel_message(message, sensitive_names))
                 case _:
                     assert_never(message)
         return result
 
-    def _request_otel_messages(self, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+    def _request_otel_messages(
+        self, message: ModelRequest, mcp_url_ids: frozenset[str]
+    ) -> list[_otel_messages.ChatMessage]:
         otel_messages: list[_otel_messages.ChatMessage] = []
         for role, group in self._request_part_groups(message):
             message_parts: list[_otel_messages.MessagePart] = []
             for part in group:
                 if hasattr(part, 'otel_message_parts'):
                     message_parts.extend(part.otel_message_parts(self))
+            for otel_part in message_parts:
+                # A capability whose id is derived from an MCP server's URL is masked here as it is in the request's
+                # tools and instructions.
+                if 'capability_id' in otel_part and otel_part['capability_id'] in mcp_url_ids:
+                    otel_part['capability_id'] = '[REDACTED]'
 
             otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
         return otel_messages
@@ -389,6 +398,7 @@ class InstrumentationSettings:
         self,
         input_messages: list[ModelMessage],
         message_json_cache: MessageJsonCache | None,
+        withheld_ids: frozenset[str] = frozenset(),
     ) -> bytes:
         """Serialize the input message history to a JSON array.
 
@@ -399,14 +409,15 @@ class InstrumentationSettings:
         bounded by the current history even when a history processor prunes or rebuilds messages.
         Without a cache (one-off requests), the whole history is serialized in a single call.
         Historical MCP names lack their original request provenance, so each cached fragment
-        withholds those names without rescanning every part on subsequent requests.
+        withholds those names without rescanning every part on subsequent requests. `withheld_ids` are
+        withheld as well, such as the ids of state statements from capabilities the caller no longer has.
         """
         current_request_start = _current_request_start(input_messages)
         if not self.include_message_history:
             input_messages = input_messages[current_request_start:]
             current_request_start = 0
         if message_json_cache is None:
-            history_ids = mcp_telemetry_history_ids(input_messages, frozenset())
+            history_ids = mcp_telemetry_history_ids(input_messages, withheld_ids)
             return safe_to_json(
                 self._span_input_messages(
                     input_messages, mcp_url_ids=history_ids, current_request_start=current_request_start
@@ -424,8 +435,9 @@ class InstrumentationSettings:
                 entry is None
                 or entry.parts is not message.parts
                 or (entry.request_scoped and entry.answered != answered)
+                or not withheld_ids <= entry.mcp_url_ids
             ):
-                history_ids = mcp_telemetry_history_ids([message], frozenset())
+                history_ids = mcp_telemetry_history_ids([message], withheld_ids)
                 request_scoped = _holds_request_scoped_prompt(message)
                 answered = answered and request_scoped
                 entry = CachedMessageJson(
@@ -451,6 +463,7 @@ class InstrumentationSettings:
         parameters: ModelRequestParameters | None = None,
         *,
         message_json_cache: MessageJsonCache | None = None,
+        withheld_ids: frozenset[str] = frozenset(),
     ):
         mcp_url_ids: frozenset[str] = (
             frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
@@ -468,7 +481,9 @@ class InstrumentationSettings:
         system_instructions_attributes = self.system_instructions_attributes(instruction_parts)
 
         attributes: dict[str, AttributeValue] = {
-            'gen_ai.input.messages': self._input_messages_json(input_messages, message_json_cache).decode(),
+            'gen_ai.input.messages': self._input_messages_json(
+                input_messages, message_json_cache, withheld_ids
+            ).decode(),
             'gen_ai.output.messages': safe_to_json([output_message]).decode(),
             **system_instructions_attributes,
             'logfire.json_schema': to_json(

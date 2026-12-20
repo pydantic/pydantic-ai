@@ -1,6 +1,5 @@
 """Connect to a trusted server with an OpenAI- or Anthropic-compatible API, such as vLLM, and list its `/v1/models`."""
 
-import json
 import os
 from collections.abc import Mapping
 from functools import partial
@@ -10,9 +9,7 @@ import httpx
 import httpx2
 from anyio import to_thread
 from openai import AsyncOpenAI
-from prompt_toolkit import PromptSession
 from pydantic import (
-    BaseModel,
     Field,
     HttpUrl,
     SecretStr,
@@ -21,22 +18,23 @@ from pydantic import (
     ValidatorFunctionWrapHandler,
     field_validator,
 )
-from termflow.tui import MenuBuilder, MenuItem
 from typing_extensions import override
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.openai import OpenAIAPIKey
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
-from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS
-from pydantic_ai_pax.models.profiles import parse_model
-from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.slash_search import slash_search
+from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key
+from pydantic_ai_pax.config.credential_store import load_credentials
+from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS, connections
+from pydantic_ai_pax.models.connections import TokenConnection, save_token_connection
+from pydantic_ai_pax.models.key_profiles import saved_key
+from pydantic_ai_pax.models.profiles import key_name, parse_model
+from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+from pydantic_ai_pax.ui.menus.key_picker import TypedKey, ask_new_key
 
 if TYPE_CHECKING:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -82,17 +80,16 @@ class RetryingProvider(OpenAICompatibleProvider):
         )
 
 
-class Connection(BaseModel):
-    """Saved connection with a named-key reference or a legacy inline credential."""
+class Connection(TokenConnection):
+    """Saved server connection; its token is optional."""
 
     url: str
     token: SecretStr | KeyReference = Field(default_factory=lambda: SecretStr(''))
 
 
-class ServedModel(BaseModel):
-    """One OpenAI-compatible discovery result."""
+class ServedModel(connections.ServedModel):
+    """One OpenAI-compatible discovery result, with its context length when the server gives one."""
 
-    id: str = Field(min_length=1)
     max_model_len: int | None = None
     """The context length vLLM serves the model with; LoRA cards and other servers omit it."""
     context_length: int | None = None
@@ -114,12 +111,6 @@ class ServedModel(BaseModel):
     def context_window(self) -> int | None:
         """The advertised context window: vLLM's `max_model_len`, falling back to `context_length`."""
         return self.max_model_len if self.max_model_len is not None else self.context_length
-
-
-class ModelList(BaseModel):
-    """Validated discovery response."""
-
-    data: list[ServedModel]
 
 
 def api_url(value: str) -> str:
@@ -154,7 +145,7 @@ async def discover(
         except httpx.HTTPError:
             raise UserError('Model discovery failed. Check the server URL, token, and connectivity.') from None
     try:
-        served = ModelList.model_validate_json(response.content).data
+        served = connections.ModelList[ServedModel].model_validate_json(response.content).data
     except ValidationError:
         raise UserError('The server returned an invalid model list.') from None
     if not served:
@@ -162,30 +153,35 @@ async def discover(
     return {model.id: model.context_window for model in sorted(served, key=lambda model: model.id)}
 
 
-def save_connection(connection: Connection, *, account: str = OPENAI) -> None:
-    """Keep credentials out of command history and SQLite; `account` is `PROVIDER@PROFILE` for a profile."""
-    value = connection.model_dump(mode='json')
-    if isinstance(connection.token, SecretStr):
-        value['token'] = connection.token.get_secret_value()
-    save_key_connection(value=json.dumps(value), account=account, token=connection.token)
+def _url_problem(value: str) -> str | None:
+    try:
+        api_url(value)
+    except (UserError, ValueError) as exc:
+        return str(exc)
+    return None
 
 
-def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | AnthropicModel':
-    """Build a saved connection's model, never with the environment's API keys."""
+def model(name: str, *, base_url: str | None = None, api_key: str | None = None) -> 'OpenAIChatModel | AnthropicModel':
+    """Build a saved connection's model, never with the environment's API keys.
+
+    `api_key` names a `/keys` entry saved in `/model settings`, overriding the connection's token.
+    """
     ref = parse_model(name)
     provider = DEPRECATED_CONNECTIONS.get(ref.provider, ref.provider)
-    if ref.profile is not None:
-        setup = f'/login {ref.account}'
+    override_key = None if api_key is None else saved_key(api_key)
+    if override_key is not None and base_url is not None:
+        key = override_key
+        endpoint = base_url
     else:
-        setup = f'/model add > {provider}' + (f', then use {provider}:{ref.name}' if provider != ref.provider else '')
-    raw = load_codex_credentials(account=ref.account)
-    if raw is None:
-        raise UserError(f'Connect first through {setup}.')
-    try:
-        connection = Connection.model_validate_json(raw)
-    except ValidationError:
-        raise UserError(f'Stored connection is invalid. Reconfigure through {setup}.') from None
-    key = resolve_key(token=connection.token) or 'not-required'
+        if ref.profile is not None:
+            setup = f'/login {ref.account}'
+        else:
+            setup = f'/model add > {provider}' + (
+                f', then use {provider}:{ref.name}' if provider != ref.provider else ''
+            )
+        connection = connections.saved_connection(Connection, account=ref.account, setup=setup)
+        key = override_key if override_key is not None else (resolve_key(token=connection.token) or 'not-required')
+        endpoint = base_url or api_url(connection.url)
     if provider == ANTHROPIC:
         if os.environ.get('ANTHROPIC_CUSTOM_HEADERS'):
             # The Anthropic SDK would send them, maybe with another service's token, to this server (#17801).
@@ -207,83 +203,61 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
                 return ANTHROPIC
 
         # The Anthropic SDK adds `/v1` itself; the key placeholder keeps `ANTHROPIC_API_KEY` from being sent.
-        root = (base_url or api_url(connection.url)).rstrip('/').removesuffix('/v1')
+        root = endpoint.rstrip('/').removesuffix('/v1')
         return AnthropicModel(ref.name, provider=CompatibleProvider(base_url=root, api_key=key))
-    # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back.
-    openai = RetryingProvider(
-        ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=VLLMProvider.model_profile
+    # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back, and vLLM's
+    # profile. Any other server gets core's OpenAI-compatible defaults, but may serve an open-weight model under a
+    # closed model's name, so its chat-template special tokens are still escaped.
+    profile = (
+        VLLMProvider.model_profile
+        if ref.provider in DEPRECATED_CONNECTIONS
+        else ModelProfile(may_tokenize_special_tokens_in_content=True)
     )
+    openai = RetryingProvider(ref.provider, base_url=endpoint, api_key=key, profile=profile)
     return OpenAIChatModel(ref.name, provider=openai)
 
 
-def choose(names: list[str], provider: str) -> str | None:  # pragma: no cover -- terminal ownership.
-    """Pick one discovered model in Termflow."""
-    builder = MenuBuilder(f'{provider} models').items([MenuItem(name, value=name) for name in names])
-    result = slash_search(builder, footer='Enter select - Esc cancel', key_source=menu_key).run()
-    return result.item.value if not result.cancelled and result.item and isinstance(result.item.value, str) else None
-
-
-def _saved(provider: str) -> str | None:
+def _saved(provider: str) -> Connection | None:
     """The saved connection, else for `openai-compatible` the one a deprecated `vllm` connection saved."""
     legacy = [old for old, new in DEPRECATED_CONNECTIONS.items() if new == provider]
-    return next(filter(None, (load_codex_credentials(account=name) for name in (provider, *legacy))), None)
+    raw = next(filter(None, (load_credentials(account=name) for name in (provider, *legacy))), None)
+    return Connection.model_validate_json(raw) if raw else None
 
 
 async def connect(context: CommandContext, provider: str) -> str:
     """Prompt privately, discover models, then persist only after selection."""
-    try:
-        raw = await to_thread.run_sync(partial(_saved, provider), abandon_on_cancel=True)
-        connection = Connection.model_validate_json(raw) if raw else None
-    except (ValidationError, UserError):
-        connection = None
-    if connection is not None:
-        action = await run_worker(partial(connection_action, provider))
-        if action is None:
-            return 'Connection cancelled.'
-        if action == 'configure':
-            connection = None
-    if connection is None:
-        connection = await prompt_connection(provider)
-    if connection is None:
-        return 'Connection cancelled.'
-    served = await discover(connection, provider=provider)
-    selected = await run_worker(lambda: choose(list(served), provider))
-    if selected is None:
-        return 'Connection cancelled.'
-    await to_thread.run_sync(partial(save_connection, connection, account=provider), abandon_on_cancel=True)
-    name = f'{provider}:{selected}'
-    if (window := served[selected]) is not None and window > 0:
-        await to_thread.run_sync(partial(default_context_window, context.store, name, window), abandon_on_cancel=True)
-    return context.set_setting(['model', name])
-
-
-def default_context_window(store: SettingsStore, model: str, window: int) -> None:
-    """Save `window` as `model`'s context window unless `/model settings` already holds one."""
-    saved = store.model_settings(model)
-    if 'context_window' not in saved:
-        store.save_model_settings(model, {**saved, 'context_window': window})
-
-
-async def prompt_connection(provider: str = OPENAI) -> Connection | None:
-    """Collect connection details without recording them in history."""
-    prompt: PromptSession[str] = PromptSession()
-    try:
-        url = api_url(await prompt.prompt_async(f'{provider} server URL: '))
-        token = await prompt_api_key(prompt=prompt, label='Token (optional, Enter for none): ', optional=True)
-    except (EOFError, KeyboardInterrupt):
-        return None
-    if token is None:
-        return None
-    return Connection(url=url, token=token if isinstance(token, KeyReference) else SecretStr(token))
-
-
-def connection_action(provider: str) -> str | None:  # pragma: no cover -- real terminal.
-    """Reuse saved authentication or replace it from the provider menu."""
-    result = (
-        MenuBuilder(f'{provider} connection')
-        .items([MenuItem('Browse models', value='browse'), MenuItem('Reconfigure connection', value='configure')])
-        .key_source(menu_key)
-        .build()
-        .run()
+    return await connections.run_connect_flow(
+        context,
+        provider=provider,
+        label=provider,
+        saved=partial(_saved, provider),
+        prompt=partial(prompt_connection, provider),
+        discover=partial(discover, provider=provider),
+        save=partial(save_token_connection, account=provider),
     )
-    return result.item.value if not result.cancelled and result.item and isinstance(result.item.value, str) else None
+
+
+async def prompt_connection(provider: str = OPENAI, *, account: str | None = None) -> Connection | None:
+    """Collect the URL without recording it in history, then an optional token from `/keys` or typed.
+
+    A typed token is kept for `save_token_connection`, which saves it under `account`'s key name (`provider`'s by
+    default).
+    """
+    dialogs = command_dialogs()
+    raw_url = await dialogs.text(
+        title=f'{provider} server URL',
+        label='Server URL',
+        placeholder='https://... or http://localhost:8000',
+        check=_url_problem,
+    )
+    if raw_url is None:
+        return None
+    url = api_url(raw_url)
+    key = await ask_new_key(
+        name=key_name(account or provider), label='Token (optional)', dialogs=dialogs, optional=True
+    )
+    if key is None:
+        return None
+    if isinstance(key, TypedKey):
+        return Connection(url=url, token=key.value, pending_key=key)
+    return Connection(url=url, token=key) if key else Connection(url=url)

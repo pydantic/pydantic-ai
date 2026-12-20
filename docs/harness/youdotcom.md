@@ -259,7 +259,7 @@ exceed: it waits up to `timeout_ms`, 600 seconds by default. Give the tool calls
 longer with
 `TemporalDurability(toolset_activity_config={'you_research': ActivityConfig(...)})`,
 keyed by the capability's `id`,
-as in [Temporal timeouts](../durable_execution/temporal.md#harness-command-timeouts).
+as in [Temporal timeouts](temporal.md#harness-command-timeouts).
 
 The records are named after the capability's `id`, which defaults to
 `you_search` for `YouSearch` and `you_research` for `YouResearch`, so durable
@@ -303,14 +303,16 @@ To use the provider's search where there is one and You.com's elsewhere, either:
   You.com's `web_search` instead, so the filter still holds: on Gemini, whose
   native search takes no domain filters, setting either list means You.com
   searches.
-- Or pass You.com's search as the fallback of core `WebSearch`, to configure the
-  native search with `WebSearch`'s own options:
+- Or pass You.com's search and page reader as the fallbacks of core `WebSearch` and
+  `WebFetch`, to configure the native tools with their own options; the model
+  then sees `web_search` and `web_fetch` on every model:
 
   ```python
-  from pydantic_ai.capabilities import WebSearch
+  from pydantic_ai.capabilities import WebFetch, WebSearch
   from pydantic_ai_harness.youdotcom import YouSearch
 
-  WebSearch(local=YouSearch(max_results=10).web_search_tool())
+  search = YouSearch(max_results=10)
+  capabilities = [WebSearch(local=search.web_search_tool()), WebFetch(local=search.web_fetch_tool())]
   ```
 
 Otherwise, give an agent one web search capability: core `WebSearch`, harness

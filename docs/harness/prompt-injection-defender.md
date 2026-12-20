@@ -91,6 +91,7 @@ replaces the rejected result before the model sees it.
 - `tools`: classify all tools, selected tool names, or tools accepted by a
   [`ToolSelector`][pydantic_ai.tools.ToolSelector]. `tool_filter` is its
   deprecated name and still works, with a warning.
+  A run that never had a tool named in a `tools` list warns when it ends, naming it, as a typo or a toolset prefix would otherwise leave those calls unscanned with no sign.
 - `on_detection`: run a sync or async callback for each flagged verdict. A
   `ToolReturn` can produce separate verdicts for its return value and additional
   content items. An exception from the callback fails the run.
@@ -134,14 +135,16 @@ zero-duration `prompt_injection flagged` span, with or without `on_detection` an
 `block_high_risk`. It carries:
 
 - `gen_ai.tool.name` and `gen_ai.tool.call.id`
-- `prompt_injection.action`: `blocked` or `reported`
-- `prompt_injection.risk_level`
-- `prompt_injection.detections`: the matched pattern names
-- `prompt_injection.tier2_score`, when semantic detection scored the result
-- `prompt_injection.fields_sanitized`: the result fields that matched, only when
+- `pydantic_ai.prompt_injection.action`: `blocked` or `reported`
+- `pydantic_ai.prompt_injection.risk_level`
+- `pydantic_ai.prompt_injection.detections`: the matched pattern names
+- `pydantic_ai.prompt_injection.tier2_score`, when semantic detection scored the result
+- `pydantic_ai.prompt_injection.fields_sanitized`: the result fields that matched, only when
   the instrumentation includes content
 
 The tool result text is not recorded. Clean results emit no span.
+
+Each run, whether it succeeds or fails, ends with a `prompt_injection coverage` span whose `pydantic_ai.prompt_injection.matched_calls` is how many tool results `tools` matched in that run.
 
 ## Scope and limitations
 

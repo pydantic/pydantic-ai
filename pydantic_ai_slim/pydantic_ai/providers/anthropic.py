@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
@@ -182,6 +181,8 @@ def _computer_use_profile(model_name: str, profile: ModelProfile | None) -> Anth
 class AnthropicProvider(Provider[AsyncAnthropicClient]):
     """Provider for Anthropic API."""
 
+    credential_env_vars = ('ANTHROPIC_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'anthropic'
@@ -308,7 +309,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             assert api_key is None, 'Cannot provide both `anthropic_client` and `api_key`'
             self._client = anthropic_client
         else:
-            api_key = api_key or os.getenv('ANTHROPIC_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise missing_api_key_error(
                     'Set the `ANTHROPIC_API_KEY` environment variable or pass it via `AnthropicProvider(api_key=...)`'
@@ -331,8 +332,9 @@ def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name
     """The schema keywords whose information `after` lost from `before`.
 
     Mirrors the rewrites of the SDK's `transform_schema()` (`anthropic/lib/_parse/_transform.py`, checked against
-    1.15.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its siblings,
-    and unsupported keywords fold into the description. Compare against that file when an SDK bump changes them.
+    1.15.0 and 2.21.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its
+    siblings, 2.x drops a `type` beside a primitive `enum` or `const`, and unsupported keywords fold into the
+    description. Compare against that file when an SDK bump changes them.
 
     `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like
     `properties`.
@@ -352,18 +354,27 @@ validates against it. The SDK drops the `description` beside a `$ref`.
 """
 
 
+def _is_unconstraining_keyword(key: str, before: dict[str, JsonValue], after: dict[str, JsonValue]) -> bool:
+    """Whether the SDK's removal of `key` from the schema `before`, which became `after`, loses no constraint."""
+    return (
+        key in _NON_CONSTRAINT_KEYWORDS
+        # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
+        # about a `dict` field's own.
+        or (key == 'additionalProperties' and before.get('type') == 'object')
+        # A `type` dropped beside a primitive `enum` or `const`: 1.x drops it beside an `anyOf` or `allOf`, and 2.x
+        # everywhere. `AnthropicJsonSchemaTransformer` puts the second back, and a warning about either would leave the
+        # user nothing to change.
+        or (key == 'type' and ('enum' in after or 'const' in after))
+    )
+
+
 def _removed_dict_keywords(
     before: dict[str, JsonValue], after: dict[str, JsonValue], keyword: str, name_map: bool
 ) -> set[str]:
     removed: set[str] = set()
     for key, value in before.items():
         # In a map of names to schemas, these are a property or definition name, and its schema still counts.
-        if not name_map and (
-            key in _NON_CONSTRAINT_KEYWORDS
-            # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
-            # about a `dict` field's own.
-            or (key == 'additionalProperties' and before.get('type') == 'object')
-        ):
+        if not name_map and _is_unconstraining_keyword(key, before, after):
             continue
         child_keyword = keyword if name_map else key
         # The SDK rewrites `oneOf` as `anyOf` with the same members, unless the schema has an `anyOf` already.
@@ -386,6 +397,59 @@ def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyw
     for before_item, after_item in zip(before, after):
         removed |= _removed_keywords(before_item, after_item, keyword)
     return removed
+
+
+_PRIMITIVE_SCHEMA_TYPES = frozenset({'string', 'integer', 'number', 'boolean', 'null'})
+
+
+def _restore_literal_types(before: JsonValue, after: JsonValue, *, name_map: bool = False) -> None:
+    """Put back in `after`, in place, the `type` the SDK's `transform_schema()` dropped beside an `enum` or `const`.
+
+    From 2.x, `transform_schema()` drops the `type` of a schema with a primitive `enum` or `const` (`has_literals` in
+    `anthropic/lib/_parse/_transform.py`). The literals don't keep the value's JSON type: given
+    `{'enum': ['1', '2', '3']}`, `claude-haiku-5-5` answers `2`, not `'2'`, which fails validation and costs a retry.
+    With the `type` beside the `enum`, it answers `'2'`. https://github.com/pydantic/pydantic-ai/issues/18884
+    `AnthropicJsonSchemaTransformer` runs this for all Anthropic clients so 2.x matches locked 1.x behavior.
+
+    The `type` goes back only where 1.x keeps it: 1.x drops it from a schema with an `anyOf`, `oneOf` or `allOf`, which
+    `transform_schema()` writes as an `anyOf` or `allOf`. Only single primitive string types (`_PRIMITIVE_SCHEMA_TYPES`)
+    are restored: Anthropic's strict schema API accepts `{'const': None, 'type': 'null'}` (both strict tools and
+    `output_config.format`, HTTP 200 on `claude-haiku-5-5`), and rejects `type: None`, `type: 'object'`, and list
+    `type` values (including `['string', 'null']`, `['string', 'integer']`, and `['string']`) beside `enum` with HTTP
+    400. SDK 2.x also skips adding `additionalProperties: false` / `items` for `'object'` / `'array'` when
+    `has_literals` clears `type_`. `after` mirrors `before` as `_removed_keywords` describes, so each schema is
+    compared with its counterpart, and `name_map` marks a map of names to schemas.
+    """
+    if (
+        not name_map
+        and isinstance(before, dict)
+        and isinstance(after, dict)
+        and ('enum' in after or 'const' in after)
+        and isinstance(type_ := before.get('type'), str)
+        and type_ in _PRIMITIVE_SCHEMA_TYPES
+        and not any(key in after for key in ('type', 'anyOf', 'allOf'))
+    ):
+        after['type'] = type_
+    for before_child, after_child, child_name_map in _counterparts(before, after, name_map):
+        _restore_literal_types(before_child, after_child, name_map=child_name_map)
+
+
+def _counterparts(before: JsonValue, after: JsonValue, name_map: bool) -> Iterator[tuple[JsonValue, JsonValue, bool]]:
+    """Each value inside `before`, the one `transform_schema()` made of it in `after`, and whether it maps names.
+
+    A map of names to schemas, like `properties`, has names for keys, so a key there is never a keyword.
+    """
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key, value in before.items():
+            # The SDK rewrites `oneOf` as `anyOf` with the same members, unless `anyOf` is a list already. In a map of
+            # names to schemas, `oneOf` is a name.
+            remapped = key == 'oneOf' and not isinstance(before.get('anyOf'), list) and not name_map
+            after_key = 'anyOf' if remapped else key
+            if after_key in after:
+                yield value, after[after_key], not name_map and SUBSCHEMA_KEYWORDS.get(key) == 'schema_map'
+    elif isinstance(before, list) and isinstance(after, list):
+        for before_item, after_item in zip(before, after):
+            yield before_item, after_item, False
 
 
 @dataclass(init=False)
@@ -434,6 +498,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             from anthropic import transform_schema
 
             transformed_schema = transform_schema(schema)
+            _restore_literal_types(schema, transformed_schema)
             self._lost_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
             return transformed_schema
         else:

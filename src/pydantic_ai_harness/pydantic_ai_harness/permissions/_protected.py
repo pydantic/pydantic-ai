@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shlex
+from bisect import bisect_left
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from functools import cache
@@ -15,6 +17,9 @@ from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segmen
 
 _OPERATORS = ';&|()<>'
 """Characters the shell reads as operators outside quotes, which split words like whitespace does."""
+
+_COMMAND_ENDS = ';&|()'
+"""The `_OPERATORS` that end a command; the rest, `<` and `>`, redirect."""
 
 _GROUPING_OPERATORS = ';&|<>'
 """`_OPERATORS` without parentheses, to read a pattern's group, as in `*(D)` or `@(.pax)`, as part of its word too."""
@@ -635,9 +640,10 @@ _PROVIDER = re.compile(r'^(?:microsoft\.powershell\.core\\)?filesystem::', re.IG
 def _matches_dots(command: str, words: list[str]) -> bool:
     """Whether `command` may let a pattern match a name's leading `.`, as `shopt -s dotglob` or `setopt GLOB_DOTS` does.
 
-    A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off.
+    A persistent shell keeps such an option for the commands after, whose patterns are read as if it were off. The
+    words count as well as the command, so the text of an `-EncodedCommand` does too.
     """
-    folded = command.lower().translate(str.maketrans('', '', '_\\\'"'))
+    folded = ' '.join([command, *words]).lower().translate(str.maketrans('', '', '_\\\'"'))
     if any(option in folded for option in _DOT_OPTIONS):
         return True
     return any(_has_dot_qualifier(word) for word in words)
@@ -674,13 +680,21 @@ def names_variable(text: str, *, posix: bool) -> bool:
     return '$' in text or (not posix and '%' in text)
 
 
+def command_names_variable(command: str, *, posix: bool) -> bool:
+    """Whether `command` may name a variable this process expands, in its text or, on Windows, in a script it decodes."""
+    if names_variable(command, posix=False):
+        return True
+    return not posix and any(names_variable(word, posix=False) for word in _words(command, posix=posix) or ())
+
+
 def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
     """`command`'s words, their parts around a backtick or `=`, and what follows a short option's letters.
 
     The words of a script a shell runs with `-c`, or `eval` runs, count too, as the command runs them, and on Windows
     those of a script PowerShell, `cmd` or `Invoke-Expression` runs; `None` when
-    such scripts nest deeper than `_SCRIPT_DEPTH_LIMIT`, or a word holds more short options than
-    `_SHORT_OPTION_LIMIT`, as the paths they name aren't looked for.
+    such scripts nest deeper than `_SCRIPT_DEPTH_LIMIT`, a word holds more short options than
+    `_SHORT_OPTION_LIMIT`, or a PowerShell's `-EncodedCommand` value can't be decoded, as the paths they name
+    aren't looked for.
     """
     lexed = _tokens(command, posix=posix)
     tokens = _operands(lexed)
@@ -692,18 +706,33 @@ def _words(command: str, *, posix: bool, depth: int = 0) -> list[str] | None:
         if parts is None:
             return None
         words += parts
-    scripts = _scripts(tokens)
-    if not posix:
-        # What Windows reads is added to what the POSIX reading finds, never instead of it. A Windows script is read
-        # with only its enclosing quotes removed, so a quoted path holding a space stays whole.
-        raw = _operands(_tokens(command, posix=posix, keep_quotes=True), of=lexed)
-        scripts = list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw)]))
+    scripts = _command_scripts(command, lexed, tokens, posix=posix)
+    if scripts is None:
+        return None
     for script in scripts:
         inner = None if depth >= _SCRIPT_DEPTH_LIMIT else _words(script, posix=posix, depth=depth + 1)
         if inner is None:
             return None
         words += inner
     return list(dict.fromkeys(word for word in words if word))
+
+
+def _command_scripts(command: str, lexed: list[str], tokens: list[str], *, posix: bool) -> list[str] | None:
+    """The scripts `command`'s `tokens` hand a shell, `eval` or, on Windows, PowerShell, `cmd` or `Invoke-Expression`.
+
+    What Windows reads is added to what the POSIX reading finds, never instead of it. A Windows script is read with
+    only its enclosing quotes removed, so a quoted path holding a space stays whole. `None` when a PowerShell's
+    `-EncodedCommand` value can't be decoded.
+    """
+    scripts = _scripts(tokens)
+    if posix:
+        return scripts
+    quoted = _tokens(command, posix=posix, keep_quotes=True)
+    raw = _operands(quoted, of=lexed)
+    try:
+        return list(dict.fromkeys([*scripts, *_windows_scripts(tokens, raw), *_encoded_scripts(lexed, quoted)]))
+    except _UndecodableScript:
+        return None
 
 
 def _operands(tokens: list[str], of: list[str] | None = None) -> list[str]:
@@ -780,6 +809,27 @@ def _powershell_switch(word: str) -> str | None:
     return name.removeprefix(word[0] if word[0] != '/' else '').lower()
 
 
+class _UndecodableScript(Exception):
+    """A PowerShell's `-EncodedCommand` value is no base64 UTF-16LE text, so the script it runs can't be read."""
+
+
+def _is_encoded_command_switch(name: str) -> bool:
+    """Whether the PowerShell switch `name` is `-EncodedCommand`, as `pwsh` reads it: `e` up to the whole name, or `ec`.
+
+    Source: `MatchSwitch` and its `-EncodedCommand` branch in PowerShell's `CommandLineParameterParser.cs`, where
+    a switch matches when it is a prefix of the name at least as long as the shortest spelling given.
+    """
+    return bool(name) and ('encodedcommand'.startswith(name) or name == 'ec')
+
+
+def _decoded_script(value: str) -> str:
+    """The script of a PowerShell `-EncodedCommand` `value`: base64 of UTF-16LE, whitespace skipped as .NET does."""
+    try:
+        return base64.b64decode(''.join(value.split()), validate=True).decode('utf-16-le')
+    except ValueError as error:
+        raise _UndecodableScript from error
+
+
 def _script_text(word: str) -> str:
     """A Windows word with its enclosing quotes removed, and no others, so a quoted path with a space stays whole."""
     return word[1:-1] if len(word) > 1 and word[0] in '\'"' and word[-1] == word[0] else word
@@ -821,6 +871,82 @@ def _windows_scripts(words: list[str], raw: list[str]) -> list[str]:
             found, scanned = _positional_scripts(words, raw, i)
             positional += found
     return positional
+
+
+def _is_operator(token: str) -> bool:
+    """Whether `token` is a shell operator, as `;`, `&&` or `>`."""
+    return bool(token) and set(token) <= set(_OPERATORS)
+
+
+def _is_redirection(token: str) -> bool:
+    """Whether `token` is a redirection operator, as `>`, `2>&1`'s `>&` or `<`, whose next token is its target."""
+    return _is_operator(token) and not set(token) <= set(_COMMAND_ENDS)
+
+
+def _encoded_value(lexed: list[str], switch: int) -> int | None:
+    """The index of the value of the `-EncodedCommand` at `switch`, after any redirection, as `2>&1`; `None` if none."""
+    at = switch + 1
+    while at < len(lexed):
+        if _is_redirection(lexed[at]):
+            at += 2
+        elif len(lexed[at]) == 1 and lexed[at].isdigit() and at + 1 < len(lexed) and _is_redirection(lexed[at + 1]):
+            at += 3
+        else:
+            break
+    return at if at < len(lexed) and not _is_operator(lexed[at]) else None
+
+
+def _comment_closers(quoted: list[str]) -> list[int]:
+    """The indices of the `>` tokens that follow a token ending in `#`, as the `#>` of a block comment lexes."""
+    return [k for k in range(1, len(quoted)) if quoted[k] == '>' and quoted[k - 1].endswith('#')]
+
+
+def _block_comment_end(quoted: list[str], start: int, closers: list[int]) -> int | None:
+    """The index of the `>` that ends the `<#` block comment opened at `start`; `None` if none opens or ends one."""
+    if quoted[start] != '<' or start + 1 >= len(quoted) or not quoted[start + 1].startswith('#'):
+        return None
+    first = bisect_left(closers, start + 2)
+    return next((end for end in closers[first : first + 2] if end > start + 2 or len(quoted[start + 1]) > 1), None)
+
+
+def _skipped_to(quoted: list[str], at: int, closers: list[int]) -> int | None:
+    """The index of the last token the block comment or redirection at `at` takes with it; `None` for another token."""
+    if (end := _block_comment_end(quoted, at, closers)) is not None:
+        return end
+    return at + 1 if _is_redirection(quoted[at]) else None
+
+
+def _encoded_scripts(lexed: list[str], raw: list[str]) -> list[str]:
+    """The scripts that the `-EncodedCommand` values of every PowerShell among the `lexed` tokens hold, decoded.
+
+    A value belongs to the nearest PowerShell before its switch, up to that PowerShell's `-Command` or `-File`, or an
+    operator that ends its command. A redirection and its target are skipped. PowerShell trims a switch's padding.
+    `raw` holds the same tokens with their quotes, so a quoted operator character is read as a word. A block comment,
+    `<# ... #>`, is skipped.
+    """
+    quoted = raw if len(raw) == len(lexed) else lexed
+    closers = _comment_closers(quoted)
+    scripts: list[str] = []
+    reading = False
+    resume = -1
+    for j, word in enumerate(lexed):
+        if j <= resume:
+            continue
+        name = _powershell_switch(word.strip())
+        if (skipped := _skipped_to(quoted, j, closers)) is not None:
+            resume = skipped
+        elif _is_operator(quoted[j]):
+            reading = False
+        elif _program(word) in _POWERSHELLS:
+            reading = True
+        elif not (reading and name):
+            continue
+        elif not _is_encoded_command_switch(name):
+            reading = not (_is_script_switch('pwsh', word.strip()) or 'file'.startswith(name))
+        elif (value := _encoded_value(quoted, j)) is not None:
+            scripts.append(_decoded_script(_script_text(quoted[value])))
+            resume = value
+    return scripts
 
 
 def _evaluated_scripts(program: str, raw: list[str], index: int) -> list[str] | None:

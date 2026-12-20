@@ -5,7 +5,7 @@ import io
 import json
 import os
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -572,7 +572,13 @@ async def test_rotation_and_deletion_forget_left_conversations(
 async def test_switching_keeps_the_roots_of_conversations_other_live_sessions_hold(recorder: Recorder) -> None:
     session_id = 'other'
     held = ['other']
-    live = SimpleNamespace(listing=lambda: [SimpleNamespace(session_id=held_id) for held_id in held])
+
+    def subscribe(listener: Callable[[], None]) -> Callable[[], None]:
+        return lambda: None
+
+    live = SimpleNamespace(
+        listing=lambda: [SimpleNamespace(session_id=held_id) for held_id in held], subscribe=subscribe
+    )
     plugin = load_logfire(
         PluginHost(
             name='observability',
@@ -712,8 +718,8 @@ async def test_git_email_gives_up_while_git_is_looked_up(monkeypatch: pytest.Mon
 
 async def test_a_tracing_started_twice_records_a_run_error_once() -> None:
     tracing = SessionTracing(instance=logfire.Logfire(), session_id=lambda: None)
-    tracing.start(None)
-    tracing.start(None)
+    tracing.start()
+    tracing.start()
     error = ValueError('boom')
 
     async def handler() -> AgentRunResult[None]:
@@ -730,7 +736,7 @@ async def test_a_tracing_started_twice_records_a_run_error_once() -> None:
 
 async def test_raised_in_run_matches_only_errors_that_left_a_run() -> None:
     tracing = SessionTracing(instance=logfire.Logfire(), session_id=lambda: None)
-    tracing.start(None)
+    tracing.start()
     first, second = ValueError('first'), ValueError('second')
 
     async def failing(error: Exception) -> None:

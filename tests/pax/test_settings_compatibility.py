@@ -20,13 +20,15 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWritte
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
+from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserSettings
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
-from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
-from pydantic_ai_pax.builtin_plugins.notion import NotionSource
+from pydantic_ai_pax.builtin_plugins.notion import NotionSettings, NotionSource
 from pydantic_ai_pax.builtin_plugins.ordinal import OrdinalSource
+from pydantic_ai_pax.builtin_plugins.pylon import PylonSettings
 from pydantic_ai_pax.builtin_plugins.workspaces import WorkspacesSettings, WorkspacesSource
 from pydantic_ai_pax.cli.cli import _settings_for  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli.command_context import CommandContext
@@ -50,6 +52,7 @@ from pydantic_ai_pax.models.model_settings import model_settings_from_json
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
 from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -318,7 +321,7 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().permissions == 'auto'
     # Older databases show the model in delegated-task rows unless the user turns it off.
     assert store.load().task_models is True
-    # Databases from before `/system_prompt` add no instructions of the user's own.
+    # Databases from before `/system-prompt` add no instructions of the user's own.
     assert store.load().instructions == ''
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
@@ -632,6 +635,21 @@ def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Pa
         connection.execute("INSERT INTO settings VALUES ('sessions.import_external', 'false')")
     loaded = SettingsStore(path).load()
     assert loaded.session_import_external is False and loaded.session_namer is False
+
+
+def test_sessions_accept_messages_is_on_for_databases_from_before_the_setting(tmp_path: Path) -> None:
+    """Older databases have no `sessions.accept_messages` row, so live sessions take messages; a saved `false` holds.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.set('sessions.naming', False)
+    assert store.load().session_accept_messages is True
+    store.set('sessions.accept_messages', False)
+    store.set('sessions.import_external', False)
+    loaded = SettingsStore(path).load()
+    assert loaded.session_accept_messages is False and loaded.session_namer is False
 
 
 def test_transcript_display_defaults_to_full_and_persists_compact(tmp_path: Path) -> None:
@@ -1055,6 +1073,157 @@ def test_saved_coder_declarations_keep_delegation_off(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize('domains', [[], ['']])
+def test_saved_blank_browser_domains_fail_closed_and_are_kept(tmp_path: Path, domains: list[str]) -> None:
+    """A `browser` saved with no domains, which allowed no host, fails to load with a fix instead of allowing every host.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    store = SettingsStore(tmp_path / 'settings.db')
+    settings = {'allowed_domains': domains}
+    declaration = {'id': 'browser', 'factory': 'pydantic_ai_pax.builtin_plugins.browser', 'settings': settings}
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('browser', json.dumps(declaration)))
+    [saved] = [plugin for plugin in store.plugins() if plugin.id == 'browser']
+    assert saved.settings == settings
+    with pytest.raises(ValidationError, match='Name at least one domain, or reset to allow every public host'):
+        CDPBrowserSettings.model_validate(saved.settings)
+
+
+def test_saved_cdp_browser_and_playwright_browser_follow_the_browser_name(tmp_path: Path) -> None:
+    """Saved `cdp_browser` rows surface as `browser` (keeping `cdp_browser` on disk), and legacy Playwright rows migrate disabled.
+
+    Not a VCR test: local settings persistence and factory migration make no model request.
+    """
+    cdp_path = tmp_path / 'cdp.db'
+    legacy_cdp = (
+        '{"id":"cdp_browser","factory":"pydantic_clai2.builtin_plugins.cdp_browser","enabled":true,'
+        '"settings":{"headless":false,"chrome_path":"/opt/chrome","chrome_sandbox":false}}'
+    )
+    with closing(sqlite3.connect(cdp_path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('cdp_browser', legacy_cdp))
+    store = SettingsStore(cdp_path)
+    [saved] = store.plugins()
+    assert saved.id == 'browser' and saved.enabled is True
+    assert saved.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
+    assert CDPBrowserSettings.model_validate(saved.settings).chrome_path == '/opt/chrome'
+    # Saving back keeps the stored id as `cdp_browser` so older builds keep sharing preferences.
+    store.save_plugin(saved.model_copy(update={'enabled': False}))
+    with closing(sqlite3.connect(store.path)) as connection:
+        rows = connection.execute('SELECT id FROM plugins').fetchall()
+    assert rows == [('cdp_browser',)]
+
+    # A legacy Playwright `browser` row upgrades its factory to `cdp_browser` with `enabled=False` and migrates `chromium_sandbox`.
+    pw_path = tmp_path / 'playwright.db'
+    legacy_pw = (
+        '{"id":"browser","factory":"pydantic_clai2.builtin_plugins.browser","enabled":true,'
+        '"settings":{"headless":false,"chromium_sandbox":false,"allowed_domains":["example.com"]}}'
+    )
+    with closing(sqlite3.connect(pw_path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('browser', legacy_pw))
+    pw_store = SettingsStore(pw_path)
+    [pw_saved] = pw_store.plugins()
+    process = ProcessPlugins(store=pw_store, builtin=DEFAULT_PLUGINS)
+    upgraded = process.upgrade(pw_saved)
+    assert upgraded.id == 'browser' and upgraded.enabled is False
+    assert upgraded.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
+    assert upgraded.settings == {'headless': False, 'chrome_sandbox': False, 'allowed_domains': ['example.com']}
+    validated = CDPBrowserSettings.model_validate(upgraded.settings)
+    assert (validated.headless, validated.chrome_sandbox, validated.allowed_domains) == (False, False, ['example.com'])
+    # Re-enabling persists the upgraded factory and renamed `chrome_sandbox` key under `cdp_browser` so older builds load it cleanly.
+    pw_store.save_plugin(upgraded.model_copy(update={'enabled': True}))
+    [re_enabled] = pw_store.plugins()
+    assert process.upgrade(re_enabled).enabled is True
+    assert re_enabled.settings == {'headless': False, 'chrome_sandbox': False, 'allowed_domains': ['example.com']}
+    with closing(sqlite3.connect(pw_path)) as connection:
+        [(stored_json,)] = connection.execute(
+            'SELECT declaration FROM plugins WHERE id = ?', ('cdp_browser',)
+        ).fetchall()
+    stored_settings = json.loads(stored_json)['settings']
+    assert stored_settings['chrome_sandbox'] is False
+    assert 'chromium_sandbox' not in stored_settings
+    # Upgrading a Playwright row without `chromium_sandbox` preserves its settings as is and disables it.
+    plain_pw = PluginSettings(
+        id='browser',
+        factory='pydantic_ai_pax.builtin_plugins.browser',
+        enabled=True,
+        settings={'headless': True},
+    )
+    plain_upgraded = process.upgrade(plain_pw)
+    assert plain_upgraded.enabled is False
+    assert plain_upgraded.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
+    assert plain_upgraded.settings == {'headless': True}
+    # When both `chromium_sandbox` and `chrome_sandbox` are present, `chrome_sandbox` wins and `chromium_sandbox` is dropped.
+    both_keys_pw = PluginSettings(
+        id='browser',
+        factory='pydantic_ai_pax.builtin_plugins.browser',
+        enabled=True,
+        settings={'chromium_sandbox': False, 'chrome_sandbox': True},
+    )
+    assert process.upgrade(both_keys_pw).settings == {'chrome_sandbox': True}
+
+
+def test_cdp_browser_wins_over_retired_playwright_browser_but_not_custom_browser(tmp_path: Path) -> None:
+    """When both `cdp_browser` and retired Playwright `browser` rows exist, `cdp_browser` wins; a custom `browser` stays.
+
+    Not a VCR test: local SQLite conflict resolution makes no model request.
+    """
+    legacy_cdp = (
+        '{"id":"cdp_browser","factory":"pydantic_clai2.builtin_plugins.cdp_browser","enabled":true,'
+        '"settings":{"headless":false,"chrome_path":"/opt/chrome","chrome_sandbox":false}}'
+    )
+    legacy_pw = (
+        '{"id":"browser","factory":"pydantic_clai2.builtin_plugins.browser","enabled":false,'
+        '"settings":{"headless":true,"chromium_sandbox":true}}'
+    )
+    both_path = tmp_path / 'both.db'
+    store = SettingsStore(both_path)
+    # Even when an older build writes a retired Playwright `browser` row AFTER the store was initialized, `cdp_browser` wins.
+    with closing(sqlite3.connect(both_path)) as connection, connection:
+        connection.executemany(
+            'INSERT INTO plugins VALUES (?, ?)',
+            [('cdp_browser', legacy_cdp), ('browser', legacy_pw)],
+        )
+        connection.executemany(
+            'INSERT INTO plugin_requirements VALUES (?, ?)',
+            [('cdp_browser', '{"chrome_path":["cdp.v1"]}'), ('browser', '{"headless":["browser.v1"]}')],
+        )
+
+    [saved] = store.plugins()
+    assert saved.id == 'browser' and saved.enabled is True
+    assert saved.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
+    assert saved.settings == {'headless': False, 'chrome_path': '/opt/chrome', 'chrome_sandbox': False}
+    assert store.plugin_requirements('browser') == {'chrome_path': ['cdp.v1']}
+    # Saving back preserves `cdp_browser`'s settings & requirements and clears the stale retired `browser` row.
+    store.save_plugin(saved.model_copy(update={'enabled': False}))
+    [resaved] = store.plugins()
+    assert resaved.settings == {'headless': False, 'chrome_path': '/opt/chrome', 'chrome_sandbox': False}
+    assert store.plugin_requirements('browser') == {'chrome_path': ['cdp.v1']}
+    with closing(sqlite3.connect(both_path)) as connection:
+        assert connection.execute('SELECT id FROM plugins').fetchall() == [('cdp_browser',)]
+        assert connection.execute('SELECT id FROM plugin_requirements').fetchall() == [('cdp_browser',)]
+
+    # A custom plugin declared under `browser` (not the retired built-in) still takes precedence over `cdp_browser`.
+    custom_browser = (
+        '{"id":"browser","factory":"pydantic_ai_harness.playwright:PlaywrightBrowser","enabled":true,"settings":{}}'
+    )
+    custom_path = tmp_path / 'custom.db'
+    custom_store = SettingsStore(custom_path)
+    with closing(sqlite3.connect(custom_path)) as connection, connection:
+        connection.executemany(
+            'INSERT INTO plugins VALUES (?, ?)',
+            [('cdp_browser', legacy_cdp), ('browser', custom_browser)],
+        )
+        connection.execute('INSERT INTO plugin_requirements VALUES (?, ?)', ('browser', '{"custom":["custom.v1"]}'))
+    [kept] = custom_store.plugins()
+    assert kept.id == 'browser' and kept.factory == 'pydantic_ai_harness.playwright:PlaywrightBrowser'
+    assert custom_store.plugin_requirements('browser') == {'custom': ['custom.v1']}
+
+
 def test_database_without_requirement_tags_loads_unchanged(tmp_path: Path) -> None:
     """A database from before requirement tags, written as those builds wrote it, keeps every setting."""
     path = tmp_path / 'config.db'
@@ -1270,6 +1439,44 @@ def test_existing_observability_rows_are_coalesced(tmp_path: Path, with_legacy: 
         )
 
 
+def test_saving_observability_keeps_the_tags_of_the_row_it_reads(tmp_path: Path) -> None:
+    """Tags on the `observability` row that `plugins()` prefers survive saving it back under `logfire`."""
+    store = SettingsStore(tmp_path / 'config.db')
+    current = PluginSettings(id='observability', factory='custom_tracing', settings={'mode': 'fancy', 'color': 'red'})
+    legacy = PluginSettings(id='logfire', factory='pydantic_clai2.builtin_plugins.logfire', enabled=False)
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        for plugin in (current, legacy):
+            connection.execute('INSERT INTO plugins VALUES (?, ?)', (plugin.id, plugin.model_dump_json()))
+        connection.execute('INSERT INTO plugin_requirements VALUES (?, ?)', (current.id, '{"mode":["fancy-mode"]}'))
+    assert store.plugin_requirements('observability') == {'mode': ['fancy-mode']}
+    store.update_plugin_requirements(current, requires={'color': frozenset({'color-mode'})})
+    expected = {'mode': ['fancy-mode'], 'color': ['color-mode']}
+    assert store.plugin_requirements('observability') == expected
+    store.save_plugin(current.model_copy(update={'enabled': False}))
+    assert store.plugin_requirements('observability') == expected
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute('SELECT id FROM plugin_requirements').fetchall() == [('logfire',)]
+
+
+@pytest.mark.parametrize('overwrite', [True, False])
+def test_save_plugin_reads_and_writes_in_one_immediate_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overwrite: bool
+) -> None:
+    """A deferred read-modify-write would fail at once with `SQLITE_BUSY` on its write, or merge stale tags."""
+    store = SettingsStore(tmp_path / 'config.db')
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(database: Path, timeout: float) -> sqlite3.Connection:
+        connection = connect(database, timeout=timeout)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, 'connect', traced)
+    store.save_plugin(PluginSettings(id='p', factory='p'), overwrite=overwrite)
+    assert statements[0] == 'BEGIN IMMEDIATE'
+
+
 def test_plugin_alias_coalescing_rolls_back_on_failure(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     plugin = PluginSettings(id='observability', factory='custom_tracing')
@@ -1376,18 +1583,22 @@ async def test_saved_skill_folders_load_in_builds_with_and_without_the_feature(
 
 
 @pytest.mark.parametrize(
-    ('stored', 'supported', 'background_start'),
+    ('stored', 'ignored'),
     [
-        ('{"threshold": 0.7}', True, None),
-        ('{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}', True, 0.9),
-        ('{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}', False, None),
+        ('{"threshold": 0.7}', None),
+        (
+            '{"threshold": 0.7, "background_compaction": true, "background_start": 0.9}',
+            'compaction: ignored saved background_compaction, background_start (needs compaction-background); '
+            'using defaults.',
+        ),
     ],
-    ids=['saved-before-background-compaction', 'this-build', 'build-without-background-compaction'],
+    ids=['saved-without-background-compaction', 'saved-by-a-build-with-background-compaction'],
 )
-async def test_saved_background_compaction_loads_in_builds_with_and_without_the_feature(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stored: str, supported: bool, background_start: float | None
+async def test_saved_background_compaction_is_ignored_and_kept_for_older_builds(
+    tmp_path: Path, stored: str, ignored: str | None
 ) -> None:
-    """A `compaction` saved before background compaction keeps it off; a build lacking the feature drops it."""
+    """Background compaction is gone: a saved setting for it is ignored, and kept for the builds that still read it."""
+    assert 'compaction-background' not in features.SUPPORTED_FEATURES
     store = SettingsStore(tmp_path / 'settings.db')
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
@@ -1399,13 +1610,12 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
             ),
         )
     if 'background' in stored:
+        # As the builds that had background compaction saved it.
         requires = frozenset({'compaction-background'})
         store.save_plugin(
             store.plugins()[0], requires={'background_compaction': requires, 'background_start': requires}
         )
     saved = store.plugins()
-    if not supported:
-        monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-background'})
     loader: PluginLoader[None] = PluginLoader(
         store=store,
         console=Console(file=io.StringIO(), width=200),
@@ -1419,14 +1629,20 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
     threshold, chain, *_ = entry.loaded.capabilities
     assert await compacts_past_share(threshold, 0.7)
-    assert isinstance(chain, FallbackCompaction) and chain.background_start == background_start
-    assert entry.ignored == (
-        None
-        if supported
-        else 'compaction: ignored saved background_compaction, background_start (needs compaction-background); '
-        'using defaults.'
-    )
+    assert isinstance(chain, FallbackCompaction)
+    assert entry.ignored == ignored
     assert store.plugins() == saved
+
+    await loader.save_settings('compaction', CompactionSettings(threshold=0.6))
+
+    [declaration] = store.plugins()
+    background = {key: value for key, value in json.loads(stored).items() if key.startswith('background')}
+    assert declaration.settings == {'threshold': 0.6, **background}
+    assert store.plugin_requirements('compaction') == (
+        {'background_compaction': ['compaction-background'], 'background_start': ['compaction-background']}
+        if background
+        else None
+    )
     await loader.close('exit')
 
 
@@ -1490,12 +1706,16 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
     await loader.close('exit')
 
 
-@pytest.mark.parametrize(('chosen', 'older'), [('reset', 'summarization'), ('truncation', 'truncation')])
+@pytest.mark.parametrize(
+    ('chosen', 'feature'),
+    [('reset', 'compaction-reset'), ('sliding_window', None), ('summarization', None)],
+)
 async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: str, older: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chosen: str, feature: str | None
 ) -> None:
     """Choosing `reset` tags it as it is saved, so a build without it summarizes instead of failing to load
-    `compaction`; another strategy is saved untagged, and such a build keeps it."""
+    `compaction`; `sliding_window` is saved untagged as `truncation`, and `summarization` untagged, so such a build
+    keeps them."""
     store = SettingsStore(tmp_path / 'settings.db')
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute(
@@ -1526,10 +1746,12 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
     assert entry.loaded.plugin.settings.strategy == chosen
     assert stored_requirements(store.plugin_requirements('compaction'), {'strategy': chosen}) == (
-        {'strategy': frozenset({'compaction-reset'})} if chosen == 'reset' else {}
+        {'strategy': frozenset({feature})} if feature else {}
     )
     await this_build.close('exit')
     saved = store.plugins()
+    [stored] = [plugin for plugin in saved if plugin.id == 'compaction']
+    assert stored.settings['strategy'] == ('truncation' if chosen == 'sliding_window' else chosen)
 
     monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-reset'})
     older_build = build()
@@ -1537,9 +1759,9 @@ async def test_a_strategy_chosen_in_the_menu_loads_in_builds_without_reset(
 
     [entry] = [entry for entry in older_build.entries() if entry.name == 'compaction']
     assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
-    assert entry.loaded.plugin.settings.strategy == older
+    assert entry.loaded.plugin.settings.strategy == ('summarization' if feature else chosen)
     assert entry.ignored == (
-        'compaction: ignored saved strategy (needs compaction-reset); using defaults.' if chosen == 'reset' else None
+        f'compaction: ignored saved strategy (needs {feature}); using defaults.' if feature else None
     )
     assert store.plugins() == saved
     await older_build.close('exit')
@@ -1738,9 +1960,9 @@ async def test_saving_mcp_settings_tags_the_servers_being_saved(
             plugin.host.save_settings(settings)
         assert (plugin not in this_build.loaded_plugins()) is reloads
 
-    # A save writes every field, so even a server that sets neither on-demand key is stored with both.
+    # A save writes every field, so even a server that sets none of the on-demand keys is stored with all of them.
     await save(MCPSettings(servers={'docs': StdioServer(type='stdio', command='docs')}))
-    assert store.plugin_requirements('mcp') == {'servers': ['mcp-defer-loading']}
+    assert store.plugin_requirements('mcp') == {'servers': ['mcp-authority', 'mcp-defer-loading']}
     with monkeypatch.context() as patched:
         patched.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'mcp-defer-loading'})
         older = loader()
@@ -2020,12 +2242,14 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     await first.load_all()
     [entry] = [entry for entry in first.entries() if entry.name == 'coder']
     assert entry.loaded is not None
-    assert entry.loaded.plugin.host.settings(CoderSettings).session_recall is True
+    assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is True
     source = CoderSource(entry.loaded.plugin.host)
-    source.apply(next(row for row in source.rows() if row.key == 'session_recall'), 'false')
+    source.apply(next(row for row in source.rows() if row.key == 'conversation_search'), 'false')
     await first.close('exit')
     requirements = store.plugin_requirements('coder')
     assert isinstance(requirements, dict) and requirements['session_recall'] == ['coder-session-recall']
+    assert store.plugins()[0].settings['session_recall'] is False, 'saved under the key older builds read'
+    assert 'conversation_search' not in store.plugins()[0].settings
 
     if not supported:
         monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'coder-session-recall'})
@@ -2034,7 +2258,7 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
     await second.load_all()
     [entry] = [entry for entry in second.entries() if entry.name == 'coder']
     assert entry.loaded is not None
-    assert entry.loaded.plugin.host.settings(CoderSettings).session_recall is (not supported)
+    assert entry.loaded.plugin.host.settings(CoderSettings).conversation_search is (not supported)
     assert entry.ignored == (
         None if supported else 'coder: ignored saved session_recall (needs coder-session-recall); using defaults.'
     )
@@ -2143,9 +2367,9 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     loaded = entries['coder'].loaded
     old = entries['older'].loaded
     assert loaded is not None and old is not None
-    assert bool(loaded.plugin.host.settings(CoderSettings).delegate_models) is supported
+    assert bool(loaded.plugin.host.settings(CoderSettings).sub_agent_models) is supported
     assert loaded.plugin.host.settings(CoderSettings).review_agent is review_supported
-    assert old.plugin.host.settings(CoderSettings).delegate_models == {}
+    assert old.plugin.host.settings(CoderSettings).sub_agent_models == {}
     assert old.plugin.host.settings(CoderSettings).review_agent is False
     source = CoderSource(loaded.plugin.host)
     unrelated = next(row for row in source.rows() if row.key == 'unrestricted_filesystem')
@@ -2154,7 +2378,7 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
     assert store.plugins()[0].settings['delegate_models'] == original
     assert store.plugins()[0].settings['review_agent'] is True
     if supported:
-        row = next(row for row in source.rows() if row.key == 'delegate_models')
+        row = next(row for row in source.rows() if row.key == 'sub_agent_models')
         saved = store.plugins()
         with pytest.raises(ValidationError):
             source.apply(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"bad"}}}')
@@ -2301,6 +2525,35 @@ def test_project_cannot_register_worktree_commands(tmp_path: Path) -> None:
         load_project_settings(tmp_path)
 
 
+def test_keeping_a_worktree_forgets_checkouts_that_are_gone(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    gone, kept, new = tmp_path / 'gone', tmp_path / 'kept', tmp_path / 'new'
+    gone.mkdir()
+    kept.mkdir()
+    store.keep_worktree(gone, checkout='gone')
+    store.keep_worktree(kept, checkout='kept')
+    gone.rmdir()
+    store.keep_worktree(new, checkout='new')
+    assert (store.kept_worktree(gone), store.kept_worktree(kept), store.kept_worktree(new)) == (None, 'kept', 'new')
+
+
+@pytest.mark.skipif(
+    os.name == 'nt' or getattr(os, 'geteuid', lambda: 1)() == 0,
+    reason='POSIX mode bits must apply to this process.',
+)
+def test_an_unreadable_kept_worktree_does_not_block_keeping_another(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    locked = tmp_path / 'locked'
+    (locked / 'checkout').mkdir(parents=True)
+    store.keep_worktree(locked / 'checkout', checkout='old')
+    locked.chmod(0)
+    try:
+        store.keep_worktree(tmp_path / 'new', checkout='new')
+    finally:
+        locked.chmod(0o755)
+    assert store.kept_worktree(tmp_path / 'new') == 'new'
+
+
 def test_kept_worktrees_preserve_existing_database(tmp_path: Path) -> None:
     """The additive table leaves version-1 settings readable and survives unrelated writes."""
     path = tmp_path / 'config.db'
@@ -2438,7 +2691,12 @@ def test_database_from_before_folder_trust_keeps_its_settings_and_trusts_nothing
     store = SettingsStore(path)
     assert store.workspace_trust(tmp_path) is None
     store.set_workspace_trust(tmp_path, trusted=True)
+    assert not store.deferred_plugins('chat')
+    store.defer_plugin('chat', 'greeter')
     reopened = SettingsStore(path)
+    assert reopened.deferred_plugins('chat') == {'greeter'}
+    reopened.delete_plugin('greeter')
+    assert not store.deferred_plugins('chat')
     assert reopened.workspace_trust(tmp_path) is True
     assert reopened.overrides() == {'model': 'test'}
     with closing(sqlite3.connect(path)) as connection:
@@ -2454,10 +2712,10 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     previous = store.overrides()
     assert previous == {'display.thinking': False}
     assert store.load().input_bindings == InputBindings()
-    assert store.load().busy_delivery == 'after-turn'
+    assert store.load().busy_delivery == 'next-checkpoint', 'busy prompts steer by default'
     assert store.load().question_placement == 'picker'
     assert store.load().keyboard_labels == 'neutral', 'a store saved before input settings existed loads'
-    store.set('input.busy_delivery', 'next-checkpoint')
+    store.set('input.busy_delivery', 'after-turn')
     store.set('input.questions', 'composer')
     store.set('input.keyboard_labels', 'mac')
     store.set('input.question_submit', 'answer')
@@ -2465,7 +2723,7 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     reopened = SettingsStore(store.path)
     assert reopened.load().keyboard_labels == 'mac'
     assert reopened.load().question_submit == 'answer'
-    assert reopened.load().busy_delivery == 'next-checkpoint'
+    assert reopened.load().busy_delivery == 'after-turn', 'a saved after-turn outlives the new default'
     assert reopened.load().question_placement == 'composer'
     assert reopened.load().input_bindings == InputBindings(
         send='ctrl-s', steer='alt-enter', newline='shift-enter', question='f2', queue='f4'
@@ -2821,3 +3079,23 @@ def test_settings_store_uses_sqlite_creation_without_chmod_on_windows(
         store = SettingsStore(path)
     assert existed_before_connect == [False]
     assert store.load() == Settings()
+
+
+@pytest.mark.parametrize('name', ['notion', 'pylon'])
+@pytest.mark.parametrize(('saved', 'read_only'), [({'read_only': False}, False), ({}, True)])
+def test_saved_read_only_choice_survives_the_read_only_default(
+    tmp_path: Path, name: str, saved: dict[str, JsonValue], read_only: bool
+) -> None:
+    """Declarations saved before tools defaulted to read-only keep an explicit `read_only: false`.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(
+        PluginSettings(id=name, factory=f'pydantic_ai_pax.builtin_plugins.{name}', enabled=True, settings=saved)
+    )
+    [stored] = store.plugins()
+    settings = PluginHost[None](name=name, console=Console(), settings=stored.settings).settings(
+        NotionSettings if name == 'notion' else PylonSettings
+    )
+    assert settings.read_only is read_only

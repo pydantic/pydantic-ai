@@ -262,7 +262,7 @@ async def main(root: Path, mode: str) -> None:
 async def transcript_reload(root: Path) -> None:
     """Reload live transcript instances, including their nested lines and Markdown streams."""
     import pydantic_ai_pax.app as app
-    from pydantic_ai_pax.runtime.reloading import reload_clai
+    from pydantic_ai_pax.runtime.reloading import reload_pax
     from pydantic_ai_pax.ui.prompt import prompt_transcript
 
     transcript = prompt_transcript.TranscriptBuffer(max_lines=6, max_chars=100)
@@ -279,7 +279,7 @@ async def transcript_reload(root: Path) -> None:
     output = io.StringIO()
     for _ in range(2):
         previous_type = type(transcript)
-        shell = reload_clai(
+        shell = reload_pax(
             lambda: app.create_shell(
                 agent,
                 deps=None,
