@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
@@ -111,6 +112,20 @@ class Summarize(AbstractCapability[AgentDepsT]):
         standing = [p for p in request.messages[0].parts if isinstance(p, SystemPromptPart)]
         opening = ModelRequest(parts=[*standing, part])
         return CompactionResult(messages=[opening, request.messages[-1]], part=part, handler='summarize')
+
+
+class _RecordCounted(FunctionModel):
+    """A function model that counts 500 input tokens ahead of a record request, and 10 ahead of any other."""
+
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        last = messages[-1].parts[-1]
+        asks_for_record = isinstance(last, UserPromptPart) and '<compaction>' in str(last.content)
+        return RequestUsage(input_tokens=500 if asks_for_record else 10)
 
 
 def _rejects_records(response: ModelResponse) -> bool:
@@ -675,6 +690,65 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
                 usage_limits=UsageLimits(output_tokens_limit=10),
             )
         assert summarize.calls == 0
+
+    async def test_automatic_leaves_a_record_request_over_a_counted_token_limit_to_the_next_handler(self):
+        """With `count_tokens_before_request`, the record request is counted first and isn't sent over the limit."""
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run(
+            'next',
+            message_history=history(),
+            compact={'reason': 'threshold'},
+            usage_limits=UsageLimits(per_request_input_tokens_limit=100, count_tokens_before_request=True),
+        )
+
+        assert recorder.compactions == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    async def test_manual_is_stopped_by_a_counted_token_limit(self):
+        recorder = Recorder()
+        agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction()])
+
+        with pytest.raises(UsageLimitExceeded, match='per_request_input_tokens_limit of 100'):
+            await agent.run(
+                'next',
+                message_history=history(),
+                compact=True,
+                usage_limits=UsageLimits(per_request_input_tokens_limit=100, count_tokens_before_request=True),
+            )
+        assert recorder.compactions == []
+
+    async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
+        recorder = Recorder()
+        agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction()])
+
+        result = await agent.run(
+            'next',
+            message_history=history(),
+            compact=True,
+            usage_limits=UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True),
+        )
+
+        assert len(recorder.compactions) == 1
+        assert [record.handler for record in result.compactions] == ['in_context']
+
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    async def test_records_a_record_request_over_a_counted_token_limit_on_a_span(self, capfire: CaptureLogfire):
+        agent = Agent(_RecordCounted(Recorder()), capabilities=[InContextCompaction(), Summarize()])
+        agent.instrument = InstrumentationSettings()
+
+        await agent.run(
+            'next',
+            message_history=history(),
+            compact={'reason': 'threshold'},
+            usage_limits=UsageLimits(per_request_input_tokens_limit=100, count_tokens_before_request=True),
+        )
+
+        [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
+        assert span['attributes']['compaction.skipped'] == 'usage_limit'
+        assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.UsageLimitExceeded'
 
     async def test_keeps_pinned_parts_after_the_summary(self):
         recorder = Recorder(record='<summary>s</summary>')

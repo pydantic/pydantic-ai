@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
 from typing import Literal
@@ -12,7 +13,7 @@ from typing import Literal
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
     CapabilityPart,
@@ -227,7 +228,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     estimated smaller. A `'context_overflow'` is always left to it, since this request carries the whole history.
     The record request counts as a request of the run, against its `request_limit` too, and on a compaction asked for
     automatically (any reason but `'manual'` or `'context_overflow'`) it's not made when it would leave no request after
-    the one being compacted for.
+    the one being compacted for. With `count_tokens_before_request`, its input tokens are counted ahead of it and
+    checked against the run's token limits: over one, an automatic compaction leaves the request to the next
+    capability that compacts, and a `'manual'` one raises.
 
     ```python
     from pydantic_ai import Agent
@@ -332,10 +335,27 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         parameters = _current_instructions(_text_parameters(conversation.parameters, model), messages[-1])
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
         sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
+        settings = _text_settings(conversation.settings, parameters)
         # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
         # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
         if (limits := request_step_usage_limits(ctx)) is not None:  # pragma: no branch
             limits.check_before_request(nested_usage(ctx).usage)
+            if limits.count_tokens_before_request:
+                # The record request carries the whole history, so it's the one most likely to be over a token limit:
+                # counted ahead of it, as core counts the run's own requests.
+                counted = await model.count_tokens(sent, settings, parameters)
+                usage = deepcopy(nested_usage(ctx).usage)
+                usage.incr(counted)
+                try:
+                    limits.check_per_request_input_tokens(counted.input_tokens)
+                    limits.check_tokens(usage)
+                except UsageLimitExceeded as error:
+                    if is_manual(request.reason):
+                        raise
+                    record_failed_compaction(
+                        ctx, strategy=self.strategy_id, skipped='usage_limit', error=error, messages=messages
+                    )
+                    return None
         reservation = RequestReservation(ctx.usage)
         if ctx.usage_limits is not None:  # pragma: no branch
             reservation.reserve(ctx.usage_limits)
@@ -343,7 +363,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             response = await model_request(
                 model,
                 sent,
-                model_settings=_text_settings(conversation.settings, parameters),
+                model_settings=settings,
                 model_request_parameters=parameters,
                 instrument=False,
             )
