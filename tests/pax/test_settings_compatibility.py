@@ -1157,6 +1157,14 @@ def test_saved_cdp_browser_and_playwright_browser_follow_the_browser_name(tmp_pa
     assert plain_upgraded.enabled is False
     assert plain_upgraded.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
     assert plain_upgraded.settings == {'headless': True}
+    # When both `chromium_sandbox` and `chrome_sandbox` are present, `chrome_sandbox` wins and `chromium_sandbox` is dropped.
+    both_keys_pw = PluginSettings(
+        id='browser',
+        factory='pydantic_ai_pax.builtin_plugins.browser',
+        enabled=True,
+        settings={'chromium_sandbox': False, 'chrome_sandbox': True},
+    )
+    assert process.upgrade(both_keys_pw).settings == {'chrome_sandbox': True}
 
 
 def test_cdp_browser_wins_over_retired_playwright_browser_but_not_custom_browser(tmp_path: Path) -> None:

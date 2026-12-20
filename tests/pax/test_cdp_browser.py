@@ -381,8 +381,8 @@ def test_settings_validation() -> None:
         CDPBrowserSettings.model_validate({'allowed_domains': []})
     with pytest.raises(ValidationError):
         CDPBrowserSettings.model_validate({'chrome_path': '   '})
-    assert CDPBrowserSettings.model_validate({'chromium_sandbox': False}).chrome_sandbox is False
-    assert CDPBrowserSettings.model_validate({'chromium_sandbox': False, 'chrome_sandbox': True}).chrome_sandbox is True
+    with pytest.raises(ValidationError):
+        CDPBrowserSettings.model_validate({'chromium_sandbox': False})
     assert CDPBrowserSettings.model_validate(CDPBrowserSettings()) == CDPBrowserSettings()
 
 
