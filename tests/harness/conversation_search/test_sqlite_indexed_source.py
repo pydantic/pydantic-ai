@@ -1119,6 +1119,28 @@ class TestStoredMessages:
         assert all(after[sha256] != hash_ for sha256, hash_ in before.items())
         assert _rows(database, format_sql) != previous
 
+    async def test_the_index_is_rendered_again_when_a_release_renders_messages_differently(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the QUOKKA question'), _reply('an answer')], minute=1)
+        assert 'QUOKKA' in await _search(_toolset(store), 'quokka')
+        format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
+        previous = _rows(database, format_sql)
+
+        def later_release(message: ModelMessage, *, terms: frozenset[str] | None) -> str:
+            # A release whose rendering of every message differs, here by an extra word.
+            return 'the quokka newword'
+
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts.format_message', later_release)
+
+        assert 'QUOKKA' in await _search(_toolset(SqliteStepStore(database=database)), 'quokka')
+        assert _rows(database, format_sql) != previous
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words NOT LIKE '%newword%'") == [
+            (0,)
+        ]
+
     async def test_sources_on_two_releases_never_mix_their_keys(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
