@@ -28,6 +28,7 @@ with try_import() as imports_successful:
         _strict_schema_warning as strict_schema_warning,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.providers.anthropic import (
+        AnthropicJsonSchemaTransformer,
         AnthropicProvider,
         _removed_keywords,  # pyright: ignore[reportPrivateUsage]
         _restore_literal_types,  # pyright: ignore[reportPrivateUsage]
@@ -736,6 +737,42 @@ def test_removed_keywords_type_beside_literals(before: JsonValue, after: JsonVal
             {'properties': {'oneOf': {'enum': ['1'], 'type': 'string'}, 'type': {'enum': ['2'], 'type': 'string'}}},
             id='property-names',
         ),
+        pytest.param(
+            {'type': None, 'enum': ['1', '2']},
+            {'enum': ['1', '2']},
+            {'enum': ['1', '2']},
+            id='type-none',
+        ),
+        pytest.param(
+            {'type': 'object', 'enum': ['1']},
+            {'enum': ['1']},
+            {'enum': ['1']},
+            id='type-object',
+        ),
+        pytest.param(
+            {'type': 'array', 'enum': ['1']},
+            {'enum': ['1']},
+            {'enum': ['1']},
+            id='type-array',
+        ),
+        pytest.param(
+            {'anyOf': None, 'oneOf': [{'type': 'string', 'enum': ['a']}]},
+            {'anyOf': [{'enum': ['a']}]},
+            {'anyOf': [{'enum': ['a'], 'type': 'string'}]},
+            id='one-of-with-any-of-none',
+        ),
+        pytest.param(
+            {'type': ['string', 'null'], 'enum': ['1', None]},
+            {'enum': ['1', None]},
+            {'enum': ['1', None]},
+            id='list-type',
+        ),
+        pytest.param(
+            {'type': 'null', 'const': None},
+            {'const': None},
+            {'const': None, 'type': 'null'},
+            id='const-null',
+        ),
     ],
 )
 def test_restore_literal_types(before: JsonValue, after: JsonValue, expected: JsonValue):
@@ -745,3 +782,85 @@ def test_restore_literal_types(before: JsonValue, after: JsonValue, expected: Js
     """
     _restore_literal_types(before, after)
     assert after == expected
+
+
+def _drop_literal_types(node: JsonValue) -> JsonValue:
+    """Recursively strip `type` beside `enum`/`const`, simulating `anthropic` 2.x `transform_schema()`."""
+    if isinstance(node, dict):
+        result: dict[str, JsonValue] = {key: _drop_literal_types(value) for key, value in node.items()}
+        if 'enum' in result or 'const' in result:
+            result.pop('type', None)
+        return result
+    if isinstance(node, list):
+        return [_drop_literal_types(item) for item in node]
+    return node
+
+
+def _simulate_sdk_2x_transform_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_transform_schema(schema: JsonSchema) -> dict[str, JsonValue]:
+        transformed = transform_schema(schema)
+        dropped = _drop_literal_types(transformed)
+        assert isinstance(dropped, dict)
+        return dropped
+
+    monkeypatch.setattr('anthropic.transform_schema', fake_transform_schema)
+
+
+def test_walk_restores_literal_types_under_simulated_sdk_2x(monkeypatch: pytest.MonkeyPatch):
+    """`AnthropicJsonSchemaTransformer.walk()` invokes `_restore_literal_types` when `transform_schema()` drops `type`.
+
+    Unit (not VCR): simulates SDK 2.x's literal-type drop on the locked 1.x SDK so the call site is guarded on both.
+    """
+    _simulate_sdk_2x_transform_schema(monkeypatch)
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]},
+            'kind': {'type': 'string', 'const': 'a'},
+        },
+        'required': ['device_class', 'kind'],
+    }
+    transformed = AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+    assert transformed == {
+        'type': 'object',
+        'properties': {
+            'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]},
+            'kind': {'type': 'string', 'enum': ['a']},
+        },
+        'additionalProperties': False,
+        'required': ['device_class', 'kind'],
+    }
+
+
+@pytest.mark.parametrize('client_name', ['plain', 'bedrock', 'vertex'])
+def test_prepare_request_preserves_literal_type_under_simulated_sdk_2x(
+    monkeypatch: pytest.MonkeyPatch, client_name: str
+):
+    """`AnthropicModel.prepare_request()` preserves `type` beside `enum` in strict tools and `NativeOutput` across clients.
+
+    Unit (not VCR): simulates SDK 2.x's literal-type drop on the locked 1.x SDK.
+    """
+    _simulate_sdk_2x_transform_schema(monkeypatch)
+    client = {
+        'plain': lambda: AsyncAnthropic(api_key='test'),
+        'bedrock': lambda: AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1'),
+        'vertex': lambda: AsyncAnthropicVertex(project_id='p', region='us-east5', access_token='x'),
+    }[client_name]()
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=client))
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]}},
+        'required': ['device_class'],
+    }
+    prepared = _prepare(
+        model,
+        ModelRequestParameters(
+            function_tools=[_lookup('classify', True, schema)],
+            output_mode='native',
+            output_object=OutputObjectDefinition(json_schema=schema, strict=True),
+        ),
+    )
+    expected_prop: JsonValue = {'anyOf': [{'enum': ['1', '2', '3'], 'type': 'string'}, {'type': 'null'}]}
+    assert prepared.function_tools[0].parameters_json_schema['properties'] == {'device_class': expected_prop}
+    assert prepared.output_object is not None
+    assert prepared.output_object.json_schema['properties'] == {'device_class': expected_prop}
