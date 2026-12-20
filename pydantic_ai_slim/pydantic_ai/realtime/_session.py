@@ -2952,7 +2952,9 @@ class RealtimeSession:
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
+        answered_by: dict[str, str],
     ) -> _SettledToolResult:
+        """Run a tool call and send its result, collecting who answered its deferral in `answered_by`."""
         # No `execute_tool` span is created here: the `execute_tool` span is owned by the
         # `Instrumentation` capability's `wrap_tool_execute` hook, which `Agent.realtime`
         # injects into the tool runner's `ToolManager` (mirroring a classic run). That capability
@@ -2969,8 +2971,6 @@ class RealtimeSession:
             for prerequisite in execution_prerequisites:
                 await prerequisite.wait()
             await slot.take(tool_manager)
-
-        answered_by: dict[str, str] = {}
 
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
             answered_by.update(results.answered_by)
@@ -3334,6 +3334,8 @@ class RealtimeSession:
         ordered_events: bool,
     ) -> None:
         """Run a tool and feed its completion (or failure) back through the queue."""
+        # Who answered the call's deferral, kept here so a return recorded for a call that raises names them too.
+        answered_by: dict[str, str] = {}
         try:
             result_part, content, user_parts, tools_added = await self._execute_tool(
                 call_part,
@@ -3343,12 +3345,15 @@ class RealtimeSession:
                 response_continues=response_continues,
                 run_step=run_step,
                 reserved_budget=reserved_budget,
+                answered_by=answered_by,
             )
         except asyncio.CancelledError:
             # Whatever cancelled it settled the call (see `_stop_tool_calls`).
             raise
         except BaseException as e:
-            result_part = _unsettled_call_return(call_part, e)
+            result_part = replace(
+                _unsettled_call_return(call_part, e), answered_by=answered_by.get(call_part.tool_call_id)
+            )
             # Sent before the call is recorded as settled, so the core takes it as a result that went out.
             sent = await self._send_failed_result(call_part, result_part, e)
             self._complete_tool_call(call_part, result_part)
