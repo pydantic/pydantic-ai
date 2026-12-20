@@ -31,6 +31,9 @@ class _FreehandToolOutputs(ToolOutputLimits[AgentDepsT]):
     def get_toolset(self) -> None:
         return None
 
+    def _read_hint(self, ctx: RunContext[AgentDepsT], handle: str) -> str:
+        return f' Read it with `shell` at {handle!r}.'
+
 
 @dataclass
 class _FreehandCaching(AbstractCapability[AgentDepsT]):
@@ -127,7 +130,7 @@ class Freehand(CombinedCapability[AgentDepsT]):
                 allow_interactive=True,
                 tools=['shell'],
             ),
-            EditableTranscript[AgentDepsT](transcript_path=validated_path),
+            EditableTranscript[AgentDepsT](id='freehand_transcript', transcript_path=validated_path),
             _FreehandToolOutputs[AgentDepsT](
                 id='freehand_tool_output_limits',
                 bands=[

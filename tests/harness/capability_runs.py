@@ -158,19 +158,24 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
     """What the model sees of each part the calls put in the history, besides the prompt and what each call returned.
 
     `with_content` compares what each capability part says too, for calls whose content doesn't vary between runs.
-    The history is read from the request after the prompt's: a compaction puts its part in a request ahead of the
-    prompt's, which a history sent again stores as one request with it.
+    The history is read from the requests after the first response: a compaction or turn-1 `before_model_request`
+    enqueue can put parts in an adjacent request beside the prompt, which continuing a history merges into one.
     """
-    requests = [message for message in messages if isinstance(message, ModelRequest)]
-    # A sub-agent's task reaches it as the delegating agent's message, not a user prompt.
-    prompt = next(
-        i
-        for i, request in enumerate(requests)
-        if any(isinstance(p, UserPromptPart | ParentMessagePart) for p in request.parts)
-    )
+    first_response = next((i for i, message in enumerate(messages) if not isinstance(message, ModelRequest)), None)
+    if first_response is not None:
+        after_prompt = [message for message in messages[first_response + 1 :] if isinstance(message, ModelRequest)]
+    else:
+        requests = [message for message in messages if isinstance(message, ModelRequest)]
+        # A sub-agent's task reaches it as the delegating agent's message, not a user prompt.
+        prompt = next(
+            i
+            for i, request in enumerate(requests)
+            if any(isinstance(p, UserPromptPart | ParentMessagePart) for p in request.parts)
+        )
+        after_prompt = requests[prompt + 1 :]
     return [
         seen_part(part, with_content=with_content)
-        for request in requests[prompt + 1 :]
+        for request in after_prompt
         for part in request.parts
         if not isinstance(part, CARRIERS)
     ]

@@ -62,6 +62,7 @@ _HARNESS_DOCS = (
     'detect_loops',
     'e2b_sandbox',
     'file_system',
+    'freehand',
     'github',
     'google_workspace',
     'grain',

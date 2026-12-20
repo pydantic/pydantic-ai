@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, replace
@@ -9,7 +10,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from pydantic import ValidationError
 
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.exceptions import ModelHTTPError, RetryModelRequest
 from pydantic_ai.messages import (
     CapabilityPart,
@@ -22,10 +23,11 @@ from pydantic_ai.messages import (
     OperatorText,
     ToolCallPart,
     ToolReturnPart,
+    sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import Workspace
-from pydantic_ai_harness._workspace import metadata_dir
+from pydantic_ai_harness._workspace import metadata_dir, restrict_metadata_dir
 from pydantic_ai_harness.freehand._instructions import (
     DEFAULT_TRANSCRIPT_SUBDIR,
     TRANSCRIPT_FILENAME,
@@ -42,6 +44,15 @@ class FreehandTranscriptNotePart(InstructionCapabilityPart, namespace='freehand'
     """The request-scoped status note `Freehand` enqueues after loading, rejecting, or reverting a transcript edit."""
 
 
+@dataclass(frozen=True)
+class _TranscriptWriteResult:
+    """Recorded outcome of writing `transcript.json`, so durable replays keep the exact path and hash."""
+
+    workspace_path: str
+    sha256: str
+    size_bytes: int
+
+
 @dataclass
 class _TranscriptState:
     """Per-run tracking for the workspace `transcript.json` file."""
@@ -53,7 +64,6 @@ class _TranscriptState:
     last_good: list[ModelMessage] | None = None
     edit_pending: bool = False
     reverted_error: str | None = None
-    reverted_prefix_len: int | None = None
     pending_note: str | None = None
 
 
@@ -73,7 +83,7 @@ def _strip_request_scoped_parts(messages: Sequence[ModelMessage]) -> list[ModelM
             cleaned.append(message)
             continue
         kept = [part for part in message.parts if not _is_request_scoped(part)]
-        if kept:  # pragma: no branch
+        if kept:
             cleaned.append(replace(message, parts=kept) if len(kept) != len(message.parts) else message)
     return cleaned
 
@@ -128,21 +138,24 @@ def _validate_edited_messages(edited: Sequence[ModelMessage], tail: Sequence[Mod
     return _validate_tool_pairs(combined)
 
 
-async def _ensure_transcript_path(
+async def _prepare_transcript_path(
     workspace: Workspace,
     configured_path: str | None,
     conversation_id: str | None,
 ) -> str:
-    """Resolve and prepare the workspace directory holding `transcript.json`, using workspace I/O only."""
+    """Resolve and prepare the directory holding `transcript.json`, restricting default paths on POSIX."""
     if configured_path is not None:
         resolved = await workspace.resolve(configured_path)
         await workspace.make_dir(workspace.paths.dirname(resolved))
         return resolved
     base = await metadata_dir(workspace, DEFAULT_TRANSCRIPT_SUBDIR)
     if conversation_id:
-        directory = workspace.paths.join(base, safe_segment(conversation_id))
+        segment = safe_segment(conversation_id)
+        await restrict_metadata_dir(workspace, file=(DEFAULT_TRANSCRIPT_SUBDIR, segment, TRANSCRIPT_FILENAME))
+        directory = workspace.paths.join(base, segment)
         await workspace.make_dir(directory)
         return workspace.paths.join(directory, TRANSCRIPT_FILENAME)
+    await restrict_metadata_dir(workspace, file=(DEFAULT_TRANSCRIPT_SUBDIR, TRANSCRIPT_FILENAME))  # pragma: no cover
     return workspace.paths.join(base, TRANSCRIPT_FILENAME)  # pragma: no cover
 
 
@@ -177,35 +190,72 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
     Writes the current Pydantic AI message array before each request (when changed) and after a
     final response without tool calls. If the model modifies the file during a `shell` call, the
     edited array is parsed via `ModelMessagesTypeAdapter`, checked for structural/tool-pair
-    validity, and adopted with any current-turn messages appended after it. Invalid edits keep
-    the previous history and explain why; API 400/422 rejections of an edited transcript revert
-    to the snapshot taken before the edit and retry once.
+    validity, sanitized as untrusted history, and adopted with any current-turn messages appended
+    after it. Invalid edits keep the previous history and explain why; API 400/422 rejections of
+    an edited transcript revert to the snapshot taken before the edit and retry once.
     """
 
     telemetry_namespace = 'freehand'
 
     _: KW_ONLY
     transcript_path: str | None = None
+    id: str | None = None
 
     # Only model-request hooks access this state (in workflow code under durable execution);
     # tools interact with the workspace file instead, so `tool_access='refuse'` keeps it out of tool payloads.
     _state: ClassVar[CapabilityState[_TranscriptState]] = CapabilityState(_TranscriptState)
 
-    async def _write_transcript(
+    @durable_operation('write_transcript')
+    async def _write_transcript_op(
+        self,
+        ctx: RunContext[AgentDepsT],
+        messages: list[ModelMessage],
+        configured_path: str | None,
+        conversation_id: str | None,
+    ) -> _TranscriptWriteResult:
+        """Persist `messages` to `transcript.json` inside a durable unit so replays reuse the exact hash."""
+        workspace_path = await _prepare_transcript_path(ctx.workspace, configured_path, conversation_id)
+        raw = _dump_messages(messages)
+        await ctx.workspace.write_bytes(workspace_path, raw)
+        return _TranscriptWriteResult(workspace_path=workspace_path, sha256=_sha256(raw), size_bytes=len(raw))
+
+    @durable_operation('read_transcript')
+    async def _read_transcript_op(self, ctx: RunContext[AgentDepsT], workspace_path: str) -> str | None:
+        """Read `transcript.json` as base64 inside a durable unit so replays observe the same file bytes."""
+        raw = await _read_bytes_or_none(ctx.workspace, workspace_path)
+        return None if raw is None else base64.b64encode(raw).decode('ascii')
+
+    async def _persist_transcript(
         self,
         ctx: RunContext[AgentDepsT],
         state: _TranscriptState,
         messages: Sequence[ModelMessage],
     ) -> None:
-        if state.workspace_path is None:
-            state.workspace_path = await _ensure_transcript_path(
-                ctx.workspace, self.transcript_path, ctx.conversation_id
-            )
-        raw = _dump_messages(messages)
-        await ctx.workspace.write_bytes(state.workspace_path, raw)
-        state.saved_sha = _sha256(raw)
+        written = await self._write_transcript_op(ctx, list(messages), self.transcript_path, ctx.conversation_id)
+        state.workspace_path = written.workspace_path
+        state.saved_sha = written.sha256
         state.saved_len = len(messages)
-        state.saved_bytes = len(raw)
+        state.saved_bytes = written.size_bytes
+
+    def _reject_edit(
+        self,
+        ctx: RunContext[AgentDepsT],
+        state: _TranscriptState,
+        messages: list[ModelMessage],
+        disk_sha: str,
+        display_path: str,
+        reason: str,
+        detail: str,
+    ) -> list[ModelMessage]:
+        ctx.instrumentation.record_decision(
+            'freehand transcript edit rejected',
+            attributes={'pydantic_ai.freehand.reason': reason},
+        )
+        state.saved_sha = disk_sha
+        state.pending_note = (
+            f'Edited transcript at {display_path} could not be loaded ({detail}); kept previous transcript.'
+        )
+        return messages
 
     async def _adopt_edit(
         self,
@@ -216,51 +266,49 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         disk_sha: str,
     ) -> list[ModelMessage]:
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-        tail = messages[state.saved_len :]
+        tail = _strip_request_scoped_parts(messages[state.saved_len :])
         try:
             edited = ModelMessagesTypeAdapter.validate_json(raw)
         except ValidationError as error:
-            first_error = error.errors()[0]['msg']
-            ctx.instrumentation.record_decision(
-                'freehand transcript edit rejected',
-                attributes={'pydantic_ai.freehand.reason': 'validation_error'},
+            return self._reject_edit(
+                ctx, state, messages, disk_sha, display_path, 'validation_error', error.errors()[0]['msg']
             )
-            state.saved_sha = disk_sha
-            state.pending_note = (
-                f'Edited transcript at {display_path} could not be loaded ({first_error}); kept previous transcript.'
-            )
-            return messages
 
         if (problem := _validate_edited_messages(edited, tail)) is not None:
-            ctx.instrumentation.record_decision(
-                'freehand transcript edit rejected',
-                attributes={'pydantic_ai.freehand.reason': 'invalid_structure'},
-            )
-            state.saved_sha = disk_sha
-            state.pending_note = (
-                f'Edited transcript at {display_path} could not be loaded ({problem}); kept previous transcript.'
-            )
-            return messages
+            return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
+
+        sanitized = sanitize_messages(
+            edited,
+            max_authority='user',
+            strip_instructions=True,
+            strip_compaction_parts=False,
+            allowed_file_url_schemes=('http', 'https'),
+            allowed_file_url_force_download=(),
+            allow_uploaded_files=False,
+            strip_workspace_refs=True,
+            strip_provider_part_state=True,
+        )
+        if (problem := _validate_edited_messages(sanitized, tail)) is not None:
+            return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
 
         before_len = state.saved_len
         before_bytes = state.saved_bytes
-        combined = [*edited, *tail]
+        combined = [*sanitized, *tail]
         state.last_good = list(messages)
         state.edit_pending = True
-        state.reverted_prefix_len = None
         ctx.instrumentation.record_decision(
             'freehand transcript edited',
             attributes={
                 'pydantic_ai.freehand.messages_before': before_len,
-                'pydantic_ai.freehand.messages_after': len(edited),
+                'pydantic_ai.freehand.messages_after': len(sanitized),
                 'pydantic_ai.freehand.tail_messages': len(tail),
                 'pydantic_ai.freehand.bytes_before': before_bytes,
                 'pydantic_ai.freehand.bytes_after': len(raw),
             },
         )
-        await self._write_transcript(ctx, state, combined)
+        await self._persist_transcript(ctx, state, combined)
         tail_note = f'; kept {len(tail)} current-turn message(s) after it' if tail else ''
-        state.pending_note = f'Loaded edited transcript ({before_len} -> {len(edited)} messages{tail_note}).'
+        state.pending_note = f'Loaded edited transcript ({before_len} -> {len(sanitized)} messages{tail_note}).'
         return combined
 
     async def process_history(
@@ -270,19 +318,15 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
     ) -> list[ModelMessage]:
         """Adopt model edits to `transcript.json`, or sync the current history to disk."""
         state = self._state(ctx)
-        if state.reverted_prefix_len is not None and state.last_good is not None:
-            messages = [*state.last_good, *messages[state.reverted_prefix_len :]]
-            state.reverted_prefix_len = None
-            state.last_good = None
-
         if state.saved_sha is not None and state.workspace_path is not None:
-            raw = await _read_bytes_or_none(ctx.workspace, state.workspace_path)
-            if raw is not None:
+            encoded = await self._read_transcript_op(ctx, state.workspace_path)
+            if encoded is not None:
+                raw = base64.b64decode(encoded)
                 disk_sha = _sha256(raw)
                 if disk_sha != state.saved_sha:
                     return await self._adopt_edit(ctx, state, messages, raw, disk_sha)
 
-        await self._write_transcript(ctx, state, messages)
+        await self._persist_transcript(ctx, state, messages)
         return messages
 
     async def before_model_request(
@@ -324,7 +368,6 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         ):
             state.edit_pending = False
             state.reverted_error = error.message or str(error)
-            state.reverted_prefix_len = len(request_context.messages)
             ctx.instrumentation.record_decision(
                 'freehand transcript reverted',
                 attributes={'pydantic_ai.freehand.status_code': error.status_code},
@@ -337,13 +380,16 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Restore the pre-edit snapshot on disk and in the retried attempt after an API rejection."""
+        """Restore the pre-edit snapshot on disk, in run history, and in the retried attempt after an API rejection."""
         state = self._state(ctx)
         if state.reverted_error is not None and state.last_good is not None:
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-            reverted = _with_revert_note(state.last_good, display_path, state.reverted_error)
-            await self._write_transcript(ctx, state, state.last_good)
+            last_good = state.last_good
+            reverted = _with_revert_note(last_good, display_path, state.reverted_error)
+            ctx.messages[:] = last_good
+            await self._persist_transcript(ctx, state, last_good)
             state.reverted_error = None
+            state.last_good = None
             return replace(request_context, messages=reverted)
         return request_context
 
@@ -358,5 +404,5 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         state = self._state(ctx)
         state.edit_pending = False
         if not response.tool_calls:
-            await self._write_transcript(ctx, state, [*ctx.messages, response])
+            await self._persist_transcript(ctx, state, [*ctx.messages, response])
         return response

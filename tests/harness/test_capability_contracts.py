@@ -103,7 +103,7 @@ def test_every_exemption_names_a_case_the_contract_applies_to() -> None:
     assert not problems, '\n'.join(problems)
 
 
-_GENERATED_ID = re.compile(r'\b[0-9a-f]{8}(?:[0-9a-f]{24})?\b')
+_GENERATED_ID = re.compile(r'\b[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24})?\b')
 """An ID a tool generates at random, such as a `Planning` step's or a `shell` job's, which no two runs share."""
 
 _PROCESS_ID = re.compile(r'(?:(?<=PID: )|(?<=kill -- -)|(?<="pid": ))\d+')
