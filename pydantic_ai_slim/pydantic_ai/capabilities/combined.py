@@ -1547,8 +1547,7 @@ class _HeldHandler:
         self._raised: list[tuple[BaseException, object]] = []
 
     async def __call__(self, request_context: ModelRequestContext) -> ModelResponse:
-        # The messages it received too: the run stores those, even when it hands on another list.
-        hold_added_messages(self._messages(request_context), self._snapshot, *self._held)
+        hold_added_messages(request_context.messages, self._snapshot, *self._held)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
         self._sent = request_context
         try:
