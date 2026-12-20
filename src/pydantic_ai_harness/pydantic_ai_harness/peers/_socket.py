@@ -573,8 +573,8 @@ class _Transport:
     timeout: float
     max_frame_bytes: int
     fd: int = -1
-    """A descriptor of the group directory, set by `join` and closed when it ends: `join` alone uses it, and
-    every other caller opens its own through `open_directory`."""
+    """A descriptor of the group directory, set by `join` and closed when it ends. `join` and its serving tasks
+    use it, which end before it closes; every other caller opens its own through `open_directory`."""
     lock: threading.Lock = field(init=False, default_factory=threading.Lock)
     left: bool = field(init=False, default=False)
 
@@ -732,10 +732,14 @@ class LocalSocketPeerNetwork:
         directory_fd = -1
         with CancelScope(shield=True):  # A cancelled walk would drop the descriptor it returns.
             directory_fd = await run_sync(open_group_directory, directory)
+        try:
+            listener = socket.socket(socket.AF_UNIX)
+        except BaseException:  # No descriptor is left to make a socket with: give back the directory's.
+            os.close(directory_fd)
+            raise
         transport = replace(self._transport, fd=directory_fd)
         claim = claim_name(handle)
         member = _Member(record=record, inbox=inbox or LocalPeerInbox(accepting=False), transport=transport)
-        listener = socket.socket(socket.AF_UNIX)
         inode = socket_inode = 0
         try:
             try:

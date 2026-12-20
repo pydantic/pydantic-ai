@@ -441,6 +441,20 @@ class TestLocalSocketPeerNetwork:
         assert json.loads(replies[0])['delivery']['reason'] == 'not a recipient'
         assert await inbox.pending() == []
 
+    @pytest.mark.skipif(not os.path.isdir('/proc/self/fd'), reason='counts open descriptors through /proc')
+    async def test_join_gives_back_the_directory_when_no_socket_can_be_made(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def no_descriptors(*args: object) -> socket.socket:
+            raise OSError(24, 'Too many open files')
+
+        before = len(os.listdir('/proc/self/fd'))
+        monkeypatch.setattr(socket, 'socket', no_descriptors)
+        with pytest.raises(OSError, match='Too many open files'):
+            async with LocalSocketPeerNetwork(group).join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert len(os.listdir('/proc/self/fd')) == before
+
     async def test_a_connection_refuses_use_after_its_block_ended(self, group: Path) -> None:
         async with LocalSocketPeerNetwork(group).join(handle='alice') as alice:
             pass
