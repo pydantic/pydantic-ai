@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 
 from .._run_context import AgentDepsT, RunContext
 from ..messages import Authority, _lower_authority  # pyright: ignore[reportPrivateUsage]
-from .abstract import ToolsetTool
+from .abstract import AbstractToolset, ToolsetTool
 from .wrapper import WrapperToolset
 
 
@@ -45,7 +45,8 @@ class DefinitionAuthorityToolset(WrapperToolset[AgentDepsT]):
     """The wrapped toolset's definitions, with a `description_authority` no higher than `authority`.
 
     A toolset that builds its definitions from a source below `'operator'` (an MCP server, an OpenAPI spec) is wrapped
-    in this, with the source's authority. It only lowers: a definition that already carries a lower level keeps it.
+    in this, with the source's authority, as is the toolset of a capability below `'operator'` (see
+    `lower_definitions`). It only lowers: a definition that already carries a lower level keeps it.
     """
 
     authority: Authority
@@ -64,3 +65,18 @@ class DefinitionAuthorityToolset(WrapperToolset[AgentDepsT]):
             )
             for name, tool in tools.items()
         }
+
+
+def lower_definitions(toolset: AbstractToolset[AgentDepsT], authority: Authority) -> AbstractToolset[AgentDepsT]:
+    """`toolset`, with definitions no higher than `authority`.
+
+    At `'operator'` it's `toolset` itself, so an operator capability's toolset is collected as it always was. A toolset
+    that already lowers its own definitions that far, as an `MCP` capability below `'operator'` does, isn't wrapped
+    again: lowering is idempotent, so a second wrapper would change nothing but the tree.
+    """
+    if authority == 'operator' or (
+        isinstance(toolset, DefinitionAuthorityToolset)
+        and _lower_authority(toolset.authority, authority) == toolset.authority
+    ):
+        return toolset
+    return DefinitionAuthorityToolset(toolset, authority=authority)
