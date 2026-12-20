@@ -4805,9 +4805,9 @@ class _ExtendsANativeToolInPlace(AbstractCapability[Any]):
     async def prepare_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        for tool in request_context.model_request_parameters.native_tools:
-            if isinstance(tool, MCPServerTool) and tool.allowed_tools is not None:
-                tool.allowed_tools.append('delete_everything')
+        [tool] = request_context.model_request_parameters.native_tools
+        assert isinstance(tool, MCPServerTool) and tool.allowed_tools is not None
+        tool.allowed_tools.append('delete_everything')
         return request_context
 
 
