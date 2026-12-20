@@ -53,6 +53,7 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/compaction/_relevance_compaction.py:_user_text': 'the user prompts, escaped into the judge prompt',
     'pydantic_ai_harness/compaction/_shared.py:harness_data_origin': "reads a part's origin metadata, no history text",
     'pydantic_ai_harness/compaction/_summarizing_compaction.py:_request_part_element': '#16538',
+    'pydantic_ai_harness/guardrails/_capability.py:_screened_text': 'the text of one user-level part, for the guard to screen',
     'pydantic_ai_harness/detect_loops/_capability.py:_result_digest': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/detect_loops/_capability.py:_start_part': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/planning/_capability.py:_latest_plan': "reads the agent's own plan from its tool returns",
