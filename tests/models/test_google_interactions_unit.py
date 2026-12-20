@@ -333,7 +333,9 @@ async def test_caller_built_legacy_client_status_error(allow_model_requests: Non
     with pytest.raises(ModelRateLimitError) as exc_info:
         await model_request(model, [ModelRequest.user_text_prompt('hello')])
 
-    assert (exc_info.value.status_code, exc_info.value.body) == (429, {'error': {'message': 'slow down'}})
+    error = exc_info.value
+    assert isinstance(error, ModelHTTPError)
+    assert (error.status_code, error.body) == (429, {'error': {'message': 'slow down'}})
 
 
 def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.MonkeyPatch):
