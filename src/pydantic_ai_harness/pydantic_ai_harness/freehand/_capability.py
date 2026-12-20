@@ -58,7 +58,7 @@ class _FreehandToolStrict(AbstractCapability[AgentDepsT]):
 
 @dataclass(init=False)
 class Freehand(CombinedCapability[AgentDepsT]):
-    """Minimal coding-agent harness: one `shell` tool, a ~160-word prompt, self-managed `transcript.json`, and a meter.
+    """Minimal coding-agent harness: one `shell` tool, a short descriptive prompt, self-managed `transcript.json`, and a meter.
 
     Modeled on Microsoft's FreeHand design as a lightweight alternative to `Coder`. Rather than prescribing
     workflows, bundling a dedicated file tool suite, or forcing threshold compaction, `Freehand` gives the
@@ -77,7 +77,8 @@ class Freehand(CombinedCapability[AgentDepsT]):
         instructions: Optional extra text appended after the minimal `Freehand` runtime description.
         transcript_path: Workspace path for the editable JSON transcript. Defaults to
             `.pydantic-ai-harness/freehand/<conversation_id>/transcript.json` (git-ignored inside the
-            workspace working directory).
+            workspace working directory). A custom path is not automatically git-ignored and holds full
+            prompts and tool outputs, including any secrets commands print.
         default_timeout: Default foreground timeout in seconds for `shell` calls.
         max_output_chars: Characters of tool output above which output spills to the workspace and is
             truncated inline. The model reads spilled files directly with `shell`.

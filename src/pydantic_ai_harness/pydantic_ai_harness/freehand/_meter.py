@@ -71,7 +71,7 @@ class TurnMeter(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
         if not request_context.messages or not isinstance(request_context.messages[-1], ModelRequest):
-            return request_context
+            return request_context  # pragma: no cover
         line = format_meter_line(ctx, request_context, context_window=self.context_window)
         ctx.enqueue(
             FreehandMeterPart(

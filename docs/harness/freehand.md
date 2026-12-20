@@ -1,15 +1,15 @@
 ---
 title: Freehand
-description: "Minimal coding-agent harness built on Pydantic AI: one shell tool, a ~160-word prompt, self-managed transcript.json, and a per-turn status meter."
+description: "Minimal coding-agent harness built on Pydantic AI: one shell tool, a short descriptive prompt, self-managed transcript.json, and a per-turn status meter."
 goal: >-
-  Document Freehand as a minimal alternative to Coder: explain its four bundled primitives,
-  workspace and security boundaries, Pax plugin integration, and telemetry decisions, keeping
-  this page in sync with pydantic_ai_harness/freehand/README.md.
+  Document Freehand as a minimal alternative to Coder: explain its composition, bundled
+  primitives, workspace and security boundaries, Pax plugin integration, and telemetry decisions,
+  keeping this page in sync with pydantic_ai_harness/freehand/README.md.
 ---
 
 # Freehand
 
-`Freehand` is a minimal coding-agent capability built on Pydantic AI primitives: one `shell` tool, a ~160-word descriptive runtime prompt, a workspace `transcript.json` file the model manages itself, and a per-turn status meter. Modeled on [Microsoft FreeHand](https://github.com/microsoft/FreeHand), it serves as a lightweight alternative to [`Coder`](coder.md) for frontier models that perform better without prescriptive workflows, dedicated file-tool suites, or automatic compaction.
+`Freehand` gives a Pydantic AI agent a minimal coding environment: one `shell` tool, a short descriptive runtime prompt, a workspace `transcript.json` file the model manages itself, and a per-turn status meter. Modeled on [Microsoft FreeHand](https://github.com/microsoft/FreeHand), it is a regular combined capability built from [`Shell`](shell.md), [`ToolOutputLimits`](tool-output-limits.md), and `Freehand`'s own transcript-sync and meter hooks, serving as a lightweight alternative to [`Coder`](coder.md) for frontier models that perform better without prescriptive workflows, dedicated file-tool suites, or automatic compaction.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
@@ -41,20 +41,24 @@ print(result.output)
 
 `Freehand(working_dir='.')` is shorthand for the same without a separate `LocalWorkspace` (or `WindowsWorkspace` on Windows). To run in a sandbox, swap `LocalWorkspace` for any sandbox workspace capability; files, commands, and `transcript.json` all go through `ctx.workspace`.
 
-## What Freehand bundles
+## Composition
 
-- **Minimal descriptive prompt**: a ~160-word runtime description naming `shell`, the editable transcript path, and the status meter, with no workflow rules. Append project-specific notes with `instructions=...`.
-- **One `shell` tool**: [`Shell`](shell.md) configured with `tools=['shell']` and `denied_commands=[]`, supporting per-call `timeout` and `mode='background'` across POSIX, Windows, and sandbox workspaces.
-- **Self-managed `transcript.json`**: mirrors the conversation as a Pydantic AI `ModelMessagesTypeAdapter` JSON array at `.pydantic-ai-harness/freehand/<conversation_id>/transcript.json` (git-ignored inside the workspace; configurable via `transcript_path`). When the model edits the file during a `shell` call, `Freehand` validates the JSON and tool-call/return pairing, adopts the edited history while keeping the current turn's messages after it, and appends a request-scoped `FreehandTranscriptNotePart`. Invalid edits keep the previous transcript and tell the model why; API `400`/`422` rejections of an edited transcript revert to the pre-edit snapshot and retry once.
-- **Per-turn status meter**: a request-scoped `FreehandMeterPart` reporting the turn number, estimated context tokens (and percentage of the model's context window when known), cumulative input/cached/output tokens, cost when known, and elapsed minutes. Set `meter=False` to omit it, or `context_window=...` to override the window size.
-- **Bounded tool output**: spills outputs larger than `max_output_chars` (default `40,000`) to `.pydantic-ai-harness/tool-output/` without adding extra tools; the model reads spilled files directly with `shell`.
-- **Prompt caching**: enables `cache=True` unless already configured (`caching=False` disables this).
+`Freehand()` combines these capabilities, in order:
 
-Automatic compaction is off by default so the model controls its own context. Because `Freehand` is a standard `CombinedCapability`, you can still compose it with [`FallbackCompaction`](compaction.md), [`Permissions`](permissions.md), or [`SpendLimits`](spend.md).
+1. A workspace check requiring a workspace on the run (or a `LocalWorkspace` / `WindowsWorkspace` of its own when `working_dir=` is passed; a run with another workspace as well as `working_dir` fails at its start).
+2. `Freehand`'s descriptive runtime prompt naming `shell`, the resolved transcript path, and the status meter, with no workflow rules. Append project-specific notes with `instructions=...`.
+3. [`Shell`](shell.md)`(denied_commands=[], allow_interactive=True, default_timeout=270, tools=['shell'])`, supporting per-call `timeout` and `mode='background'` across POSIX, Windows, and sandbox workspaces.
+4. `Freehand`'s workspace `transcript.json` synchronizer: mirrors the conversation as a Pydantic AI `ModelMessagesTypeAdapter` JSON array at `.pydantic-ai-harness/freehand/<conversation_id>/transcript.json` by default (git-ignored inside `.pydantic-ai-harness/`). A custom `transcript_path` is not automatically git-ignored and holds full prompts and tool outputs, including any secrets commands print. When the model edits the file during a `shell` call, `Freehand` validates the JSON and tool-call/return pairing, adopts the edited history while keeping the current turn's messages after it, and appends a request-scoped `FreehandTranscriptNotePart`. Invalid edits keep the previous transcript and tell the model why; API `400`/`422` rejections of an edited transcript revert to the pre-edit snapshot and retry once.
+5. A private [`ToolOutputLimits`](tool-output-limits.md) specialization (`id='freehand_tool_output_limits'`) that spills outputs larger than `max_output_chars` (default `40,000`) to `.pydantic-ai-harness/tool-output/` and truncates inline without adding extra spill-query tools; the model reads spilled files directly with `shell`.
+6. A per-turn status meter (`FreehandMeterPart`, request-scoped) reporting the turn number, estimated context tokens (and percentage of the model's context window when known), cumulative input/cached/output tokens, cost when known, and elapsed minutes. Set `meter=False` to leave it out, or `context_window=...` to override the window size.
+7. Prompt caching (`cache=True`) unless the model, the agent, or an earlier capability already sets `cache` (`caching=False` leaves it out).
+8. Strict mode off (`strict=False`) for `Freehand`'s `shell` tool when left unset (`strict=None` leaves the choice to the provider).
+
+Automatic compaction is off by default so the model controls its own context. Because `Freehand` is a regular combined capability, you can still compose it with [`FallbackCompaction`](compaction.md), [`Permissions`](permissions.md), or [`SpendLimits`](spend.md).
 
 ## Using Freehand in Pax
 
-[Pax](pax.md) ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand`) to replace `coder` and `compaction` with `Freehand`, and configure `instructions`, `meter`, and `default_timeout` via `/plugins configure freehand`.
+[Pax](pax.md) ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand` for a single launch) to replace `coder` and `compaction` with `Freehand`, and configure `instructions`, `meter`, and `default_timeout` via `/plugins configure freehand`.
 
 ## Telemetry
 

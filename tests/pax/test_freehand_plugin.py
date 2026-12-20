@@ -33,7 +33,7 @@ def test_settings_validation_and_menu(tmp_path: Path) -> None:
     host: PluginHost[None] = PluginHost(
         name='freehand',
         console=Console(file=io.StringIO()),
-        directory=tmp_path,
+        directory=lambda: tmp_path,
         settings={},
     )
     loaded = load_plugin(FreehandPlugin, host)
@@ -41,6 +41,7 @@ def test_settings_validation_and_menu(tmp_path: Path) -> None:
     assert isinstance(cap, Freehand)
 
     menu = loaded.plugin.settings_menu()
+    assert menu is not None
     assert [row.key for row in menu.source.rows()] == ['instructions', 'meter', 'default_timeout']
     assert menu.source.problem(menu.source.rows()[1], 'false') is None
     assert menu.source.problem(menu.source.rows()[2], '60') is None

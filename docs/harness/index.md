@@ -206,7 +206,7 @@ Complete agent stacks as regular combined capabilities: one import gives you a w
 | Harness | Package | What it provides |
 |---|---|---|
 | [Coder](coder.md) | Harness | Six coding tools, persistent shell commands, delegation to itself, autonomous guidance, and context controls |
-| [Freehand](freehand.md) | Harness | Minimal coding harness: one `shell` tool, a ~160-word prompt, self-managed `transcript.json`, and a per-turn status meter |
+| [Freehand](freehand.md) | Harness | Minimal coding harness: one `shell` tool, a short descriptive prompt, self-managed `transcript.json`, and a per-turn status meter |
 | [Researcher](researcher.md) | Harness | A complete web-research stack: search, page fetching, a delegated sub-researcher, and bounded tool output |
 
 ### Workspaces

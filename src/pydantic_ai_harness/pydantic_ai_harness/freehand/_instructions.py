@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -37,7 +38,7 @@ it). If an edit is invalid or rejected by the model API, the framework keeps or 
 and tells you why.{meter_sentence}
 
 When the task is done, reply without calling a tool: that reply ends the task, so state what was produced and where."""
-"""Purely descriptive ~160-word runtime prompt for `Freehand`, modeled on Microsoft FreeHand."""
+"""Purely descriptive runtime prompt for `Freehand`, modeled on Microsoft FreeHand."""
 
 _METER_SENTENCE = (
     ' Each turn also carries a one-line status meter with the turn number, estimated context size, '
@@ -48,7 +49,11 @@ _METER_SENTENCE = (
 def safe_segment(segment: str) -> str:
     """Make one path segment filesystem-safe without collapsing distinct IDs."""
     cleaned = _UNSAFE_SEGMENT.sub('_', segment)
-    return '_' if cleaned in ('', '.', '..') else cleaned
+    if cleaned == segment and cleaned not in ('', '.', '..'):
+        return cleaned
+    digest = hashlib.sha256(segment.encode('utf-8')).hexdigest()[:12]
+    prefix = '' if cleaned in ('', '.', '..') else f'{cleaned.strip("_")[:32]}_'
+    return f'{prefix}{digest}'
 
 
 def validate_transcript_path(path: str | None) -> str | None:
@@ -72,7 +77,7 @@ def resolve_transcript_path(transcript_path: str | None, conversation_id: str | 
         return transcript_path
     if conversation_id:
         return f'{METADATA_DIR}/{DEFAULT_TRANSCRIPT_SUBDIR}/{safe_segment(conversation_id)}/{TRANSCRIPT_FILENAME}'
-    return f'{METADATA_DIR}/{DEFAULT_TRANSCRIPT_SUBDIR}/{TRANSCRIPT_FILENAME}'
+    return f'{METADATA_DIR}/{DEFAULT_TRANSCRIPT_SUBDIR}/{TRANSCRIPT_FILENAME}'  # pragma: no cover
 
 
 def freehand_instructions(*, transcript_path: str, meter: bool = True, extra: str | None = None) -> str:

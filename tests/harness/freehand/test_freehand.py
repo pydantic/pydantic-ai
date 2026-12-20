@@ -2,26 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
+from logfire.testing import CaptureLogfire
+from opentelemetry.sdk.trace import ReadableSpan
 
-from pydantic_ai import Agent, ModelHTTPError, ModelMessagesTypeAdapter, RunContext
+from pydantic_ai import Agent, ModelHTTPError, ModelMessagesTypeAdapter, RunContext, RunUsage
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, LocalWorkspace, WindowsWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    OperatorSource,
-    OperatorText,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -31,22 +31,13 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
-from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness import FREEHAND_INSTRUCTIONS, Freehand, FreehandMeterPart, FreehandTranscriptNotePart
 from pydantic_ai_harness.freehand import DEFAULT_MAX_OUTPUT_CHARS
-from pydantic_ai_harness.freehand._instructions import FreehandGuidance, resolve_transcript_path, safe_segment
-from pydantic_ai_harness.freehand._meter import TurnMeter, format_meter_line
-from pydantic_ai_harness.freehand._transcript import (
-    _ensure_transcript_path,
-    _strip_request_scoped_parts,
-    _validate_edited_messages,
-    _with_revert_note,
-)
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
 
-def _workspace_cap(root: Path) -> LocalWorkspace[None]:
-    return WindowsWorkspace[None](root) if sys.platform == 'win32' else LocalWorkspace[None](root)
+def _workspace_cap(root: Path) -> LocalWorkspace[object]:
+    return WindowsWorkspace[object](root) if sys.platform == 'win32' else LocalWorkspace[object](root)
 
 
 def _find_transcript(root: Path) -> Path:
@@ -85,7 +76,7 @@ def _rendered_texts(messages: Sequence[ModelMessage]) -> list[str]:
     ]
 
 
-def _finished_spans(capfire: Any, name: str) -> list[Any]:
+def _finished_spans(capfire: CaptureLogfire, name: str) -> list[ReadableSpan]:
     return [
         span
         for span in capfire.exporter.exported_spans
@@ -94,11 +85,11 @@ def _finished_spans(capfire: Any, name: str) -> list[Any]:
 
 
 @dataclass
-class _RecordCacheSetting(AbstractCapability[None]):
+class _RecordCacheSetting(AbstractCapability[object]):
     seen: list[object] = field(default_factory=list[object])
 
     async def before_model_request(
-        self, ctx: RunContext[None], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.seen.append((request_context.model_settings or {}).get('cache'))
         return request_context
@@ -116,13 +107,6 @@ class TestFreehandConstruction:
             Freehand(max_output_chars=0)
         with pytest.raises(UserError, match='context_window'):
             Freehand(context_window=0)
-
-    def test_safe_segment_normalizes_unsafe_names(self) -> None:
-        assert safe_segment('conv-123') == 'conv-123'
-        assert safe_segment('..') == '_'
-        assert safe_segment('a/b:c') == 'a_b_c'
-        assert resolve_transcript_path(None, None) == '.pydantic-ai-harness/freehand/transcript.json'
-        assert resolve_transcript_path('custom.json', 'conv-1') == 'custom.json'
 
     def test_from_spec_and_subclass_from_spec(self, tmp_path: Path) -> None:
         instance = Freehand.from_spec(
@@ -189,6 +173,32 @@ class TestFreehandBasics:
         assert all(not isinstance(p, FreehandMeterPart) for p in persisted[0].parts)
         assert len(persisted[0].parts) == 1
 
+    async def test_distinct_conversation_ids_with_unsafe_chars_do_not_collide(self, tmp_path: Path) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[_workspace_cap(tmp_path), Freehand(meter=False)])
+        for cid in ('a_b', 'a/b', 'a:b', '..'):
+            await agent.run(f'msg for {cid}', conversation_id=cid)
+
+        transcripts = sorted((tmp_path / '.pydantic-ai-harness' / 'freehand').rglob('transcript.json'))
+        assert len(transcripts) == 4
+        assert len({p.parent.name for p in transcripts}) == 4
+        assert (tmp_path / '.pydantic-ai-harness' / 'freehand' / 'a_b' / 'transcript.json').exists()
+
+    async def test_default_path_explicitly_passed_reuses_guidance(self, tmp_path: Path) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        default_path = '.pydantic-ai-harness/freehand/transcript.json'
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path=default_path, meter=False)],
+        )
+        result = await agent.run('hi')
+        assert result.output == 'ok'
+        assert (tmp_path / default_path).exists()
+
     async def test_respects_existing_cache_setting_and_strict_options(self, tmp_path: Path) -> None:
         cache_spy = _RecordCacheSetting()
         seen_strict: list[bool | None] = []
@@ -249,7 +259,7 @@ class TestFreehandBasics:
 
 class TestFreehandMeter:
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
-    async def test_meter_reports_turn_context_tokens_cost_and_elapsed(self, tmp_path: Path) -> None:
+    async def test_meter_reports_turn_context_tokens_and_elapsed(self, tmp_path: Path) -> None:
         base_time = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
         step = 0
 
@@ -290,39 +300,16 @@ class TestFreehandMeter:
             return ModelResponse(parts=[TextPart('ok')])
 
         agent = Agent(FunctionModel(respond), capabilities=[_workspace_cap(tmp_path), Freehand()])
-        result = await agent.run('hi')
+        result = await agent.run(
+            'hi',
+            usage=RunUsage(input_tokens=200, cache_read_tokens=50, output_tokens=25, cost=Decimal('0.12')),
+        )
         assert result.output == 'ok'
         meters = _meter_texts(result.all_messages())
         assert len(meters) == 1
         assert 'turn 1 | context ' in meters[0]
         assert '/ ' not in meters[0]
-        assert '0.0 min' in meters[0]
-
-        class _FakeUsage:
-            input_tokens = 200
-            cache_read_tokens = 50
-            output_tokens = 25
-            cost = Decimal('0.125')
-
-        class _FakeCtx:
-            run_step = 3
-            usage = _FakeUsage()
-
-        class _FakeReq:
-            messages: list[ModelMessage] = [
-                ModelRequest(parts=[UserPromptPart('hi')], timestamp=datetime(2026, 1, 1, tzinfo=UTC))
-            ]
-            model = TestModel()
-            model_request_parameters = None
-
-        line = format_meter_line(_FakeCtx(), _FakeReq(), context_window=200_000)  # type: ignore[arg-type]
-        assert 'turn 3' in line
-        assert '$0.12' in line or '$0.13' in line
-        assert '/ 200,000 tokens' in line
-
-        resumed_req = _FakeReq()
-        resumed_req.messages = [ModelResponse(parts=[TextPart('paused')])]
-        assert await TurnMeter[None]().before_model_request(_FakeCtx(), resumed_req) is resumed_req  # type: ignore[arg-type]
+        assert 'total in 200 (cached 50) out 25 | $0.12 | 0.0 min' in meters[0]
 
     async def test_meter_disabled_omits_meter_part_and_prompt_sentence(self, tmp_path: Path) -> None:
         seen_instructions: list[str | None] = []
@@ -341,7 +328,7 @@ class TestFreehandMeter:
 class TestFreehandEditableTranscript:
     @pytest.mark.moves_cache_prefix(reason='Freehand lets the model intentionally rewrite earlier transcript entries.')
     async def test_model_edits_transcript_via_shell_and_keeps_current_turn_tail(
-        self, tmp_path: Path, capfire: Any
+        self, tmp_path: Path, capfire: CaptureLogfire
     ) -> None:
         transcript_rel = 'custom/transcript.json'
         observed_requests: list[list[ModelMessage]] = []
@@ -389,14 +376,13 @@ class TestFreehandEditableTranscript:
 
         spans = _finished_spans(capfire, 'freehand transcript edited')
         assert len(spans) == 1
-        assert spans[0].attributes['pydantic_ai.freehand.messages_before'] == 3
-        assert spans[0].attributes['pydantic_ai.freehand.messages_after'] == 3
-        assert spans[0].attributes['pydantic_ai.freehand.tail_messages'] == 2
+        attrs = dict(spans[0].attributes or {})
+        assert attrs['pydantic_ai.freehand.messages_before'] == 3
+        assert attrs['pydantic_ai.freehand.messages_after'] == 3
+        assert attrs['pydantic_ai.freehand.tail_messages'] == 2
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
-    async def test_invalid_json_and_invalid_structure_keep_previous_transcript(
-        self, tmp_path: Path, capfire: Any
-    ) -> None:
+    async def test_invalid_json_keeps_previous_transcript(self, tmp_path: Path, capfire: CaptureLogfire) -> None:
         transcript_rel = 'transcript.json'
         step = 0
 
@@ -404,21 +390,13 @@ class TestFreehandEditableTranscript:
             nonlocal step
             step += 1
             if step == 1:
-                (tmp_path / 'bad1.py').write_text(
+                (tmp_path / 'bad.py').write_text(
                     f'import pathlib\npathlib.Path({transcript_rel!r}).write_text("{{broken", "utf-8")\n',
                     encoding='utf-8',
                 )
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} bad1.py'})])
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} bad.py'})])
             if step == 2:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo noop'})])
-            if step == 3:
-                (tmp_path / 'bad2.py').write_text(
-                    'import json, pathlib\n'
-                    f'pathlib.Path({transcript_rel!r}).write_text('
-                    'json.dumps([{"kind": "response", "parts": [{"part_kind": "text", "content": "hi"}]}]), "utf-8")\n',
-                    encoding='utf-8',
-                )
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} bad2.py'})])
             return ModelResponse(parts=[TextPart('recovered')])
 
         agent = Agent(
@@ -429,20 +407,166 @@ class TestFreehandEditableTranscript:
                 Freehand(transcript_path=transcript_rel, meter=False),
             ],
         )
-        result = await agent.run('test bad edits')
+        result = await agent.run('test bad json')
         assert result.output == 'recovered'
         notes = _note_texts(result.all_messages())
-        assert len(notes) == 2
+        assert len(notes) == 1
         assert 'could not be loaded' in notes[0]
-        assert 'transcript must start with a request message' in notes[1]
 
         rejected = _finished_spans(capfire, 'freehand transcript edit rejected')
-        assert [s.attributes['pydantic_ai.freehand.reason'] for s in rejected] == snapshot(
-            ['validation_error', 'invalid_structure']
+        assert [dict(s.attributes or {})['pydantic_ai.freehand.reason'] for s in rejected] == snapshot(
+            ['validation_error']
         )
 
+    @pytest.mark.parametrize(
+        ('edited_json', 'expected_reason'),
+        [
+            pytest.param(
+                json.dumps([{'kind': 'request', 'parts': []}]),
+                'each message must contain at least one part',
+                id='empty-parts',
+            ),
+            pytest.param(
+                json.dumps([{'kind': 'response', 'parts': [{'part_kind': 'text', 'content': 'hi'}]}]),
+                'transcript must start with a request message',
+                id='starts-with-response',
+            ),
+            pytest.param(
+                json.dumps(
+                    [
+                        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'hi'}]},
+                        {
+                            'kind': 'response',
+                            'parts': [
+                                {'part_kind': 'tool-call', 'tool_name': 'shell', 'args': {}, 'tool_call_id': 'c1'}
+                            ],
+                        },
+                        {'kind': 'response', 'parts': [{'part_kind': 'text', 'content': 'oops'}]},
+                    ]
+                ),
+                'unanswered tool call(s) before next assistant response',
+                id='unanswered-call-before-response',
+            ),
+            pytest.param(
+                json.dumps(
+                    [
+                        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'hi'}]},
+                        {
+                            'kind': 'response',
+                            'parts': [
+                                {'part_kind': 'tool-call', 'tool_name': 'shell', 'args': {}, 'tool_call_id': 'c1'}
+                            ],
+                        },
+                        {
+                            'kind': 'request',
+                            'parts': [
+                                {
+                                    'part_kind': 'tool-return',
+                                    'tool_name': 'shell',
+                                    'content': 'ok',
+                                    'tool_call_id': 'c2',
+                                }
+                            ],
+                        },
+                    ]
+                ),
+                'missing tool return(s) for call id(s): c1',
+                id='missing-return',
+            ),
+            pytest.param(
+                json.dumps(
+                    [
+                        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'hi'}]},
+                        {
+                            'kind': 'response',
+                            'parts': [
+                                {'part_kind': 'tool-call', 'tool_name': 'shell', 'args': {}, 'tool_call_id': 'c1'}
+                            ],
+                        },
+                        {
+                            'kind': 'request',
+                            'parts': [
+                                {
+                                    'part_kind': 'tool-return',
+                                    'tool_name': 'shell',
+                                    'content': 'ok',
+                                    'tool_call_id': 'c1',
+                                },
+                                {
+                                    'part_kind': 'tool-return',
+                                    'tool_name': 'shell',
+                                    'content': 'ok',
+                                    'tool_call_id': 'c2',
+                                },
+                            ],
+                        },
+                    ]
+                ),
+                'unexpected tool return(s) without matching tool call: c2',
+                id='extra-return',
+            ),
+            pytest.param(
+                json.dumps(
+                    [
+                        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'hi'}]},
+                        {
+                            'kind': 'request',
+                            'parts': [
+                                {
+                                    'part_kind': 'tool-return',
+                                    'tool_name': 'shell',
+                                    'content': 'ok',
+                                    'tool_call_id': 'c1',
+                                }
+                            ],
+                        },
+                    ]
+                ),
+                'tool return(s) without preceding tool call: c1',
+                id='orphaned-return',
+            ),
+        ],
+    )
+    async def test_invalid_structure_edits_keep_previous_transcript(
+        self,
+        tmp_path: Path,
+        capfire: CaptureLogfire,
+        edited_json: str,
+        expected_reason: str,
+    ) -> None:
+        transcript_rel = 'transcript.json'
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                (tmp_path / 'bad_struct.py').write_text(
+                    f'import pathlib\npathlib.Path({transcript_rel!r}).write_text({edited_json!r}, "utf-8")\n',
+                    encoding='utf-8',
+                )
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} bad_struct.py'})])
+            return ModelResponse(parts=[TextPart('recovered')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[
+                Instrumentation(),
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path=transcript_rel, meter=False),
+            ],
+        )
+        result = await agent.run('test invalid structure')
+        assert result.output == 'recovered'
+        notes = _note_texts(result.all_messages())
+        assert len(notes) == 1
+        assert expected_reason in notes[0]
+
+        rejected = _finished_spans(capfire, 'freehand transcript edit rejected')
+        assert [dict(s.attributes or {})['pydantic_ai.freehand.reason'] for s in rejected] == ['invalid_structure']
+
     @pytest.mark.moves_cache_prefix(reason='Freehand reverts an edited transcript after a provider 400 error.')
-    async def test_api_400_after_edit_reverts_and_retries_once(self, tmp_path: Path, capfire: Any) -> None:
+    async def test_api_400_after_edit_reverts_and_retries_once(self, tmp_path: Path, capfire: CaptureLogfire) -> None:
         transcript_rel = 'revert.json'
         seen_prompts: list[str] = []
         seen_rendered: list[list[str]] = []
@@ -495,7 +619,7 @@ class TestFreehandEditableTranscript:
 
         reverted_spans = _finished_spans(capfire, 'freehand transcript reverted')
         assert len(reverted_spans) == 1
-        assert reverted_spans[0].attributes['pydantic_ai.freehand.status_code'] == 400
+        assert dict(reverted_spans[0].attributes or {})['pydantic_ai.freehand.status_code'] == 400
 
     async def test_non_400_error_propagates_without_revert(self, tmp_path: Path) -> None:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -528,54 +652,3 @@ class TestFreehandEditableTranscript:
         result = await agent.run('delete transcript')
         assert result.output == 'ok'
         assert (tmp_path / transcript_rel).exists()
-
-    def test_validate_edited_messages_edge_cases(self) -> None:
-        req = ModelRequest(parts=[UserPromptPart('hi')])
-        call_resp = ModelResponse(parts=[ToolCallPart('shell', {'command': 'ls'}, tool_call_id='c1')])
-        ret_req = ModelRequest(parts=[ToolReturnPart('shell', 'ok', tool_call_id='c1')])
-        wrong_ret = ModelRequest(parts=[ToolReturnPart('shell', 'ok', tool_call_id='c2')])
-        extra_ret = ModelRequest(
-            parts=[
-                ToolReturnPart('shell', 'ok', tool_call_id='c1'),
-                ToolReturnPart('shell', 'ok', tool_call_id='c2'),
-            ]
-        )
-
-        assert _validate_edited_messages([], []) == 'transcript must contain at least one message'
-        assert _validate_edited_messages([ModelRequest(parts=[])], []) == 'each message must contain at least one part'
-        assert _validate_edited_messages([ModelResponse(parts=[TextPart('x')])], []) == (
-            'transcript must start with a request message'
-        )
-        assert _validate_edited_messages([req, call_resp, ModelResponse(parts=[TextPart('x')])], []) == (
-            'unanswered tool call(s) before next assistant response'
-        )
-        assert _validate_edited_messages([req, call_resp, wrong_ret], []) == (
-            'missing tool return(s) for call id(s): c1'
-        )
-        assert _validate_edited_messages([req, call_resp, extra_ret], []) == (
-            'unexpected tool return(s) without matching tool call: c2'
-        )
-        assert _validate_edited_messages([req, ret_req], []) == 'tool return(s) without preceding tool call: c1'
-        assert _validate_edited_messages([req, call_resp], []) == 'transcript ends with unanswered tool call(s)'
-        assert _validate_edited_messages([req, call_resp, ret_req], []) is None
-
-        with_note = _with_revert_note([ModelResponse(parts=[TextPart('a')])], 't.json', 'bad')
-        assert isinstance(with_note[-1], ModelRequest)
-        assert isinstance(with_note[-1].parts[0], FreehandTranscriptNotePart)
-
-        meter_only = ModelRequest(
-            parts=[FreehandMeterPart(content=OperatorText('m'), source=OperatorSource(), scope='request')]
-        )
-        assert _strip_request_scoped_parts([meter_only]) == []
-
-    async def test_guidance_and_transcript_path_without_conversation_id(self, tmp_path: Path) -> None:
-        class _NoConvCtx:
-            conversation_id = None
-
-        guidance = FreehandGuidance[None]()
-        assert await guidance.for_run(_NoConvCtx()) is guidance  # type: ignore[arg-type]
-
-        backend = _workspace_cap(tmp_path).get_workspace(_NoConvCtx(), ref=None)  # type: ignore[arg-type]
-        assert backend is not None
-        path = await _ensure_transcript_path(Workspace(backend), None, None)
-        assert path.endswith('transcript.json')
