@@ -455,6 +455,45 @@ class TestLocalSocketPeerNetwork:
                 raise AssertionError('joined')  # pragma: no cover
         assert len(os.listdir('/proc/self/fd')) == before
 
+    async def test_a_listing_waiting_for_a_worker_thread_is_cancelled_with_its_scope(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        in_listing, all_held, proceed = [0], threading.Event(), threading.Event()
+        list_directory = os.listdir
+
+        def held_listing(fd: int) -> list[str]:
+            in_listing[0] += 1
+            if in_listing[0] == 16:
+                all_held.set()
+            assert proceed.wait(READINESS_WAIT_TIMEOUT)
+            return list_directory(fd)
+
+        waiting_ended = False
+        waiting = anyio.CancelScope()
+
+        async def list_once(alice: PeerConnection) -> None:
+            nonlocal waiting_ended
+            with waiting:
+                try:
+                    await alice.peers()
+                finally:
+                    waiting_ended = True
+
+        async with LocalSocketPeerNetwork(group).join(handle='alice') as alice:
+            monkeypatch.setattr(os, 'listdir', held_listing)
+            async with anyio.create_task_group() as tasks:
+                for _ in range(16):  # Every token of the transport's thread limiter.
+                    tasks.start_soon(alice.peers)
+                assert await anyio.to_thread.run_sync(all_held.wait, READINESS_WAIT_TIMEOUT)
+                try:
+                    tasks.start_soon(list_once, alice)
+                    await anyio.wait_all_tasks_blocked()
+                    waiting.cancel()
+                    await anyio.wait_all_tasks_blocked()
+                    assert waiting_ended
+                finally:
+                    proceed.set()
+
     async def test_a_connection_refuses_use_after_its_block_ended(self, group: Path) -> None:
         async with LocalSocketPeerNetwork(group).join(handle='alice') as alice:
             pass

@@ -586,11 +586,12 @@ class _Transport:
             return os.open('.', _TRAVERSE, dir_fd=self.fd)
 
     async def open_directory(self) -> int:
-        """`open_directory_now` in a worker thread; the caller closes the descriptor."""
-        fd = -1
-        with CancelScope(shield=True):  # A cancelled wait would drop the descriptor the thread opens.
-            fd = await run_sync(self.open_directory_now, limiter=thread_limiter())
-        return fd
+        """`open_directory_now` in a worker thread; the caller closes the descriptor.
+
+        A cancel while the call waits for a thread ends it. One after the thread opened the descriptor lands at the
+        caller's next await, inside the `try` that closes it.
+        """
+        return await run_sync(self.open_directory_now, limiter=thread_limiter())
 
     def close(self) -> None:
         """End every later `open_directory` and close the group descriptor, with no call between the two."""
