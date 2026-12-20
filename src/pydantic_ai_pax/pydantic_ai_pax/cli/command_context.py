@@ -263,7 +263,9 @@ class CommandContext:
             live_models: set[str] = set()
             project_plugin_pins: list[tuple[str, str]] = []
             for context in contexts:
-                _changed, _settings, pins = _renamed_model_settings(context, old=old, new=new)
+                changed, _settings, pins = _renamed_model_settings(context, old=old, new=new)
+                for key in changed:
+                    context._refuse_managed(key)
                 project_plugin_pins.extend(pins)
                 live_models.update(model_references(context.project.overrides))
                 live_models.update(

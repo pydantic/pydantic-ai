@@ -19,6 +19,12 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings, api_keys
 from pydantic_ai_pax.config.api_keys import save_key
 from pydantic_ai_pax.config.credential_store import save_credentials
+from pydantic_ai_pax.config.managed import (
+    LoadedManaged,
+    ManagedRequirements,
+    ManagedSettings,
+    ManagedSettingsError,
+)
 from pydantic_ai_pax.config.model_references import model_references, plugin_model_pins, renamed_references
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
@@ -193,6 +199,24 @@ def test_rename_keeps_another_sessions_unrelated_change_saved_during_the_move(
     context.rename_model('openai:old', 'openai:new')
     assert other.settings.model == 'openai:new'
     assert other.settings.session_namer_model == 'openai:backup'
+
+
+def test_rename_refuses_a_managed_locked_reference(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.set_setting(['sessions.naming_model', 'openai:old'])
+    context.managed = LoadedManaged(
+        path=tmp_path / 'managed.json',
+        settings=ManagedSettings(requirements=ManagedRequirements(locked=['sessions.naming_model'])),
+        fingerprint='sha256:test',
+        locked_down=True,
+    )
+    with pytest.raises(ManagedSettingsError):
+        context.rename_model('openai:old', 'openai:new')
+    assert context.settings.model == 'openai:old'
+    assert context.settings.session_namer_model == 'openai:old'
+    assert 'openai:new' not in context.store.models()
+    assert context.store.renamed_to('openai:old') is None
 
 
 def test_workspace_sync_does_not_clear_a_rename_record(tmp_path: Path) -> None:
