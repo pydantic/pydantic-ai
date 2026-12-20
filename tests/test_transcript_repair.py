@@ -2151,7 +2151,7 @@ async def test_restarting_from_history_stored_after_a_tool_hook_appended_runs_th
     async with make_agent(_AppendsBeforeTool('t')).iter('hi') as run:
         async for node in run:
             if stored is None and Agent.is_model_request_node(node) and len(received) == 1:
-                stored = run.all_messages()
+                stored = list(run.all_messages())
     assert run.result is not None and run.result.output == 'done'
     assert stored is not None
     assert [type(message).__name__ for message in stored] == ['ModelRequest', 'ModelResponse', 'ModelRequest']
