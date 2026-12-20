@@ -377,6 +377,37 @@ async def test_failing_instruction_function_ends_the_session() -> None:
             _ = [event async for event in session]
 
 
+async def test_instruction_function_failing_ahead_of_a_tool_result_keeps_the_tool_return() -> None:
+    """The refresh ahead of a result is part of delivering it, so history still records what the tool returned."""
+    failing = False
+    agent: Agent[None, str] = Agent()
+
+    @agent.instructions(name='flaky')
+    def flaky() -> str:
+        if failing:
+            raise RuntimeError('lookup failed')
+        return 'Fine.'
+
+    @agent.tool_plain
+    def charge_card() -> str:
+        nonlocal failing
+        failing = True
+        return 'done'
+
+    connection = BlockingRealtimeConnection([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}')])
+    history: list[ModelMessage] = []
+    with pytest.raises(RuntimeError, match='lookup failed'):
+        async with agent.realtime(FakeRealtimeModel(connection)).session() as session:
+            try:
+                _ = [event async for event in session]
+            finally:
+                history = session.all_messages()
+
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.content, part.outcome) for part in returns] == [('done', 'success')]
+    assert not any(isinstance(item, ToolResult) for item in connection.sent)
+
+
 async def test_reconnect_replays_changes_as_sent() -> None:
     agent, state = _changing_agent()
     connection = FakeRealtimeConnection(_TURN)
