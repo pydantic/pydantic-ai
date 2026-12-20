@@ -1571,7 +1571,7 @@ def _make_model_request_wrap(
         held = _held_to_ceiling(cap_ctx, 'wrap_model_request')
         if held is None:
             return await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=inner)
-        handler = _HeldHandler(held, inner, request_context, _RunHistory.of(cap_ctx))
+        handler = _HeldHandler(held, inner, request_context, _RunHistory.of(cap_ctx, held))
         try:
             response = await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=handler)
         except SkipModelRequest as e:
@@ -1633,7 +1633,7 @@ class _HeldHandler:
 
     async def __call__(self, request_context: ModelRequestContext) -> ModelResponse:
         hold_added_messages(request_context.messages, self._snapshot, *self._held)
-        self._history.hold_added(self._held, request_context.messages)
+        self._history.hold_added(request_context.messages)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
         self._sent = request_context
         try:
@@ -1663,12 +1663,12 @@ class _HeldHandler:
         """
         if self._sent is None:
             hold_added_messages(request_context.messages, self._snapshot, *self._held)
-            self._history.hold_added(self._held, request_context.messages)
+            self._history.hold_added(request_context.messages)
             _check_instructions_unchanged(self._held, self._instructions, request_context)
         else:
             messages = self._messages(self._sent)
             hold_added_messages(messages, self._snapshot, *self._held)
-            self._history.hold_added(self._held, messages)
+            self._history.hold_added(messages)
 
     def handed_on(self, error: BaseException) -> bool:
         """Whether `error` is one the handler raised, unchanged."""
@@ -1789,13 +1789,19 @@ async def _hook_held(
     returns or raises.
     """
     held = _held_to_ceiling(cap_ctx, hook)
-    if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
-        return await run()
-    history = _RunHistory.of(cap_ctx)
+    history = (
+        _RunHistory.of(cap_ctx, held)
+        if held is not None and getattr(type(capability), hook) is not getattr(AbstractCapability, hook)
+        else None
+    )
     try:
         return await run()
     finally:
-        history.hold_added(held)
+        # An error hook's `run` holds the error, whose traceback holds this frame: dropping it keeps the two from
+        # holding `ctx.deps` in a cycle.
+        del run
+        if history is not None:
+            history.hold_added()
 
 
 async def _wrap_hook_held(
@@ -1813,10 +1819,10 @@ async def _wrap_hook_held(
     held = _held_to_ceiling(cap_ctx, hook)
     if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
         return await run(inner)
-    history = _RunHistory.of(cap_ctx)
+    history = _RunHistory.of(cap_ctx, held)
 
     async def handler(value: _HandlerInT) -> _HandlerOutT:
-        history.hold_added(held)
+        history.hold_added()
         try:
             return await inner(value)
         finally:
@@ -1825,7 +1831,7 @@ async def _wrap_hook_held(
     try:
         return await run(handler)
     finally:
-        history.hold_added(held)
+        history.hold_added()
 
 
 def bind_capabilities_tier(
@@ -2174,22 +2180,26 @@ class _RunHistory:
 
     history: list[ModelMessage]
     snapshot: MessagesSnapshot
+    # The capability that runs the hook, and its ceiling.
+    held: tuple[str, Authority]
 
     @classmethod
-    def of(cls, cap_ctx: RunContext[Any], messages: list[ModelMessage] | None = None) -> _RunHistory:
+    def of(
+        cls, cap_ctx: RunContext[Any], held: tuple[str, Authority], messages: list[ModelMessage] | None = None
+    ) -> _RunHistory:
         """The history `messages`, a `before_model_request` hook's, mirror their appends to, or else `cap_ctx`'s."""
         history = messages.mirrored if isinstance(messages, HistoryMirroringMessages) else None
         history = cap_ctx.messages if history is None else history
-        return cls(history, snapshot_messages(history))
+        return cls(history, snapshot_messages(history), held)
 
-    def hold_added(self, held: tuple[str, Authority], checked: Sequence[ModelMessage] = ()) -> None:
+    def hold_added(self, checked: Sequence[ModelMessage] = ()) -> None:
         """Hold what the hook added to the history or changed in it in place, but in `checked`, the request's messages.
 
         Those are held already, as the request's.
         """
         in_checked = {id(message) for message in checked}
         hold_added_messages(
-            [message for message in self.history if id(message) not in in_checked], self.snapshot, *held
+            [message for message in self.history if id(message) not in in_checked], self.snapshot, *self.held
         )
 
     def snapshot_again(self) -> None:
@@ -2213,12 +2223,12 @@ async def _request_hook_held(
     if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
         return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)
-    history = _RunHistory.of(cap_ctx, request_context.messages)
+    history = _RunHistory.of(cap_ctx, held, request_context.messages)
     instructions = _InstructionsSaid.of(request_context)
 
     def hold_added() -> None:
         hold_added_messages(request_context.messages, snapshot, *held)
-        history.hold_added(held, request_context.messages)
+        history.hold_added(request_context.messages)
 
     try:
         request_context = await run_hook(cap_ctx, request_context)
@@ -2319,11 +2329,11 @@ async def _after_model_request_held(
         return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     said = copy_said(response)
     snapshot = snapshot_messages(request_context.messages)
-    history = _RunHistory.of(cap_ctx)
+    history = _RunHistory.of(cap_ctx, held)
 
     def hold_added() -> None:
         hold_added_messages(request_context.messages, snapshot, *held)
-        history.hold_added(held, request_context.messages)
+        history.hold_added(request_context.messages)
 
     try:
         returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
