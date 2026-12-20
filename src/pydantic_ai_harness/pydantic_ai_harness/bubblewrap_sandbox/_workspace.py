@@ -196,6 +196,7 @@ same way `_CANONICAL_HOME` resolves `$HOME`, so `_login_path_mounts` can protect
 """
 
 _PROBE_TIMEOUT = 30.0
+"""Seconds to wait for the check that `bwrap` can start a sandbox at all."""
 
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
@@ -226,7 +227,6 @@ def _carrying_env(argv: list[str], env: Mapping[str, str]) -> tuple[list[str], d
         f'{name}=${carried_name}; export {name}; unset {carried_name}; ' for name, carried_name in zip(env, carried)
     )
     return ['sh', '-c', f'{renames}exec "$@"', 'sh', *argv], carried
-"""Seconds to wait for the check that `bwrap` can start a sandbox at all."""
 
 
 def _contains(root: str, path: str) -> bool:
