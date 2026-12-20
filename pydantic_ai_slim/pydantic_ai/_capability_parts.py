@@ -675,9 +675,12 @@ def _render_parts(parts: Sequence[ModelRequestPart], *, summary_note_last: bool)
         if isinstance(part, CapabilityPart):
             # No profile to ask: a second model reads a transcript, and a realtime session sends every mid-conversation
             # system message as a `<system>` block in the user turn, so a withdrawal is worded for one.
-            new = render_capability_part(part, inline_system=False).parts
-            # `render_capability_part` puts a note ahead of its body: `[note, body]`.
-            rendered.extend(reversed(new) if summary_note_last and isinstance(part, _ConversationSummaryPart) else new)
+            new = render_capability_part(part, inline_system=False)
+            if summary_note_last and isinstance(part, _ConversationSummaryPart):
+                # A summary's note follows it, as in a standard request.
+                rendered.extend(p for p in (new.body, new.note) if p is not None)
+            else:
+                rendered.extend(new.parts)
         else:
             rendered.append(part)
     return rendered
