@@ -1427,11 +1427,14 @@ def _fingerprint(item: object) -> object:
 
 
 def _fingerprint_scalar(item: object) -> object:
-    """`_fingerprint` of a value with no parts: itself, a boolean only itself as `says_the_same` has it."""
+    """`_fingerprint` of a value with no parts: itself, a boolean only itself and all NaNs one key, as `says_the_same`."""
     try:
         hash(item)
     except TypeError:
         return type(item)
+    if isinstance(item, float) and math.isnan(item):
+        # Each NaN hashes by its identity, but `says_the_same` treats any two as the same.
+        return float, 'nan'
     return (bool, item) if isinstance(item, bool) else item
 
 
