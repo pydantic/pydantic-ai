@@ -1858,7 +1858,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         than that capability's. It's looked up in the run's toolsets for each request rather than stored on the toolset,
         which more than one capability can share, such as a capability and the copy `with_authority()` makes of it. When
         several do, the lowest authority wins, and of those the last one in the run's toolset tree, which is the
-        innermost when they nest.
+        innermost when they nest. A durable unit's run context, such as a Temporal activity's, has no `tool_manager`,
+        so there's nothing to look in and this is `None` (#18896).
         """
         if (tool_manager := run_context.tool_manager) is None:
             return None
