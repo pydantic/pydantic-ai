@@ -396,7 +396,7 @@ def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyw
     return removed
 
 
-def _restore_literal_types(before: JsonValue, after: JsonValue) -> None:
+def _restore_literal_types(before: JsonValue, after: JsonValue, *, name_map: bool = False) -> None:
     """Put back in `after`, in place, the `type` the SDK's `transform_schema()` dropped beside an `enum` or `const`.
 
     From 2.x, `transform_schema()` drops the `type` of a schema with a primitive `enum` or `const` (`has_literals` in
@@ -406,30 +406,37 @@ def _restore_literal_types(before: JsonValue, after: JsonValue) -> None:
 
     The `type` goes back only where 1.x keeps it: 1.x drops it from a schema with an `anyOf`, `oneOf` or `allOf`, which
     `transform_schema()` writes as an `anyOf` or `allOf`. `after` mirrors `before` as `_removed_keywords`
-    describes, so each schema is compared with its counterpart.
+    describes, so each schema is compared with its counterpart, and `name_map` marks a map of names to schemas.
     """
     if (
-        isinstance(before, dict)
+        not name_map
+        and isinstance(before, dict)
         and isinstance(after, dict)
         and ('enum' in after or 'const' in after)
         and 'type' in before
         and not any(key in after for key in ('type', 'anyOf', 'allOf'))
     ):
         after['type'] = before['type']
-    for before_child, after_child in _counterparts(before, after):
-        _restore_literal_types(before_child, after_child)
+    for before_child, after_child, child_name_map in _counterparts(before, after, name_map):
+        _restore_literal_types(before_child, after_child, name_map=child_name_map)
 
 
-def _counterparts(before: JsonValue, after: JsonValue) -> Iterator[tuple[JsonValue, JsonValue]]:
-    """Each value inside `before` with the one at the same place in `after`, which `transform_schema()` made of it."""
+def _counterparts(before: JsonValue, after: JsonValue, name_map: bool) -> Iterator[tuple[JsonValue, JsonValue, bool]]:
+    """Each value inside `before`, the one `transform_schema()` made of it in `after`, and whether it maps names.
+
+    A map of names to schemas, like `properties`, has names for keys, so a key there is never a keyword.
+    """
     if isinstance(before, dict) and isinstance(after, dict):
         for key, value in before.items():
-            # The SDK rewrites `oneOf` as `anyOf` with the same members, unless the schema has an `anyOf` already.
-            after_key = 'anyOf' if key == 'oneOf' and 'anyOf' not in before else key
+            # The SDK rewrites `oneOf` as `anyOf` with the same members, unless the schema has an `anyOf` already. In
+            # a map of names to schemas, `oneOf` is a name.
+            remapped = key == 'oneOf' and 'anyOf' not in before and not name_map
+            after_key = 'anyOf' if remapped else key
             if after_key in after:
-                yield value, after[after_key]
+                yield value, after[after_key], not name_map and SUBSCHEMA_KEYWORDS.get(key) == 'schema_map'
     elif isinstance(before, list) and isinstance(after, list):
-        yield from zip(before, after)
+        for before_item, after_item in zip(before, after):
+            yield before_item, after_item, False
 
 
 @dataclass(init=False)

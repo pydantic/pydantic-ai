@@ -700,6 +700,12 @@ def test_removed_keywords_compares_each_list_item_once(monkeypatch: pytest.Monke
             id='beside-any-of',
         ),
         pytest.param({'enum': ['a', 1]}, {'enum': ['a', 1]}, {'enum': ['a', 1]}, id='untyped'),
+        pytest.param(
+            {'properties': {'oneOf': {'type': 'string', 'enum': ['1']}, 'type': {'type': 'string', 'enum': ['2']}}},
+            {'properties': {'oneOf': {'enum': ['1']}, 'type': {'enum': ['2']}}},
+            {'properties': {'oneOf': {'enum': ['1'], 'type': 'string'}, 'type': {'enum': ['2'], 'type': 'string'}}},
+            id='property-names',
+        ),
     ],
 )
 def test_restore_literal_types(before: JsonValue, after: JsonValue, expected: JsonValue):
