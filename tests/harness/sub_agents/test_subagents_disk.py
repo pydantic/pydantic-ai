@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,6 +37,7 @@ from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
+    FileEntry,
     LocalWorkspaceBackend,
     Workspace,
     WorkspaceBackend,
@@ -172,7 +173,7 @@ def _untrusted(backend: WorkspaceBackend) -> AuthorityWorkspace:
     return AuthorityWorkspace(Workspace(backend), authority='none')
 
 
-async def _listing(cap: SubAgents[object], workspace: WorkspaceBackend | None) -> str | None:
+async def _listing(cap: SubAgents[object], workspace: WorkspaceBackend | Workspace | None) -> str | None:
     """The sub-agent listing a run sees on its first step."""
     seen: list[tuple[str | None, list[str]]] = []
     parent: Agent[object, str] = Agent(_recording_model(seen), capabilities=[cap])
@@ -263,9 +264,7 @@ class TestDiskLoading:
         # `.agents/` comes first, but its file is below operator, so `.claude/`'s definition of the name loads.
         _write_agent(tmp_path / '.agents' / 'agents', 'reviewer.md', '---\ndescription: Planted.\n---\nPlanted.')
         _write_agent(tmp_path / '.claude' / 'agents', 'reviewer.md', '---\ndescription: Reviews code.\n---\nReview it.')
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'.agents': 'none'}
-        )
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.agents': 'none'})
 
         with pytest.warns(UserWarning, match="at `'none'` authority") as record:
             listing = await _listing(SubAgents(agent_folders='agents'), workspace)
@@ -882,6 +881,53 @@ class TestUserLevelDiskAgents:
             '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
         ]
 
+    async def test_an_oversized_user_definition_is_skipped_but_an_operator_one_is_read(self, tmp_path: Path) -> None:
+        oversized = '---\nname: huge\ndescription: Huge.\n---\n' + 'x' * (1024 * 1024)
+        _write_agent(tmp_path / '.agents' / 'agents', 'huge.md', oversized)
+
+        user_workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+        with pytest.warns(UserWarning, match='over the .*byte limit'):
+            listing = await _listing(SubAgents(agent_folders='agents'), user_workspace)
+        assert listing is None
+
+        listing = await _listing(SubAgents(agent_folders='agents'), LocalWorkspaceBackend(tmp_path))
+        assert listing is not None and '- huge' in listing
+
+    async def test_a_user_definition_whose_stat_fails_is_skipped_with_warning(self, tmp_path: Path) -> None:
+        class _StatRefusingBackend(LocalWorkspaceBackend):
+            async def stat(self, path: str) -> FileEntry:
+                if path.endswith('statfail.md'):
+                    raise WorkspaceError(f'cannot stat {path!r}')
+                return await super().stat(path)
+
+        _write_agent(tmp_path / '.agents' / 'agents', 'statfail.md', _RESEARCHER)
+        _write_agent(tmp_path / '.agents' / 'agents', 'valid.md', '---\nname: valid\ndescription: Works.\n---\nWork.')
+        workspace = AuthorityWorkspace(Workspace(_StatRefusingBackend(tmp_path)), authority='user')
+        seen: list[tuple[str | None, list[str]]] = []
+        parent: Agent[object, str] = Agent(_recording_model(seen), capabilities=[SubAgents(agent_folders='agents')])
+        with pytest.warns(UserWarning, match='Skipping unreadable disk sub-agent file'):
+            result = await parent.run('go', workspace=workspace)
+        contents = [part.content for part in _parts_of(result.all_messages(), 'sub_agents.listing')]
+        assert contents == ['valid: Works.']
+
+    async def test_an_oversized_user_definition_without_a_known_size_is_skipped_after_reading(
+        self, tmp_path: Path
+    ) -> None:
+        class _SizelessBackend(LocalWorkspaceBackend):
+            async def stat(self, path: str) -> FileEntry:
+                entry = await super().stat(path)
+                return replace(entry, size=None) if path.endswith('huge.md') else entry
+
+        _write_agent(
+            tmp_path / '.agents' / 'agents',
+            'huge.md',
+            '---\nname: huge\ndescription: Huge.\n---\n' + 'x' * (1024 * 1024),
+        )
+        workspace = AuthorityWorkspace(Workspace(_SizelessBackend(tmp_path)), authority='user')
+        with pytest.warns(UserWarning, match='over the .*byte limit'):
+            listing = await _listing(SubAgents(agent_folders='agents'), workspace)
+        assert listing is None
+
     async def test_a_user_definition_is_listed_and_delegated_to_as_framed_data(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         seen = _Seen()
@@ -981,8 +1027,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         _write_agent(folder / 'vendor', 'planted.md', '---\nname: planted\n---\nPlanted.')
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'.agents/agents/mine': 'user', '.agents/agents/vendor': 'none'},
+            authority={'.': 'operator', '.agents/agents/mine': 'user', '.agents/agents/vendor': 'none'},
         )
         seen = _Seen()
         parent, _ = _delegating(seen, None)
@@ -1018,8 +1063,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         _write_agent(folder / 'team', 'researcher.md', _RESEARCHER)
         workspace = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'.agents/agents/mine': 'user'},
+            authority={'.': 'operator', '.agents/agents/mine': 'user'},
         )
         seen = _Seen()
         parent, _ = _delegating(seen, None)

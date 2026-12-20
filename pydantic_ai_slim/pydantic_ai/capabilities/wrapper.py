@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Self
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Self
 from pydantic import ValidationError
 
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, normalize_instructions
-from pydantic_ai._utils import aclose_all, replace_no_init
+from pydantic_ai._utils import aclose_all, await_maybe, replace_no_init
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -27,9 +27,11 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
+from pydantic_ai.toolsets._definition_authority import GateWording
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._on_event import collect_on_event_methods, marked_listens_to
+from ._ordering import collect_leaves
 from .abstract import (
     AbstractCapability,
     AgentModel,
@@ -50,6 +52,8 @@ from .abstract import (
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
     _ModelRequestHook,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
+    _state_context,  # pyright: ignore[reportPrivateUsage]
+    _StateSource,  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
@@ -116,6 +120,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             self._adopted_wrapped_id = True
             self.id = self.wrapped.id
             self.defer_loading = self.wrapped.defer_loading
+        elif self.wrapped.defer_loading is True:
+            # An `id` of its own makes the wrapper its own capability, but its tools are still the
+            # wrapped capability's, so it carries the deferral over rather than revealing them early.
+            self.defer_loading = True
 
     def _derived_id_source(self) -> str | None:
         # A wrapper that adopted the wrapped capability's `id` is that capability under the same
@@ -176,15 +184,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _stands_in_for(self, capability: AbstractCapability[AgentDepsT]) -> bool:
         """Whether `capability` is the wrapped capability registering itself under this wrapper's own `id`.
 
-        A deferred group (see `CombinedCapability`) is registered itself and shares its `id` with a
-        wrapper that adopted it, so only the wrapper is registered for the pair.
+        A deferred group (see `CombinedCapability`) is registered itself, and the wrapper over it is
+        deferred too, whether it adopted the group's `id` or carried its deferral over to its own, so
+        only the wrapper is registered for the pair.
         """
-        return (
-            capability is self.wrapped
-            and capability.defer_loading is True
-            and self.id is not None
-            and capability.id == self.id
-        )
+        return capability is self.wrapped and capability.defer_loading is True and self.defer_loading is True
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -242,6 +246,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _screens_request_input(self) -> bool:
+        return self.wrapped._screens_request_input
+
+    @property
     def _has_compact_history(self) -> bool:
         return type(self).compact_history is not WrapperCapability.compact_history or self.wrapped._has_compact_history
 
@@ -256,6 +264,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._hands_streamed_deferred_calls_to_handlers(ctx)
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._refuses_calls_to_withdrawn_tools(ctx)
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._refuses_output_while_pending(ctx)
@@ -328,6 +339,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _prepare_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
         self.wrapped._prepare_run_context(ctx)
 
+    def _gate_wording(self) -> GateWording:
+        # The gate tool is the wrapped capability's: `PrefixTools` around an `MCP` still offers an MCP server's tools.
+        return self.wrapped._gate_wording()
+
     def _prepare_event_dispatch(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
         self.wrapped._prepare_event_dispatch(ctx, event)
 
@@ -359,6 +374,32 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self.wrapped.get_instructions()
+
+    def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None | Awaitable[Mapping[str, Any] | None]:
+        return self.wrapped.get_state(_state_context(ctx, self.wrapped))
+
+    async def _collect_state(self, ctx: RunContext[AgentDepsT]) -> list[_StateSource[AgentDepsT]]:
+        # A subclass that overrides `get_state` decides what the wrapper says. Otherwise the wrapped tree's state passes
+        # through, at no more authority than the wrapper has, as does what its `get_state` enqueues. A wrapper that
+        # defers loading keeps the wrapped tree's state back until it's loaded.
+        if not self._states_now(ctx):
+            return []
+        if type(self).get_state is not WrapperCapability.get_state:
+            # What it says can be the wrapped tree's state, so it's stated at no more authority than any capability in
+            # that tree has, as a container's override is.
+            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            return [_StateSource(self, state or {}, self._state_authority)]
+        return [
+            replace(source, authority=_lower_authority(source.authority, self._effective_authority))
+            for source in await self.wrapped._collect_state(_state_context(ctx, self))
+        ]
+
+    @property
+    def _state_authority(self) -> Authority:
+        authority = self._effective_authority
+        for leaf in collect_leaves(self.wrapped):
+            authority = _lower_authority(authority, leaf._state_authority)
+        return authority
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
         if type(self).get_instructions is not WrapperCapability.get_instructions:
@@ -465,6 +506,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             type(self).get_wrapper_toolset is WrapperCapability.get_wrapper_toolset
             and self.wrapped._wrapper_toolset_only_relocates_tools
         )
+
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A wrapper capability, like `prefix_tools()`, stands in for the capability it wraps in the run's tree.
+        return self.wrapped._moves_tools_behind_its_own
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # Every hook here delegates to `wrapped`, which the session asks for itself.

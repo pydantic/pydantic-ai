@@ -1,7 +1,7 @@
 """Running each capability case's calls, and what the model sees of the parts they add, for the conformance suites.
 
 `run_native` runs a case's calls as plain tool calls, with every capability it builds lowered to
-`with_authority('none')`, and `typed_history` reads back each part the calls added besides what a call returned:
+`with_authority('none')` unless it's asked for another authority, and `typed_history` reads back each part the calls added besides what a call returned:
 its type, source, capability id, authority and frame. The route matrix (C1, `test_capability_routes.py`) compares that
 across the routes a tool call can take, and the wire suite (`test_capability_voice_wire.py`) sends the history
 `run_native` ends with to each provider.
@@ -20,8 +20,10 @@ from pydantic_ai import Agent, AgentRunResult, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.capabilities.conformance import Calls
 from pydantic_ai.messages import (
+    Authority,
     CapabilityPart,
     CapabilitySource,
+    CompactionPart,
     InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -31,6 +33,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    WorkspaceSource,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
@@ -133,16 +136,23 @@ def _stable(capability_id: str) -> str:
     return re.sub(r'^<(\w+):[0-9a-f]{6}>$', r'<\1>', capability_id)
 
 
-def seen_part(part: object, *, with_content: bool = False) -> Seen:
-    """What the model sees of `part`."""
+def _seen_source(source: object, root: Path | None) -> object:
+    if isinstance(source, CapabilitySource):
+        return replace(source, capability_id=_stable(source.capability_id))
+    if isinstance(source, WorkspaceSource) and root is not None:
+        # A file of the directory the run's capabilities were built in, which each route builds anew.
+        return ('workspace', source.path.removeprefix(f'{root}/'), source.authority)
+    return source
+
+
+def seen_part(part: object, *, with_content: bool = False, root: Path | None = None) -> Seen:
+    """What the model sees of `part`, with the path of a file under `root` relative to it."""
     if not isinstance(part, CapabilityPart):
         return Seen(type(part).__name__)
     source = part.source
     return Seen(
         part.kind,
-        replace(source, capability_id=_stable(source.capability_id))
-        if isinstance(source, CapabilitySource)
-        else source,
+        _seen_source(source, root),
         None if part.capability_id is None else _stable(part.capability_id),
         part.source.authority,
         (part.rendering.voice, part.rendering.tag),
@@ -155,7 +165,9 @@ CARRIERS = (ToolReturnPart, BackgroundToolResultPart)
 """Parts that carry what a call returned, which each route wraps its own way."""
 
 
-def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = False) -> list[Seen]:
+def typed_history(
+    messages: Sequence[ModelMessage], *, with_content: bool = False, root: Path | None = None
+) -> list[Seen]:
     """What the model sees of each part the calls put in the history, besides the prompt and what each call returned.
 
     `with_content` compares what each capability part says too, for calls whose content doesn't vary between runs.
@@ -164,16 +176,26 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
     own, ahead of the run's first, so what a capability puts before the prompt lands in the request after it: the
     requests up to the first response are sent together as the prompt's turn.
     """
-    # A sub-agent's task reaches it as the delegating agent's message, not a user prompt.
+    # A sub-agent's task reaches it as the delegating agent's message, not a user prompt. A compaction may have
+    # summarized the prompt away, with the catalog of a gate tool beside it, so the history is read from after it then.
     prompt = next(
-        i
-        for i, message in enumerate(messages)
-        if isinstance(message, ModelRequest)
-        and any(isinstance(p, UserPromptPart | ParentMessagePart) for p in message.parts)
+        (
+            i
+            for i, message in enumerate(messages)
+            if isinstance(message, ModelRequest)
+            and any(isinstance(p, UserPromptPart | ParentMessagePart) for p in message.parts)
+        ),
+        None,
     )
+    if prompt is None:
+        prompt = max(
+            i
+            for i, message in enumerate(messages)
+            if isinstance(message, ModelRequest) and any(isinstance(p, CompactionPart) for p in message.parts)
+        )
     answered = next((i for i in range(prompt, len(messages)) if isinstance(messages[i], ModelResponse)), len(messages))
     return [
-        seen_part(part, with_content=with_content)
+        seen_part(part, with_content=with_content, root=root)
         for request in messages[answered + 1 :]
         if isinstance(request, ModelRequest)
         for part in request.parts
@@ -217,9 +239,16 @@ class RouteRun:
     """The parameters of the run's last model request, such as the tools it offered."""
 
 
-async def build_lowered(calls: Calls, directory: Path) -> tuple[list[AbstractCapability[None]], Observer]:
-    capabilities = await build_calls(lowered(calls).build, directory)
-    return [capability.with_authority('none') for capability in capabilities], Observer()
+def calls_at(calls: Calls, authority: Authority) -> Calls:
+    """`calls` as they run with their capabilities at `authority`: see `lowered`."""
+    return calls if authority == 'operator' else lowered(calls)
+
+
+async def build_lowered(
+    calls: Calls, directory: Path, authority: Authority = 'none'
+) -> tuple[list[AbstractCapability[None]], Observer]:
+    capabilities = await build_calls(calls_at(calls, authority).build, directory)
+    return [capability.with_authority(authority) for capability in capabilities], Observer()
 
 
 def tools_ran(calls: Calls, observer: Observer) -> list[str]:
@@ -227,11 +256,11 @@ def tools_ran(calls: Calls, observer: Observer) -> list[str]:
     return [name for name in observer.ran if name in names]
 
 
-async def run_native(calls: Calls, directory: Path) -> RouteRun:
-    """What `calls` do as plain tool calls."""
-    capabilities, observer = await build_lowered(calls, directory)
+async def run_native(calls: Calls, directory: Path, authority: Authority = 'none') -> RouteRun:
+    """What `calls` do as plain tool calls, with their capabilities at `authority`."""
+    capabilities, observer = await build_lowered(calls, directory, authority)
     agent = Agent(
-        OneCallPerResponse(lowered(calls).made).model,
+        OneCallPerResponse(calls_at(calls, authority).made).model,
         deps_type=type(None),
         capabilities=[*capabilities, observer],
     )

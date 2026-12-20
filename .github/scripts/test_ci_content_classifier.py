@@ -13,6 +13,7 @@ from typing_extensions import TypedDict
 
 WORKFLOW = Path(__file__).parents[1] / 'workflows' / 'ci.yml'
 BENCHMARK_WORKFLOW = Path(__file__).parents[1] / 'workflows' / 'benchmark.yml'
+CANARY_TAG_WORKFLOW = WORKFLOW.with_name('latest-versions-canary-tag.yml')
 
 
 class Workflow(TypedDict):
@@ -845,13 +846,23 @@ def test_aggregate_requires_the_selected_lightweight_job():
     assert harness_skips <= set(check['needs'])
 
 
-def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
+def test_latest_versions_canary_runs_on_tags_in_its_own_workflow():
     jobs = _workflow()['jobs']
-    canary = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['latest-versions-canary'])
-    assert canary['if'] == "startsWith(github.ref, 'refs/tags/')"
+    # Not a job in `CI`: a canary failure, timeout or cancellation there would set the tag run's
+    # conclusion, which the release judges by `publish to PyPI` alone.
+    assert 'latest-versions-canary' not in jobs
     for name, job in jobs.items():
         needs = DEPENDENT_JOB_ADAPTER.validate_python(job).get('needs', [])
         assert 'latest-versions-canary' not in ([needs] if isinstance(needs, str) else needs), name
+
+    # BaseLoader preserves the `on` key instead of interpreting it as a YAML 1.1 boolean.
+    ci: object = yaml.load(WORKFLOW.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    tag: object = yaml.load(CANARY_TAG_WORKFLOW.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    assert isinstance(ci, dict) and isinstance(tag, dict)
+    # The tag workflow runs on the same tag pushes as `CI`'s release path.
+    assert tag['on']['push']['tags'] == ci['on']['push']['tags']
+    assert tag['permissions'] == {'contents': 'read'}
+    assert tag['jobs'] == {'canary': {'uses': './.github/workflows/latest-versions-canary.yml'}}
 
 
 def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():

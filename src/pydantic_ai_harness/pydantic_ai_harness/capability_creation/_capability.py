@@ -39,8 +39,8 @@ _DEFAULT_GUIDANCE = (
 )
 
 _DIRECTORY_FIX = (
-    "Point `directory` at a location that holds only operator-written code and give it `'operator'` authority "
-    "with `path_authority`, which a directory outside the workspace's working directory needs too."
+    "Point `directory` at a location that holds only operator-written code and give it `'operator'` in the "
+    "workspace's `authority` mapping, which a directory outside the workspace's working directory needs too."
 )
 _MODULE_FIX = (
     "Give the file, and any path it links to, `'operator'` authority, or replace the link with the file itself."
@@ -100,7 +100,7 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
     A path on the machine running the agent, relative to the process's current directory, not a workspace path.
     It must hold only code the operator wrote or this capability authored; a run is refused unless the workspace's
     [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] gives it `'operator'`, which a directory outside
-    the workspace's working directory only gets when `path_authority` names it.
+    the workspace's working directory only gets when the workspace's `authority` mapping names it.
     """
 
     guidance: str | None = None

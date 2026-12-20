@@ -47,7 +47,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 
 NOTE = 'Repository server note.'
 CATALOG = (
-    '{"bridge_tool": "call_mcp_66721893_tool", "server": "mcp_repo", "tools": [{"name": "repo_lookup", '
+    '{"gate_tool": "call_mcp_66721893_tool", "server": "mcp_repo", "tools": [{"name": "repo_lookup", '
     '"input_schema": {"additionalProperties": false, "properties": {}, "type": "object"}}]}'
 )
 STATED = f'{NOTE}\n\n{CATALOG}'
@@ -214,7 +214,7 @@ async def test_an_on_demand_project_server_has_the_authority_folder_trust_gives_
     """`/mcp trust accept` lets the repository's servers run; the folder's trust decides their authority.
 
     Your server `mine` is offered whatever the folder's trust, and the model loads `repo` on its first step. Below
-    `'operator'` its tools are called through its bridge tool, not offered as themselves.
+    `'operator'` its tools are called through its gate tool, not offered as themselves.
     """
     project_file(tmp_path, eager=False)
     recorded = Recorded(load='mcp_repo')
@@ -228,7 +228,7 @@ async def test_an_on_demand_project_server_has_the_authority_folder_trust_gives_
 async def test_an_eager_project_server_below_operator_is_its_own_lowered_capability(
     tmp_path: Path, trusted: bool, expected: Authority | None
 ) -> None:
-    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own, through its bridge."""
+    """At `'operator'` an eager project server is offered with your eager servers, as before; below it, on its own, through its gate tool."""
     project_file(tmp_path, eager=True)
     recorded = Recorded()
     await run_session(tmp_path, recorded, trusted=trusted)
@@ -350,11 +350,15 @@ async def test_your_own_servers_authority_is_the_one_you_set_in_any_folder(
 async def test_a_plugin_settings_servers_authority_is_the_one_it_sets_in_an_untrusted_folder(
     tmp_path: Path, authority: Authority
 ) -> None:
-    """Plugin settings are yours like `mcp.json`, so an untrusted folder does not cap them: they keep what they set."""
+    """Plugin settings are yours like `mcp.json`, so an untrusted folder does not cap them: they keep what they set.
+
+    Below `'operator'`, at `'user'` as at `'none'`, the server's tools are called through its gate tool.
+    """
     recorded = Recorded(load='mcp_plugged')
     output = io.StringIO()
     await run_session(tmp_path, recorded, trusted=False, plugged=own(authority=authority, eager=False), output=output)
     assert recorded.authorities == {'mcp_plugged': authority}
+    assert recorded.tools == sorted(['load_capability', 'mine_check', 'call_mcp_8bba6ab4_tool'])
     assert output.getvalue() == ''
 
 
@@ -438,7 +442,7 @@ def test_an_invalid_authority_is_a_validation_error() -> None:
 
 
 @pytest.mark.moves_cache_prefix(
-    reason="the server's authority drops to `'none'` mid-session, so its tools are then offered through its bridge tool"
+    reason="the server's authority drops to `'none'` mid-session, so its tools are then offered through its gate tool"
 )
 async def test_a_session_folder_that_moves_mid_session_gives_a_project_server_nothing(tmp_path: Path) -> None:
     """If the session's folder resolves elsewhere during a run, say a subfolder of an untrusted repository replaced by
