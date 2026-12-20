@@ -45,6 +45,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ObjectJsonSchema
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
+from pydantic_ai_harness._dynamic_workflow_kinds import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE, DenyUnanswered
@@ -497,7 +498,11 @@ async def test_tool_def_is_sequential_with_code_metadata() -> None:
     ts = DynamicWorkflowToolset[object](agents=[_wf_agent()], max_retries=5)
     tool = (await ts.get_tools(_ctx()))['run_workflow']
     assert tool.tool_def.sequential is True
-    assert tool.tool_def.metadata == {'code_arg_name': 'code', 'code_arg_language': 'python'}
+    assert tool.tool_def.metadata == {
+        'code_arg_name': 'code',
+        'code_arg_language': 'python',
+        RUN_WORKFLOW_METADATA_KEY: True,
+    }
     # The configured retry budget must reach the served tool, not just sit on the toolset.
     assert tool.max_retries == 5
 
