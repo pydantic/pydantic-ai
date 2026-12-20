@@ -2102,17 +2102,12 @@ async def test_history_processor_output_repaired():
 
 @dataclass
 class _AppendsBeforeTool(AbstractCapability[object]):
-    """Appends a user request to the run's history, `ctx.messages`, before the first call of `tool_name` runs (#18841)."""
-
-    tool_name: str
-    appended: bool = False
+    """Appends a user request to the run's history, `ctx.messages`, before each tool call runs (#18841)."""
 
     async def before_tool_execute(
         self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
-        if call.tool_name == self.tool_name and not self.appended:
-            self.appended = True
-            ctx.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
+        ctx.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
         return args
 
 
@@ -2148,7 +2143,7 @@ async def test_restarting_from_history_stored_after_a_tool_hook_appended_runs_th
         return agent
 
     stored: list[ModelMessage] | None = None
-    async with make_agent(_AppendsBeforeTool('t')).iter('hi') as run:
+    async with make_agent(_AppendsBeforeTool()).iter('hi') as run:
         async for node in run:
             if stored is None and Agent.is_model_request_node(node) and len(received) == 1:
                 stored = list(run.all_messages())
@@ -2189,7 +2184,7 @@ async def test_resuming_a_deferred_pause_after_a_tool_hook_appended_pauses_again
     agent = Agent(
         FunctionModel(model_function),
         output_type=[str, DeferredToolRequests],
-        capabilities=[_AppendsBeforeTool('get_data')],
+        capabilities=[_AppendsBeforeTool()],
     )
 
     @agent.tool_plain
