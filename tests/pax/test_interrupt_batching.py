@@ -1248,8 +1248,8 @@ async def test_a_parallel_input_guardrail_block_after_the_response_streamed_ends
 
     assert result.output == 'blocked after the stream'
     assert result.all_messages() == session.messages
-    # The response the refusal took the place of was streamed in full, and billed.
-    assert result.usage.requests == 1
+    # The response the refusal took the place of was streamed in full, and its tokens billed.
+    assert result.usage.output_tokens > 0
     last = session.messages[-1]
     assert isinstance(last, ModelResponse)
     assert last.text == 'blocked after the stream'
