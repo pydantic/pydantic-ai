@@ -3069,6 +3069,38 @@ class RealtimeSession:
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
             return result_part, user_content, user_parts, []
+        recorded = await self._deliver_tool_result(
+            call_part,
+            result_part,
+            output,
+            wire_content,
+            tool_manager,
+            tools_added=tools_added,
+            response_usage_follows=response_usage_follows,
+            response_continues=response_continues,
+            unsent=_ResultNotSent(result_part, user_content, user_parts),
+        )
+        return result_part, user_content, user_parts, recorded
+
+    async def _deliver_tool_result(
+        self,
+        call_part: ToolCallPart,
+        result_part: ToolReturnPart,
+        output: str,
+        wire_content: list[UserContent],
+        tool_manager: ToolManager[Any],
+        *,
+        tools_added: list[str],
+        response_usage_follows: bool,
+        response_continues: bool,
+        unsent: _ResultNotSent,
+    ) -> list[str]:
+        """Send a settled call's result, with what goes out ahead of it; the tool names its reveal records.
+
+        The tool has returned by now, so a failure to deliver its result raises `unsent`, from which history still
+        records what it returned. A reveal the session refuses, such as a load that would give tools a gate tool, isn't
+        a delivery failure: it's raised as it is, and fails the call.
+        """
         revealing = False
         try:
             if not response_usage_follows:
@@ -3082,7 +3114,7 @@ class RealtimeSession:
             await self._refresh_instructions()
             if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
                 await self._send_tool_result(call_part, output, wire_content, failed=failed)
-                return result_part, user_content, user_parts, []
+                return []
             # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't
             # call yet.
             async with self._reveal_lock:
@@ -3092,11 +3124,9 @@ class RealtimeSession:
                 await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
         except Exception as e:
             if revealing:
-                # A reveal the session refuses, such as a load that would give tools a gate tool, fails the call.
                 raise
-            # The tool settled; only its delivery failed. History records what it returned, not a failure.
-            raise _ResultNotSent(result_part, user_content, user_parts) from e
-        return result_part, user_content, user_parts, recorded
+            raise unsent from e
+        return recorded
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
         """Prepare the tool manager for `run_step`, as the graph does ahead of each step; held under `_tool_manager_lock`."""
