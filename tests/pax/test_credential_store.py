@@ -5,7 +5,6 @@ import os
 import sqlite3
 import stat
 import sys
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID
@@ -598,25 +597,21 @@ def test_mixed_mode_saves_of_one_login_keep_one_copy(
     save_credentials(fallback=fallback, value='old')
     new_session()
     get, write = keyring.get_password, credential_store.write_private
-    locked = threading.current_thread()
 
     def locked_get(service: str, account: str) -> str | None:
-        if threading.current_thread() is locked:
-            raise NoKeyringError(NO_BACKEND)
-        return get(service, account)
+        raise NoKeyringError(NO_BACKEND)
 
     def write_then_race(*, path: Path, value: str, replace: bool = True) -> None:
         """Between the locked save's write and its delete, the unlocked session saves too."""
         write(path=path, value=value, replace=replace)
-        if threading.current_thread() is locked:
-            save_while_locked(monkeypatch, fallback=fallback, value='unlocked')
+        monkeypatch.setattr(credential_store, 'write_private', write)
+        monkeypatch.setattr(keyring, 'get_password', get)
+        save_while_locked(monkeypatch, fallback=fallback, value='unlocked')
 
     monkeypatch.setattr(keyring, 'get_password', locked_get)
     monkeypatch.setattr(credential_store, 'write_private', write_then_race)
     save_credentials(fallback=fallback, value='locked')
     assert list(fallback.parent.glob('credentials.*')) == [fallback]
-    monkeypatch.setattr(credential_store, 'write_private', write)
-    monkeypatch.setattr(keyring, 'get_password', get)
     save_credentials(fallback=fallback, value='unlocked')
     assert list(fallback.parent.glob('credentials.*')) == [fallback.with_suffix('.enc')]
     assert load_credentials(fallback=fallback) == 'unlocked'
@@ -651,13 +646,12 @@ def test_a_save_waits_for_a_migration(vault: Vault, monkeypatch: pytest.MonkeyPa
     """
     vault[LEGACY] = 'older'
     write = credential_store.write_private
-    migrating = threading.current_thread()
 
     def write_then_race(*, path: Path, value: str, replace: bool = True) -> None:
         """Between the move's write and its deletes, another session saves a new login."""
         write(path=path, value=value, replace=replace)
-        if threading.current_thread() is migrating:
-            save_while_locked(monkeypatch, fallback=fallback, value='newer')
+        monkeypatch.setattr(credential_store, 'write_private', write)
+        save_while_locked(monkeypatch, fallback=fallback, value='newer')
 
     monkeypatch.setattr(credential_store, 'write_private', write_then_race)
     assert load_credentials(fallback=fallback) == 'older'
