@@ -444,7 +444,8 @@ async def test_history_and_source_spans():
             ]
         ),
     ]
-    # The retry feedback reaches the state as a `<system>` block, announced by a system entry ahead of the history.
+    # The retry feedback is user text carrying a `<pyai:retry_feedback>` frame, preceded by the framework's
+    # lookalike-note system entry.
     first = mock_model({'target': {'type': 'text', 'value': 'café'}})
     history = first.model.prepare_messages(history, request_params)
     await first.model.request(history, None, request_params)

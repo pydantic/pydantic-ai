@@ -706,6 +706,7 @@ def _output_properties(output: OutputObjectDefinition) -> tuple[dict[str, JsonVa
 
 def _wire_field_names(properties: dict[str, JsonValue]) -> dict[str, str]:
     """Each wire field ID and the output name it answers: the names themselves unless one is not a valid ID."""
+    # The pattern is the input schema's for `fields` keys: https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json
     if any(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]{0,63}', name) is None for name in properties):
         return {f'f{index}': name for index, name in enumerate(properties)}
     return {name: name for name in properties}
@@ -849,6 +850,7 @@ def _allowed_controls(kind: str, spec: dict[str, JsonValue], result_type: JsonVa
 
 
 def _check_decimals(spec: dict[str, JsonValue], name: str) -> None:
+    # The input schema bounds `decimals` to 0–6.
     if 'decimals' not in spec:
         return
     decimals = spec['decimals']
@@ -864,6 +866,7 @@ def _check_number_controls(spec: dict[str, JsonValue], schema: dict[str, JsonVal
     if schema.get('type') == 'integer' and spec.get('integer') is False:
         raise UserError(f'`ClairicField.integer=False` conflicts with `int` field {name!r}.')
     _check_decimals(spec, name)
+    # The input schema bounds `null_threshold` to (0, 1].
     if 'null_threshold' in spec:
         threshold = spec['null_threshold']
         if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 < threshold <= 1:
@@ -875,6 +878,7 @@ def _check_number_controls(spec: dict[str, JsonValue], schema: dict[str, JsonVal
 
 
 def _check_duration(spec: dict[str, JsonValue], schema: dict[str, JsonValue], name: str) -> None:
+    # The duration units are the ones the input schema lists for `unit`.
     unit = spec.setdefault('unit', 'seconds')
     if unit not in ('seconds', 'minutes', 'hours', 'days', 'weeks', 'months', 'years'):
         raise UserError(f'Invalid duration unit for field {name!r}.')
@@ -905,6 +909,7 @@ def _check_estimate(spec: dict[str, JsonValue], result_type: JsonValue, name: st
         _check_date_bounds(lower, upper, name)
     elif not (_is_finite_number(lower) and _is_finite_number(upper) and lower < upper):
         raise UserError(f'Field {name!r} requires finite numeric `min` less than `max`.')
+    # The input schema's estimate grid: a positive step (or month/year for dates); `scale` is linear or log.
     if 'step' in spec:
         step = spec['step']
         if not ((is_date and step in ('month', 'year')) or (_is_finite_number(step) and step > 0)):
@@ -917,6 +922,7 @@ def _check_estimate(spec: dict[str, JsonValue], result_type: JsonValue, name: st
 
 
 def _check_forecast(spec: dict[str, JsonValue], name: str) -> None:
+    # The input schema bounds `horizon` to 1–64 and enumerates `interval`.
     horizon = spec.get('horizon')
     if isinstance(horizon, bool) or not isinstance(horizon, int) or not 1 <= horizon <= 64:
         raise UserError(f'Forecast field {name!r} requires an integer `horizon` from one to 64.')
