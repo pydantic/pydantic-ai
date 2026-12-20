@@ -1590,6 +1590,14 @@ class TestProtectedPaths:
         person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}), protected_paths=globs)
         assert bool(person.asked) is held
 
+    @pytest.mark.parametrize(('path', 'held'), [('notes\x00.md', False), ('.pax/settings\x00.json', True)])
+    async def test_a_write_path_holding_a_nul_is_checked_as_written(
+        self, tmp_path: Path, path: str, held: bool
+    ) -> None:
+        """The host can't resolve a path holding a NUL: it is checked as written instead of ending the run."""
+        person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}))
+        assert bool(person.asked) is held
+
     async def test_a_link_into_a_protected_path_asks(self, tmp_path: Path) -> None:
         (tmp_path / '.pax').mkdir()
         (tmp_path / 'link').symlink_to('.pax')
