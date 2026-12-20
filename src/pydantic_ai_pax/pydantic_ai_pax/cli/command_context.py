@@ -81,7 +81,7 @@ class CommandContext:
     def __post_init__(self) -> None:
         """Keep the configured model selectable, including preferences saved before the model list existed."""
         if self.settings.model:
-            self.store.add_model(name=self.settings.model)
+            self.store.ensure_model(self.settings.model)
 
     def from_project(self, key: str) -> bool:
         """Whether the project file sets `key`, so a saved value only lasts for this session."""
@@ -178,7 +178,7 @@ class CommandContext:
                 updated.pop(field, None)
             self.settings = Settings.model_validate(updated)
             if key == 'model' and self.settings.model:
-                self.store.add_model(name=self.settings.model)
+                self.store.ensure_model(self.settings.model)
             self.apply_setting(key, self.settings)
 
     def setting(self, key: str) -> JsonValue:
@@ -249,7 +249,6 @@ class CommandContext:
         if old == new:
             return ''
         self.validate('model', new)
-        contexts = [self, *self.model_contexts()]
         projects: set[str] = set()
 
         def check_activity() -> None:
@@ -260,12 +259,11 @@ class CommandContext:
 
         with self.edits:
             check_activity()
-            updates: list[tuple[CommandContext, dict[str, JsonValue], Settings]] = []
+            contexts = [self, *self.model_contexts()]
             live_models: set[str] = set()
             project_plugin_pins: list[tuple[str, str]] = []
             for context in contexts:
-                changed, settings, pins = _renamed_model_settings(context, old=old, new=new)
-                updates.append((context, changed, settings))
+                _changed, _settings, pins = _renamed_model_settings(context, old=old, new=new)
                 project_plugin_pins.extend(pins)
                 live_models.update(model_references(context.project.overrides))
                 live_models.update(
@@ -288,19 +286,14 @@ class CommandContext:
                 project_plugin_pins=project_plugin_pins,
                 before_commit=check_activity,
             )
-            self._apply_renamed_all(contexts, old=old, new=new)
-        return ''
-
-    def _apply_renamed_all(self, contexts: list['CommandContext'], *, old: str, new: str) -> None:
-        """Apply a completed rename to every live context, recomputed under each context's own lock."""
-        for context in contexts:
-            if context is self:
+            self._apply_renamed(old=old, new=new)
+        # Other sessions are updated after releasing `self.edits`, one lock at a time, so two
+        # concurrent renames cannot deadlock AB-BA; each recomputes under its own lock, keeping
+        # unrelated changes it saved meanwhile.
+        for context in self.model_contexts():
+            with context.edits:
                 context._apply_renamed(old=old, new=new)
-            else:
-                # Recompute under that context's lock, so an unrelated change it saved while the
-                # transaction ran is kept instead of overwritten by the earlier snapshot.
-                with context.edits:
-                    context._apply_renamed(old=old, new=new)
+        return ''
 
     def _apply_renamed(self, *, old: str, new: str) -> None:
         """Apply a completed rename to this context's current settings, renamed keys only."""

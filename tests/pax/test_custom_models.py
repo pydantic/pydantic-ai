@@ -134,6 +134,7 @@ async def test_second_process_fails_closed_on_a_renamed_away_id(tmp_path: Path) 
     context, _ = make_context(tmp_path)
     context.set_setting(['model', 'openai:old'])
     context.store.save_model_settings('openai:old', {'base_url': 'https://example.com/v1', 'api_key': 'WORK_KEY'})
+    stale = context.settings
     context.rename_model('openai:old', 'openai:new')
     # A second store and resolver on the same database, as another Pax process would open.
     other_store = SettingsStore(context.store.path)
@@ -144,6 +145,10 @@ async def test_second_process_fails_closed_on_a_renamed_away_id(tmp_path: Path) 
     moved = await resolver.resolve('openai:new')
     assert not isinstance(moved, str) and moved.model_name == 'new'
     assert moved.base_url is not None and moved.base_url.rstrip('/') == 'https://example.com/v1'
+    # A second process started on the old ID does not undo the record at startup.
+    CommandContext(settings=stale, store=other_store, apply_setting=lambda key, settings: None)
+    assert other_store.renamed_to('openai:old') == 'openai:new'
+    assert 'openai:old' not in other_store.models()
     # Reusing the old name clears the record and builds with its own saved settings again.
     other_store.add_model(name='openai:old', settings={'base_url': 'https://other.example/v1'})
     assert other_store.renamed_to('openai:old') is None
@@ -188,6 +193,38 @@ def test_rename_keeps_another_sessions_unrelated_change_saved_during_the_move(
     context.rename_model('openai:old', 'openai:new')
     assert other.settings.model == 'openai:new'
     assert other.settings.session_namer_model == 'openai:backup'
+
+
+def test_rename_records_follow_chains_and_clear_when_the_name_is_reused(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    store = context.store
+    store.add_model(name='openai:a', settings={'base_url': 'https://example.com/v1'})
+    store.rename_model(old='openai:a', new='openai:b')
+    assert store.renamed_to('openai:a') == 'openai:b'
+    store.rename_model(old='openai:b', new='openai:c')
+    assert store.renamed_to('openai:a') == 'openai:c'
+    assert store.renamed_to('openai:b') == 'openai:c'
+    store.save_model_settings('openai:a', {'max_tokens': 1})
+    assert store.renamed_to('openai:a') is None
+    store.rename_model(old='openai:c', new='openai:d')
+    assert store.renamed_to('openai:b') == 'openai:d'
+    store.set('model', 'openai:b')
+    assert store.renamed_to('openai:b') is None
+
+
+def test_rename_applies_to_other_sessions_after_releasing_its_own_lock(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    other = CommandContext(settings=context.settings, store=context.store, apply_setting=lambda key, settings: None)
+    context.model_contexts = lambda: [other]
+    locked_when_applied: list[bool] = []
+
+    def record_locked(*, old: str, new: str) -> None:
+        locked_when_applied.append(context.edits.locked())
+
+    setattr(other, '_apply_renamed', record_locked)
+    context.rename_model('openai:old', 'openai:new')
+    assert locked_when_applied == [False]
 
 
 def test_edit_label_and_provider_id_preserves_preferences_and_references(tmp_path: Path) -> None:

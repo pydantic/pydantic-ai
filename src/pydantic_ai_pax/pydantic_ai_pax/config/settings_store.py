@@ -309,6 +309,7 @@ class SettingsStore:
 
             if key == 'model' and isinstance(value, str):
                 connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (value,))
+                connection.execute('DELETE FROM renamed_models WHERE old = ?', (value,))
 
     def models(self) -> list[str]:
         """Models explicitly saved for reuse, in name order."""
@@ -326,6 +327,17 @@ class SettingsStore:
                     connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             connection.execute('DELETE FROM renamed_models WHERE old = ?', (name,))
+
+    def ensure_model(self, name: str) -> None:
+        """Insert a bare `models` entry for startup sync, leaving a rename record for `name` intact."""
+        with self._connect() as connection:
+            renamed = connection.execute('SELECT 1 FROM renamed_models WHERE old = ?', (name,)).fetchone()
+            if renamed and not (
+                connection.execute('SELECT 1 FROM models WHERE name = ?', (name,)).fetchone()
+                or connection.execute('SELECT 1 FROM model_settings WHERE model = ?', (name,)).fetchone()
+            ):
+                return
+            connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
 
     def renamed_to(self, name: str) -> str | None:
         """The ID `name` was renamed to, if a rename moved it away and it has not been reused since."""
@@ -379,6 +391,7 @@ class SettingsStore:
             if settings:
                 connection.execute('INSERT INTO model_settings VALUES (?, ?)', (new, setting_json(settings)))
             _rename_stored_model_references(connection, old=old, new=new)
+            connection.execute('UPDATE renamed_models SET new = ? WHERE new = ?', (new, old))
             connection.execute(
                 'INSERT INTO renamed_models VALUES (?, ?) ON CONFLICT(old) DO UPDATE SET new = excluded.new',
                 (old, new),
@@ -714,6 +727,7 @@ class SettingsStore:
                 'ON CONFLICT(model) DO UPDATE SET settings_json = excluded.settings_json',
                 (model, _JSON_OBJECT.dump_json(settings).decode()),
             )
+            connection.execute('DELETE FROM renamed_models WHERE old = ?', (model,))
 
     @property
     def plugins_dir(self) -> Path:

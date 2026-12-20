@@ -331,6 +331,8 @@ class ModelResolver:
                 try:
                     probed[name] = await self._one_account(name)
                 except UserError as exc:
+                    if await self._renamed(name) is not None:
+                        raise
                     error = error or exc
                     continue
             usable.append(item)
