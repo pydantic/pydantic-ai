@@ -821,8 +821,11 @@ class _StoredRecords:
     def _keep(self, key: _PartKey, entry: _Part) -> _Part:
         """Keep a newly decoded part for the next version of its message, unless it is too large; return it.
 
-        A large part, such as restored media or a long tool return, is decoded each time instead.
+        A large part, such as restored media or a long tool return, is decoded each time instead. A message that holds
+        the same part twice keeps the first, so the part is counted once.
         """
+        if (kept := self._parts.get(key)) is not None:
+            return kept
         if entry.size <= _MAX_CACHED_PART_BYTES:
             self._parts[key] = entry
             self._parts_size += entry.size
@@ -1175,6 +1178,10 @@ class _SqliteSearchIndex:
             if current is None or current[1] != state[0]:
                 return
             if indexed in ((*state, self._run_format), (*current[1:], self._run_format)):
+                return
+            # A process on a release that serializes messages differently took the index over while the run loaded,
+            # so its record may be built from that release's keys: it stays stale for the next search to rebuild.
+            if self._format(conn) != self._format_version:
                 return
             _store_derived(conn, loaded.stored, self._format_version)
             conn.execute('DELETE FROM conversation_search_messages WHERE run_id = ?', (run_id,))
