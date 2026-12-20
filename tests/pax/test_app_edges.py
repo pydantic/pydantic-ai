@@ -130,7 +130,8 @@ async def test_a_turn_that_stops_while_a_tool_runs_names_it_as_unknown_outcome(
             raise ConnectionError('connection dropped')
         signal.raise_signal(signal.SIGINT)
         await asyncio.Event().wait()
-        return 'sent'  # pragma: no cover -- the turn is interrupted while `send` waits.
+        # The turn is interrupted while `send` waits.
+        return 'sent'  # pragma: no cover
 
     inputs(monkeypatch, ['send it', 'continue', '/exit'])
     output = io.StringIO()

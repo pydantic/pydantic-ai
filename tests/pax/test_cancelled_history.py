@@ -170,7 +170,8 @@ def _two_tool_agent(
     async def send() -> str:
         calls.append('send')
         await stop()
-        return 'sent'  # pragma: no cover -- the turn always stops while `send` runs.
+        # The turn always stops while `send` runs.
+        return 'sent'  # pragma: no cover
 
     return agent
 

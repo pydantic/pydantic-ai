@@ -189,16 +189,20 @@ async def test_recover_latest_frontier_without_replaying_tools(tmp_path: Path) -
     notice = await second.resume(head.id)
     # The crash may have come while `dangerous` ran, so it gets a result saying its outcome is unknown.
     assert second.messages[:-1] == frontier
-    assert unknown_results(second.messages[-1]) == [('dangerous', UNKNOWN_OUTCOME_TOOL_RETURN)]
+    assert unknown_results(second.messages[-1]) == [('dangerous', 't1', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]
     await second.prompt('continue without replaying tools')
     assert 'No tools were replayed' in notice
     assert notice.endswith('Outcome unknown, not run again: dangerous. Check their effects before continuing.')
 
 
-def unknown_results(message: ModelMessage) -> list[tuple[str, object]]:
+def unknown_results(message: ModelMessage) -> list[tuple[str, str, object, str]]:
     """The tool results of an `'interrupted'` request Pax closed a stopped turn's calls with."""
     assert isinstance(message, ModelRequest) and message.state == 'interrupted'
-    return [(part.tool_name, part.content) for part in message.parts if isinstance(part, ToolReturnPart)]
+    return [
+        (part.tool_name, part.tool_call_id, part.content, part.outcome)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
 
 
 @pytest.mark.parametrize('readable', [True, False])
@@ -226,8 +230,9 @@ async def test_a_crashed_turn_resumes_with_its_recorded_tool_effects_and_never_r
     def make() -> Session[None, str]:
         agent = Agent(FunctionModel(stream_function=model))
 
+        # No call ever runs again.
         @agent.tool_plain
-        def tool(name: str) -> str:  # pragma: no cover -- no call ever runs again.
+        def tool(name: str) -> str:  # pragma: no cover
             calls.append(name)
             return name
 
@@ -312,7 +317,7 @@ async def test_busy_session_resumes_as_a_fork_of_its_latest_step(tmp_path: Path)
     assert (fork.workspace, fork.outcome, fork.owner_pid, fork.run_id) == (head.workspace, 'ready', None, None)
     # `slow` may still be running in the original, so the fork never runs it.
     assert second.messages[:-1] == frontier
-    assert unknown_results(second.messages[-1]) == [('slow', UNKNOWN_OUTCOME_TOOL_RETURN)]
+    assert unknown_results(second.messages[-1]) == [('slow', 't1', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]
     assert (await store.get(conversation_id=fork.id)).messages == second.messages
     await second.prompt('continue in the fork')
     original = await store.get(conversation_id=head.id)
