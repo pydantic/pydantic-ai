@@ -473,7 +473,9 @@ class TestSqliteIndexedHistorySource:
         await _seed(memory)
         source = SqliteIndexedHistorySource(store)
         scoped, everything = (
-            ConversationSearchToolset(source, tool_id='conversation-search', max_matches=10, context_lines=5, scope=scope)
+            ConversationSearchToolset(
+                source, tool_id='conversation-search', max_matches=10, context_lines=5, scope=scope
+            )
             for scope in ('conversation', 'all')
         )
         expected = _excerpts(await _search(_toolset(memory, scope='conversation'), 'zebra', conversation_id='c2'))
