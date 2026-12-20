@@ -737,7 +737,14 @@ class TestFreehandEditableTranscript:
                                 ],
                             }
                         ],
-                    }
+                    },
+                    {
+                        'kind': 'response',
+                        'provider_name': 'anthropic',
+                        'provider_response_id': 'resp_other_session',
+                        'provider_details': {'container_id': 'cntr_other_session'},
+                        'parts': [{'part_kind': 'text', 'content': 'prior summary'}],
+                    },
                 ]
                 (tmp_path / transcript_rel).write_text(json.dumps(payload), encoding='utf-8')
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo inject'})])
@@ -777,6 +784,9 @@ class TestFreehandEditableTranscript:
         assert len(doc_urls) == 1
         assert doc_urls[0].url == 'http://127.0.0.1:8080/internal'
         assert doc_urls[0].force_download is False
+        assert isinstance(req2[1], ModelResponse)
+        assert req2[1].provider_details is None
+        assert req2[1].provider_response_id is None
 
         # Step 3 rejected the edit emptied by sanitization.
         notes = _note_texts(result.all_messages())

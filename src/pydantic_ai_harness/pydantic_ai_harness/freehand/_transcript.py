@@ -429,6 +429,12 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
             strip_workspace_refs=True,
             strip_provider_part_state=True,
         )
+        sanitized = [
+            replace(message, provider_details=None, provider_response_id=None)
+            if isinstance(message, ModelResponse)
+            else message
+            for message in sanitized
+        ]
         if opening_only_trusted:
             sanitized = [ModelRequest(parts=list(trusted_system_prompts)), *sanitized]
         if (problem := _validate_edited_messages(sanitized, tail)) is not None:
