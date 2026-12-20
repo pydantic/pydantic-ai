@@ -53,7 +53,7 @@ async def test_a_lowered_capabilitys_server_is_refused_sampling_in_a_durable_uni
     )
 
     @agent.tool
-    def capture(ctx: RunContext[None]) -> str:
+    def capture(ctx: RunContext[object]) -> str:
         serialized = DurableRunContext.serialize_run_context(ctx)
         payloads.append(JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], serialized)))
         return 'ok'
