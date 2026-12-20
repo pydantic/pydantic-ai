@@ -3045,6 +3045,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         (`_system_prompts_after_user_words`).
         """
         if self.profile.get('supports_inline_system_prompts', False):
+            if first_request:
+                parts = _state_out_of_standing_prompt(parts, leading=leading)
             if self._system_entries_follow_user_turn:
                 return _system_prompts_after_notes(parts, leading=leading)
             return parts
@@ -6134,6 +6136,25 @@ def _renders_state(part: ModelRequestPart) -> bool:
     if isinstance(part, _RenderedStateStatement | _StateAnnouncement):
         return True
     return isinstance(part, _FrameworkNote | _RenderedCapabilityNote | _RenderedCapabilityBody) and part.about_state
+
+
+def _state_out_of_standing_prompt(parts: list[ModelRequestPart], *, leading: int) -> list[ModelRequestPart]:
+    """The first request's `parts` with what state renders in system voice moved out of the system parts it opens with.
+
+    An adapter takes every system part the first request opens with for the standing system prompt
+    (`_standing_system_prompt_count`), which Anthropic sends in its top-level `system`, so a statement recorded before
+    the user's prompt with nothing ahead of it but the standing prompt would join it, and state never changes the
+    system prompt. It goes right after the request's first other part instead: a note after its statement's body, and
+    an `'operator'` statement, which has no body, after that body or else after the user's prompt. `leading` is the
+    number of the standing prompt's parts.
+    """
+    run_end = next((i for i, part in enumerate(parts) if not isinstance(part, SystemPromptPart)), len(parts))
+    joining = [part for part in parts[leading:run_end] if _renders_state(part)]
+    if not joining:
+        return parts
+    rest = [part for part in parts if all(part is not moved for moved in joining)]
+    after = next((i + 1 for i, part in enumerate(rest) if not isinstance(part, SystemPromptPart)), len(rest))
+    return [*rest[:after], *joining, *rest[after:]]
 
 
 def _with_plain_state_statements(messages: list[ModelMessage]) -> list[ModelMessage]:

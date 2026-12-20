@@ -7,7 +7,7 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -44,6 +44,7 @@ from .messages import (
     ModelSettingsDeltaPart,
     OperatorSource,
     OperatorText,
+    PendingMessagePlacement,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
@@ -79,17 +80,6 @@ PendingMessagePriority: TypeAlias = Literal['asap', 'when_idle']
     more request.
 - `'when_idle'`: Delivered only when the agent would otherwise terminate, after
     any `'asap'` messages. Doesn't interrupt in-flight work.
-"""
-
-PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
-"""Where a pending message lands when it's delivered into the request being prepared.
-
-- `'append'`: after what the history already holds: as its own messages, or, for content enqueued during a tool
-    call, right after that call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart].
-- `'before_prompt'`: inside the request being sent, right before its
-    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so context the model should read first comes before the
-    user's question. When that request holds no user prompt, it lands as `'append'` would put it. Only for
-    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds.
 """
 
 QueueChangeMethod: TypeAlias = Literal['dequeue', 'set_enqueue_priority']
@@ -455,7 +445,7 @@ def _check_state_keys(messages: Sequence[ModelMessage], *, stated: Callable[[], 
 
 
 def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages: bool) -> None:
-    """Raise unless `messages` is content that can go before the user's prompt: data capability parts.
+    """Raise unless `messages` is content that can go before the user's prompt: data capability parts and state.
 
     Instructions and system prompts are left out: on a model with sealed system blocks, a request's own system
     prompts are sent after the user's words on purpose (`_system_prompts_after_user_words`), so they stay with
@@ -464,15 +454,17 @@ def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages:
     if complete_messages:
         raise UserError(
             "`placement='before_prompt'` puts the content inside the request being sent, so enqueue "
-            '`DataCapabilityPart`s, not a complete `ModelRequest` or `ModelResponse`.'
+            '`DataCapabilityPart`s or `StatePart`s, not a complete `ModelRequest` or `ModelResponse`.'
         )
     for message in messages:
         assert isinstance(message, ModelRequest)  # Parts and user content always build one request.
         for part in message.parts:
-            if not isinstance(part, DataCapabilityPart):
+            # A statement of state is data the model reads, so it can go before the prompt too.
+            if not isinstance(part, DataCapabilityPart | StatePart):
                 raise UserError(
                     "`placement='before_prompt'` is for data the model reads before the user's question: a "
-                    f'`DataCapabilityPart` kind, not `{type(part).__name__}`. Instructions, system prompts and '
+                    f'`DataCapabilityPart` kind or a `StatePart`, not `{type(part).__name__}`. Instructions, system '
+                    'prompts and '
                     "user content keep the default `placement='append'`."
                 )
 
@@ -561,9 +553,20 @@ class PendingMessageQueue(list[PendingMessage]):
             super().insert(index, pending)
             self._call_order[pending.enqueue_id] = call_order
 
-    def pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
+    def pop_priority(
+        self, priority: PendingMessagePriority, enqueue_ids: Collection[str] | None = None
+    ) -> list[PendingMessage]:
+        """Remove and return the queued messages with `priority`, only those in `enqueue_ids` when it's given."""
         with self._lock:
-            return self._pop_priority(priority)
+            if enqueue_ids is None:
+                return self._pop_priority(priority)
+            selected = [
+                pending for pending in self if pending.priority == priority and pending.enqueue_id in enqueue_ids
+            ]
+            # Each `enqueue_id` is unique, so a set lookup keeps this linear however much was queued.
+            selected_ids = {pending.enqueue_id for pending in selected}
+            self[:] = [pending for pending in self if pending.enqueue_id not in selected_ids]
+            return selected
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove the queued message `enqueue_id`, or return `False` if it isn't queued (any more).
@@ -1024,8 +1027,70 @@ def resumes_suspended_response(request_context: ModelRequestContext) -> bool:
     return bool(messages) and isinstance(last := messages[-1], ModelResponse) and last.state == 'suspended'
 
 
-def deliver_asap_messages(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
-    """Deliver the queued `'asap'` messages into the request being prepared.
+@dataclass
+class _HookEnqueues:
+    """What `recording_hook_enqueues` collects: the queue, the `enqueue_id`s recorded on it, and whether it stopped."""
+
+    queue: list[PendingMessage]
+    ids: set[str]
+    closed: bool = False
+    """Set once what was recorded has been screened, so what the hooks queue after that waits for the next request."""
+
+
+_HOOK_ENQUEUES: ContextVar[_HookEnqueues | None] = ContextVar('pydantic_ai.hook_enqueues', default=None)
+
+
+@contextmanager
+def recording_hook_enqueues(queue: PendingMessageQueue) -> Generator[set[str]]:
+    """Collect the `enqueue_id`s of what code running inside queues on `queue` through a `RunContext`.
+
+    That's `RunContext.enqueue`, and the container queueing what a durable unit (such as a durable hook) enqueued.
+
+    Around the request hooks of a run with a capability that screens what enters the request, so content they enqueue
+    themselves is delivered into the request they prepare, while content enqueued from outside in the meantime (with
+    `AgentRun.enqueue`, or by a task started earlier) waits for the next request, whose hooks see it. Without such a
+    capability, everything queued by then is delivered with the request being prepared. `queue` is compared by
+    identity, so a run nested in a hook keeps its own.
+
+    A task a hook starts while the hooks run (including with `ctx.in_flight.start`) copies this context, so what it
+    queues before the hooks finish also counts as the hooks' own and joins this request.
+    """
+    enqueue_ids: set[str] = set()
+    # Restored with `set` rather than `reset`, as in `recording_unit_side_effects`.
+    previous = _HOOK_ENQUEUES.get()
+    _HOOK_ENQUEUES.set(_HookEnqueues(queue, enqueue_ids))
+    try:
+        yield enqueue_ids
+    finally:
+        _HOOK_ENQUEUES.set(previous)
+
+
+def record_hook_enqueue(queue: list[PendingMessage], enqueue_id: str) -> None:
+    """Note that a `RunContext` is about to queue `enqueue_id` on `queue`; see `recording_hook_enqueues`."""
+    recording = _HOOK_ENQUEUES.get()
+    if recording is not None and recording.queue is queue and not recording.closed:
+        recording.ids.add(enqueue_id)
+
+
+def deliver_before_screening(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+    """Deliver what this request's hooks queued so far into it, for a capability to screen it.
+
+    What the hooks queue after this, such as from a hook that runs after the screening one, is no longer recorded as
+    theirs: it waits for the next request, which screens it, rather than joining this one unscreened.
+    """
+    recording = _HOOK_ENQUEUES.get()
+    if recording is None or recording.queue is not run_queue(ctx):
+        return request_context
+    recording.closed = True
+    # A request resuming a suspended response has nowhere to put them, so they wait for the next one.
+    resumes = resumes_suspended_response(request_context)
+    return request_context if resumes else deliver_asap_messages(ctx, request_context, enqueue_ids=recording.ids)
+
+
+def deliver_asap_messages(
+    ctx: RunContext[Any], request_context: ModelRequestContext, *, enqueue_ids: Collection[str] | None = None
+) -> ModelRequestContext:
+    """Deliver the queued `'asap'` messages into the request being prepared, only those in `enqueue_ids` when it's given.
 
     Content placed `'before_prompt'` goes into the request being sent, which ends the history, right before its
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], when it holds one. Content tied to a tool call (see
@@ -1043,7 +1108,7 @@ def deliver_asap_messages(ctx: RunContext[Any], request_context: ModelRequestCon
     back in that order, so the client's history renders like the server's.
     """
     queue = run_queue(ctx)
-    drained = queue.pop_priority('asap')
+    drained = queue.pop_priority('asap', enqueue_ids)
     if not drained:
         return request_context
 
