@@ -277,14 +277,22 @@ def load_launch_dotenv(folder: Path) -> None:
             inherited = dotenv_var_names(os.environ)
             before = set(os.environ)
             load_dotenv(path)
-            # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
-            added = [name for name in os.environ if name not in before and name != DOTENV_VARS_ENV]
-            ignored = [name for name in IGNORED_VARIABLES if name in added]
-            ignored += sorted(name for name in added if _is_ignored(name) and name not in IGNORED_VARIABLES)
-            for name in {*ignored, *(name for name in added if '\n' in name)}:
-                del os.environ[name]
-            kept = [name for name in added if name in os.environ]
-            os.environ[DOTENV_VARS_ENV] = '\n'.join(sorted(inherited.union(kept)))
-            _say_ignored(path, ignored)
+            _keep_and_record(path, before=before, inherited=inherited)
     except (OSError, UnicodeDecodeError) as exc:
         print(f'Ignoring `.env` at {path or ".env"!r}: {exc}', file=sys.stderr)
+
+
+def _keep_and_record(path: str, *, before: set[str], inherited: set[str]) -> None:
+    """After `load_launch_dotenv` loaded `path`, drop what a `.env` cannot set and record the rest in `PAX_DOTENV_VARS`.
+
+    `before` is the environment's names before the load, `inherited` the names `PAX_DOTENV_VARS` held then.
+    """
+    # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
+    added = [name for name in os.environ if name not in before and name != DOTENV_VARS_ENV]
+    ignored = [name for name in IGNORED_VARIABLES if name in added]
+    ignored += sorted(name for name in added if _is_ignored(name) and name not in IGNORED_VARIABLES)
+    for name in {*ignored, *(name for name in added if '\n' in name)}:
+        del os.environ[name]
+    kept = [name for name in added if name in os.environ]
+    os.environ[DOTENV_VARS_ENV] = '\n'.join(sorted(inherited.union(kept)))
+    _say_ignored(path, ignored)
