@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 
 from rich.console import Console
+from rich.text import Text
 
 from pydantic_ai import FunctionToolCallEvent, FunctionToolResultEvent, PartEndEvent, PartStartEvent
 from pydantic_ai.messages import (
@@ -19,10 +20,14 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
+from pydantic_ai_pax.runtime.monty_cells import MontyCellPart
+from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, peer_message_row, print_prompt
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 RESUMED_TURNS = 10
 """How many of the latest prompts `/resume` shows; the model still receives the whole history."""
@@ -86,14 +91,21 @@ async def render_history(
 
 
 async def _render_request(request: ModelRequest, *, steered: bool, console: Console, renderer: StreamRenderer) -> None:
-    """Echo `request`'s typed prompts, unless it is a steer, and show its tool results."""
+    """Echo `request`'s typed prompts, unless it is a steer, and show its peer messages and tool results."""
     for part in request.parts:
         match part:
             case UserPromptPart() if is_typed_prompt(part) and not steered:
                 await renderer.finish()
                 print_prompt(console, prompt_text(part))
+            case PeerMessagePart():
+                await renderer.print_renderable(peer_message_row(part))
             case ToolReturnPart():
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
+            case ShellOutputPart() | MontyCellPart():
+                await renderer.finish()
+                if isinstance(part, ShellOutputPart):
+                    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), part.command))
+                console.print(terminal_text(part.content), markup=False, highlight=False)
             case _:
                 pass
 

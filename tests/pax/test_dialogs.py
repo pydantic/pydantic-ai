@@ -7,21 +7,23 @@ import sys
 import threading
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
+from functools import partial
 
 import anyio
 import pytest
 import termflow.tui.menu as menu_module
 import termflow.tui.pager as pager_module
 import termflow.tui.textinput as textinput_module
+from anyio import to_thread
 from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi import make_link
-from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.pager import Pager
 from termflow.tui.textinput import TextInput, TextInputResult
 
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
@@ -32,7 +34,7 @@ from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, labels, pick, preview, typed
 
 CLOSED = MenuResult(cancelled=True)
 
@@ -45,16 +47,6 @@ def shows(menus: list[Menu], result: MenuResult) -> Runners:
         return result
 
     return Runners(run_list=run, run_choice=run)
-
-
-def labels(menu: Menu) -> list[str]:
-    return [item.label for item in menu._items]  # pyright: ignore[reportPrivateUsage]
-
-
-def preview(menu: Menu, item: MenuItem) -> str:
-    render = menu._preview  # pyright: ignore[reportPrivateUsage]
-    assert render is not None
-    return render(item)
 
 
 @pytest.mark.parametrize('keyboard', KEYBOARD_LABELS)
@@ -312,6 +304,38 @@ async def test_wait_closes_when_the_task_finishes_and_raises_its_error() -> None
             await TerminalDialogs(script.runners).wait(title='Signing in', description='Finish it.', task=fails)
 
 
+async def test_cancelling_a_wait_joins_its_screen_before_returning() -> None:
+    opened, release = threading.Event(), threading.Event()
+    closed: list[bool] = []
+
+    def screen(menu: Menu) -> MenuResult:
+        opened.set()
+        release.wait(READINESS_WAIT_TIMEOUT)
+        closed.append(True)
+        return CLOSED
+
+    async def forever(show: Callable[[str], None]) -> None:
+        await anyio.sleep_forever()
+
+    async def release_once_blocked() -> None:
+        await anyio.wait_all_tasks_blocked()
+        release.set()
+
+    wait = partial(
+        TerminalDialogs(Runners(run_choice=screen)).wait, title='Signing in', description='Finish it.', task=forever
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as outer:
+            async with anyio.create_task_group() as group:
+                group.start_soon(wait)
+                assert await to_thread.run_sync(opened.wait, READINESS_WAIT_TIMEOUT), 'the screen never opened'
+                group.cancel_scope.cancel()
+                outer.start_soon(release_once_blocked)
+            joined = closed == [True]
+            release.set()
+            assert joined, 'the screen still owned the terminal'
+
+
 async def test_wait_raises_when_its_screen_fails_rather_than_reading_as_a_cancel() -> None:
     def broken(menu: Menu) -> MenuResult:
         raise OSError('no terminal')
@@ -365,10 +389,20 @@ async def test_wait_links_each_url_and_folds_one_too_long_for_the_pane(monkeypat
 
 
 @pytest.mark.parametrize('columns', [81, 200])
-async def test_wait_folds_urls_to_the_pane_termflow_draws(monkeypatch: pytest.MonkeyPatch, columns: int) -> None:
-    """Termflow cuts a row wider than its pane, closing escape and all, so each folded row must fit what it draws."""
+@pytest.mark.parametrize(
+    ('prefix', 'query'),
+    [
+        ('Open', 'x' * 300),
+        ('你好世界 open', 'x' * 300),
+        ('Open', '你' * 150),  # A double-width character straddles each fold.
+    ],
+)
+async def test_wait_folds_urls_to_the_pane_termflow_draws(
+    monkeypatch: pytest.MonkeyPatch, columns: int, prefix: str, query: str
+) -> None:
+    """Termflow cuts a row wider than its pane, closing escape and all, so each folded row must fit the cells it draws."""
     monkeypatch.setattr(dialogs, 'terminal_size', lambda: (columns, 60))
-    url = 'https://example.test/authorize?' + 'x' * 300
+    url = 'https://example.test/authorize?' + query
     shown = threading.Event()
     frames: list[list[str]] = []
 
@@ -379,7 +413,7 @@ async def test_wait_folds_urls_to_the_pane_termflow_draws(monkeypatch: pytest.Mo
         return CLOSED
 
     async def task(show: Callable[[str], None]) -> None:
-        show(f'Open {url}.')
+        show(f'{prefix} {url}.')
         shown.set()
         await anyio.sleep_forever()
 
@@ -478,11 +512,6 @@ class Bare(Plugin[Settings]):
     pass
 
 
-class Custom(Plugin[Settings]):
-    async def configure(self) -> str:
-        return 'custom'
-
-
 def plugin(cls: type[Plugin[Settings]], *, terminal: bool) -> Plugin[BaseModel]:
     console = Console(file=io.StringIO(), force_terminal=terminal)
     return load_plugin(cls, PluginHost[None](name='sample', console=console, settings={})).plugin
@@ -504,6 +533,15 @@ async def test_a_declared_menu_needs_a_terminal_to_configure_there() -> None:
 
 
 async def test_without_a_menu_there_is_nothing_to_configure() -> None:
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`Custom` overrides `Plugin.configure\(\)`.*declare the menu with `settings_menu\(\)` instead',
+    ):
+
+        class Custom(Plugin[Settings]):
+            async def configure(self) -> str:
+                return 'custom'
+
     custom, bare = plugin(Custom, terminal=True), plugin(Bare, terminal=True)
     assert custom.settings_menu() is None
     assert await custom.configure() == 'custom'

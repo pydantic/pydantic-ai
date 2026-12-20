@@ -8,7 +8,6 @@ from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import ModelRequestNode
@@ -117,6 +116,8 @@ PlanApprover = Callable[[PlanApprovalRequest], Awaitable[PlanApprovalDecision]]
 @dataclass
 class PlanModeGuard(AbstractCapability[AgentDepsT]):
     """Filter write, shell, IPython, and non-read-only delegation tools, state plan-mode guidance, and expose `exit_plan_mode`."""
+
+    telemetry_namespace = 'plan_mode'
 
     active: bool | Callable[[RunContext[AgentDepsT]], bool] = True
     """Whether plan mode is active, or a function reading that state on each request and tool call."""
@@ -291,7 +292,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
 class PlanMode(CombinedCapability[AgentDepsT]):
     """Planning mode that bundles `Planning`, filters mutating built-in tools while active, and exits in-run on approval.
 
-    While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
+    While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
     shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells,
     and `SubAgents` delegations (plus `message_task`/`answer_task` calls) whose target delegate is not marked
     `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` while active. Other
@@ -495,11 +496,10 @@ def _trace(
     decision: Literal['deny', 'approve'],
     action: _PlanAction,
 ) -> None:
-    """Record the plan-mode decision on the open `execute_tool` span."""
-    span = get_current_span()
-    if isinstance(ctx.tracer, NoOpTracer) or not span.is_recording():
-        return
-    span.set_attributes({'plan_mode.decision': decision, 'plan_mode.action': action})
+    """Record the plan-mode decision on the call's `execute_tool` span."""
+    ctx.instrumentation.annotate_tool_call(
+        {'pydantic_ai.plan_mode.decision': decision, 'pydantic_ai.plan_mode.action': action}
+    )
 
 
 def plan_mode_guards(capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> tuple[PlanModeGuard[AgentDepsT], ...]:

@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 
 from pydantic_ai_pax.ui import stderr_relay
 from pydantic_ai_pax.ui.stderr_relay import drop_fork_notices, relay_stderr, terminal_stderr
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 _NOTICE = b"python(4242) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.\n"
 
@@ -112,3 +114,95 @@ def test_relay_leaves_stderr_alone_when_it_is_not_a_terminal(tmp_path: Path, mon
     finally:
         os.close(log)
     assert (tmp_path / 'stderr.log').read_bytes() == _NOTICE
+
+
+@contextmanager
+def _failing_relay_writes(error: OSError, monkeypatch: pytest.MonkeyPatch) -> Generator[threading.Event]:
+    """Make the relay's first write to the terminal raise `error`, and set the yielded event once it has."""
+    failed = threading.Event()
+    write = os.write
+
+    def write_or_fail(fd: int, data: memoryview) -> int:
+        if threading.current_thread().name == 'pax-stderr' and not failed.is_set():
+            failed.set()
+            raise error
+        return write(fd, data)
+
+    monkeypatch.setattr(stderr_relay.os, 'write', write_or_fail)
+    yield failed
+
+
+@posix_only
+def test_relay_waits_for_a_full_non_blocking_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another program leaving the shared terminal non-blocking and full does not end the copy.
+
+    Local file descriptor behavior, with no provider request to record.
+    """
+    monkeypatch.setattr(stderr_relay.sys, 'platform', 'darwin')
+    screen, terminal = os.openpty()
+    with _stderr_to(terminal):
+        os.close(terminal)
+        with relay_stderr(), _failing_relay_writes(BlockingIOError(11, 'busy'), monkeypatch) as failed:
+            os.write(2, b'still here\n')
+            assert failed.wait(READINESS_WAIT_TIMEOUT)
+        try:
+            assert _shown(screen) == b'still here\n'
+        finally:
+            os.close(screen)
+
+
+@posix_only
+def test_relay_keeps_reading_when_a_terminal_write_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed write loses only its own output; later writes to stderr still reach the terminal.
+
+    Local file descriptor behavior, with no provider request to record.
+    """
+    monkeypatch.setattr(stderr_relay.sys, 'platform', 'darwin')
+    screen, terminal = os.openpty()
+    with _stderr_to(terminal):
+        os.close(terminal)
+        with relay_stderr(), _failing_relay_writes(OSError(5, 'I/O error'), monkeypatch) as failed:
+            os.write(2, b'lost\n')
+            assert failed.wait(READINESS_WAIT_TIMEOUT)
+            os.write(2, b'kept\n')
+        try:
+            assert _shown(screen) == b'kept\n'
+        finally:
+            os.close(screen)
+
+
+class _NoThread(threading.Thread):
+    def start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+
+@posix_only
+@pytest.mark.parametrize('failure', ['dup', 'thread'])
+def test_relay_setup_failure_restores_stderr(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relay that cannot start leaves standard error on the terminal and no file descriptor open.
+
+    Local file descriptor behavior, with no provider request to record.
+    """
+    monkeypatch.setattr(stderr_relay.sys, 'platform', 'darwin')
+    screen, terminal = os.openpty()
+    with _stderr_to(terminal):
+        opened = set(os.listdir('/dev/fd'))
+        if failure == 'thread':
+            monkeypatch.setattr(stderr_relay.threading, 'Thread', _NoThread)
+        else:
+            dup = os.dup
+
+            def dup_only_stderr(fd: int) -> int:
+                if fd != 2:
+                    raise OSError(24, 'Too many open files')
+                return dup(fd)
+
+            monkeypatch.setattr(stderr_relay.os, 'dup', dup_only_stderr)
+        with pytest.raises((OSError, RuntimeError)), relay_stderr():
+            pass  # pragma: no cover
+        monkeypatch.undo()
+        assert os.isatty(2)
+        assert terminal_stderr() is None
+        assert set(os.listdir('/dev/fd')) == opened
+    os.close(terminal)
+    os.close(screen)

@@ -238,7 +238,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     text a user or a tool supplied."""
 
     restate: Callable[[RunContext[AgentDepsT]], Awaitable[str | CurrentStatePart | None]] | None = None
-    """Return the task's current state to put after the notice, in a `<current_state>` frame.
+    """Return the task's current state to put after the notice, in a `<pyai:data kind="reset_compaction.state">` frame.
 
     A string is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in
     it that looks like a frame gets a note. Return a `CurrentStatePart` to give it another source, such as
@@ -349,7 +349,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         )
         record_span_attributes({'compaction.reset.number': facts.number})
         cleared_text = '1 earlier message was' if cleared == 1 else f'{cleared} earlier messages were'
-        part = CompactionPart(content=f'{cleared_text} cleared.')
+        part = CompactionPart(content=f'{cleared_text} cleared.', kind='truncation')
         notice = await self._notice_parts(ctx, facts, kept_responses=sum(isinstance(m, ModelResponse) for m in tail))
         kept = [*head, *turns, *tail]
         parts: list[ModelRequestPart] = [*current_standing(standing, messages, kept), part, *notice]

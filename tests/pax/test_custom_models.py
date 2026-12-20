@@ -16,7 +16,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings, api_keys
 from pydantic_ai_pax.config.api_keys import save_key
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.model_references import model_references, plugin_model_pins, renamed_references
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
@@ -45,7 +45,7 @@ def model_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     save_key(name='WORK_KEY', value='sk-work')
     save_key(name='PROXY_KEY', value='sk-proxy')
     save_key(name='OWN_KEY', value='sk-own')
-    save_codex_credentials(account='deepseek@work', value=json.dumps({'token': 'sk-profile'}))
+    save_credentials(account='deepseek@work', value=json.dumps({'token': 'sk-profile'}))
 
 
 async def resolved_model(resolver: ModelResolver, name: str) -> OpenAIChatModel:
@@ -587,7 +587,8 @@ def test_plugin_pin_detection_preserves_unrelated_and_retired_fields(
         plugin = PluginSettings(id=plugin_id, factory='example:Plugin', settings=settings)
         context.store.save_plugin(plugin)
         context.rename_model('openai:old', 'openai:new')
-        assert context.store.plugins() == [plugin]
+        # Main now loads the retired `workspaces` declaration under its built-in `worktrees` id.
+        assert [saved.settings for saved in context.store.plugins()] == [settings]
         assert context.store.load().model == 'openai:new'
 
 

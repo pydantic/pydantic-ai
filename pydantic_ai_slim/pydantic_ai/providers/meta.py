@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import Literal, overload
 
 from pydantic import SecretStr
@@ -39,6 +38,8 @@ See <https://dev.meta.ai/docs/models> for an up to date list of models.
 
 class MetaProvider(_OpenAISDKProvider):
     """Provider for Meta's Model API (Muse models)."""
+
+    credential_env_vars = ('META_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -93,7 +94,7 @@ class MetaProvider(_OpenAISDKProvider):
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('META_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `META_API_KEY` environment variable or pass it via '

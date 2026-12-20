@@ -11,21 +11,19 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.config import AccountSettings
-from pydantic_ai_pax.config.api_keys import forget_connection
-from pydantic_ai_pax.config.credential_store import has_credentials, profile_accounts
+from pydantic_ai_pax.config.api_keys import (
+    _SavedKeyRef,  # pyright: ignore[reportPrivateUsage] -- same package
+    forget_connection,
+)
+from pydantic_ai_pax.config.credential_store import has_credentials, load_credentials, profile_accounts
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
-from pydantic_ai_pax.models import hosted
+from pydantic_ai_pax.models import CONNECTIONS, DEPRECATED_CONNECTIONS, LOGINS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, provider_of, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
-
-SUBSCRIPTIONS = ('openai-codex', 'github-copilot')
-"""Sign-ins Pax ships, whose default account is a browser or device login."""
-
-CONNECTIONS = ('openrouter', 'vllm')
-"""Providers whose account is a saved connection; the default one is what `/model add` connects."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -102,13 +100,13 @@ def _environment(row: StoredAccount) -> bool:
     from pydantic_ai_pax.models.key_profiles import key_variables
     from pydantic_ai_pax.models.model_catalog import runnable_providers
 
-    if row.profile is not None or row.provider in (*SUBSCRIPTIONS, *CONNECTIONS):
+    if row.profile is not None or row.provider in (*LOGINS, *CONNECTIONS):
         return False
     return row.provider in runnable_providers() and any(os.environ.get(name) for name in key_variables(row.provider))
 
 
 def _found() -> list[tuple[str, str | None]]:
-    defaults = (*SUBSCRIPTIONS, *CONNECTIONS, *hosted.ENDPOINTS)
+    defaults = (*LOGINS, *CONNECTIONS, *hosted.ENDPOINTS)
     found: list[tuple[str, str | None]] = [
         (provider, None) for provider in defaults if has_credentials(account=provider)
     ]
@@ -178,14 +176,30 @@ def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: P
 
 
 def sign_out(store: SettingsStore, item: Account) -> str:
-    """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens."""
+    """Delete Pax's copy of the credentials and forget the account; a plugin keeps its own tokens.
+
+    A `/keys` entry the connection referenced stays there, as other connections may use it; the message says so.
+    """
     if not any((row.provider, row.profile) == (item.provider, item.profile) for row in store.accounts()):
         return f'{item.login} is only listed in accounts.list; there is nothing to sign out of.'
     store.remove_account(provider=item.provider, profile=item.profile)
     if item.plugin_login is not None:
         return f'Removed {item.login} from the list. Its plugin keeps the sign-in; use its own logout to end it.'
-    forget_connection(account=account(item.provider, item.profile))
-    return f'Signed out of {item.login}.'
+    name = account(item.provider, item.profile)
+    key = _referenced_key(name)
+    forget_connection(account=name)
+    if key is None:
+        return f'Signed out of {item.login}.'
+    return f'Signed out of {item.login}. Its key {key} stays in /keys; delete it there if nothing else needs it.'
+
+
+def _referenced_key(account: str) -> str | None:
+    """The `/keys` entry a saved connection references, if any."""
+    try:
+        raw = load_credentials(account=account)
+        return _SavedKeyRef.model_validate_json(raw).token.name if raw else None
+    except (UserError, ValidationError):
+        return None  # An inline key, or an unreadable connection: nothing in `/keys` to mention.
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -209,7 +223,7 @@ class LoginChoice:
 
 def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
     """Sign-ins first, then connections, then providers that take an API key."""
-    choices = [LoginChoice(login=name, provider=name, kind='subscription', profiles=True) for name in SUBSCRIPTIONS]
+    choices = [LoginChoice(login=name, provider=name, kind='subscription', profiles=True) for name in LOGINS]
     for name, plugin in sorted(plugins.items()):
         choices.append(
             LoginChoice(
@@ -219,8 +233,12 @@ def login_choices(plugins: Mapping[str, PluginLogin]) -> list[LoginChoice]:
                 profiles=plugin.profile_handler is not None,
             )
         )
-    choices += [LoginChoice(login=name, provider=name, kind='connection', profiles=True) for name in CONNECTIONS]
-    taken = {choice.provider for choice in choices}
+    choices += [
+        LoginChoice(login=name, provider=name, kind='connection', profiles=True)
+        for name in CONNECTIONS
+        if name not in DEPRECATED_CONNECTIONS
+    ]
+    taken = {choice.provider for choice in choices} | set(DEPRECATED_CONNECTIONS)
     choices += [
         LoginChoice(login=name, provider=name, kind='api key', profiles=True)
         for name in _keyed_providers()

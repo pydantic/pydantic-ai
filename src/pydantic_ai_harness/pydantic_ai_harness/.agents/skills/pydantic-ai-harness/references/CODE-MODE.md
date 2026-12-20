@@ -82,7 +82,9 @@ agent = Agent(
 Non-matching tools remain regular tool calls. Some tools always stay native even with `tools='all'`:
 tools annotated `ToolAnnotations(model_facing=True)` (`search_tools`, `load_capability`, `ComputerUse`'s `computer`; `model_facing=False` sandboxes even those kinds), undiscovered deferred (`defer_loading=True`) tools, `requires_approval=True` and external tools, native fallbacks, and other
 code-execution tools (any tool with `code_arg_name` metadata) -- including `Shell`'s `run_command`, `start_command`, and `shell`, and `CapabilityCreation`'s
-`author_capability`. `Shell`'s `check_command`/`stop_command` and all `FileSystem` tools are folded in.
+`author_capability`, and tools whose metadata sets `NATIVE_IN_CODE_MODE` -- including `Shell`'s `check_command`/`stop_command`.
+`CodeMode(native_capabilities=[FileSystem])` keeps every tool of the listed capability classes native; otherwise
+`FileSystem` tools are folded in.
 Provider-native tools (`native=True`) execute server-side and never reach `run_code`.
 
 With the default `tools='all'`, every tool from MCP or hosted-integration capabilities (for example
@@ -126,7 +128,7 @@ CodeMode(
 - `max_retries` (default 3): execution errors (including syntax/type errors) are sent back to the model to redraft, up to this many times. A nested tool's `ToolFailed` the snippet does not catch is the exception: `run_code` returns a failed result, as when the model calls that tool directly, and spends no retry. Pool creation, connection, and checkout errors propagate to the code calling the agent, not the model. Inside Temporal they follow the workflow failure policy below. Capacity refusals get one checkout retry after a short backoff before propagating.
 - `max_tool_calls` (default 100): nested calls per `run_code` call. A call past the budget fails at its call site; if uncaught, the model gets a retry listing the calls that already started.
 - The run's `UsageLimits(tool_calls_limit=...)` counts nested calls and the `run_code` call that makes them. A nested call that would exceed it ends the run with `UsageLimitExceeded`, even when the snippet catches the error. A call launched early by `speculate` counts from the moment it starts, including one the snippet never claims. A launch the limit refused runs cold if the snippet asks for it.
-- `resource_limits` (default: 30 s execution and 256 MiB heap per snippet): keys `max_duration_seconds`, `max_memory`, `max_suspensions` (default 1,000 host interactions per REPL session, shared across snippets). Unknown keys raise `UserError`. Time awaiting tools does not count; sleeps get a separate allowance of `max_duration_seconds`. A snippet that hits the time limit is stopped and its REPL session is reset. `'unlimited'` removes time and memory caps only when another boundary supplies them; `max_suspensions` can never be disabled.
+- `resource_limits` (default: 30 s execution and 256 MiB heap per snippet): keys `max_duration_seconds`, `max_memory`, `max_suspensions` (default 1,000 host interactions per REPL session, shared across snippets), `max_recursion_depth` (default 1,000). Unknown keys raise `UserError`. Time awaiting tools does not count; sleeps get a separate allowance of `max_duration_seconds`. A snippet that hits the time limit is stopped and its REPL session is reset. `'unlimited'` removes time and memory caps only when another boundary supplies them; `max_suspensions` and `max_recursion_depth` can never be disabled.
 
 ## REPL State
 
@@ -232,13 +234,14 @@ CodeMode(
 - With `InputGuardrail(parallel=True)`, nested tool calls from `eager` and `speculate` wait for the guard's verdict, so a blocked prompt runs no tool.
 - `monty_sandbox`: an `http://`/`https://` server root URL (no key; no path, query, or fragment; `ws://`/`wss://` still work) or a sync or async function returning an `AsyncMontyRemote` (pass `metadata=` for an `authorization` header), to run code on a remote Monty worker over gRPC. A factory pool adds its `request_timeout` (10 s default) per-turn transport deadline; the configured `max_duration_seconds` also applies, except in durable workflow code the engine replays (Prefect and Render Workflows keep it). The factory runs once per run, or once per turn when turns run as activities. Only execution moves; tools, `os_access`, and prints stay host-side, and so do mounts unless turns run as activities, where the activity worker reads them. Run the worker on `pydantic-monty>=1.7.0`. `monty_sandbox_url` is the deprecated form.
 - Configure credentials for a remote `monty_sandbox` in the pool factory, not in the model's instructions or tool arguments.
+- `CodeMode(defer_loading=True)` makes it an on-demand capability. Until the model loads it, its wrapper is skipped: the agent's tools are offered and called directly and `run_code` isn't offered; on the request after the load they move behind `run_code`, which moves the cached prefix once. A subclass overriding `get_wrapper_toolset`, or a realtime session on a model that keeps its opening tools, applies the wrapper before the load. See https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets.
 
 ## Durable Execution
 
 `CodeMode` works next to `TemporalDurability()` (install `pydantic-ai-harness[codemode,temporal]`), but
 `run_code` executes in workflow code and is re-run on replay. Keep snippets deterministic: put external
 reads, writes, and clock access in wrapped tools (which become activities), not in `mount`/`os_access`.
-Under an engine that replays workflow code (Temporal, DBOS, AWS Lambda, Absurd, pgtask, Hatchet, or a custom engine that doesn't declare `replays_orchestrator_code`) `max_duration_seconds` is disabled for code run in workflow code, while Prefect and Render Workflows keep it (memory and suspension
+Under an engine that replays workflow code (Temporal, DBOS, AWS Lambda, Absurd, pgtask, Hatchet, or a custom engine that doesn't declare `replays_orchestrator_code`) `max_duration_seconds` is disabled for code run in workflow code (a value you set is ignored with a `UserWarning`, once per engine per process), while Prefect and Render Workflows keep it (memory, suspension and recursion
 caps still apply), because an elapsed timer could make a replay take a different path. Inside a Temporal workflow a workflow task that does
 not yield within 2 seconds fails, so move heavy computation into a tool. A replay that diverges from the recorded
 steps fails the run, even inside a snippet's `try`/`except`: with `DBOSUnexpectedStepError` under DBOS and
@@ -334,6 +337,9 @@ async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
 `run_code` parts recorded before the kind existed load as plain `ToolCallPart`s;
 `ToolCallPart.narrow_type(part, tool_kind='code_mode.run_code')` promotes one.
 
+A hook on a tool the code calls reads its cell with `running_cell(ctx)`: `tool_call_id`, the `code` run so far
+(eager: only what the model has written yet), and the cell's `tool_calls`/`tool_returns` so far; `None` outside a cell, and for a delegate's calls.
+
 ## IPython Code Mode (local agents only)
 
 `IPythonCodeMode` gives the model the same `run_code` tool backed by a persistent IPython kernel: full
@@ -361,10 +367,11 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[IPythonCodeMode()])
   `kernel=IPythonKernel()` (from `pydantic_ai_harness.ipython_code_mode`) and shut it down yourself,
   e.g. with `async with IPythonKernel() as kernel:`.
 - Not supported: `eager`, `speculate`, `dynamic_catalog`, durable execution, `mount`/`os_access`.
+- `defer_loading=True` (with an `id`) skips its wrapper until the model loads it, as for `CodeMode`.
 
 ## See also
 
 - https://pydantic.dev/docs/ai/harness/code-mode/
 - https://pydantic.dev/docs/ai/harness/ipython-code-mode/
 - https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution
-- https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/
+- https://pydantic.dev/docs/ai/harness/temporal/

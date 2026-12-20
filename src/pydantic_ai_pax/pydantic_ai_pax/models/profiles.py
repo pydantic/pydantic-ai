@@ -72,6 +72,11 @@ def account(provider: str, profile: str | None) -> str:
     return provider if profile is None else f'{provider}@{profile}'
 
 
+def key_name(account: str) -> str:
+    """The `/keys` name a key typed for `account` is saved under, such as `OPENAI_WORK` for `openai@work`."""
+    return re.sub(r'\W', '_', account).upper()
+
+
 def provider_of(model: str) -> str:
     """The provider prefix without any profile: `openai-codex@work:gpt-6` gives `openai-codex`."""
     return model.partition(':')[0].partition('@')[0]

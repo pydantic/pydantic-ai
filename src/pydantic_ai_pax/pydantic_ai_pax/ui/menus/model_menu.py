@@ -19,7 +19,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import load_keys
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+from pydantic_ai_pax.models import COMPATIBLE, compatible, github_copilot, openrouter
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.key_profiles import key_variables
@@ -39,11 +39,12 @@ from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, 
 from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_id_problem, model_label
+from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
-_HINT = 'type to filter - Enter add and use model - Tab settings - Esc close'
+_HINT = 'Enter add and use model - Tab settings - Esc close'
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-_CONNECTS = ('github-copilot', 'openrouter', 'vllm')
+_CONNECTS = ('github-copilot', 'openrouter', *COMPATIBLE)
 """Providers `/model add` connects to first: a sign-in, or an address to discover models at."""
 
 
@@ -337,7 +338,7 @@ class ModelMenu:
         return self.context.settings
 
     def items(self) -> list[MenuItem]:
-        """One row per model, marking the current one."""
+        """One row per model, marking the current one; a provider with no catalog models says so below the custom row."""
         labels = {name: model_label(self.store, name) for name in self.store.models()}
         return [
             MenuItem('Custom model...', value=_AddModel.CUSTOM),
@@ -348,6 +349,7 @@ class ModelMenu:
                 )
                 for model in self.models
             ],
+            *([] if self.models else [MenuItem('No models for this provider.', disabled=True)]),
         ]
 
     def details(self, item: MenuItem) -> str:
@@ -372,28 +374,22 @@ class ModelMenu:
         return '\n'.join(lines)
 
     def build(self, initial: int = 1) -> Menu:
-        """The model list, defaulting to the first catalog row."""
-        return (
+        """The model list, opened on the current model or the first catalog row after `Custom model...`."""
+        builder = (
             MenuBuilder('Models')
             .style(markdown_style())
-            .items(self.items())
-            .searchable()
+            .items(self.items() or [MenuItem('No models for this provider.', disabled=True)])
             .initial_index(min(initial, len(self.models)))
             .preview(self.details)
-            .on_key(Key.TAB, self.settings_marker)
-            .on_key('ctrl-s', self.settings_marker)
-            .footer_hint(_HINT)
-            .key_source(menu_key)
-            .build()
         )
+        hotkeys = {Key.TAB: self.settings_marker, 'ctrl-s': self.settings_marker}
+        return slash_search(builder, footer=_HINT, key_source=menu_key, hotkeys=hotkeys)
 
     def settings_marker(self, menu: object, item: MenuItem) -> MenuResult | None:
-        """Tab: hand the model back to the loop tagged for its settings editor."""
-        return (
-            MenuResult(item=MenuItem(item.label, value=_EditSettings(item.value)))
-            if isinstance(item.value, str)
-            else None
-        )
+        """Tab: hand the model back to the loop tagged for its settings editor; a placeholder or non-model row has none."""
+        if item.disabled or not isinstance(item.value, str):
+            return None
+        return MenuResult(item=MenuItem(item.label, value=_EditSettings(item.value)))
 
     def choose(self, name: str) -> str:
         """Make `name` the model for the next prompt."""
@@ -417,7 +413,7 @@ class ModelMenu:
         """Choose a provider before browsing its models."""
         providers = self.providers()
         current = provider_of(self.current or '')
-        return (
+        builder = (
             MenuBuilder('Providers')
             .style(markdown_style())
             .items(
@@ -426,12 +422,9 @@ class ModelMenu:
                     *[MenuItem(provider, value=provider) for provider in providers],
                 ]
             )
-            .searchable()
             .initial_index(providers.index(current) + 1 if current in providers else 1)
-            .footer_hint('type to filter - Enter browse models - Esc close')
-            .key_source(menu_key)
-            .build()
         )
+        return slash_search(builder, footer='Enter browse models - Esc close', key_source=menu_key)
 
     def for_provider(self, provider: str) -> 'ModelMenu':
         """Browse one provider without changing the active model."""
@@ -567,7 +560,7 @@ async def _connect(
     if provider == 'openrouter':
         result = await openrouter.connect(context, [], console=console)
     else:
-        result = await vllm.connect(context, [])
+        result = await compatible.connect(context, provider)
     if result == 'Connection cancelled.':
         return None
     return '\n'.join([*messages, result])
@@ -616,7 +609,7 @@ class _OpenSettings(Exception):
 async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
     """`/model add` through `Dialogs`: a provider, one of its catalog models, and its account, then select it.
 
-    Providers that connect first (GitHub Copilot, OpenRouter, vLLM) sign in or ask for an address in the
+    Providers that connect first (GitHub Copilot, OpenRouter, OpenAI- and Anthropic-compatible servers) sign in or ask for an address in the
     terminal, so they are left to `/model add` there.
     """
     menu = await to_thread.run_sync(ModelMenu, context)
@@ -634,7 +627,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
                 *[Option(value=name, label=name) for name in providers],
             ],
             current=provider if provider in providers else None,
-            description='Connect GitHub Copilot, OpenRouter, or vLLM with /model add in the terminal.',
+            description='Connect GitHub Copilot, OpenRouter, or a compatible server with /model add in the terminal.',
         )
         if picked is None:
             return []
@@ -794,25 +787,26 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
     """Choose a model to configure without changing the active run model."""
     names = configurable_models(context)
 
-    return (
+    builder = (
         MenuBuilder('Model Settings - /model settings - Select a Model')
         .style(markdown_style())
         .items(
             [MenuItem(model_label(context.store, name), value=name) for name in names]
             or [MenuItem('No models added. Use /model add first.', disabled=True)]
         )
-        .searchable()
         .list_width(40)
         .initial_index(names.index(current) if current in names else 0)
         .preview(
-            lambda item: model_settings_summary(
-                store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+            lambda item: (
+                ''
+                if item.disabled
+                else model_settings_summary(
+                    store=context.store, model=str(item.value), settings_as=context.settings_model(str(item.value))
+                )
             )
         )
-        .footer_hint('type filter - Enter configure - Esc exit')
-        .key_source(menu_key)
-        .build()
     )
+    return slash_search(builder, footer='Enter configure - Esc close', key_source=menu_key)
 
 
 def model_settings_summary(*, store: SettingsStore, model: str, settings_as: str | None = None) -> str:

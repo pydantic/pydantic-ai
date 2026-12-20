@@ -36,7 +36,7 @@ Pax adds what a terminal session needs around that: the TUI and its plugins, ses
 model and account switching. Two defaults are worth knowing. **Pax runs in `/permissions auto` by default**
 (backed by harness [`Permissions`](permissions.md)): file edits and most commands run without asking, while
 commands that delete, push, rewrite history, use `sudo`, reach the network, or install packages, and changes
-to Pax's own settings, ask first (a convenience rather than a sandbox; `/permissions read-only` asks before
+to Pax's own settings or the web orchestrator's state, ask first (a convenience rather than a sandbox; `/permissions read-only` asks before
 every file write and command, and `/permissions full` runs everything without asking). And Pax works in the
 directory you started it in until you run [`/workspace`](#sandboxes), which starts a conversation somewhere
 isolated instead: a micro-VM on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with
@@ -75,7 +75,7 @@ loads that agent on its own without Pax's plugins, unless you name some with `-x
 Pax runs commands and edits files as you, outside any sandbox: by default,
 [`/permissions auto`](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
 asks before commands that delete, push, rewrite history, use `sudo`, reach the network, or install
-packages, and before changes to Pax's own settings, a convenience rather than a sandbox. Run it in a
+packages, and before changes to Pax's own settings or the web orchestrator's state, a convenience rather than a sandbox. Run it in a
 project you trust, or in a [sandbox](#sandboxes).
 
 ## Pydantic AI, the harness SDK, `Coder`, and Pax
@@ -141,8 +141,8 @@ A few keys to know:
 
 | Key | What it does |
 |---|---|
-| <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> queues your message for after the current turn. |
-| <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Steer: send your message to the turn that is running now. |
+| <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> steers your message into the running turn at its next model request. |
+| <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Follow-up: while Pax works, queue your message as a separate turn after the current one. |
 | <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays, and queued messages run next, in order. |
 | <kbd>Up</kbd> | Edit a queued message. <kbd>Esc</kbd> stops editing; clear it to remove it. |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
@@ -153,34 +153,40 @@ A few keys to know:
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Queued messages and steering the model has not read yet are not saved: Pax lists them as it quits. |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. Pax lists unsaved queued messages as it quits. It reports undelivered steering when the turn ends. |
 
 Run `/input` to configure send, steer, newline, question, and queue keys and choose Mac, PC, or neutral
 labels. `/input test` safely shows the keys your connection actually reports; Ctrl+G
 closes the test. Labels cannot recover modifiers lost over SSH. The defaults above
 stay unchanged unless you remap them. Mac hints use Return and Option.
 
-F4 (configurable in `/input`) then `m` switches new busy prompts between **after turn** (the default) and
-**next checkpoint**, after current tool work and before the next feasible model
-request. With older queued entries or a saved edit, choose **Steer/promote** at the
-next checkpoint or **Keep queue position** for after-turn delivery. Nothing silently
-falls back; commands keep their own routing. Held edits say
+While a turn runs, Enter steers your message into it at the **next checkpoint**, after current
+tool work and before the next feasible model request; older queued entries keep their own timing.
+Alt+Enter (the steer key) queues the message as a follow-up **after the turn** instead. If the run
+can no longer take steering, the message is queued after the turn and the footer says why;
+nothing is dropped and no menu opens. Commands and `!` lines keep their own routing.
+After an interrupted turn, consecutive plain queued prompts go into one turn as separate user
+parts, stopping at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation.
+F4 (configurable in `/input`) then `m` swaps the two keys' timing persistently. Held edits say
 **Editing - won't send while you edit it** and do not count as pending.
 See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
 for queue ordering, Save/requeue, and Stop editing.
 
 Type `/` to see every command, or `/help` for the full list.
 
-Pax reads `AGENTS.md` (or `CLAUDE.md`) from the folder you start it in and the folders above
+Pax reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` (the first that exists) from the folder you start it in and the folders above
 it, then a subfolder's as it works there, and follows what they say (not yet on Windows). If
-the folder (or a parent) has a `.env` file, Pax loads it at startup.
+the folder has a `.env` file and you trust the folder, Pax loads it as its own configuration, such as API keys for its models (see
+[API keys and environment variables](#api-keys-and-environment-variables)).
 
 The first time you start Pax in a folder, it asks whether you trust the files in it, and lists
 the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
 projects. **No**, the default, keeps the folder untrusted: the agent still reads, edits, and runs
 code there, and instruction files and skills reach the model as the repository's, not yours
-(agent folders still reach it as yours either way, for now). Pax remembers the answer for the
-whole repository, and `/trust` shows or changes it. The status row says `trusted` or `untrusted`. See
+(your own files in your home, such as `~/AGENTS.md`, `~/AGENTS.override.md` and your
+`~/.agents/skills`, stay yours; the folder's own agent folders are not loaded at all). Pax remembers
+the answer for the whole repository, and `/trust` shows or changes it. The status row says `trusted`
+or `untrusted`. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
 in the reference. Even in a trusted folder, Pax gives dependency folders such as `node_modules` and `vendor`, and git
 submodules, no authority; `workspace.untrusted_paths` adds your own
@@ -197,14 +203,15 @@ remove it. Changes apply from your next prompt, with no restart.
 These are on from the start:
 
 - `coder`: the file and shell tools, delegating tasks to sub-agents (on any saved `/model` model, or
-  a configured delegate model menu), Agent Skills, and repo-scoped session recall
+  a configured sub-agent model menu), Agent Skills, and repo-scoped conversation search
   (`search_conversation_history`). A turn that reaches `run.request_limit` in the
   main run ends with a final answer instead of an error (reaching the limit inside a `delegate_task`
   child still raises). Separately enable a read-only `Review`
-  specialist to review another directory; see [delegate models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#delegate-models-and-review-directory).
+  specialist to review another directory; see [sub-agent models](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sub-agent-models-and-review-directory).
 - `ask_user`: questions from the model
-- `repo_context`: reads `AGENTS.md` or `CLAUDE.md` from the folder, its parents, and subfolders
+- `repo_context`: reads `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, or `.claude/CLAUDE.md` from the folder, its parents, and subfolders
 - `compaction`: summarises older messages, `/compact`, and `/auto-compact`
+- `current_time`: tells the model today's date in your time zone
 - `label_cross_model_history`: tells the model which earlier answers another model wrote, after `/model` or an import
 - `refinement`: `/refine`, which has the model review and revise its last answer, and `/reflect`,
   which turns session and repo-history friction into proposed `AGENTS.md`, skill, hook, or plugin edits
@@ -219,10 +226,14 @@ These are on from the start:
 - `observability`: traces to [Logfire](https://pydantic.dev/logfire), when you set a token
 
 Turn on more when you need them, such as `planning` (a todo list the model keeps for the
-conversation), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
+conversation), `memory` (notes the model keeps for later sessions in the
+same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
 `browser` (a headless Chromium the model drives; it needs the `playwright` extra),
-and `macroscope` (local Macroscope code review with `/review`).
+`macroscope` (local Macroscope code review with `/review`), `spend_limits`, which caps what
+a run or a conversation spends, `advisor`, which lets the model consult a second model you
+choose, and `pydantic_ai_docs` (Pydantic AI's docs on demand, from your checkout's `docs/` when
+you work on Pydantic AI itself).
 `pax --minimal` starts with only `coder`, `ask_user`, and `persistence`, for one launch. At
 startup, Pax names each plugin it doesn't ship and the tools it adds.
 
@@ -265,6 +276,22 @@ instead, such as `● shell 4, grep 2`. That style prints no result rows. To kee
 visible above the final reply on multi-step turns, `/set display.transcript compact` folds
 thinking, intermediate text, tool calls, and file diffs into a bounded process summary that
 <kbd>Ctrl</kbd>+<kbd>O</kbd> expands in full.
+
+When a background shell command started by the model (`shell` in background mode or after a
+foreground timeout, or `start_command`) finishes while Pax is idle, Pax starts one automated
+turn that arrives unprompted and costs tokens, notifying the model so it can read the output
+through its normal tools. Switching away with `/new` and returning with `/resume` in the same
+process keeps the watch and delivers pending notices on resume; a restart or `/reload` drops
+in-memory watches, after which the model inspects surviving jobs itself.
+
+Press <kbd>Ctrl</kbd>+<kbd>B</kbd> during a turn to move a slow foreground tool call (or
+foreground delegated tasks, all moved at once; a picker opens when a tool call qualifies alongside
+other work) to the background
+without restarting it. The turn finishes so queued prompts run right away, and the result is
+delivered automatically when the call completes (waking an idle session). Open `/tasks` to
+check status or stop a backgrounded tool call with <kbd>Ctrl</kbd>+<kbd>X</kbd> or `/tasks stop ID`
+(which notifies the model). Closing or switching conversations cancels still-running calls and
+writes unresolved or undelivered tool outcomes into saved history so resumed sessions see them.
 
 ### Questions from the model
 
@@ -338,13 +365,13 @@ press Space to step through the levels, or type it: `/auto-compact 70%` or `/aut
 
 ![/usage table, /cost line, and /compact reporting the tokens it saved](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/usage.png)
 
-### Your own instructions: `/system_prompt`
+### Your own instructions: `/system-prompt`
 
-`/system_prompt` shows what the model is told: Pax's instructions, your project's
+`/system-prompt` shows what the model is told: Pax's instructions, your project's
 `AGENTS.md`, and what your plugins add. Add instructions of your own and Pax sends them
 with every prompt, in this and later sessions.
 
-![The /system_prompt menu](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/system-prompt.png)
+![The /system-prompt menu](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/system-prompt.png)
 
 ## Sessions
 
@@ -364,7 +391,13 @@ keeps the titles taken from each session's first prompt. Press <kbd>/</kbd> to s
 From your shell, `pax --resume` opens the same browser, and `pax --continue` (`-c`)
 restores the most recent session in the current directory. `/resume claude` and
 `/resume codex` continue a session you started in Claude Code or Codex, in the folder
-it ran in.
+it ran in. What that harness added to the session itself, such as Claude Code's
+`<system-reminder>` blocks or Codex's environment context, comes in as data from an
+`ImportedSource`: the model is told that harness
+added it, and it isn't sent as instructions (see
+[capability parts](../capabilities/custom.md#capability-parts)). Text you typed stays your prompt, even when it
+starts with one of those tags. A session an older Pax imported and continued gets the same
+treatment when you resume it.
 
 When you quit, Pax prints the command that reopens the session you were in:
 
@@ -379,7 +412,11 @@ left keeps running in the browser.
 
 On Unix, `pax sessions` lists live sessions across your terminal tabs and processes,
 including idle sessions and those waiting for an answer. It shows unique session-ID
-prefixes and folder names without opening a session or starting a turn. See
+prefixes and folder names without opening a session or starting a turn.
+`pax sessions send TARGET TEXT` messages one as a peer, never as you.
+`pax sessions prune --older-than DAYS` deletes the step data of runs that finished more than DAYS ago,
+keeping every saved conversation resumable; conversation search then no longer finds messages compaction
+dropped from those runs. `pax sessions compact` stores the repeated parts of checkpoints saved before 0.81 once, as newer ones do. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
 ### Forking a conversation: `/fork`
@@ -396,7 +433,7 @@ and the session to resume if you want to continue it.
 
 By default Pax works in the directory you started it in, as you. `/workspace` starts a new
 conversation somewhere else instead: a micro-VM on your own machine, with [smol](smol-sandbox.md) or [BoxLite](boxlite-sandbox.md), or
-a hosted sandbox with [E2B](e2b-sandbox.md), [boxd](boxd-sandbox.md), [Daytona](daytona-sandbox.md), [OpenSandbox](opensandbox-sandbox.md), [Modal](modal-sandbox.md), [Render](render-sandbox.md), [Sprites](sprites-sandbox.md) or [Kubernetes](kubernetes-sandbox.md). The file and shell tools are the same either way, and `!`
+a hosted sandbox with [E2B](e2b-sandbox.md), [boxd](boxd-sandbox.md), [Daytona](daytona-sandbox.md), [OpenSandbox](opensandbox-sandbox.md), [Modal](modal-sandbox.md), [Render](render-sandboxes.md), [Sprites](sprites-sandbox.md) or [Kubernetes](kubernetes-sandbox.md). The file and shell tools are the same either way, and `!`
 runs your command inside the sandbox rather than on your machine.
 
 The sandbox stands in for the launch directory for that conversation, and `/workspace delete`
@@ -448,7 +485,7 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 ### Find a new one: `/model add`
 
 `/model add` lists every provider, then that provider's models, with the context size and
-price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
+price of each. Press <kbd>/</kbd> to search. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
 settings first, such as reasoning effort or thinking.
 Choose **Custom model...** to enter a provider, its model ID, and an optional display label,
 then configure its endpoint, API key, and request settings in the same flow.
@@ -520,13 +557,21 @@ A task Pax delegates to another model falls back the same way. Chains are built 
 
 For providers that use an API key, set the usual environment variable before you start
 Pax, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. You can also put them in a `.env`
-file. Pax loads the nearest `.env` from the folder you start in, or one of its parents.
-Variables already set in your shell win. In a folder you do not trust, start Pax with
-`PYTHON_DOTENV_DISABLED=1` so it skips `.env` files.
+file in the folder you start Pax in: it is Pax's own configuration, and Pax loads it only when that folder is
+trusted (for a repository, its main checkout), whatever the session's workspace is: at startup for a folder saved
+as trusted, or right after you answer **Yes** at the trust question for an undecided one (which lists the `.env`'s
+variable names, never their values). Otherwise it is not loaded, with a notice.
+Trust in your home folder or the filesystem root is never saved, so a `.env` there loads only after a **Yes** in a
+terminal session started there; set its variables in your environment to have them in every run.
+Only that folder's own `.env` is read, never a parent's, nor one in a folder `--worktree` or `--resume` moves to; to
+use another `.env`, source it before starting Pax. Variables already set in your shell win, and a `.env` cannot
+move Pax's own folders, pick its browser or set its telemetry endpoint, so its `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+`HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `CHROME_PATH` and `LOGFIRE_BASE_URL` are ignored.
+`PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely.
 
 Shell commands the agent runs do not see your provider API keys.
 
-`/keys` keeps named API keys in an encrypted store. vLLM and OpenRouter connections,
+`/keys` keeps named API keys in an encrypted store. OpenAI- and Anthropic-compatible server and OpenRouter connections,
 `/login PROVIDER@PROFILE`, a model's `api_key` in `/model settings`, and plugins such as
 Linear and Notion can use a saved key by name, so you change it in one place. The names are labels: Pax does not set them as
 environment variables. Press <kbd>a</kbd> to add a key, <kbd>Enter</kbd> to replace one, <kbd>r</kbd> to rename, and
@@ -541,7 +586,7 @@ to name and enter a new one. Creating a key selects it for that model. Press
 See [Models and their settings](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#models-and-their-settings),
 [Several accounts and fallback chains](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#several-accounts-and-fallback-chains),
 and [Environment variables](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#environment-variables)
-in the reference for everything else, including vLLM and OpenRouter.
+in the reference for everything else, including compatible servers and OpenRouter.
 
 ## Pax Web (alpha)
 
@@ -621,7 +666,7 @@ covers everything in detail:
   [environment variables](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#environment-variables-at-a-glance),
   and [files](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#files)
 - [Models and accounts](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#models-and-accounts):
-  per-model settings, Codex, Copilot, vLLM, OpenRouter, and saved keys
+  per-model settings, Codex, Copilot, compatible servers, OpenRouter, and saved keys
 - [The prompt](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#the-prompt):
   keys, images, history, and `!` commands
 - [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions):
@@ -658,8 +703,8 @@ repository can also pin settings for everyone who works in it with a
 and [project settings](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#project-settings)
 in the reference.
 
-Under `/permissions auto` or `read-only`, the agent asks you before it changes your Pax folder, a
-project's `.pax/` folder, your Git config, or a repository's `.git/hooks/` or Git config, by a file edit or a shell command that names
+Under `/permissions auto` or `read-only`, the agent asks you before it changes your Pax folder, the web
+orchestrator's chat file or workspace registry, a project's `.pax/` folder, your Git config, or a repository's `.git/hooks/` or Git config, by a file edit or a shell command that names
 them, and before it runs `pax config set` or `pax plugins enable`. This is a best-effort check, not a
 sandbox: see [permissions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#permissions)
 in the reference.
