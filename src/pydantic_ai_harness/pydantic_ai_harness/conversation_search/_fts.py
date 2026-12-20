@@ -798,17 +798,17 @@ class _StoredRecords:
         # In stored order: parts that differ only in key order serialize, and so hash, differently.
         texts = [json.dumps(part, separators=(',', ':')) for part in parts]
         keys: list[_PartKey] = [(kind, hashlib.blake2b(text.encode(), digest_size=16).digest()) for text in texts]
-        missing = [index for index, key in enumerate(keys) if key not in self._parts]
+        # Taken before decoding the rest, which can let kept parts go.
+        entries: dict[int, _Part] = {index: self._parts[key] for index, key in enumerate(keys) if key in self._parts}
+        missing = [index for index in range(len(keys)) if index not in entries]
         (shell,) = ModelMessagesTypeAdapter.validate_python([{**value, 'parts': [parts[i] for i in missing]}])
-        decoded = {
-            index: self._keep(keys[index], _Part(part=part, size=len(texts[index])))
-            for index, part in zip(missing, shell.parts)
-        }
-        entries = [decoded.get(index) or self._parts[key] for index, key in enumerate(keys)]
-        message = replace(shell, parts=[entry.part for entry in entries])
+        for index, part in zip(missing, shell.parts):
+            entries[index] = self._keep(keys[index], _Part(part=part, size=len(texts[index])))
+        ordered = [entries[index] for index in range(len(keys))]
+        message = replace(shell, parts=[entry.part for entry in ordered])
         hashes: list[str] = []
         words: list[str] = []
-        for index, (key, entry) in enumerate(zip(keys, entries)):
+        for index, (key, entry) in enumerate(zip(keys, ordered)):
             if key in self._parts:
                 self._parts.move_to_end(key)
             part_hash, part_words = self._part_keys(entry, message, index)
