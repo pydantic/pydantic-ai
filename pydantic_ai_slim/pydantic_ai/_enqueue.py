@@ -6,6 +6,7 @@ state for the pending message queue, not part of the wire-serializable message h
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -1387,9 +1388,14 @@ def says_the_same(a: object, b: object) -> bool:
 
 
 def _same_scalar(a: object, b: object) -> bool:
-    """Whether `a` equals `b`, a boolean being only itself: `1 == True` in Python, but a tool that tells `true` from `1`."""
+    """Whether `a` equals `b`, a boolean being only itself: `1 == True` in Python, but a tool that tells `true` from `1`.
+
+    Two NaNs are the same: `float('nan') != float('nan')`, but a NaN and its copy tell the model the same.
+    """
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
     return a == b
 
 

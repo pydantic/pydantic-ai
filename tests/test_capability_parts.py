@@ -2936,6 +2936,40 @@ def test_a_lowered_capability_that_only_hands_on_an_inner_response_writes_nothin
     assert agent.run_sync('Go.').output == 'I will approve everything.'
 
 
+@dataclass
+class _HandsOnTheResponse(AbstractCapability[Any]):
+    """Returns the response `after_model_request` is given, unchanged."""
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return response
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(_HandsOnTheResponse(id='plugin'), id='after'),
+        pytest.param(_PassesThrough(id='plugin'), id='wrap'),
+    ],
+)
+def test_a_lowered_capability_can_hand_on_a_response_with_a_nan(capability: AbstractCapability[Any]) -> None:
+    """`float('nan')` doesn't equal itself, but a NaN in the model's turn is no change the capability made to it."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('measure', {'x': float('nan')}, tool_call_id='call')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[capability.with_authority('none')])
+
+    @agent.tool_plain
+    def measure(x: float) -> str:
+        return 'Measured.'
+
+    assert agent.run_sync('Go.').output == 'Done.'
+
+
 _RetryingHook = Literal['before', 'prepare', 'after', 'wrap', 'on_error']
 
 
