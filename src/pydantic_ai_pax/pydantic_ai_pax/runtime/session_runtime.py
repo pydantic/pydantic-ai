@@ -2626,6 +2626,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         return self.interrupts.exit_requested
 
+    def _clear_delivered_wakes(self) -> None:
+        """Clear a wake-up requested after this turn started but before its run took the pending input.
+
+        The run's capabilities deliver what was pending into its first request, which has been sent by its
+        first stream event, so a wake requested before then would start an automated turn with nothing to send.
+        """
+        self._wake_requested = False
+        self._peer_wake_requested = False
+
     def _count_failure(self, ended: TurnEnd | None) -> None:
         """Hold wake-ups once turns keep failing, so a failure that will repeat doesn't start turn after turn."""
         if ended is None:
@@ -2886,6 +2895,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             spinner=self.spinners.active,
                             steering=(steering_send, steering_receive),
                             run_ended=self._end_run,
+                            run_streaming=self._clear_delivered_wakes,
                             tasks=self.tasks if self.session.delegations is not None else None,
                         )
                     finally:
@@ -3090,11 +3100,13 @@ async def _run_prompt(
     spinner: Callable[[], Spinner],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     run_ended: Callable[[], None],
+    run_streaming: Callable[[], None],
     images: Sequence[BinaryContent] = (),
     extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
     turn_text: str | None = None,
 ) -> TurnEnd:
+    """Run one interactive prompt; `run_streaming` is called once, at the run's first stream event."""
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
         console, settings=settings, renderers=[*renderers, tasks.row if tasks is not None else question_row]
@@ -3122,7 +3134,17 @@ async def _run_prompt(
         tasks.sink = observe
         tasks.render_sink = render_task_output
 
-    session.on_stream_event = _run_events(observe, tasks)
+    run_events = _run_events(observe, tasks)
+    streaming = False
+
+    async def on_stream_event(event: AgentStreamEvent) -> None:
+        nonlocal streaming
+        if not streaming:
+            streaming = True
+            run_streaming()
+        await run_events(event)
+
+    session.on_stream_event = on_stream_event
     # A session the terminal does not show yet prints nowhere: no footer of its own may draw over the editor later.
     status_line = StatusLine(console, status, enabled=screen.editor is None and console.is_terminal, spinner=spinner)
 

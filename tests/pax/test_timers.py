@@ -39,9 +39,11 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
+    HostEvent,
     PluginHost,
     SessionEnd,
     SessionStart,
+    TurnStart,
     load_plugin,
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -479,6 +481,81 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
     assert len(received_wakeups) == 1
     assert received_wakeups[0].content == 'Background check'
     assert received_wakeups[0].source == ModelSource('timers')
+
+
+async def test_timer_firing_before_the_run_starts_leaves_no_wake_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timer firing after a prompt's turn started, before its run took the wake-up, starts no empty turn after it.
+
+    The prompt's run delivers the wake-up in its first request. A wake turn after it would send an empty
+    request, which Anthropic rejects as assistant prefill.
+    """
+    clock = FakeClock()
+    seen: list[list[ModelMessage]] = []
+    first_turn_done = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        first_turn_done.set()
+        return ModelResponse(parts=[TextPart(f'reply-{len(seen)}')])
+
+    agent = Agent(_streaming_model(respond))
+    store = SettingsStore(tmp_path / 'settings.db')
+    timers_decl = PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers')
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(timers_decl,),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    shell.shown_in(None)
+    await shell.loader.load_all()
+    plugin = _timers_plugin(shell)
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    plugin.timers.schedule(prompt='Background check', delay_seconds=10, conversation_id=shell.session.summary.id)
+    fire = shell.loader.fire
+
+    async def fire_timer_at_turn_start(event: HostEvent) -> None:
+        await fire(event)
+        # The turn has started but its run has not, so the timer wakes the idle-looking session.
+        if isinstance(event, TurnStart) and event.text == 'user message':
+            await clock.advance(10)
+
+    monkeypatch.setattr(shell.loader, 'fire', fire_timer_at_turn_start)
+    shell.send_input('user message')
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await first_turn_done.wait()
+            await _wait_until_idle(shell)
+            # Yield so the prompt loop processes the leftover wake-up before /exit arrives.
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            await _wait_until_idle(shell)
+            assert not plugin.timers.waiting(conversation_id=shell.session.summary.id)
+            shell.send_input('/exit')
+
+    reason = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert len(seen) == 1
+    requests = [msg for msg in shell.session.messages if isinstance(msg, ModelRequest)]
+    assert all(request.parts for request in requests)
+    received_wakeups = [part for request in requests for part in request.parts if isinstance(part, TimerFiredPart)]
+    assert [part.content for part in received_wakeups] == ['Background check']
 
 
 async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> None:
