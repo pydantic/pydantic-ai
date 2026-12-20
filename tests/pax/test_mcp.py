@@ -720,9 +720,11 @@ async def test_a_server_that_cannot_connect_does_not_fail_the_prompt(tmp_path: P
 
 
 @pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
+@pytest.mark.parametrize('cancel_with', ['task', 'scope'])
 async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_with: Literal['task', 'scope']
 ) -> None:
+    """A start cancelled while listing tools closes the server: by `Task.cancel()`, or by a cancelled AnyIO scope."""
     script, pid_file = write_server(tmp_path)
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     servers = MCPServers(store)
@@ -736,11 +738,18 @@ async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
 
     monkeypatch.setattr(MCPToolset, 'list_tools', stalled_list_tools)
 
-    start = asyncio.create_task(servers.start('local'))
-    await list_tools_started.wait()
-    start.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await start
+    if cancel_with == 'task':
+        start = asyncio.create_task(servers.start('local'))
+        await list_tools_started.wait()
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+    else:
+        # Level-triggered: every await in the scope, the close included unless shielded, is cancelled.
+        async with anyio.create_task_group() as group:
+            group.start_soon(servers.start, 'local')
+            await list_tools_started.wait()
+            group.cancel_scope.cancel()
 
     assert_exited(pid_file)
     # `/mcp start` only awaits `servers.start`, so this is what its dashboard shows: no live connection.

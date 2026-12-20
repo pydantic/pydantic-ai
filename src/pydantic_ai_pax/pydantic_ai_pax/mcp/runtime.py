@@ -24,7 +24,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from anyio import get_cancelled_exc_class, to_thread
+from anyio import CancelScope, get_cancelled_exc_class, to_thread
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import MCP, AbstractCapability, CombinedCapability
@@ -196,7 +196,10 @@ class MCPServers:
             await stack.enter_async_context(connection.toolset)
             listed = await connection.toolset.list_tools()
         except get_cancelled_exc_class():
-            await stack.aclose()
+            # Shielded, like `MCPToolset.__aexit__`: a cancelled AnyIO scope would cut the close short and orphan a
+            # stdio server, which `stop` and `close` can't reach before `connection.stack` is set.
+            with CancelScope(shield=True):
+                await stack.aclose()
             raise
         except Exception as exc:  # noqa: BLE001 -- any connection failure is reported, not raised.
             await stack.aclose()
