@@ -12973,6 +12973,11 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
 
     agent = Agent(m, output_type=ToolOutput(CityLocation))
 
+    # The agent has the tool the history calls, so no removal is recorded.
+    @agent.tool_plain
+    def get_user_country() -> str:
+        return 'Mexico'  # pragma: no cover
+
     messages = [
         ModelRequest(
             parts=[
@@ -17434,7 +17439,7 @@ async def test_openai_responses_sanitized_compaction_reinserts_standing_prompt(a
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    sanitized = sanitize_messages(messages, strip_system_prompts=False)
+    sanitized = sanitize_messages(messages, max_authority='operator')
     _, mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
         sanitized, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
     )

@@ -197,7 +197,7 @@ from pydantic_ai_harness import CodeMode
 CodeMode(tools=lambda ctx, td: td.with_native is None)
 ```
 
-`CodeMode` can itself be an [on-demand capability](../capabilities/on-demand.md), with `CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the agent's tools are offered and called directly, and `run_code` isn't offered. On the request after the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime session on a model that keeps its opening tools. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets).
+`CodeMode` can itself be an [on-demand capability](../capabilities/on-demand.md), with `CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the agent's tools are offered and called directly, and `run_code` isn't offered. On the request after the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime session on a model that keeps its opening tools. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets). While `CodeMode` is part of the agent, loaded or deferred, no tool is recorded as [no longer available](../tools-advanced.md#mid-run-tool-removals): a tool it moved leaves the tools the model is sent without leaving the run, so a call to a tool that really left is refused as an unknown tool.
 
 ## Return values
 

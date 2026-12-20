@@ -1,0 +1,25 @@
+# description: Runs the latest-versions canary on tag pushes, in its own workflow run.
+name: Latest Versions Canary Tag
+
+# The tag-path run of `latest-versions-canary.yml`, mirroring the caller job in
+# `latest-versions-canary-nightly.yml`. It is its own workflow -- not a job in `ci.yml` -- so a
+# canary failure, timeout or cancellation never sets the conclusion of the tag's `CI` run: the
+# release is judged by `publish to PyPI` in `ci.yml` alone. A timed-out job concludes
+# `cancelled`, so `continue-on-error` on a caller job in `ci.yml` would not have kept the two
+# apart. The tag set mirrors `ci.yml`'s, `clai2-bleeding` excluded: `pax-bleeding.yml` moves
+# that tag for every Pax change on `main`, and it is not a release to check. No report job:
+# filing new-failure issues is the nightly's alone, and a tag run's result is on its own page.
+
+on:
+  push:
+    tags:
+      - "**"
+      # Moved by `pax-bleeding.yml` for every Pax change on `main`; not a release to check.
+      - "!clai2-bleeding"
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    uses: ./.github/workflows/latest-versions-canary.yml

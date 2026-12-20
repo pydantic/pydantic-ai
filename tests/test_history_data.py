@@ -8,13 +8,14 @@ records, whose matchers are not sensitive to the request body. The callers' own 
 from __future__ import annotations as _annotations
 
 import re
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, overload
 
 import pytest
 
 from pydantic_ai._file_descriptions import file_identity
-from pydantic_ai._history_data import PartLabel, render_relabeled_history_as_data
+from pydantic_ai._history_data import PartLabel, render_relabeled_history_as_data, rendered_history_exceeds
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, register_tag, render_history_as_data
 from pydantic_ai.messages import (
@@ -28,7 +29,9 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     NativeToolReturnPart,
     OperatorSource,
     OperatorText,
@@ -377,6 +380,8 @@ def test_the_renderer_refuses_the_frameworks_own_tags(tag: str) -> None:
 
     with pytest.raises(UserError, match='only Pydantic AI renders'):
         render_history_as_data(messages, tag=tag)  # type: ignore[arg-type]
+    with pytest.raises(UserError, match='only Pydantic AI renders'):
+        rendered_history_exceeds(messages, tag=tag, describe=None, limit=1)  # pyright: ignore[reportArgumentType]
 
 
 def test_a_closing_tag_with_an_escaped_slash_is_escaped() -> None:
@@ -575,6 +580,58 @@ def _opening_and_tail(messages: list[ModelMessage], max_chars: int) -> list[str]
 
 _BETWEEN = '<history_entry role="elided" note="part of the conversation left out"></history_entry>'
 _EARLIER = '<history_entry role="elided" note="earlier conversation left out"></history_entry>'
+
+
+class _CountingMessages(Sequence[ModelMessage]):
+    """A history that counts indexed lookups, so a scan's cost is visible without timing."""
+
+    def __init__(self, messages: list[ModelMessage]) -> None:
+        self._messages = messages
+        self.lookups = 0
+
+    def __len__(self) -> int:
+        return len(self._messages)
+
+    @overload
+    def __getitem__(self, index: int) -> ModelMessage: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[ModelMessage]: ...
+
+    def __getitem__(self, index: int | slice) -> ModelMessage | Sequence[ModelMessage]:
+        self.lookups += 1
+        return self._messages[index]
+
+    def __iter__(self) -> Iterator[ModelMessage]:
+        return iter(self._messages)
+
+
+def test_the_opening_cut_scans_the_history_once_not_once_per_run() -> None:
+    messages = _CountingMessages(
+        [ModelRequest(parts=[UserPromptPart('x')], run_id=f'run-{index}') for index in range(400)]
+    )
+
+    rendered = render_relabeled_history_as_data(
+        messages, tag=ENTRY, describe=None, max_chars=200, keep='opening_and_tail'
+    )
+
+    assert rendered
+    assert messages.lookups < 20 * len(messages)
+
+
+def test_the_measure_stops_rendering_as_soon_as_the_limit_is_passed() -> None:
+    described: list[object] = []
+
+    def spy(part: ModelRequestPart | ModelResponsePart) -> None:
+        described.append(part)
+        return None
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('a request the measure need not finish rendering')]) for _ in range(100)
+    ]
+
+    assert rendered_history_exceeds(messages, tag=ENTRY, describe=spy, limit=10)
+    assert len(described) == 1
 
 
 def test_the_opening_request_stays_ahead_of_the_newest_elements_a_long_tool_result_would_push_it_out() -> None:

@@ -679,6 +679,7 @@ A definition file at `'user'` authority, such as one in the user's own workspace
 - Its name is only the name it's delegated by, not the `name` of the agent it builds, since tracing records an agent's `name` even without content. Telemetry records it only as content, like a created agent's.
 - It never displaces a definition at `'operator'` authority: when both define the same name, the `'operator'` one wins, whichever folder each is in, and this one is skipped with a warning.
 - Its `tools` aren't passed to the `tool_resolver`, whose toolsets are for the operator's definitions: the sub-agent has no tools of its own, and a definition that names any triggers a warning when a resolver is configured.
+- A definition file over 1 MiB (1,048,576 bytes) is skipped with a warning, without blocking the others; a backend that reports no file size reads it in full before that check. A definition at `'operator'` authority has no such limit.
 
 Realtime sessions don't call `before_model_request`, so a session leaves these user-level definitions out, with a warning: its instructions and delegation tool don't mention them.
 

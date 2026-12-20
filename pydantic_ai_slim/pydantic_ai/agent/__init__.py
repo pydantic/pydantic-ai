@@ -158,6 +158,7 @@ from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
 from ..conversation import Conversation
 from ..in_flight import InFlightRegistry
+from ..messages import PendingMessagePlacement
 from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
@@ -3364,6 +3365,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         description: str | None = None,
         render: Callable[[Any], _messages.StructuredContent] | None = None,
         on_change: Literal['append', 'rewrite'] = 'append',
+        placement: PendingMessagePlacement = 'before_prompt',
     ) -> StateDecorator[AgentDepsT]:
         """Decorator to register a function that generates the current value of a piece of state the model sees.
 
@@ -3415,6 +3417,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 rather than as a JSON Patch.
             on_change: How the history keeps a changed value: see
                 [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change].
+            placement: Where in its request a statement is recorded: right before the user's prompt by default, or
+                after it. See [`StatePart.placement`][pydantic_ai.messages.StatePart.placement].
 
         Raises:
             UserError: If the key isn't a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key], or a state
@@ -3430,6 +3434,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 description=description,
                 render=render,
                 on_change=on_change,
+                placement=placement,
             )
             return func
 

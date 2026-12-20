@@ -407,8 +407,10 @@ Gotchas:
 
 Answers approval requests before a person sees them. For each call to a selected tool that needs
 approval (`requires_approval=True` or a raised `ApprovalRequired`), a second model answers one yes/no
-risk question: `no` approves the call and it runs in the same run step; `yes`, `unsure`, a model
-failure, or a budget that cannot fit the review leaves the call for the person.
+risk question: `no` approves the call and it runs in the same run step, and `yes` leaves the call for
+the person. By default `unsure`, a model failure, or a budget that cannot fit the review also leaves
+the call for the person; `on_unsure='approve'` makes `unsure` approve, while a failed review still
+asks.
 
 Without a `model`, the reviewer runs on a small model of the run's provider (Anthropic Haiku, OpenAI
 `gpt-6-luna`, Google `gemini-3.1-flash-lite`), on the same provider instance and gateway route, keeping the run's data-handling settings only;
@@ -435,9 +437,11 @@ agent = Agent(
 
 Parameters: the reviewer `model` is positional; `question` is required; `tools='all'` accepts the
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
-`timeout=None` (seconds for the whole review, retries included; a passed timeout leaves the call for the
-person, and a model-settings request timeout bounds each request instead); `on_review` receives an
-`ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
+`on_unsure='ask'` (or `'approve'`); `model_settings=None` is merged over the inherited review
+settings (for example `{'thinking': False}`); `timeout=None` (seconds for the whole review, retries
+included; a passed timeout leaves the call for the person, and a model-settings request timeout
+bounds each request instead); `on_review` receives an `ApprovalReview`. The review type is in
+`pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 

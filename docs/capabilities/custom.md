@@ -439,6 +439,7 @@ The class arguments declare the part's kind and, for a data kind, what its frame
 | `note` | Data kinds only. What goes with each data part in the application's voice. Leave it out (`None`) for the default: who wrote the content, and that it has no authority. Or give a fixed sentence naming its frame with `{frame}` exactly once, which renders as the frame's opening tag, such as `<pyai:data kind="reviewer.feedback" reviewer="loop_check">`: it replaces the "no authority" ending, and who wrote the content follows it. Name the frame, never its position: providers order system and user content their own way. |
 | `attribution_only` | Data kinds only. `True` for a note that says only who wrote the content, for a kind whose content another note already tells the model to follow. It can't be combined with `note`. A separate argument, so earlier versions that don't know it still load the part, with the default note. |
 | `tag` | Data kinds only, and no longer rendered: every data part's frame is `<pyai:data>`, which no capability can declare since the `pyai:` prefix is reserved. Keep declaring one for now: earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new histories unreadable by them, such as during a rolling deploy. |
+| `compaction_survival` | A [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival] whose `keep_latest_by` names the typed fields that key the parts of the kind whose latest one [survives compaction](#surviving-compaction), or `()` for the single latest part of the kind. |
 
 A data part from the example reaches the model as its note, then the framed content:
 
@@ -562,9 +563,53 @@ A realtime session has no channel for such a block, so a lowered capability's in
 
 Capability parts are stored in the message history like any other part, so they round-trip through [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter] as their own class, as long as the module that defines the kind is imported before history is loaded: define kinds at module level. A part also stores how it's [rendered][pydantic_ai.messages.CapabilityPart.rendering], so changing a kind's note or attributes later changes only new parts, and a conversation saved earlier keeps sending the same bytes, and keeps its prompt cache. A process that doesn't define the kind loads the part as an [`UnknownCapabilityPart`][pydantic_ai.messages.UnknownCapabilityPart], which renders from the rendering facts stored with it, in the current version's frame, and serializes back to it. A kind can also update a part an earlier version saved when it loads, as the Harness trajectory judge, sub-agent and timer kinds do, which an `UnknownCapabilityPart` can't: import the modules that define your kinds, Harness capabilities included, before loading history saved before an upgrade.
 
-The [UI adapters](../ui/overview.md) keep capability parts on the server: they aren't sent to the frontend, even with `manage_system_prompt='client'`, and [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops one a client sends back whatever `strip_system_prompts` says, since a client could write one in the application's voice. A conversation whose model should keep seeing them keeps its history on the server, for example with [conversation storage](../persistence.md).
+The [UI adapters](../ui/overview.md) keep capability parts on the server: they aren't sent to the frontend, even with `manage_system_prompt='client'`, and [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops one a client sends back at every `max_authority`, since a client could write one in the application's voice. A conversation whose model should keep seeing them keeps its history on the server, for example with [conversation storage](../persistence.md).
 
 Calling `ctx.enqueue` from a capability's hook or tool with a bare [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart], or with user text that contains something that looks like a framework frame (such as a `<system>` tag), emits a `UserWarning` pointing here. Application code, such as a tool registered on the agent or a function registered with [`Hooks`][pydantic_ai.capabilities.Hooks], enqueues either as before.
+
+### Surviving compaction {#surviving-compaction}
+
+A [compaction](compaction.md) replaces the history before it with a summary, so a part the model should keep seeing, such as a memory snapshot or the latest handoff note from each sub-agent, would be gone from the next request. This is for parts your code enqueues and stores, which nothing computes again: for a value your code can compute before each request, such as the state of a task board, use [state](#state) instead, which states the current value again after a compaction on its own, and can't be combined with `compaction_survival`. A kind whose latest part must stay declares `compaction_survival` with a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival], whose `keep_latest_by` names the typed fields whose values tell its parts apart:
+
+```python {title="surviving_compaction.py"}
+from dataclasses import dataclass
+
+from pydantic_ai import CompactionSurvival, DataCapabilityPart
+
+
+@dataclass(kw_only=True)
+class HandoffNotePart(
+    DataCapabilityPart[str],
+    namespace='handoff',
+    tag='handoff_note',
+    compaction_survival=CompactionSurvival(keep_latest_by=('agent_id',)),
+):
+    agent_id: str
+
+
+print(HandoffNotePart.kind)
+#> handoff.handoff_note
+```
+
+This example keeps the latest part for each `agent_id`. To keep just one latest part across all sub-agents, pass `compaction_survival=CompactionSurvival(keep_latest_by=())`.
+
+After any compaction, including provider-native compaction, Pydantic AI checks the latest part for each key since the previous compaction. If compaction dropped it, Pydantic AI restores it as stored, [alongside any restored capability loads](compaction.md#the-compaction-hook), right after the summary or the provider's compaction response.
+
+A part with the same key that's at least as new supersedes the dropped part. For example, if a tool enqueues a newer note from the same sub-agent for the request after provider-native compaction, Pydantic AI doesn't restore the old note alongside it.
+
+To redact a part in your `compact_history` hook, replace it with a part of the same kind and key. Use `dataclasses.replace` to preserve its `record_id`, or create a fresh part. If you delete the part or change its kind or key, Pydantic AI restores the original.
+
+If your hook keeps older messages but drops newer ones, drop the older parts for the same key too. Otherwise they stay in their original messages and can appear **after** the restored latest part.
+
+A key is never retired: once a part has had a key, the latest part with that key is added again after every later compaction. So key a kind by fields with a small, bounded set of values, such as a memory scope, and not by something that keeps growing, such as a task ID.
+
+The keyed fields hold strings or integers (or `None`), and an instruction kind that declares `compaction_survival` can't have `'request'`-scoped parts. A kind without `compaction_survival` is compacted like any other part.
+
+A part gets its kind's policy when your code creates it, and stores it as its [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival], so a history loaded by a process that doesn't define the kind keeps it across compaction too.
+
+The policy a part stored is the one that applies, in both directions. Loading history never adds a policy: a part stored before its kind declared `compaction_survival` has none, and a compaction can drop it like any other part, so a stored conversation keeps sending the same messages after an upgrade. And changing a kind's `keep_latest_by` or dropping its `compaction_survival` only affects the parts created after that: the parts already stored keep surviving compaction under the policy they were created with.
+
+A subclass of a kind with `compaction_survival` has the same policy unless it passes another one. Passing `compaction_survival=None` is the same as not passing it, so it keeps the parent's policy rather than opting out.
 
 ## State the model sees {#state}
 
@@ -851,7 +896,7 @@ agent = Agent(FunctionModel(model), deps_type=list[str], capabilities=[Shop()])
 basket = ['2 litres of semi-skimmed milk', 'a dozen free-range eggs', 'a loaf of sourdough bread']
 first = agent.run_sync('What is in my basket?', deps=basket)
 second = agent.run_sync('I added honey.', deps=[*basket, 'a jar of honey'], message_history=first.all_messages())
-content = sent[-1].content
+content = sent[-2].content
 assert not isinstance(content, str)
 print(''.join(item.content for item in content if isinstance(item, TextContent)))
 """
@@ -864,7 +909,7 @@ print(latest.text.splitlines()[-1] if latest.text else None)
 ```
 
 1. An item was removed, which this format doesn't describe, so the full value is sent instead.
-2. What the model is sent: the last part is the statement. State uses the capability's `authority`, which defaults to `'operator'`. `Shop` uses `'user'` because the user chooses the items.
+2. What the model is sent: the statement is the part right before the user's prompt. State uses the capability's `authority`, which defaults to `'operator'`. `Shop` uses `'user'` because the user chooses the items.
 3. Reads the latest statement of this kind back, as a `Basket`.
 
 _(This example is complete, it can be run "as is")_
@@ -881,7 +926,13 @@ Each key is its own stream in the history, recorded as a [`StatePart`][pydantic_
 - **Leaving a key out withdraws it.** A key a capability stated before and doesn't state now, or states as `None`, is withdrawn: the model is told that its earlier values no longer apply. Only `None` withdraws: an empty string, mapping or list, such as an empty cart, is a value and is stated as one. So is a key stated or enqueued by a capability the agent no longer has, such as when a later run continues the history with an agent without it, so it isn't stated again after a compaction. A capability without an `id` is known by its class, so the keys of one stay live while the agent has another of its class, and what one enqueued stays live too, as its part names a key that only lasts for the run.
 - **Hooks have the last word.** A statement is recorded on the request before the [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request] hooks and [history processors](../message-history.md#processing-message-history) run, as content enqueued for it is, so they see every statement and can redact or remove one. Redact one with `dataclasses.replace(part, content='[redacted]', change=None, base_hash=None)`, as its stored change carries the earlier and later text, or leave the part out. Pydantic AI doesn't state again what a hook redacted or removed. When a hook leaves out the latest statement of an `on_change='rewrite'` key, as one that keeps only the first and latest requests can, the key's earlier statements are left off the request too, so the model isn't sent a value that was replaced or withdrawn since; the history keeps them. A hook that drops whole requests, as a sliding window, a summary or one that keeps only the first and latest requests does, can take a key's latest statement with the request holding it: unless the hooks redacted or removed one of the key's statements in a request they kept, the key is stated again in full after them, on the request being sent and in the history, as after a compaction, so the model reads the current value and [`StatePart.current`][pydantic_ai.messages.StatePart.current] returns it. That statement is the history's latest as it was before the hooks, and it's made after them, so a value that must never reach the model is best left out where it's stated, in `get_state()` or the `@agent.state` function. A redaction a history processor keeps in the history is what the history last states, so the unchanged value is stated again on the next request, for the processor to redact again.
 
-A statement reaches the model in the voice of its authority, which is at most the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's in the application's voice, sent the way a [changed instruction](../agent.md#appending-instruction-changes) is: a system message mid-conversation where the model supports one, and a `<system>` block in the user turn, which the model is told has system authority, where it doesn't. Below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. Either way, a statement is its own part, after the user's text in the request it's recorded in, which is the request being sent when the value changes, also mid-run, such as the one carrying a tool's results. Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity). A value a capability states at `'operator'` that looks like a frame, such as a file holding a `<system>` tag, isn't sent in the application's voice: whether it comes from `get_state()` or `ctx.enqueue`, it's stated as data with no authority, with that note, and a change that would look like one is sent as the full value. Code that isn't a capability's, which has no capability to state it for, gets a `UserError` for an `OperatorSource()` value like that.
+A statement reaches the model in the voice of its authority, which is at most the capability's [`authority`][pydantic_ai.capabilities.AbstractCapability], lowered by [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]. At `'operator'` it's in the application's voice, sent the way a [changed instruction](../agent.md#appending-instruction-changes) is: a system message mid-conversation where the model supports one, and a `<system>` block in the user turn, which the model is told has system authority, where it doesn't. Below it, data framed on the user channel behind a note saying what it is and where it came from, never in the application's voice. Either way, a statement is its own part in the request it's recorded in, which is the request being sent when the value changes, also mid-run, such as the one carrying a tool's results.
+
+By default, a statement goes right before the user's prompt, after the instructions and system prompt the request opens with, so the model reads what's current before the question it answers. [`placement='append'`][pydantic_ai.messages.StatePart.placement] (on the part, or on `@agent.state` or `@capability.state`) puts it after the prompt instead. A request without a user prompt, such as the one carrying a tool's results, gets it at its end either way.
+
+That's where the statement is recorded, and a provider can still send `'operator'` state after the user's text. Anthropic sends a request's system messages after its user content. And in the conversation's first request, a statement before the prompt would sit right after the standing system prompt, which some providers, like Anthropic, send in a field of its own, so on a model with mid-conversation system messages, what the statement says in the application's voice goes after the first part that isn't a system message instead, and state doesn't join the system prompt. A first request with nothing but system prompts, such as a run started with no user prompt, has no such part: there the statement follows the system prompts, and can join them. A [changed instruction](../agent.md#appending-instruction-changes) is always appended after the prompt, so it follows the statement.
+
+Text a client wrote inside the state can't pass for the application, and gets a note like any [text that looks like a frame](../message-history.md#framework-frames-and-content-fidelity). A value a capability states at `'operator'` that looks like a frame, such as a file holding a `<system>` tag, isn't sent in the application's voice: whether it comes from `get_state()` or `ctx.enqueue`, it's stated as data with no authority, with that note, and a change that would look like one is sent as the full value. Code that isn't a capability's, which has no capability to state it for, gets a `UserError` for an `OperatorSource()` value like that.
 
 This is the part of three kinds of state that the model sees. State a capability only needs while a run lasts (counters, resolved clients) is working memory of the run, never sent to the model and never recorded: it has no API yet. State a capability must keep across runs without showing it to the model is persisted state, which will be the same record as this with rendering off ([#13110](https://github.com/pydantic/pydantic-ai/issues/13110)). `get_state()` is where the other two become what the model sees: it reads them and returns the value to state.
 

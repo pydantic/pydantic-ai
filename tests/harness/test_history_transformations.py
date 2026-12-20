@@ -46,6 +46,7 @@ import pytest
 from _pytest.mark import ParameterSet
 
 from pydantic_ai._capability_parts import effective_authority
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     STANDING_PROMPT_PLANTED_KEY,
     Authority,
@@ -289,6 +290,8 @@ def _sanitized(messages: list[ModelMessage]) -> list[ModelMessage]:
         warnings.filterwarnings('ignore', 'Parts carrying the system voice were stripped', UserWarning)
         warnings.filterwarnings('ignore', 'Capability parts were dropped', UserWarning)
         warnings.filterwarnings('ignore', 'Framework-reserved `__pydantic_ai__` metadata was dropped', UserWarning)
+        # Drops system prompts rather than lowering them, as the checks for this transform expect.
+        warnings.filterwarnings('ignore', '`strip_system_prompts` is deprecated', PydanticAIDeprecationWarning)
         return sanitize_messages(messages, strip_system_prompts=True)
 
 
@@ -701,6 +704,10 @@ _COMPACTION_REQUEST = (
 _PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet (#17374)"
 
 TRANSFORM_EXEMPT: dict[str, str] = {
+    'pydantic_ai._capability_loads.keep_surviving_parts': (
+        'PENDING: restores the latest dropped part per key after local or provider compaction. A run-level case '
+        'must compare the original and compacted histories and account for pending tool enqueues (#17374).'
+    ),
     # The messages type adapter's validator: points equal `instructions` at one string, changing no content.
     'pydantic_ai.messages._share_instructions': 'interns equal instructions strings when history is loaded; the content is unchanged',
     **dict.fromkeys(
@@ -786,6 +793,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._replace_tool_search_exchanges_with_deltas',
             'pydantic_ai.models._announce_tool_availability_delta_messages',
             'pydantic_ai.models._synthesize_tool_availability_delta_messages',
+            'pydantic_ai.models._announce_tool_removal_messages',
+            'pydantic_ai.models._project_tool_availability_deltas',
             'pydantic_ai.models.anthropic._compaction.without_unanswered_tool_calls',
             'pydantic_ai.models.claude_agent.ClaudeAgentModel.prepare_messages',
             'pydantic_ai.models.decision.DecisionModel.prepare_messages',
@@ -892,6 +901,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai._instructions.restate_loaded_instructions',
             'pydantic_ai._compaction_view.CompactionView.committed',
             'pydantic_ai._compaction_view.CompactionView.sent',
+            'pydantic_ai.capabilities.reinject_system_prompt._lowered',
             'pydantic_ai.capabilities.reinject_system_prompt._without_parts',
             'pydantic_ai.capabilities.reinject_system_prompt._reinject_system_prompt',
             'pydantic_ai.run.AgentRunResult._set_output_tool_return',

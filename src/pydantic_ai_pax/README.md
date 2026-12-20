@@ -231,7 +231,7 @@ Turn on more when you need them, such as `planning` (a todo list the model keeps
 conversation), `memory` (notes the model keeps for later sessions in the
 same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
-`browser` (a headless Chromium the model drives; it needs the `playwright` extra),
+`browser` (drives your installed Chrome or Chromium via Chrome DevTools Protocol),
 `macroscope` (local Macroscope code review with `/review`), `spend_limits`, which caps what
 a run or a conversation spends, `advisor`, which lets the model consult a second model you
 choose, and `pydantic_ai_docs` (Pydantic AI's docs on demand, from your checkout's `docs/` when
