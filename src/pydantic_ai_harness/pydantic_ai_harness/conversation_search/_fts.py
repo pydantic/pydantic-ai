@@ -62,6 +62,7 @@ from pydantic_ai.messages import (
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
     OperatorSource,
+    OperatorText,
     RetryFeedbackPart,
     RetryInfo,
     SpeechPart,
@@ -82,6 +83,9 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
+from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart
+from pydantic_ai_harness.compaction._reset_compaction import CurrentStatePart, ResetNoticePart
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
     delta_keys,
@@ -169,8 +173,32 @@ def _keys_fingerprint() -> str:
             model_name='probe',
             timestamp=at,
         ),
+        # What compaction writes, each alone, so a release that tells its parts apart differently rebuilds the index.
+        *(
+            ModelRequest(parts=[part])
+            for part in [
+                CompactionPart(content='probe', metadata={SUMMARY_METADATA_KEY: True}),
+                CompactionPart(content='probe', kind='truncation'),
+                SystemPromptPart(content=f'{SUMMARY_PREFIX}probe', timestamp=at),
+                CompactionReceiptPart(
+                    content=OperatorText('probe'), source=OperatorSource(), timestamp=at, record_id='probe'
+                ),
+                ResetNoticePart(
+                    content=OperatorText('probe'),
+                    source=OperatorSource(),
+                    number=1,
+                    work_log=None,
+                    kept_responses=0,
+                    timestamp=at,
+                    record_id='probe',
+                ),
+                CurrentStatePart(content='probe', source=OperatorSource(), timestamp=at, record_id='probe'),
+            ]
+        ),
     ]
     keys = [[message_hash(probe), *part_hashes(probe), *delta_keys(probe)] for probe in probes]
+    # Which parts are bookkeeping and which compaction wrote, as the stored keys record them.
+    keys.extend([[str(_keys(probe).consumed), str(_keys(probe).artifacts)] for probe in probes])
     # The dedup keys intentionally omit instruction bookkeeping. Include its wire representation too.
     digest = hashlib.sha256(ModelMessagesTypeAdapter.dump_json(probes))
     digest.update(json.dumps(keys).encode())

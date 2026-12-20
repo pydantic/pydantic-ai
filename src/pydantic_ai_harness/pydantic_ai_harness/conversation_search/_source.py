@@ -327,6 +327,9 @@ def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[Model
     `SummarizingCompaction` wrote one, the summary is a system prompt opening with `SUMMARY_PREFIX`. Only these parts
     are removed, since continuing a history merges their requests with the real turns next to them; a request left with
     nothing else is dropped.
+
+    `SqliteIndexedHistorySource` keeps what this finds per stored message. Its format fingerprint covers a probe of
+    each part named here; a new kind of artifact needs a probe there, in `_fts._keys_fingerprint`.
     """
     out: list[ModelMessage] = []
     for message in messages:
@@ -389,7 +392,11 @@ class SnapshotHistorySource:
         return await self._store.list_runs()
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-        """Union one run's snapshots into its durable message record."""
+        """Union one run's snapshots into its durable message record.
+
+        `_fts._Record` repeats these steps for `SqliteIndexedHistorySource`: a change here needs the same change there,
+        and `_fts._RECORD_VERSION` bumped so existing indexes rebuild their runs.
+        """
         record: list[ModelMessage] = []
         record_hashes: list[str] = []
         recorded_parts: Counter[str] = Counter()
