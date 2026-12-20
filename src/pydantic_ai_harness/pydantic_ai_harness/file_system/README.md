@@ -182,7 +182,10 @@ must contain the working directory. To work in a subdirectory, set it on the
 workspace instead (`LocalWorkspace('./repo')`).
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which states it once however
-many capabilities bring it, and starts a sandbox that isn't running to ask for it.
+many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the
+working directory is named in the capability's own instructions when the model loads it instead, so the sandbox starts
+at the load rather than at the start of the run (unless an always-on `AnnounceWorkingDirectory` states it already).
+Under durable execution, the workspace is started at the start of the run anyway.
 
 [`PrefixTools`](https://pydantic.dev/docs/ai/capabilities/prefix-tools/) renames the tools so the model can tell two
 `FileSystem`s apart (`FileSystem().prefix_tools('wiki')` offers `wiki_read_file`), but it
@@ -264,7 +267,7 @@ directory.
 
 ## Telemetry
 
-`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Reads, searches, and writes run through the run's workspace, so they are not traced separately.
+`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Each workspace call a tool makes, such as a read or a write, is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under the tool span.
 
 ### Events
 
@@ -561,7 +564,7 @@ or a workspace capability in Python).
 
 ## Durable execution
 
-`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](https://pydantic.dev/docs/ai/harness/azure-durable-task/), and [Render Workflows](https://pydantic.dev/docs/ai/harness/render-workflows/); the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-workspace-capabilities).
+`FileSystem` works under Temporal, DBOS, Prefect, [Azure Durable Task](https://pydantic.dev/docs/ai/harness/azure-durable-task/), and [Render Workflows](https://pydantic.dev/docs/ai/harness/render-workflows/); the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) shows what works on each engine. On Temporal only file-change requests and write events reach listeners live; see [live events on Temporal](https://pydantic.dev/docs/ai/harness/temporal/#harness-workspace-capabilities).
 
 On Azure Durable Task and Render, `write_file`, `edit_file` and `create_directory` run in the orchestrator or parent task, so file-change requests and write events reach listeners live. On Azure, events from the other tools are dropped, and listeners run in orchestrator code: they re-run on every replay, so keep them deterministic and idempotent, and they can't do I/O, so interactive approval of file changes through a UI or external service isn't supported on Azure yet. On Render, listeners run in the parent task, and events from the other tools are carried back to the run.
 

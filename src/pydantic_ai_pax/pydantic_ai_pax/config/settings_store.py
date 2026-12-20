@@ -27,13 +27,19 @@ _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _CHAIN: TypeAdapter[list[str]] = TypeAdapter(list[str])
 # Keep the original IDs on disk so older builds share the same preferences, without loading a second plugin.
-_PLUGIN_NAMES = {'logfire': 'observability', 'workspaces': 'worktrees', 'sandbox': 'workspace'}
+_PLUGIN_NAMES = {
+    'logfire': 'observability',
+    'workspaces': 'worktrees',
+    'sandbox': 'workspace',
+    'cdp_browser': 'browser',
+}
 _STORED_PLUGIN_NAMES = {name: stored for stored, name in _PLUGIN_NAMES.items()}
 _CURRENT_PACKAGE = re.compile(r'^pydantic_ai_pax(?=[.:]|$)')
 """Factories are stored under `pydantic_clai2`, which older builds import too; `PluginSettings` renames it on read."""
 _LOGFIRE_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.logfire(?::\w+)?')
 _LOGFIRE_SERVICE_NAME = 'logfire-service-name'
 """The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
+_PLAYWRIGHT_BROWSER_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.browser(?::\w+)?')
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
 MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
@@ -83,9 +89,24 @@ def canonical_plugin_id(plugin_id: str) -> str:
     return _PLUGIN_NAMES.get(plugin_id, plugin_id)
 
 
+def _is_retired_playwright_browser(factory: object) -> bool:
+    return isinstance(factory, str) and _PLAYWRIGHT_BROWSER_FACTORY.fullmatch(factory) is not None
+
+
 def canonical_plugin_declarations(plugins: Iterable[PluginSettings]) -> dict[str, PluginSettings]:
-    """Keep declaration order, preferring an explicit current name over its old alias."""
+    """Keep declaration order, preferring an explicit current name over its old alias.
+
+    When both `cdp_browser` and a retired Playwright `browser` declaration exist, `cdp_browser` wins: both
+    built-ins existed side by side before `cdp_browser` became `browser`, and an older build can still write a
+    Playwright `browser` row beside `cdp_browser`.
+    """
     declarations = {plugin.id: plugin for plugin in plugins}
+    if (
+        'cdp_browser' in declarations
+        and (browser := declarations.get('browser')) is not None
+        and _is_retired_playwright_browser(browser.factory)
+    ):
+        del declarations['browser']
     renamed: dict[str, PluginSettings] = {}
     for plugin in declarations.values():
         current = canonical_plugin_id(plugin.id)
@@ -164,6 +185,10 @@ class SettingsStore:
                 'CREATE TABLE IF NOT EXISTS model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)'
             )
             connection.execute('CREATE TABLE IF NOT EXISTS models (name TEXT PRIMARY KEY)')
+            # Older builds ignore pending loads in this separate table, so user_version stays unchanged.
+            connection.execute(
+                'CREATE TABLE IF NOT EXISTS deferred_plugins (conversation TEXT, plugin TEXT, PRIMARY KEY (conversation, plugin))'
+            )
             # Older builds never read cleanup preferences, so this table needs no schema version bump.
             connection.execute(
                 'CREATE TABLE IF NOT EXISTS kept_worktrees (path TEXT PRIMARY KEY, checkout TEXT NOT NULL)'
@@ -428,6 +453,22 @@ class SettingsStore:
             if key == 'input.bindings':
                 connection.execute('DELETE FROM settings WHERE key = ?', (_EXTENDED_BINDINGS_KEY,))
 
+    def defer_plugin(self, conversation: str, plugin: str) -> None:
+        """Remember a mid-conversation load even before the next request records it."""
+        with self._connect() as connection:
+            connection.execute('INSERT OR IGNORE INTO deferred_plugins VALUES (?, ?)', (conversation, plugin))
+
+    def clear_deferred_plugins(self, conversation: str) -> None:
+        """Forget plugin modes when a conversation is deleted or its ID reused."""
+        with self._connect() as connection:
+            connection.execute('DELETE FROM deferred_plugins WHERE conversation = ?', (conversation,))
+
+    def deferred_plugins(self, conversation: str) -> frozenset[str]:
+        """Plugins loaded after this conversation began."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT plugin FROM deferred_plugins WHERE conversation = ?', (conversation,))
+            return frozenset(row[0] for row in rows)
+
     def plugins(self) -> list[PluginSettings]:
         """Return declarations in stable identifier order without importing code."""
         with self._connect() as connection:
@@ -463,6 +504,8 @@ class SettingsStore:
             old = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (declared_id,)).fetchone()
             if old is not None and not overwrite:
                 raise ValueError(f'Plugin {current_id} already exists; it has not been changed.')
+            if not plugin.enabled:
+                connection.execute('DELETE FROM deferred_plugins WHERE plugin = ?', (current_id,))
             saved = _saved_declaration(old[0]) if old is not None else {}
             # Tags without a declaration were left by a build that deleted it without knowing this table,
             # and tags on another factory's declaration describe that plugin, not this one.
@@ -539,6 +582,7 @@ class SettingsStore:
         current_id = canonical_plugin_id(plugin_id)
         stored_id = _stored_plugin_id(current_id)
         with self._connect() as connection:
+            connection.execute('DELETE FROM deferred_plugins WHERE plugin = ?', (current_id,))
             connection.execute('DELETE FROM plugins WHERE id IN (?, ?)', (current_id, stored_id))
             connection.execute('DELETE FROM plugin_requirements WHERE id IN (?, ?)', (current_id, stored_id))
 
@@ -634,11 +678,23 @@ class SettingsStore:
 
 
 def _declared_plugin_id(connection: sqlite3.Connection, plugin_id: str) -> str:
-    """The row `plugins()` reads for a plugin: its current ID over the legacy alias new rows are stored under."""
+    """The row `plugins()` reads for a plugin: its current ID over the legacy alias new rows are stored under.
+
+    Matches `canonical_plugin_declarations`: when both `cdp_browser` and a retired Playwright `browser` row exist,
+    `cdp_browser` is the active row.
+    """
     current_id = canonical_plugin_id(plugin_id)
     stored_id = _stored_plugin_id(current_id)
-    row = connection.execute('SELECT 1 FROM plugins WHERE id = ?', (current_id,)).fetchone()
-    return current_id if row is not None else stored_id
+    row = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (current_id,)).fetchone()
+    if row is None:
+        return stored_id
+    if (
+        current_id == 'browser'
+        and _is_retired_playwright_browser(_saved_declaration(row[0]).get('factory'))
+        and connection.execute('SELECT 1 FROM plugins WHERE id = ?', (stored_id,)).fetchone() is not None
+    ):
+        return stored_id
+    return current_id
 
 
 def _model_in_use(connection: sqlite3.Connection, name: str) -> bool:

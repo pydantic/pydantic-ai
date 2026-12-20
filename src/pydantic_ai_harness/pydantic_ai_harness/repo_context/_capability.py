@@ -108,7 +108,8 @@ class ContextFilePart(
 
     `RepoContext(nested_inject='contents')` surfaces nested files this way, and the walk-up sends an ancestor's file
     this way when it's below `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of]. Repository data
-    on the user channel, in a `<context_file>` tag naming the file. Find them in history by this type.
+    on the user channel, in a `<pyai:data kind="repo_context.context_file">` frame naming the file. Find them in
+    history by this type.
     """
 
     path: str
@@ -435,7 +436,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._cached_working_dir = None
         run._loaded_file_labels = None
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
-        # workspace. `before_run` also looks for a `path_authority` entry lowering files where nested traversal reads.
+        # workspace. `before_run` also looks for an `authority` mapping entry lowering files where nested traversal reads.
         run._lowered = ctx.workspace.authority != 'operator'
         return run
 
@@ -660,9 +661,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         raw_path = args.get(self.traversal_path_arg)
         if not isinstance(raw_path, str):
             return result
-        # The deprecated sniffer can name a directory outside the working directory on purpose, so only the
-        # directories between it and the working directory are confined.
-        await self._enqueue_context(ctx, await self._resolve_directory(ctx.workspace, raw_path), confine_target=False)
+        await self._enqueue_context(ctx, await self._resolve_directory(ctx.workspace, raw_path))
         return result
 
     @on_event(FileReadEvent, DirectoryListedEvent, FileWrittenEvent)
@@ -672,16 +671,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Enqueue nested context after an authorized filesystem traversal, write or edit."""
         if not self.nested_traversal:
             return
-        working_dir = await self._working_dir(ctx.workspace)
         path = Path(await ctx.workspace.resolve(event.path, base=event.root_dir))
         directory = path if isinstance(event, DirectoryListedEvent) else path.parent
         # Only a full write shows the model a whole file: a read can return a window of it, and an edit changes part.
         full_write = isinstance(event, FileWrittenEvent) and not isinstance(event, FileEditedEvent)
         written_file = path if full_write else None
-        try:
-            directory.relative_to(working_dir)
-        except ValueError:
-            return
         await self._enqueue_context(ctx, directory, written_file=written_file)
 
     async def _enqueue_context(
@@ -689,7 +683,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         directory: Path,
         *,
-        confine_target: bool = True,
         written_file: Path | None = None,
     ) -> None:
         """Surface the instruction file of `directory` and of each directory between it and the working directory.
@@ -697,6 +690,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         Files are enqueued shallowest first, so the most specific file is the latest one the model reads.
         """
         working_dir = await self._working_dir(ctx.workspace)
+        if not directory.is_relative_to(working_dir):
+            return
         real_working_dir: Path | None = None
         in_history = self._sync_surfaced_dirs(ctx.messages)
         for current in self._chain_until_excluded(directory, working_dir):
@@ -706,16 +701,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 continue
             # The tool authorized the file or directory it touched, not every directory in its lexical path: a
             # symlinked directory there can take one of them, or the file's own parent, outside the project. So
-            # each must resolve inside the working directory too. The deprecated sniffer may name a directory
-            # outside the working directory on purpose; only that one is exempt.
-            if confine_target or current != directory or current.is_relative_to(working_dir):
-                if real_working_dir is None:
-                    real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
-                verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir)
-                if verdict == 'stop':
-                    break
-                if verdict == 'skip':
-                    continue
+            # each must resolve inside the working directory too.
+            if real_working_dir is None:
+                real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
+            verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir)
+            if verdict == 'stop':
+                break
+            if verdict == 'skip':
+                continue
             # Only the target directory can hold the file just written, so the others skip `_same_file`'s `realpath`s.
             await self._enqueue_directory(
                 ctx, current, in_history, written_file=written_file if current == directory else None
@@ -746,10 +739,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return 'stop' if self._nested_excluded(real, real_working_dir) else 'surface'
 
     def _nested_excluded(self, directory: Path, working_dir: Path) -> bool:
-        try:
-            parts = directory.relative_to(working_dir).parts
-        except ValueError:
-            return False
+        parts = directory.relative_to(working_dir).parts
         return any(fnmatchcase(part, pattern) for part in parts for pattern in self.nested_exclude)
 
     async def _enqueue_directory(
@@ -917,7 +907,7 @@ def _autoload_view(
 ) -> Workspace:
     """`workspace` as autoload reads it, with walk-up ancestors, authorized link roots, and extra sources inside it.
 
-    `authority_of` puts a path outside the working directory at `'none'` unless a `path_authority` entry covers it.
+    `authority_of` puts a path outside the working directory at `'none'` unless an `authority` mapping entry covers it.
     Autoload reads an ancestor's file, a link's target in an authorized root, or an extra source outside the working
     directory at the level of the entry covering it, if any, and otherwise at the workspace's own level, so a plain
     workspace loads them as before, and one lowered with `authority='none'` lowers them too. Naming those paths at
@@ -930,7 +920,7 @@ def _autoload_view(
     paths.extend(path.as_posix() for path in extra_paths)
     if not paths:
         return workspace
-    return AuthorityWorkspace(workspace, authority='operator', path_authority=dict.fromkeys(paths, 'operator'))
+    return AuthorityWorkspace(workspace, authority=dict.fromkeys(paths, 'operator'))
 
 
 def _sync_and_enqueue_data_parts(
