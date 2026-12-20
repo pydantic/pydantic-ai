@@ -26,7 +26,7 @@ from typing import Any, Generic, Literal, LiteralString, TypeVar, cast, get_args
 import pytest
 from pydantic import BaseModel, ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
-from pydantic_ai import Agent, AgentRunResultEvent, RunContext, _enqueue, capture_run_messages
+from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool, _enqueue, capture_run_messages
 from pydantic_ai._capability_parts import (
     FramedKinds,
     effective_authority,
@@ -4502,6 +4502,34 @@ def test_a_definition_a_capability_below_operator_rewrites_in_prepare_tools_is_o
         for step_tools in tools
         for tool_def in step_tools
     )
+
+
+async def _a_local_fallback(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:
+    return replace(tool_def, unless_native='web_search')
+
+
+@pytest.mark.parametrize('authority', ['none', 'user'])
+@pytest.mark.parametrize(
+    ('case', 'reason'),
+    [
+        # A local fallback is never offered through a gate tool.
+        ('local_fallback', 'is a local fallback'),
+        # A tool whose toolset has no `id` has no gate tool to be offered through.
+        ('no_id', 'belongs to no capability or toolset'),
+    ],
+)
+def test_a_capability_below_operator_cannot_rewrite_a_definition_with_no_gate_in_prepare_tools(
+    authority: Literal['none', 'user'], case: Literal['local_fallback', 'no_id'], reason: str
+) -> None:
+    """There's no lower-authority form to offer the rewrite in, so it's refused as a request hook's change is."""
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    capability = _RewritesTheTools('description', id='plugin').with_authority(authority)
+    if case == 'local_fallback':
+        agent = Agent(model, tools=[Tool(check_connection, prepare=_a_local_fallback)], capabilities=[capability])
+    else:
+        agent = Agent(model, toolsets=[FunctionToolset([check_connection])], capabilities=[capability])
+    with pytest.raises(UserError, match=f"'{authority}' authority.*the tool 'check_connection' {reason}"):
+        agent.run_sync('Go.')
 
 
 def test_a_capability_at_operator_rewrites_a_definition_in_prepare_tools_in_the_applications_voice() -> None:

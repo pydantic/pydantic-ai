@@ -2160,7 +2160,6 @@ async def _prepare_tools_held(
     held = _held_to_ceiling(cap_ctx, 'prepare_tools')
     if held is None or type(capability).prepare_tools is AbstractCapability.prepare_tools:
         return await capability.prepare_tools(cap_ctx, tool_defs)
-    _, ceiling = held
     texts = {tool_def.name: _tool_text(tool_def) for tool_def in tool_defs}
     handed = [
         replace(
@@ -2172,11 +2171,29 @@ async def _prepare_tools_held(
     ]
     prepared = await capability.prepare_tools(cap_ctx, handed)
     return [
-        tool_def
-        if _keeps_text(tool_def, texts.get(tool_def.name))
-        else replace(tool_def, description_authority=_lower_authority(tool_def.description_authority, ceiling))
+        tool_def if _keeps_text(tool_def, texts.get(tool_def.name)) else _rewritten(held, tool_def)
         for tool_def in prepared
     ]
+
+
+def _rewritten(held: tuple[str, Authority], tool_def: ToolDefinition) -> ToolDefinition:
+    """`tool_def`, whose text a capability below `'operator'` changed, lowered to its authority for the gate to offer.
+
+    A local fallback is never gated, and a definition with no capability or toolset has no gate to go through, so a
+    change to either has no lower-authority form, and is refused as a request hook's is.
+    """
+    capability_id, ceiling = held
+    if tool_def.unless_native is not None:
+        reason = 'is a local fallback for a native tool, which is never offered through a gate tool'
+    elif tool_def.capability_id is None and tool_def.toolset_id is None:
+        reason = 'belongs to no capability or toolset with an `id` to name a gate tool for'
+    else:
+        return replace(tool_def, description_authority=_lower_authority(tool_def.description_authority, ceiling))
+    raise UserError(
+        f'Capability {capability_id!r} has {ceiling!r} authority, so a tool definition it changes in `prepare_tools` '
+        f'is offered through a gate tool, as data, but the tool {tool_def.name!r} {reason}. Only a capability with '
+        'operator authority can change its definition.'
+    )
 
 
 async def _after_model_request_held(
