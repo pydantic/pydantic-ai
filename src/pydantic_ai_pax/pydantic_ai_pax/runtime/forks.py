@@ -42,7 +42,7 @@ DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
 
 USAGE = (
-    'Usage: /fork [@model] PROMPT   run a copy of this conversation in the background\n'
+    'Usage: /fork [$model] PROMPT   run a copy of this conversation in the background\n'
     '       /fork cancel ID         stop a running fork\n'
     '       /forks                  list forks'
 )
@@ -128,8 +128,8 @@ def failure_line(error: BaseException) -> str:
 
 
 def parse_fork_args(text: str) -> tuple[str | None, str]:
-    """Split `[@model] prompt`; no `@model` means the foreground model."""
-    if not text.startswith('@'):
+    """Split `[$model] prompt`, also taking the deprecated `@model`; no model means the foreground one."""
+    if not text.startswith(('$', '@')):
         return None, text
     model, *rest = text.split(maxsplit=1)
     return model[1:] or None, ''.join(rest).strip()
@@ -148,11 +148,13 @@ class Forks(Generic[DepsT, OutputT]):
         fire: Callable[[HostEvent], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         branch: Callable[[], Awaitable[str]] | None = None,
+        model_word: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         """Bind the foreground history, child-session factory, and the shell's plugin hooks.
 
         `fire` receives each fork's `TurnStart` and `TurnEnd`, like a foreground turn, then its `ForkEnd`.
         `branch`, when given, runs for bare `/fork` to fork the current session at a chosen point.
+        `model_word` resolves a leading `$MODEL` as a prompt does, `None` when it names no model and stays prompt text.
         """
         self.console = console
         self._history = history
@@ -161,6 +163,7 @@ class Forks(Generic[DepsT, OutputT]):
         self._fire = fire or _ignore
         self._clock = clock
         self._branch = branch
+        self._model_word = model_word
         self._store_ready = False
         self._records: dict[int, ForkRecord] = {}
         self._busy = 0
@@ -238,14 +241,16 @@ class Forks(Generic[DepsT, OutputT]):
         if head == 'cancel':
             return self.cancel(''.join(rest).strip())
         model, prompt = parse_fork_args(text)
+        if text.startswith('$') and self._model_word is not None and (model := await self._model_word(head)) is None:
+            prompt = text
         if not prompt:
-            raise ValueError('Fork what, exactly? Usage: /fork [@model] PROMPT')
+            raise ValueError('Fork what, exactly? Usage: /fork [$model] PROMPT')
         return await self.start(prompt, model=model)
 
     def complete(self, args: list[str]) -> Iterable[str]:
-        """Suggest `cancel` and saved models as `@model` for the first argument."""
+        """Suggest `cancel` and saved models as `$model` for the first argument."""
         if len(args) <= 1:
-            return ('cancel', *(f'@{name}' for name in self._models()))
+            return ('cancel', *(f'${name}' for name in self._models()))
         return ()
 
     async def start(self, prompt: str, *, model: str | None = None) -> str:
@@ -449,7 +454,7 @@ class Forks(Generic[DepsT, OutputT]):
         if args:
             raise ValueError('Usage: /forks')
         if not self._records:
-            return 'No forks yet. Start one with /fork [@model] PROMPT.'
+            return 'No forks yet. Start one with /fork [$model] PROMPT.'
         table = Table(title='Forks', header_style=theme.color(theme.ACCENT), border_style=theme.color(theme.MUTED))
         table.add_column('ID', justify='right')
         table.add_column('Model', style=theme.color(theme.INFO))

@@ -4,8 +4,9 @@ A command runs as a detached job inside the run's workspace (see `_jobs.py`): a 
 its own session appends the command's combined stdout and stderr to an output log and publishes
 the exit status as JSON. The tool call returns the PID and the log and status paths, which name
 files inside the same workspace the model's other tools act on; the process is not tied to the
-run or the event loop. There is no completion notification: the agent inspects the status file
-itself.
+the run or the event loop. `Shell` does not push completion notifications to the model on its own;
+a host can watch `CommandBackgroundedEvent` (or use `ShellJobWatcher.reports()`) to wake
+a session when a command exits, while the agent inspects the status and output files itself.
 """
 
 from __future__ import annotations
@@ -23,7 +24,14 @@ from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._events import event_ctx
-from pydantic_ai_harness.shell._events import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
+from pydantic_ai_harness.shell._events import (
+    CommandBackgroundedEvent,
+    CommandFinishedEvent,
+    CommandOutputEvent,
+    CommandStartedEvent,
+    ShellJobHandle,
+    ShellLaunchTool,
+)
 from pydantic_ai_harness.shell._jobs import (
     CONTROL_TIMEOUT,
     EXIT_CODE_METADATA_KEY,
@@ -218,7 +226,7 @@ async def _stop_launched(ctx: RunContext[AgentDepsT], directory: str, error: Bas
             error.add_note(f'Cleaning up the command also failed: {attach_error}')
             return
         if job is not None:
-            await _stop_failed_call(job, error)
+            await stop_failed_call(job, error)
 
 
 async def _emit_while_launching(
@@ -382,9 +390,11 @@ async def run_persistent_command(
 
     The wait is the launcher's: one workspace call that returns when the command exits or the wait ends. In a
     durable unit with a timeout of its own (a Temporal activity) the wait is cut to end in time for the call to
-    return before the unit times out. Where the call emits no events (see `event_ctx`), it stays that one workspace call,
-    so a durable engine that records workspace calls replays the same ones; where it does, the output is emitted as it
-    is written, from a task beside it.
+    return before the unit times out. Where the call emits no events (see `event_ctx`), or runs in durable workflow
+    code that records each workspace call as an operation of its own (a DBOS workflow, which runs function tools
+    inline), it stays that one workspace call, so the engine replays the same ones, and the output is emitted once the
+    wait ends. Elsewhere, the output is emitted as it is written, from a task beside it: how many times that task reads
+    the log depends on timing, so recorded reads would not replay.
 
     A call that fails or is cancelled stops and removes its job, as it cannot return the handles,
     except when the engine abandoned the unit to run it again: the next attempt attaches to the job. A retry did
@@ -423,7 +433,12 @@ async def run_persistent_command(
     )
 
     job, output = await _launch(
-        ctx, directory, start, command=command, output_for=output_for, streaming=foreground and events is not None
+        ctx,
+        directory,
+        start,
+        command=command,
+        output_for=output_for,
+        streaming=foreground and events is not None and not ctx.durability.runs_function_tools_inline,
     )
     command_id = ctx.workspace.paths.basename(job.directory)
 
@@ -449,16 +464,60 @@ async def run_persistent_command(
         # Settled from the exit code above rather than from a poll of its own, so a call makes the same workspace
         # calls whether or not it settles: a durable engine records each one. A retry's wait read the status that
         # ended it, though it reports no code.
-        if exit_code is not None or retry_exited:
+        settled = exit_code is not None or retry_exited
+        if settled:
             settle_job(ctx, command_id)
+        # Emit while still covered: a failure or cancellation here cannot return the handles either.
+        await _announce_backgrounded(ctx, output, job, command_id, command, left_running=not settled)
     except BaseException as error:
         # A cancelled or failed call cannot hand back its handles, so it stops the job it started, unless the engine
         # gave up on this attempt to run it again: the next attempt names the same job and attaches to it.
         if not unit_abandoned(ctx):
-            await _stop_failed_call(job, error)
+            await stop_failed_call(job, error)
             settle_job(ctx, command_id)
         raise
     return ToolReturn(result, metadata={EXIT_CODE_METADATA_KEY: exit_code})
+
+
+def backgrounded_event(
+    ctx: RunContext[AgentDepsT], job: Job, command_id: str, command: str, launch_tool: ShellLaunchTool
+) -> CommandBackgroundedEvent:
+    """The event announcing `job` as left running, with a handle a watcher can poll."""
+    return CommandBackgroundedEvent(
+        tool_call_id=ctx.tool_call_id,
+        job_id=command_id,
+        command=command,
+        pid=job.pid,
+        launch_tool=launch_tool,
+        output_path=job.output_path,
+        status_path=job.status_path,
+        job=ShellJobHandle(
+            job_id=command_id,
+            command=command,
+            pid=job.pid,
+            launch_tool=launch_tool,
+            tool_call_id=ctx.tool_call_id,
+            conversation_id=ctx.conversation_id,
+            output_path=job.output_path,
+            status_path=job.status_path,
+            _status=job.watched_status,
+            _is_alive=job.is_alive,
+        ),
+    )
+
+
+async def _announce_backgrounded(
+    ctx: RunContext[AgentDepsT],
+    output: _CommandOutput[AgentDepsT],
+    job: Job,
+    command_id: str,
+    command: str,
+    *,
+    left_running: bool,
+) -> None:
+    """Announce a job left running after the call, so a watcher can report its exit."""
+    if left_running and output.ctx is not None:
+        await output.ctx.emit(backgrounded_event(ctx, job, command_id, command, 'shell'))
 
 
 async def _wait_for_claimed(
@@ -507,7 +566,7 @@ async def _wait_on_clock(job: Job, output: _CommandOutput[AgentDepsT], timeout: 
         interval = POLL_MIN if emitted else min(interval * 2, POLL_MAX)
 
 
-async def _stop_failed_call(job: Job, error: BaseException) -> None:
+async def stop_failed_call(job: Job, error: BaseException) -> None:
     """Stop and remove the job of a call that is raising `error`.
 
     A stop or removal that fails too is noted on `error` rather than replacing it; a failed stop leaves the job's

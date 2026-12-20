@@ -417,13 +417,23 @@ async def test_cancelling_sign_in_kills_a_stubborn_gh_off_the_event_loop(
     monkeypatch.setattr('pydantic_ai_pax.gh_cli.STOP_TIMEOUT', 0.05)
     fake_gh.next_login('stubborn')
     stopped: list[tuple[bool, int | None]] = []
+    started: list[GhLogin] = []
     stop = gh_cli._stop  # pyright: ignore[reportPrivateUsage]
 
     def recording(process: subprocess.Popen[str]) -> None:
         stop(process)
-        stopped.append((threading.current_thread() is threading.main_thread(), process.returncode))
+        # A `gh` that an earlier test left stopping in a thread can reach this patched `_stop` too.
+        if any(login.process is process for login in started):
+            stopped.append((threading.current_thread() is threading.main_thread(), process.returncode))
+
+    def capturing_start(hostname: str, *, stopping: Callable[[], bool]) -> GhLogin | str | None:
+        login = start_login(hostname, stopping=stopping)
+        if isinstance(login, GhLogin):
+            started.append(login)
+        return login
 
     monkeypatch.setattr(gh_cli, '_stop', recording)
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.start_login', capturing_start)
     opened = anyio.Event()
 
     def open_browser(url: str) -> bool:

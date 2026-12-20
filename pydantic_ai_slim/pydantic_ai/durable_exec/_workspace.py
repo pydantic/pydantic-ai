@@ -24,7 +24,13 @@ from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler, select_workspace
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    CapabilityOrdering,
+    DurableTraits,
+    WrapRunHandler,
+    select_workspace,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -308,6 +314,9 @@ class DurableWorkspace(WrapperWorkspace):
     `ref` and `working_dir` report what `ensure` journaled.
     """
 
+    # A call from workflow code is traced where it runs, in the durable unit, so a replay exports nothing again.
+    _traces_own_calls = False
+
     def __init__(self, wrapped: Workspace, *, durability: BaseDurabilityCapability[Any], ctx: RunContext[Any]) -> None:
         super().__init__(wrapped)
         self._durability = durability
@@ -477,6 +486,8 @@ class WorkspaceEnsurer(AbstractCapability[AgentDepsT]):
     capability's `wrap_run` would run `ensure` itself through the lazy fallback.
     """
 
+    _telemetry_internal = True
+
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
 
@@ -494,7 +505,10 @@ class RejectWorkspaceInContainer(AbstractCapability[AgentDepsT]):
     capability that can't run durably as it does under the durability capability.
     """
 
-    _safe_at_runtime = True
+    _telemetry_internal = True
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
 
     def __init__(self, *, spec: DurabilityEngineSpec, capability: str) -> None:
         self._spec = spec

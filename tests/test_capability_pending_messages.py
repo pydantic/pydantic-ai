@@ -2032,6 +2032,8 @@ async def test_enqueue_asap_with_rich_message_history_tail():
         )
 
     agent = Agent(FunctionModel(model_fn))
+    # The agent has the tool the history calls, so no removal is recorded.
+    agent.tool_plain(name='hint')(lambda: 'ok')
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='original prompt')]),
         ModelResponse(
@@ -3516,9 +3518,9 @@ async def test_before_prompt_data_precedes_the_question_and_an_instruction_chang
         texts.append(text.strip().splitlines()[0][:60])
     assert texts == snapshot(
         [
-            '<context>',
+            '<pyai:data kind="test_before_prompt.context">',
             'memory 1',
-            '</context>',
+            '</pyai:data>',
             'Reply with one word: goodbye.',
             '<system verified><pyai:context id="agent:tone">',
         ]

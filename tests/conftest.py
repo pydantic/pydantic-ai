@@ -45,6 +45,7 @@ from pydantic_ai import (
     DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
+    Transcriber,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
 from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
@@ -615,7 +616,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
     ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
-    ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
+    *((func, 'pydantic_monty/_binary.py', 'find_monty_binary') for func in ('os.stat', 'os.access')),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it
     # there, so starting and stopping the portal and each call through it wait on the portal thread.
     (
@@ -746,7 +747,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('threading.Lock.acquire', 'coverage/collector.py', 'lock_data'),
     # A session, and a plugin host built outside the shell, work in the current directory unless given one.
     ('os.getcwd', 'pydantic_ai_pax/runtime/session.py', '__init__'),
-    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'workspace'),
+    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'directory'),
     # The test's model holds another writer's lock on the session database open on purpose, on its own connection.
     ('sqlite3.Connection.execute', 'tests/pax/test_sessions.py', 'model'),
 ]
@@ -779,7 +780,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
     # the decision saved for it.
     ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
-    # The paths of Pax's own settings, which `/permissions` protects, are resolved once as the shell is built.
+    # The paths of Pax's own settings or the web orchestrator's state, which `/permissions` protects, are resolved once as the shell is built.
     ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
@@ -1157,6 +1158,7 @@ def no_instrumentation_by_default():
     Agent.instrument_all(False)
     Embedder.instrument_all(False)
     ImageGenerator.instrument_all(False)
+    Transcriber.instrument_all(False)
 
 
 @pytest.fixture(autouse=True)
@@ -1915,6 +1917,11 @@ def xai_api_key() -> str:
 @pytest.fixture(scope='session')
 def elevenlabs_api_key() -> str:
     return os.getenv('ELEVENLABS_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def deepgram_api_key() -> str:
+    return os.getenv('DEEPGRAM_API_KEY', 'mock-api-key')
 
 
 @pytest.fixture(scope='session')

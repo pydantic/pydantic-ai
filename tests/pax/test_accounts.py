@@ -54,8 +54,8 @@ from pydantic_ai_pax.ui.menus.accounts_menu import (
     open_accounts_menu,
     rename_account,
 )
-from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-from pydantic_ai_pax.ui.menus.field_menu import SAVE_AND_CLOSE_DETAILS, Runners, is_save_and_close
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
+from pydantic_ai_pax.ui.menus.field_menu import SAVE_AND_CLOSE_DETAILS, FieldMenu, Runners, is_save_and_close
 from pydantic_ai_pax.ui.menus.model_menu import ModelMenu, run_model_flow
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, make_context, pick, typed
@@ -877,7 +877,7 @@ def test_account_settings_sit_beneath_each_models_own(tmp_path: Path) -> None:
     context.store.save_model_settings('openai@work:gpt-5', {'temperature': 0.2})
     applied = context.model_settings('openai@work:gpt-5')
     assert applied is not None and applied.get('max_tokens') == 7 and applied.get('temperature') == 0.2
-    assert context.model_overrides('openai@work:gpt-5') == {'temperature': 0.2}
+    assert context.live_model_overrides('openai@work:gpt-5')(None) == {'temperature': 0.2}
     own = context.model_defaults('openai@work:gpt-5')('openai@work:gpt-5')
     assert own is not None and own.get('max_tokens') == 7 and 'temperature' not in own
     # A chain's or pool's models each get their own account's settings beneath the selection's.
@@ -935,6 +935,33 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
     assert alias[0].account == 'openai-codex@work'
     with pytest.raises(ValidationError, match='listed more than once: openai-codex@work'):
         Settings.model_validate({'accounts': [{'account': 'codex@work'}, {'account': 'openai-codex@work'}]})
+
+
+def test_the_accounts_menu_follows_accounts_added_while_it_is_open(tmp_path: Path) -> None:
+    async def sign_in(target: str, dialogs: Dialogs) -> str:
+        raise AssertionError(target)  # pragma: no cover
+
+    menu = accounts_settings_menu(store_at(tmp_path), sign_in=sign_in, plugins=dict, forget=recorder([]))
+    save_credentials(account='openai-codex@late', value=CODEX)
+    assert 'openai-codex@late' in menu.actions
+    assert set(menu.actions) == {row.key for row in menu.source.rows()}
+
+
+async def test_resetting_an_account_is_refused_and_keeps_it(tmp_path: Path) -> None:
+    save_credentials(account='openai-codex@work', value=CODEX)
+
+    async def sign_in(target: str, dialogs: Dialogs) -> str:
+        raise AssertionError(target)  # pragma: no cover
+
+    menu = accounts_settings_menu(store_at(tmp_path), sign_in=sign_in, plugins=dict, forget=recorder([]))
+    row = MenuItem('openai-codex@work', value='openai-codex@work')
+    script = Script(
+        lists=[FieldMenu(menu.source, searchable=False).reset_marker(object(), row), MenuResult(cancelled=True)],
+        choices=[],
+        texts=[],
+    )
+    assert await run_settings_menu(menu, script.runners) == ['Choose the account to sign out of it.']
+    assert has_credentials(account='openai-codex@work')
 
 
 async def test_a_listed_account_is_never_offered_a_move(tmp_path: Path) -> None:

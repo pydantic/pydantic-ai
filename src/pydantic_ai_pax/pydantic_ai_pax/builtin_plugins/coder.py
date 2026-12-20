@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unicodedata
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
@@ -14,6 +15,7 @@ from typing import Generic
 
 import anyio
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -49,7 +51,9 @@ from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
+from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import INSTRUCTION_FILENAMES
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
@@ -65,6 +69,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
+    ClampOversizedParts,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -101,6 +106,9 @@ REQUIRE_VERIFICATION_FEATURE = 'coder-require-verification'
 
 SESSION_RECALL_FEATURE = 'coder-session-recall'
 """Builds without session recall ignore its saved opt-out."""
+
+_SAVED_KEYS = {'conversation_search': 'session_recall', 'sub_agent_models': 'delegate_models'}
+"""Settings renamed for #16764, by the key they are saved under, which older builds read."""
 
 CACHE_NOTICES_FEATURE = 'coder-cache-notices'
 """Builds without prompt-cache notices ignore its saved preference."""
@@ -176,8 +184,9 @@ class CoderSettings(BaseModel):
         default=True,
         description='With sub-agents, let the model run tasks in the background and steer, answer, or cancel them.',
     )
-    delegate_models: dict[str, DelegateModel] = Field(
+    sub_agent_models: dict[str, DelegateModel] = Field(
         default_factory=dict,
+        validation_alias=AliasChoices('sub_agent_models', 'delegate_models'),
         description=(
             'With Sub-agents enabled, offer named models or saved chains to delegate_task, '
             'in place of the saved /model list.'
@@ -210,8 +219,9 @@ class CoderSettings(BaseModel):
         default=False,
         description='Send the model back to run tests, lint, type checks, or a build when it finishes after editing code.',
     )
-    session_recall: bool = Field(
+    conversation_search: bool = Field(
         default=True,
+        validation_alias=AliasChoices('conversation_search', 'session_recall'),
         description=(
             'Let the model search this conversation and earlier saved sessions in this repository. By default only '
             'sessions held with the current model are searched; once saved, even as true, every unarchived session '
@@ -247,7 +257,7 @@ class CoderSettings(BaseModel):
         # Harness compares skill names after NFKC normalization, so a name typed another way still matches.
         return [unicodedata.normalize('NFKC', value) for value in values]
 
-    @field_validator('delegate_models')
+    @field_validator('sub_agent_models')
     @classmethod
     def valid_delegate_keys(cls, values: dict[str, DelegateModel]) -> dict[str, DelegateModel]:
         for key in values:
@@ -257,9 +267,12 @@ class CoderSettings(BaseModel):
 
     @model_serializer(mode='wrap')
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
-        """Save only the settings someone chose, so menu edits never pin the other defaults."""
+        """Save only the settings someone chose, so menu edits never pin the other defaults.
+
+        Renamed settings keep their saved key, so every build sharing the database still reads them.
+        """
         dumped: dict[str, JsonValue] = handler(self)
-        return {key: value for key, value in dumped.items() if key in self.model_fields_set}
+        return {_SAVED_KEYS.get(key, key): value for key, value in dumped.items() if key in self.model_fields_set}
 
     def folders(self, *, home: Path) -> list[str]:
         """Explicit selections and project names precede automatic personal counterparts."""
@@ -292,6 +305,37 @@ class CoderSettings(BaseModel):
             if relative:
                 libraries.extend((parent / folder).as_posix() for parent in parents for folder in folders)
         return list(dict.fromkeys(libraries))
+
+
+def _below_home(value: str, *, home: Path) -> bool:
+    """Whether `value` is a `~/` folder inside `home`: not `home` itself (`~/`), nor outside it (`~/../shared`)."""
+    if not value.startswith('~/'):
+        return False
+    folder = Path(os.path.normpath(home / value[2:]))
+    return folder != home and folder.is_relative_to(home)
+
+
+def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
+    """The files in your home that an untrusted folder's `LocalWorkspace` keeps at `'operator'` authority.
+
+    That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
+    (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
+    Codex's global `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they
+    belong to whoever put them there.
+    """
+    # The skill and agent folders under `home`, which are yours whatever the folder you work in.
+    skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
+    agents = [_expand_home(value, home=home) for value in settings.agent_folders if _below_home(value, home=home)] + [
+        (home / f'{prefix}/{value}').as_posix()
+        for value in settings.agent_folders
+        if is_folder_name(value)
+        for prefix in ('.agents', '.claude', '.codex')
+    ]
+    return [
+        *dict.fromkeys([*skills, *agents]),
+        *(str(home / name) for name in INSTRUCTION_FILENAMES),
+        str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
+    ]
 
 
 def _description(key: str) -> str:
@@ -349,14 +393,14 @@ class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
                 },
             ),
             FieldRow(
-                key='delegate_models',
-                label='Delegate models',
-                description=_description('delegate_models'),
-                default=self._default('delegate_models'),
+                key='sub_agent_models',
+                label='Sub-agent models',
+                description=_description('sub_agent_models'),
+                default=self._default('sub_agent_models'),
             ),
             self._toggle('review_agent', 'Review specialist'),
             self._toggle('require_verification', 'Require verification'),
-            self._toggle('session_recall', 'Session recall'),
+            self._toggle('conversation_search', 'Conversation search'),
             self._toggle('cache_notices', 'Cache notices'),
             self._toggle('report_stale_files', 'Stale file notices'),
             _INSTRUCTIONS,
@@ -458,7 +502,7 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     """
 
     project: LocalBackend = field(kw_only=True)
-    """The session's directory (`PluginHost.workspace`), where the commands' skills are read."""
+    """The session's directory (`PluginHost.directory`), where the commands' skills are read."""
 
     skills: Skills[DepsT] | None = field(kw_only=True)
     """`coder`'s `Skills` for the project directory, which the group holds; `None`, and an empty group, where they
@@ -526,7 +570,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._saved_models = await self._offered_models()
         if not self.settings.skill_folders:
             return
-        directory = self.host.workspace
+        directory = self.host.directory
         self._skills_repository = await self._repository(directory)
         libraries = await self._skill_libraries(self._skills_repository)
         self._skill_workspace = local_workspace_backend(directory)
@@ -585,12 +629,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
-        Empty when `delegate_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
-        if self.settings.delegate_models or not self.settings.sub_agents or database is None:
+        if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
         names = await anyio.to_thread.run_sync(SettingsStore(database).models)
         names = [name for name in names if _is_clean_name(name)]
@@ -601,13 +645,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
         return tuple(names) if any(name != active for name in names) else ()
 
-    def _sub_agents(self) -> bool | SubAgents[DepsT]:
+    def _sub_agents(self) -> SubAgents[DepsT] | None:
         settings = self.settings
         if not settings.sub_agents:
-            return False
-        has_options = bool(settings.delegate_models or self._saved_models or settings.review_agent)
-        if not has_options and self._cache_monitor is None:
-            return True
+            return None
+        has_options = bool(settings.sub_agent_models or self._saved_models or settings.review_agent)
         agents: list[SubAgent[object]] = []
         if settings.review_agent:
             reviewer = Agent(
@@ -627,7 +669,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             )
             agents.append(SubAgent(reviewer, read_only=True, resumable=False, can_ask_questions=False))
         models: dict[str, ModelOption] = {}
-        if settings.delegate_models:
+        if settings.sub_agent_models:
             # Keep `model_settings` unloaded at startup until delegate overrides are configured.
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
@@ -637,7 +679,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     description=option.description,
                     settings=ModelSettingsForm.model_validate(option.settings).to_model_settings(),
                 )
-                for key, option in settings.delegate_models.items()
+                for key, option in settings.sub_agent_models.items()
             }
         elif self._saved_models:
             models = {name: ModelOption(name) for name in self._saved_models}
@@ -646,6 +688,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
+        shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
         return SubAgents[DepsT](
@@ -666,9 +709,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             unrestricted_filesystem=settings.unrestricted_filesystem,
             workspace=settings.workspace,
             repo_context=settings.repo_context,
-            sub_agents=sub_agents,
-            agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
-            task_control=TaskControl() if sub_agents is True and settings.task_control else None,
+            # Pax supplies its own `Skills` below, with `skill_folders` and `disabled_skills`.
+            skills=False,
+            sub_agents=sub_agents or False,
             detect_loops=False,
         )
         capabilities: list[AgentCapability[DepsT]] = [coder]
@@ -689,9 +732,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 ),
                 self._skill_commands,
             ]
-        if settings.session_recall:
+        if settings.conversation_search:
             capabilities.extend(
-                recall_capabilities(self.host, cross_model='session_recall' in settings.model_fields_set)
+                recall_capabilities(self.host, cross_model='conversation_search' in settings.model_fields_set)
             )
         return capabilities
 

@@ -51,8 +51,8 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - Trusting more is opt-in, one named flag per decision, with the secure value as the default. A new flag is a `UIAdapter` field that `from_request()` and `dispatch_request()` accept, and the `test_*_visible_in_base_adapter_signatures` tests in `tests/test_ui.py` get a sibling.
 - `manage_system_prompt='client'` hands over the system prompt, client `instructions`, and the system voice of `'no_output'` retry feedback. It hands over nothing else: capability parts and the reserved metadata are still dropped.
 - With `'server'`, the server's own prompts in trusted history are kept. Only the prompt that opens the history and copies of the agent's own prompt are replaced (#13798).
-- Client metadata and side-channel payloads are claims. A malformed one degrades to the plain part, or to no part, instead of failing the run (#13367, #10650). Validation in the payload helpers is shape hygiene, not a security check. An open gap is tracked in #17453. Undecodable file content does raise (#15939).
-- A client error is answered as one: 415 for the content type, 422 for an invalid body, and a protocol error event once the stream has started (#8396, #15332, #15605). Open gaps: #15351, #15939.
+- Client metadata and side-channel payloads are claims. A malformed one degrades to the plain part, or to no part, instead of failing the run (#13367, #10650). Validation in the payload helpers is shape hygiene, not a security check. An open gap is tracked in #17453. Undecodable file content is the exception: it raises, see the next rule.
+- A client error is answered as one: 415 for the content type, 422 for an invalid body, including a client file that fails to decode while a client-held history loads (#15939), and a protocol error event once the stream has started (#8396, #15332, #15605). Open gap: #15351.
 - Request bodies must be `application/json`. That forces a CORS preflight, so it narrows which cross-site requests reach the adapter. It stays an allowlist, not content negotiation (#7382, #8396). It isn't the application's CSRF protection: an application that uses cookie authentication still needs its own CSRF policy.
 - `user_id` and `conversation_scope` come from the application's own authentication, never from the request (#15986, #12326).
 - Client `state` reaches `deps` only through a `StateHandler`. Without one it is ignored with a warning.
@@ -72,6 +72,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - A client tool result is kept only for a call the history waits on, and is rebuilt from the stored call, so the client can't rename the tool (#15865).
 - The store is keyed by an id the client picks. With `conversation_scope` set from the application's own authentication, the adapter only loads and saves that scope's conversations, and another scope's conversation answers like a missing one, with a 404 (#12326). Isolating tenants is the application's job: with no scope set, any conversation saved without one is reachable by its id.
 - A save that loses to a concurrent writer is not retried. The client is told to reload (#12326).
+- A turn whose client names a last-seen stored entry (`conversation_entry_id`: Vercel AI `pydanticAiEntryId`, AG-UI `forwardedProps.pydanticAiEntryId`) other than the stored head is rejected before the run, and the client is told to reload. A turn that names none is appended to the head (#14803).
 - A UI message id lives in the reserved metadata so `dump_messages()` returns it on the message the client will resend (#8632, #13161). Activity messages never take it.
 
 ### Deferred tools and approvals
@@ -89,7 +90,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - One part is open at a time. A `PartStartEvent` that arrives while a part is open ends that part first, because a retried durable activity republishes its events (#14426).
 - A response turn and a request turn alternate, and `before_response` / `after_response` / `before_request` / `after_request` fire on each change.
 - When a run ends early, the stream closes the open part, then the pending tool calls, then sends the terminal event. Nothing stays open in the client.
-- A stream ends the way its protocol requires. On AG-UI, exactly one of `RUN_FINISHED` and `RUN_ERROR` ends the run, whoever emits the error (#15399, #15819). On Vercel AI, `finish` follows an `error` chunk. First-party cancellation is not an error. An exception in `on_complete` or `on_cancel` goes to `on_error` (#12541, #15806).
+- A stream ends the way its protocol requires. On AG-UI, exactly one of `RUN_FINISHED` and `RUN_ERROR` ends the run, whoever emits the error (#15399, #15819). On Vercel AI, `finish` follows an `error` chunk, except for a `ContentFilterError`, which finishes `content-filter` with no `error` chunk. First-party cancellation is not an error. An exception in `on_complete` or `on_cancel` goes to `on_error` (#12541, #15806).
 - A call the run discarded is closed without the client running it: `tool-input-error` from `sdk_version=6` (#14638).
 - A rejected response is marked with its own event and is followed by a new message (#15126).
 - Streaming and `dump_messages()` draw the same message boundaries (#11391).

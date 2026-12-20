@@ -366,6 +366,11 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
         ),
         pytest.param(_DISCRIMINATED_UNION_SCHEMA, None, id='discriminated-union'),
         pytest.param(
+            {'type': 'object', 'properties': {'kind': {'type': 'string', 'enum': ['cat', 'dog']}}},
+            None,
+            id='type-beside-enum',
+        ),
+        pytest.param(
             {
                 'type': 'object',
                 'properties': {'home': {'$ref': '#/$defs/Address', 'description': 'Home address'}},
@@ -382,7 +387,8 @@ def test_no_warning_unless_the_tool_asks_for_strict(case: str):
 def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warning: str | None):
     """Keywords that annotate a schema aren't constraints, but an argument named `default` keeps its constraints.
 
-    A `oneOf` the SDK rewrites as an `anyOf` of the same members keeps what it says.
+    A `oneOf` the SDK rewrites as an `anyOf` of the same members keeps what it says, and a `type` it drops beside a
+    literal `enum` or `const` restricts no more than the literals do.
 
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
@@ -660,3 +666,20 @@ def test_removed_keywords_compares_each_list_item_once(monkeypatch: pytest.Monke
 
     small, large = calls_for(100), calls_for(200)
     assert large - small == 200
+
+
+@pytest.mark.parametrize(
+    ('before', 'after', 'expected'),
+    [
+        pytest.param({'type': 'string', 'enum': ['a']}, {'enum': ['a']}, set[str](), id='type-dropped-beside-enum'),
+        pytest.param({'type': 'string', 'const': 'a'}, {'const': 'a'}, set[str](), id='type-dropped-beside-const'),
+        pytest.param({'type': 'string', 'enum': ['a']}, {'enum': ['b']}, {'enum'}, id='enum-changed'),
+        pytest.param({'type': 'string', 'pattern': '^a$'}, {'description': 'x'}, {'type', 'pattern'}, id='no-literal'),
+    ],
+)
+def test_removed_keywords_type_beside_literals(before: JsonValue, after: JsonValue, expected: set[str]):
+    """The SDK from 2.x drops a `type` beside a primitive `enum` or `const`, which keeps the value restricted.
+
+    Unit (not VCR): runs on the locked SDK too, whose `transform_schema()` keeps the `type`.
+    """
+    assert _removed_keywords(before, after, 'schema') == expected

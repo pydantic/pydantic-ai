@@ -476,7 +476,7 @@ class _SpendingSummarizer(_Summarizer):
 
 
 async def test_each_chunk_is_checked_against_what_the_run_spent_meanwhile() -> None:
-    """A background summary runs next to the run that started it, so a later chunk sees the requests it made since."""
+    """A later chunk is checked against the run's usage as it is then, which may have moved since the summary started."""
     usage = RunUsage()
     summarizer = _SpendingSummarizer(usage)
     model = TestModel()

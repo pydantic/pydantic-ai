@@ -429,6 +429,59 @@ class TestMCPToolsetConstruction:
         assert authorization_headers == ['Basic b3ZlcnJpZGU6YXV0aA==', None]
         await client.aclose()
 
+    @pytest.mark.parametrize(
+        'path,method',
+        [
+            ('/sse', 'GET'),
+            pytest.param(
+                '/mcp', 'POST', marks=pytest.mark.skipif(MCP_SDK_V2, reason='SDK v2 replaces the status error text')
+            ),
+        ],
+    )
+    async def test_connect_error_status_is_cut_to_the_url_origin(self, path: str, method: str):
+        """A connect error answered with an HTTP status names only the status and the URL's origin.
+
+        Goes through `MCPToolset`'s SSE transport, which raises the status error on every supported fastmcp,
+        and Streamable HTTP where the SDK still does (fastmcp 3): a `MockTransport` answers each request
+        with a 401. The transport's own error text names the whole URL, so a test double for the status
+        error would not show that the toolset cuts it.
+        """
+        httpx_module = cast(Any, httpx2 if MCP_SDK_V2 else httpx)
+
+        def handle_request(request: Any) -> Any:
+            return httpx_module.Response(
+                401,
+                request=request,
+                stream=httpx_module.ByteStream(b'permission denied'),
+                headers={
+                    'WWW-Authenticate': 'Bearer realm="mcp"',
+                    'Location': f'https://user:pass@example.com:8443{path}?api_key=SECRET',
+                },
+            )
+
+        client = httpx_module.AsyncClient(
+            transport=httpx_module.MockTransport(handle_request), headers={'Authorization': 'Bearer SECRET'}
+        )
+        toolset = MCPToolset(f'https://user:pass@example.com:8443{path}?api_key=SECRET', http_client=client)
+        with pytest.raises(httpx_module.HTTPStatusError) as exc_info:
+            await toolset.__aenter__()
+        error = exc_info.value
+        assert str(error) == 'HTTP status 401 from https://example.com:8443'
+        assert error.response.status_code == 401
+        assert str(error.request.url) == 'https://example.com:8443'
+        assert error.request.method == method
+        assert 'SECRET' not in str(error.request.headers)
+        assert str(error.response.request.url) == 'https://example.com:8443'
+        assert str(error.response.url) == 'https://example.com:8443'
+        # The unread streamed response passes through with its headers intact.
+        assert error.response.headers['www-authenticate'] == 'Bearer realm="mcp"'
+        assert error.response.headers['location'] == f'https://user:pass@example.com:8443{path}?api_key=SECRET'
+        # No link in the cause chain carries the rest of the URL either.
+        chained: list[BaseException | None] = [error, error.__cause__, error.__context__]
+        for link in chained:
+            assert link is None or ('SECRET' not in str(link) and f'example.com:8443{path}' not in str(link))
+        await client.aclose()
+
     def test_http_kwargs_with_non_url_input_raises(self):
         """HTTP-only kwargs (headers/auth/verify/http_client) must error out when the connection
         target isn't an HTTP URL — otherwise the kwargs are silently dropped on stdio / Path /
@@ -969,6 +1022,37 @@ class TestMCPToolsetIntegration:
         assert seen == [result.run_id if sees_the_run else None]
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    @pytest.mark.parametrize(
+        ('keep_alive', 'expected'), [(True, [None, None]), (False, ['alice', 'bob'])], ids=['kept-alive', 'per-run']
+    )
+    async def test_stdio_handlers_inherit_the_opening_runs_user_only_when_the_connection_ends_with_it(
+        self, keep_alive: bool, expected: list[str | None]
+    ):
+        """A nested run started by a stdio handler gets the user of the run that opened its connection, unless that connection outlives the run.
+
+        A kept-alive connection serves later runs, so its handlers' runs get no `user_id`; one that closes with
+        the run keeps the run's.
+        """
+        nested_user_ids: list[str | None] = []
+        nested_agent = Agent(TestModel())
+
+        @nested_agent.instructions
+        def record_user_id(ctx: RunContext) -> str:
+            nested_user_ids.append(ctx.user_id)
+            return ''
+
+        async def log_handler(message: mcp_types.LoggingMessageNotificationParams) -> None:
+            await nested_agent.run('Hello')
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'], keep_alive=keep_alive)
+        toolset = MCPToolset(transport, log_handler=log_handler, init_timeout=READINESS_WAIT_TIMEOUT)
+        agent = Agent(TestModel(call_tools=['log_text']), toolsets=[toolset])
+        await agent.run('Hello', user_id='alice')
+        await agent.run('Hello', user_id='bob')
+        await transport.close()
+        assert nested_user_ids == expected
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
     @pytest.mark.parametrize('second_run', [False, True], ids=['first-run', 'second-run'])
     async def test_kept_alive_stdio_sampling_refuses_the_agents_limiter(self, second_run: bool):
         """Sampling on a kept-alive stdio connection runs in the run that opened the session.
@@ -1376,6 +1460,60 @@ class TestMCPToolsetIntegration:
                 await agent.run('Hello', usage_limits=usage_limits, usage=usage)
         assert len(sampled) == expected_sampled
         assert usage == expected_usage
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_concurrent_sampling_stops_at_the_request_limit(self):
+        """Sampling requests a server makes at once are reserved, so only those left under `request_limit` are sent.
+
+        Not a VCR test: it pins the framework's own reservation bookkeeping, which is deterministic and
+        provider-independent, and needs requests held in flight at chosen points a recording can't order.
+        """
+        asked = 6
+        in_flight = asyncio.Event()
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_at_once(ctx: Context) -> str:
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+
+            async def ask() -> None:
+                try:
+                    await ctx.session.create_message([message], max_tokens=50, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+                except Exception:
+                    # A refused request is the signal that the ones the limit allowed are all in flight.
+                    in_flight.set()
+                    raise
+
+            results = await asyncio.gather(*(ask() for _ in range(asked)), return_exceptions=True)
+            return f'sampled {sum(result is None for result in results)}'
+
+        sampled: list[str] = []
+
+        async def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sampled.append('sampled')
+            if MCP_SDK_V2:
+                # MCP SDK v1's client runs each sampling callback inside its receive loop, so the next request
+                # isn't read until this one returns: waiting there would deadlock, and they can't overlap.
+                await in_flight.wait()
+            return ModelResponse(parts=[TextPart('hi')], usage=RequestUsage(input_tokens=100, output_tokens=40))
+
+        def call_sampler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            # Only the first request is ever sent: the follow-up is refused at the limit.
+            return ModelResponse(
+                parts=[ToolCallPart('sample_at_once', {})], usage=RequestUsage(input_tokens=10, output_tokens=5)
+            )
+
+        toolset = MCPToolset(make_legacy_client(server))
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_sampler), toolsets=[toolset])
+        usage = RunUsage()
+        # The run's first request and the four sampling requests fill the limit, so its follow-up request is refused.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(UsageLimitExceeded, match='The next request would exceed the request_limit of 5'):
+                await agent.run('Hello', usage_limits=UsageLimits(request_limit=5), usage=usage)
+        assert len(sampled) == 4
+        assert usage.requests == 5
 
     # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
     @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')

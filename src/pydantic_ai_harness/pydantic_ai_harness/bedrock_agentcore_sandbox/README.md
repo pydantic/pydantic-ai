@@ -234,7 +234,7 @@ agent = Agent('anthropic:claude-opus-5-5', deps_type=User, capabilities=[UsersAg
 
 - boto3 falls back to its default chain, your own account, when a session gets no credentials, so check for them first, as above, or a user without them runs on that account.
 - Stop a user's session with that user's credentials: `await BedrockAgentCoreSandbox(session=session).destroy(ref)`. With another account's credentials, the session isn't found and `destroy` returns without an error, so the session keeps billing until `session_timeout` runs out.
-- Under [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
+- Under [Temporal](https://pydantic.dev/docs/ai/harness/temporal/), `deps` are stored in the workflow's history. Put a user ID there instead, and look the credentials up on the worker.
 
 ## Configuration
 
@@ -246,8 +246,8 @@ agent = Agent('anthropic:claude-opus-5-5', deps_type=User, capabilities=[UsersAg
 | `session_timeout` | Seconds a new session lives, counted from its start. Default: `900` (15 minutes); at most `28800` (8 hours). |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, the session's own (`/opt/amazon/genesis1p-tools/var` on `aws.codeinterpreter.v1`). Created in a new session; in an attached session it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine's environment reaches the session. The agent's commands can read these values, so leave out secrets the agent should not see. |
-| `authority` | Who wrote the session's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. |
-| `path_authority` | Levels for some directories and files, overriding `authority` under them. The longest matching path wins. Paths are in the session, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the session's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. A mapping gives directories and files their own levels, such as `{'.': 'none', 'AGENTS.md': 'operator'}`: `'.'` is the working directory (`'operator'` when left out), and the most specific path wins. Paths are in the session, relative to the working directory or absolute, and `~` isn't expanded. |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 
 `code_interpreter` and `session_timeout` only shape a new session. The other options also apply when you reattach, and `destroy` uses `session` and `region_name`.
 
@@ -320,7 +320,7 @@ Removing a capability while workflows using it are still running changes their r
 
 ## Telemetry
 
-`BedrockAgentCoreSandbox` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records the session on the agent run span as `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and each command or file operation a tool makes runs inside that tool call's span; operations at run start, such as `RepoContext` loading repo instructions, run in the agent run span. Starting a session also logs `Started AgentCore Code Interpreter session <id>` at INFO on the `pydantic_ai_harness.bedrock_agentcore_sandbox._backend` logger, so the id is on record even if the run ends before it is stored.
+`BedrockAgentCoreSandbox` records starting its session as a `workspace create` span, under the call that needed it ([workspace spans](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records the session on the agent run span as `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and each command or file operation a tool makes runs inside that tool call's span; operations at run start, such as `RepoContext` loading repo instructions, run in the agent run span. Starting a session also logs `Started AgentCore Code Interpreter session <id>` at INFO on the `pydantic_ai_harness.bedrock_agentcore_sandbox._backend` logger, so the id is on record even if the run ends before it is stored.
 
 ## API reference
 

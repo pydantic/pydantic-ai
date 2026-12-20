@@ -1646,11 +1646,11 @@ def test_safe_output_past_its_limit_does_not_spend_the_tool_retry(monkeypatch: p
 
     assert _run_shim(_respond, sink, mcp_tool_names=True, noop_max=1) == 0
     assert noop_returns[0] == 'ok'
-    assert all(
-        returned.startswith('error: calling "tools/call": E002: noop limit reached')
-        and returned.endswith('The earlier calls are already recorded, so do not call this tool again.')
-        for returned in noop_returns[1:]
-    )
+    first_rejection, withdrawn = noop_returns[1:]
+    assert first_rejection.startswith('error: calling "tools/call": E002: noop limit reached')
+    assert first_rejection.endswith('The earlier calls are already recorded, so do not call this tool again.')
+    # Once the first rejection stops offering the tool, a call from memory is refused as withdrawn.
+    assert withdrawn == "Tool 'mcp__safeoutputs__noop' is no longer available, so it wasn't run."
 
 
 def test_safe_output_past_its_limit_is_no_longer_offered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -1680,7 +1680,7 @@ def test_safe_output_past_its_limit_is_no_longer_offered(monkeypatch: pytest.Mon
 @pytest.mark.parametrize(
     ('noop_in_reserve', 'offered_last', 'probe_return'),
     [
-        (True, set[str](), 'error: the time budget is nearly spent; finish the task from what you already have'),
+        (True, set[str](), "Tool 'mcp__safeoutputs__probe' is no longer available, so it wasn't run."),
         (False, {'mcp__safeoutputs__probe', 'mcp__safeoutputs__submit_pull_request_review'}, 'nothing new'),
     ],
 )
@@ -1881,7 +1881,12 @@ def test_task_resumes_a_timed_out_subagent_from_its_history(monkeypatch: pytest.
     assert [part.content for part in parts if isinstance(part, ToolReturnPart)] == ['source of a.py']
     # The response the cut left partial is not part of the resumed history.
     assert not any(isinstance(part, TextPart) for part in parts)
-    assert isinstance(parts[-1], UserPromptPart) and parts[-1].content == shim.SUBAGENT_RESUME_PROMPT
+    # The resume prompt ends the history; the resumed run, which offers no tools, also tells the model the `Read` it
+    # called is gone.
+    assert [part.content for part in parts[-2:] if isinstance(part, UserPromptPart)] == [
+        shim.SUBAGENT_RESUME_PROMPT,
+        '<system>The following tool(s) are no longer available: `Read`</system>',
+    ]
     # The delegate's two requests, including the one cut off, and the resume request.
     assert parent_usage.requests == 3
 
@@ -3031,7 +3036,7 @@ def agent_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporte
 
 
 def _span_outcomes(exporter: InMemorySpanExporter) -> list[tuple[object, str, object]]:
-    """Each span's GenAI operation, status and `error.type`, independent of agent and model names."""
+    """Each GenAI span's operation, status and `error.type`, independent of agent and model names."""
     outcomes = [
         (
             (span.attributes or {}).get('gen_ai.operation.name'),
@@ -3039,6 +3044,7 @@ def _span_outcomes(exporter: InMemorySpanExporter) -> list[tuple[object, str, ob
             (span.attributes or {}).get('error.type'),
         )
         for span in exporter.get_finished_spans()
+        if 'gen_ai.operation.name' in (span.attributes or {})
     ]
     return sorted(outcomes, key=repr)
 

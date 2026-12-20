@@ -56,7 +56,7 @@ from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web, receive_unti
 
 __all__ = ('make_web',)
 
-WORKSPACES = PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces')
+WORKSPACES = PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces')
 QUESTION = {'questions': [{'question': 'Make one?', 'header': 'Make', 'options': [{'label': 'Yes'}, {'label': 'No'}]}]}
 EventT = TypeVar('EventT')
 
@@ -301,11 +301,14 @@ def test_a_failed_turn_hides_a_rejected_header_value(make_web: MakeWeb) -> None:
 
 
 def test_the_orchestrator_needs_workspaces(make_web: MakeWeb) -> None:
-    """While `workspaces` is off the chat says so, and turning it on from the page lets it run."""
+    """While `worktrees` is off the chat says so, and turning it on from the page lets it run.
+
+    The committed web bundle still sends the old `workspaces` id, which the web API resolves.
+    """
     web_ = orchestrated(make_web, workspaces=False)
     assert web_.get('/api/orchestrator/state').json()['enabled'] is False
     refused = web_.post('/api/orchestrator/input', {'text': 'Hi'})
-    assert (refused.status_code, refused.json()['detail']) == (409, 'Turn the `workspaces` plugin on first.')
+    assert (refused.status_code, refused.json()['detail']) == (409, 'Turn the `worktrees` plugin on first.')
     assert web_.post('/api/plugins/workspaces/enable').status_code == 204
     assert web_.get('/api/orchestrator/state').json()['enabled'] is True
 

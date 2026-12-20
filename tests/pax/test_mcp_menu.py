@@ -150,7 +150,7 @@ async def test_manage_starts_stops_and_shows_a_server(tmp_path: Path, monkeypatc
     assert await manage(dialogs) == []
     _, tools, _, logs, _ = dialogs.asked
     assert (tools.title, tools.description) == ('local tools', 'local_ping')
-    assert logs.title == 'local logs' and logs.description.endswith('[clai] started with 1 tools')
+    assert logs.title == 'local logs' and logs.description.endswith('[pax] started with 1 tools')
 
     async def refused(name: str) -> list[str]:
         raise OSError()

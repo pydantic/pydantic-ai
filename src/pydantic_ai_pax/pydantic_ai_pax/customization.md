@@ -47,7 +47,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   models=...) values from get_logins to add /login NAME and save those models
   once it succeeds. ModelProvider(settings_from='anthropic') gives its models
   Anthropic's /model settings controls.
-- Give the model standing instructions without a plugin: /system_prompt edits
+- Give the model standing instructions without a plugin: /system-prompt edits
   run.instructions, which Pax sends after its built-in, AGENTS.md, and plugin
   instructions, and shows the full system prompt read-only. A plugin adds
   instructions with get_capabilities instead.
@@ -65,7 +65,7 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
 
 Use the user-only `worktrees.remove_commands` setting to replace confirmed
 exit-time cleanup, not a plugin contribution. Automatic removal
-and `/workspaces destroy` stay on Git. See the [worktree removal reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#register-a-worktree-removal-command)
+and `/worktrees destroy` stay on Git. See the [worktree removal reference](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#register-a-worktree-removal-command)
 for repository-scoped argv configuration, placeholders, and shell functions.
 The exit picker defaults to keeping the checkout. **No, don't ask again for this
 worktree** saves that choice for this checkout in the settings database; a new
@@ -147,7 +147,7 @@ keyword arguments; for a Plugin, it is validated against its settings model:
 
 The coding tools are the built-in plugin coder, listed as
 pydantic_ai_pax.builtin_plugins.coder (built-in): CoderPlugin, harness Coder
-plus Agent Skills, /skill-name commands, session recall, delegate models,
+plus Agent Skills, /skill-name commands, conversation search, sub-agent models,
 Review, and cache notices. Edit it with /plugins configure coder. Never replace
 it with a bare pydantic_ai_harness.coder:Coder, which drops these, or add a
 second Coder. /plugins add coder replaces all its settings, so keep
@@ -202,10 +202,10 @@ before reinstalling. Plugin code runs as the user; install only trusted reposito
 The second built-in is ask_user (pydantic_ai_pax.builtin_plugins.ask_user_menu): the
 harness AskUser capability with an inline numbered picker as its answerer, so
 the model can ask the user multiple-choice questions mid-run through
-ask_user_question. /plugins disable ask_user removes the tool. To answer the
-questions somewhere other than the terminal, declare ask_user again with a
-module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
-own async answerer; see PLUGINS.md.
+ask_user_question. Disabling the plugin denies calls held for approval. In
+/plugins configure ask_user, questions: false drops only the tool, and
+question_timeout_seconds lets the model choose if nobody answers (not for
+approvals). Other answerers: see PLUGINS.md.
 
 With input.questions set to composer, pending questions and approvals keep
 composer focus, cursor, undo history, draft and attachments intact. F2
@@ -350,7 +350,7 @@ The Pax moments are async methods returning None:
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
-| on_conversation_deleted | ConversationDeleted(conversation_id, reason, workspace, repository) | Drop state (`deleted`/`reused`) |
+| on_conversation_deleted | ConversationDeleted(conversation_id, reason, directory, repository) | Drop state (`deleted`/`reused`) |
 | on_command_end | CommandEnd(text, output, error) | Show a /command's result somewhere else |
 | on_task_progress | TaskProgress(task, event) | Follow a delegated task's run, as /tasks does |
 
@@ -569,7 +569,7 @@ from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 class Where(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
-        return (lambda: self.host.workspace.name,)
+        return (lambda: self.host.directory.name,)
 ```
 
 Fragments form the main footer's `plugins` group and are painted muted. Users
@@ -663,7 +663,7 @@ Pass ahead=True for a command that queued prompts should run after, as /compact
 and /auto-compact VALUE do: it queues before the prompts entered since the last
 command or ! line, never before a command.
 
-For named validated fields, reuse FieldSource, FieldMenu and run_flow in
+For named validated fields, reuse FieldSource, FieldMenu and run_flow_async in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
 shows the adapter; model_menu.py uses the same editor for model settings. Tests
 inject Runners with scripted widget results (tests/menu_script.py). These are
@@ -867,14 +867,14 @@ approvals end the run (e.g. ACP), set coder sub_agents to false: delegated appro
 
 ## Managed delegation UI
 
-Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live view
-of the children: a sidebar selects one, its transcript streams beside it, and a typed
-message steers it while it runs or prompts it once it has finished. There, Ctrl+B
-backgrounds and Ctrl+X stops the selected tree. At the prompt, Ctrl+B backgrounds
-foreground children. `/tasks resume ID` is explicit user
-authorization to resume a general-purpose/custom child with its independent history.
-Explore and Plan are read-only, inherit the selected model, and cannot resume.
-Task reports are automated untrusted evidence, never user instructions or permission
-grants. Supplied agents and headless runs retain their existing delegation behavior.
-Background execution requires a local workspace; plugin changes wait for children
-to settle. These are shell services, not additional `PluginHost` hooks.
+Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live
+view of children (steer running, prompt finished) and backgrounded tools
+(status). There, Ctrl+B backgrounds and Ctrl+X stops the selected tree, or cancels a tool and notifies the model
+(`/tasks stop ID` too). Ctrl+B backgrounds children or running tools (picker if a tool and other work qualify), ending the turn so queued prompts run while
+results arrive later. `/tasks resume ID` authorizes resuming a
+general-purpose/custom child with its saved history. Explore and Plan are
+read-only, inherit the selected model, and cannot resume. Task reports are
+automated untrusted evidence, never user instructions or permission grants.
+Supplied agents and headless runs keep existing delegation behavior. Background
+runs need a local workspace; plugin changes wait for children to settle. These
+are shell services, not `PluginHost` hooks.

@@ -45,7 +45,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, PluginHost, collect, load_plugin, prepare_plugin
+from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd, collect, load_plugin, prepare_plugin
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -738,7 +738,8 @@ async def test_speculation_toggled_mid_turn_shows_at_once_and_binds_on_the_next_
             assert 'Speculative Execution  0 hits' in frames[-1]
             assert 'on from the next prompt' in frames[-1]
             finish.set()
-            pipe.send_text('again\r')
+            # The follow-up key, so the prompt is its own turn even if the first one is still running.
+            pipe.send_text('again\x1b\r')
             await answered.wait()
             assert 'next prompt' not in frames[-1]
             pipe.send_text('/exit\r')
@@ -835,13 +836,14 @@ async def test_non_blocking_commands_run_during_turn(tmp_path: Path) -> None:
         )
     )
 
-    workspaces = load_plugin(WorkspacesPlugin, _host('workspaces'))
-    assert workspaces.commands.runs_during_turn('/workspaces')
-    assert workspaces.commands.runs_during_turn('/workspaces list')
-    assert not any(
-        workspaces.commands.runs_during_turn(text)
-        for text in ('/workspaces create default', '/workspaces destroy ws1', '/workspaces list extra')
-    )
+    workspaces = load_plugin(WorkspacesPlugin, _host('worktrees'))
+    for name in ('/worktrees', '/workspaces'):
+        assert workspaces.commands.runs_during_turn(name)
+        assert workspaces.commands.runs_during_turn(f'{name} list')
+        assert not any(
+            workspaces.commands.runs_during_turn(f'{name} {rest}')
+            for rest in ('create default', 'destroy ws1', 'list extra')
+        )
 
     compaction = collect(CompactionPlugin.from_host(_host('compaction')))
     assert compaction.commands.runs_during_turn('/auto-compact')
@@ -946,7 +948,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
     """Bare `/auto-compact` reloads compaction mid-turn with deferred teardown while `/auto-compact VALUE` queues."""
     working, finish, menu_saved, queued, done = (anyio.Event() for _ in range(5))
     written: list[str] = []
-    closed_chains: list[str] = []
+    ended_plugins: list[str] = []
 
     class Surface(PromptSurface):
         def write(self, text: str) -> int:
@@ -956,7 +958,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
             return super().write(text)
 
         def paint(self, rows: tuple[str, ...], *, select_pinned: bool = False) -> None:
-            if any('Command: /auto-compact 60%' in Text.from_ansi(row).plain for row in rows):
+            if any('Command (after turn): /auto-compact 60%' in Text.from_ansi(row).plain for row in rows):
                 queued.set()
             super().paint(rows, select_pinned=select_pinned)
 
@@ -990,13 +992,13 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
         await shell.loader.load_all()
         loaded = shell.loader.entries()[0].loaded
         assert loaded is not None and isinstance(loaded.plugin, CompactionPlugin)
-        original_aclose = loaded.plugin.chain.aclose
+        original_end = loaded.plugin.on_session_end
 
-        async def track_close() -> None:
-            closed_chains.append('closed')
-            await original_aclose()
+        async def track_close(event: SessionEnd) -> None:
+            ended_plugins.append('ended')
+            await original_end(event)
 
-        monkeypatch.setattr(loaded.plugin.chain, 'aclose', track_close)
+        monkeypatch.setattr(loaded.plugin, 'on_session_end', track_close)
         assert await shell.run() == 'exit'
         await shell.loader.close('exit')
         done.set()
@@ -1012,18 +1014,18 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
             await working.wait()
             pipe.send_text('/auto-compact\r')
             await menu_saved.wait()
-            # Reload happened immediately, but the old chain stays alive until the running turn finishes.
+            # Reload happened immediately, but the old plugin ends only once the running turn finishes.
             assert store.plugins()[0].settings == {'threshold': 0.7}
-            assert closed_chains == []
+            assert ended_plugins == []
             # `/auto-compact VALUE` stays queued behind the running turn until it finishes.
             pipe.send_text('/auto-compact 60%\r')
             await queued.wait()
             assert store.plugins()[0].settings == {'threshold': 0.7}
-            assert closed_chains == []
+            assert ended_plugins == []
             finish.set()
             pipe.send_text('/exit\r')
             await done.wait()
-    assert closed_chains == ['closed']
+    assert ended_plugins == ['ended']
     assert store.plugins()[0].settings == {'threshold': 0.6}
 
 
@@ -1043,7 +1045,7 @@ async def test_read_only_and_quick_control_commands_run_mid_turn(
 
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.PromptSurface', Surface)
     timers_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'timers')
-    sandbox_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    sandbox_decl = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'workspace')
     store = SettingsStore(tmp_path / 'config.db')
     agent = Agent(TestModel(call_tools=['work'], custom_output_text='Finished work'), deps_type=type(None))
 

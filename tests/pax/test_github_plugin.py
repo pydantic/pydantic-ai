@@ -21,8 +21,8 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import SavedKey
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.gh_cli import GhToken
-from pydantic_ai_pax.plugins import PluginHost, SessionStart
-from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
+from pydantic_ai_pax.plugins import PluginError, PluginHost, SessionStart
+from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import CUSTOM, FieldRow

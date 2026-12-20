@@ -350,8 +350,8 @@ async def test_background_work_across_the_wait_is_refused(absurd: AsyncAbsurd) -
     assert str(error.value) == snapshot(
         '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it '
         'starts in, so on recovery work running alongside the run could start its steps in a different order and read '
-        'the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in '
-        'the tool call itself instead.'
+        'the recorded result of another step (see https://github.com/pydantic/pydantic-ai/issues/16537). Run the work '
+        'in the tool call itself instead.'
     )
     assert records.tokens == []
     assert list(await checkpoints(absurd, ctx.task_id)) == ['approvals__model.request']

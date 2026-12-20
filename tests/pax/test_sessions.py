@@ -76,6 +76,7 @@ from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
 from pydantic_ai_pax.ui.rendering.status import Status
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_session_browser import repository
 
 
@@ -156,7 +157,7 @@ async def test_cross_workspace_and_bad_id_leave_active_session_unchanged(tmp_pat
     with pytest.raises(ValueError, match='belongs to'):
         await second.resume(first.summary.id)
     assert second.messages == []
-    await second.resume(first.summary.id, allow_other_workspace=True)
+    await second.resume(first.summary.id, allow_other_directory=True)
     assert second.workspace == str((tmp_path / 'elsewhere').resolve())
     assert second.summary.workspace == first.workspace
     previous = second.messages
@@ -344,6 +345,92 @@ async def test_persistence_plugin_uses_session_store(tmp_path: Path) -> None:
     assert snapshot.conversation_id == session.summary.id
     bare = PluginHost(name='persistence', console=Console(file=StringIO()), settings={})
     assert not load_plugin(PersistencePlugin, bare).capabilities
+
+
+@pytest.mark.parametrize('released', [True, False])
+async def test_a_locked_save_as_a_turn_starts_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, released: bool
+) -> None:
+    """Other Pax sessions holding `sessions.db` past the busy timeout as a turn starts delay it, not fail it (#15367).
+
+    The running head marks the conversation busy, so the turn only fails, without running, once every attempt is locked.
+    """
+    database = tmp_path / 'sessions.db'
+    monkeypatch.setattr(conversations_store, '_BUSY_TIMEOUT_SECONDS', 0.01)
+    caplog.set_level(logging.INFO, logger='pydantic_ai_pax.runtime.session')
+    requests: list[str] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append('request')
+        yield 'done'
+
+    conversations = SqliteSessionStore(database=database)
+    session = Session(
+        Agent(FunctionModel(stream_function=model)), deps=None, conversations=conversations, workspace=tmp_path
+    )
+    await session.prompt('earlier')
+    earlier = session.messages
+
+    other = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+    other.execute('BEGIN IMMEDIATE')
+    save = conversations.save
+    attempts = 0
+
+    async def save_then_release(
+        *, summary: ConversationSummary, messages: Sequence[ModelMessage]
+    ) -> ConversationSummary:
+        nonlocal attempts
+        attempts += 1
+        try:
+            return await save(summary=summary, messages=messages)
+        finally:
+            if released and other.in_transaction:
+                await anyio.to_thread.run_sync(other.execute, 'COMMIT')
+
+    monkeypatch.setattr(conversations, 'save', save_then_release)
+    try:
+        if released:
+            result = await session.prompt('hello')
+            assert result.output == 'done'
+        else:
+            with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+                await session.prompt('hello')
+    finally:
+        if other.in_transaction:
+            other.execute('COMMIT')
+        other.close()
+
+    retried = [r.getMessage() for r in caplog.records if r.getMessage().startswith('Could not save the running turn')]
+    saved = await conversations.get(conversation_id=session.summary.id)
+    if released:
+        # The locked running save, its retry, and the completed save.
+        assert attempts == 3 and len(requests) == 2
+        assert retried == ['Could not save the running turn yet; trying again: database is locked']
+        assert saved.summary.outcome == 'completed' and saved.messages == session.messages
+    else:
+        # Every running save locked, then the turn never ran and nothing else was saved.
+        assert attempts == 3 and len(requests) == 1
+        assert len(retried) == 2
+        assert saved.summary.outcome == 'completed' and saved.messages == earlier
+
+
+async def test_a_save_error_as_a_turn_starts_that_is_no_lock_is_not_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only lock contention is worth waiting out; any other error fails the turn at its first save, as before."""
+    conversations = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    attempts = 0
+
+    async def fail(*, summary: ConversationSummary, messages: Sequence[ModelMessage]) -> ConversationSummary:
+        nonlocal attempts
+        attempts += 1
+        raise sqlite3.OperationalError('disk I/O error')
+
+    monkeypatch.setattr(conversations, 'save', fail)
+    session = Session(Agent(TestModel()), deps=None, conversations=conversations, workspace=tmp_path)
+    with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
+        await session.prompt('hello')
+    assert attempts == 1
 
 
 async def test_a_locked_save_of_a_finished_turn_does_not_fail_it(
@@ -759,7 +846,7 @@ async def test_resume_from_another_directory_runs_in_this_session_directory(tmp_
     first = Session(agent, deps=None, conversations=conversations, workspace=original)
     await first.prompt('first')
     second = Session(agent, deps=None, conversations=conversations, workspace=elsewhere)
-    await second.resume(first.summary.id, allow_other_workspace=True)
+    await second.resume(first.summary.id, allow_other_directory=True)
     await second.prompt('second')
     await second.prompt('third')
     assert working_dirs == [str(original.resolve()), str(elsewhere.resolve()), str(elsewhere.resolve())]
@@ -786,7 +873,7 @@ async def test_a_session_saved_in_a_git_checkout_records_it(tmp_path: Path) -> N
 
     # Elsewhere it keeps the checkout it saved; outside Git, a session records none.
     elsewhere = Session(agent, deps=None, conversations=conversations, workspace=plain)
-    await elsewhere.resume(session.conversation_id, allow_other_workspace=True)
+    await elsewhere.resume(session.conversation_id, allow_other_directory=True)
     await elsewhere.prompt('second')
     assert elsewhere.summary.checkout == checkout
     await elsewhere.clear()
@@ -936,20 +1023,18 @@ async def test_stock_agent_delegates_with_plugin_tools_instructions_and_guardrai
         assert 'Follow the plugin guardrail.' in (info.instructions or '')
         assert (info.instructions or '').count('Dynamic plugin instructions.') == 1
         assert {'delegate_task', 'plugin_tool', 'read_file'} <= {tool.name for tool in info.function_tools}
-        first = messages[0]
-        assert isinstance(first, ModelRequest)
-        [prompt] = first.parts
-        assert isinstance(prompt, UserPromptPart)
+        # The child reads its task as the delegating agent's message.
+        [prompt] = sent_texts(messages[:1])
         if len(messages) == 1:
-            if prompt.content == 'parent task':
+            if prompt == 'parent task':
                 return ModelResponse(
                     parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'child task'})]
                 )
-            assert prompt.content == 'child task'
+            assert prompt == 'child task'
             return ModelResponse(
                 parts=[ToolCallPart('plugin_tool', {}), ToolCallPart('read_file', {'path': 'note.txt'})]
             )
-        if prompt.content == 'child task':
+        if prompt == 'child task':
             returns = [
                 part
                 for message in messages
@@ -1211,7 +1296,7 @@ async def test_session_fork_at_earlier_point_keeps_original_and_diverges_indepen
     explicit_repl = session.repl_states.path(explicit_id)
     assert explicit_repl is not None and explicit_repl.read_bytes() == b'branch-b-repl'
     assert replayed == 1
-    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused', workspace=tmp_path.resolve())]
+    assert deletes == [ConversationDeleted(conversation_id=explicit_id, reason='reused', directory=tmp_path.resolve())]
 
     # Out-of-range message counts fail fast; forks with `repl_states = None` and no `on_resumed` work.
     with pytest.raises(ValueError, match='out of range'):
