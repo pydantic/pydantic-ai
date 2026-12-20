@@ -1,11 +1,12 @@
 --- expected
 +++ actual
-@@ -28,3 +28 @@
+@@ -28,4 +28 @@
 -   {
--    "unstated_loads": true
+-    "unstated_loads": true,
+-    "client_tool_evidence": true
 -   },
 +   {},
-@@ -38,16 +35,0 @@
+@@ -39,16 +35,0 @@
 -    },
 -    {
 -     "kind": "capability-load-delta",
@@ -22,12 +23,19 @@
 -     ],
 -     "tools_removed": [],
 -     "tool_call_id": "open-1"
-@@ -188,3 +170 @@
+@@ -172,5 +152,0 @@
+-    },
+-    {
+-     "kind": "tool-availability-delta",
+-     "tools_added": [],
+-     "tools_removed": []
+@@ -194,4 +170 @@
 -   {
--    "unstated_loads": true
+-    "unstated_loads": true,
+-    "client_tool_evidence": true
 -   },
 +   {},
-@@ -198,16 +177,0 @@
+@@ -205,16 +177,0 @@
 -    },
 -    {
 -     "kind": "capability-load-delta",

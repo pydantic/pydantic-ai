@@ -239,6 +239,8 @@ async def test_decision_model_preserves_image_evidence_in_state(allow_model_requ
                     'content': json.dumps({'error': '["before","<image 5>","after"]'}, separators=(',', ':')),
                 }
             },
+            # The history shows the model calling tools this agent doesn't define.
+            {'system': 'The following tool(s) are no longer available: `failed_lookup`, `lookup`'},
         ],
         'text': 'Current prompt.\n\n<image 6>',
     }
@@ -268,6 +270,7 @@ async def test_decision_model_keeps_structured_tool_return_items_beside_an_image
                 {'tool_return': {'name': 'weather', 'content': '[{"temp":20},"<image 1>"]'}},
                 {'tool_call': {'name': 'weather', 'args': {}}},
                 {'tool_return': {'name': 'weather', 'content': '{"error":"[{\\"temp\\":20},\\"<image 2>\\"]"}'}},
+                {'system': 'The following tool(s) are no longer available: `weather`'},
             ],
             'text': 'Decide.',
         }
@@ -978,6 +981,7 @@ async def test_thinking_goes_into_the_history(allow_model_requests: None):
                 {'tool_call': {'name': 'look_up_order', 'args': {'order_id': 42}}},
                 {'tool_return': {'name': 'look_up_order', 'content': 'Shipped.'}},
                 {'assistant': 'It has shipped.'},
+                {'system': 'The following tool(s) are no longer available: `look_up_order`'},
             ],
             'text': 'Thanks!',
         }

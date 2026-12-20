@@ -210,8 +210,11 @@ async def _compact_now(
     conversation_id: str | None = None,
     focus: str | None = None,
 ) -> list[ModelMessage]:
-    """*messages* compacted by an agent with *reset* and the `WorkLog` it requires, as `/compact` would."""
-    agent = Agent(model, deps_type=type(None), capabilities=[reset.work_log, reset])
+    """*messages* compacted by an agent with *reset* and the `WorkLog` it requires, as `/compact` would.
+
+    The agent has the `lookup` tool the histories call, so the run doesn't record it as withdrawn.
+    """
+    agent = Agent(model, deps_type=type(None), tools=[lookup], capabilities=[reset.work_log, reset])
     result = await agent.compact_history(messages, conversation_id=conversation_id, focus=focus)
     return result.all_messages() if result.compactions else messages
 
