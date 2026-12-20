@@ -1587,6 +1587,10 @@ def _make_model_request_wrap(
                 _check_handler_responses_unchanged(held, handler.returned)
                 hold_feedback(e, held)
             raise
+        except Exception:
+            # An outer `wrap_model_request` can recover from the error, and the run then keeps what this one added.
+            handler.hold_added(request_context)
+            raise
         if not any(response is returned for returned, _ in handler.returned):
             raise _writes_model_turn(held, "return a response from `wrap_model_request` other than its handler's")
         handler.hold_added(request_context)
@@ -2232,6 +2236,10 @@ async def _request_hook_held(
         _check_instructions_unchanged(held, instructions, request_context)
         hold_feedback(e, held)
         raise
+    except Exception:
+        # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
+        hold_added()
+        raise
     hold_added()
     _check_instructions_unchanged(held, instructions, request_context)
     return request_context
@@ -2330,6 +2338,10 @@ async def _after_model_request_held(
         hold_added()
         _check_handler_responses_unchanged(held, [(response, said)], 'in `after_model_request`')
         hold_feedback(e, held)
+        raise
+    except Exception:
+        # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
+        hold_added()
         raise
     hold_added()
     # A durable hook's return comes back through its engine as a new object, so what the model reads is compared.
