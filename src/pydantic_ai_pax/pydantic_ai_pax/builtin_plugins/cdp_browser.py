@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Generic
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability, ValidatedToolArgs
@@ -60,19 +60,6 @@ class CDPBrowserSettings(BaseModel):
         default=True,
         description='Run Chrome with its renderer sandbox. Turn off only where the sandbox cannot start.',
     )
-
-    @model_validator(mode='before')
-    @classmethod
-    def _migrate_playwright_settings(cls, data: object) -> object:
-        """Accept `chromium_sandbox` saved by the retired Playwright `browser` plugin as `chrome_sandbox`."""
-        if not isinstance(data, dict):
-            return data
-        raw: dict[object, object] = data  # pyright: ignore[reportUnknownVariableType]
-        if 'chromium_sandbox' not in raw:
-            return raw
-        migrated = {key: value for key, value in raw.items() if key != 'chromium_sandbox'}
-        migrated.setdefault('chrome_sandbox', raw['chromium_sandbox'])
-        return migrated
 
     @field_validator('allowed_domains')
     @classmethod

@@ -609,6 +609,10 @@ class ProcessPlugins(Generic[DepsT]):
             update: dict[str, object] = {'factory': factory}
             if old.factory in _DISABLE_ON_FACTORY_UPGRADE:
                 update['enabled'] = False
+                if 'chromium_sandbox' in saved.settings:
+                    migrated = {key: value for key, value in saved.settings.items() if key != 'chromium_sandbox'}
+                    migrated.setdefault('chrome_sandbox', saved.settings['chromium_sandbox'])
+                    update['settings'] = migrated
             saved = saved.model_copy(update=update)
         current = self.builtin.get(saved.id)
         if current is not None and same_plugin(old, RETIRED_BUILTINS.get(saved.id)):

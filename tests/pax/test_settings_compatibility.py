@@ -1131,15 +1131,32 @@ def test_saved_cdp_browser_and_playwright_browser_follow_the_browser_name(tmp_pa
     upgraded = process.upgrade(pw_saved)
     assert upgraded.id == 'browser' and upgraded.enabled is False
     assert upgraded.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
+    assert upgraded.settings == {'headless': False, 'chrome_sandbox': False, 'allowed_domains': ['example.com']}
     validated = CDPBrowserSettings.model_validate(upgraded.settings)
     assert (validated.headless, validated.chrome_sandbox, validated.allowed_domains) == (False, False, ['example.com'])
-    # Re-enabling persists the upgraded factory under `cdp_browser` and stays enabled afterwards.
+    # Re-enabling persists the upgraded factory and renamed `chrome_sandbox` key under `cdp_browser` so older builds load it cleanly.
     pw_store.save_plugin(upgraded.model_copy(update={'enabled': True}))
     [re_enabled] = pw_store.plugins()
     assert process.upgrade(re_enabled).enabled is True
-    # Non-dict inputs pass through the before-validator and fail standard model validation.
-    with pytest.raises(ValidationError):
-        CDPBrowserSettings.model_validate('not-a-dict')
+    assert re_enabled.settings == {'headless': False, 'chrome_sandbox': False, 'allowed_domains': ['example.com']}
+    with closing(sqlite3.connect(pw_path)) as connection:
+        [(stored_json,)] = connection.execute(
+            'SELECT declaration FROM plugins WHERE id = ?', ('cdp_browser',)
+        ).fetchall()
+    stored_settings = json.loads(stored_json)['settings']
+    assert stored_settings['chrome_sandbox'] is False
+    assert 'chromium_sandbox' not in stored_settings
+    # Upgrading a Playwright row without `chromium_sandbox` preserves its settings as is and disables it.
+    plain_pw = PluginSettings(
+        id='browser',
+        factory='pydantic_ai_pax.builtin_plugins.browser',
+        enabled=True,
+        settings={'headless': True},
+    )
+    plain_upgraded = process.upgrade(plain_pw)
+    assert plain_upgraded.enabled is False
+    assert plain_upgraded.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
+    assert plain_upgraded.settings == {'headless': True}
 
 
 def test_cdp_browser_wins_over_retired_playwright_browser_but_not_custom_browser(tmp_path: Path) -> None:
