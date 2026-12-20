@@ -3692,7 +3692,7 @@ async def sampled_request(toolset: MCPToolset[None], agent: Agent[None, str]) ->
     return sampled
 
 
-async def sampled_outside_a_run(toolset: MCPToolset[None]) -> tuple[Any, list[list[ModelMessage]]]:
+async def sampled_outside_a_run(toolset: MCPToolset[None]) -> tuple[object, list[list[ModelMessage]]]:
     """Call the server's `summarize` tool on `toolset` outside any run, returning its result and what was sampled."""
     received: list[list[ModelMessage]] = []
 
@@ -3807,20 +3807,23 @@ class TestSamplingSystemPromptAuthority:
             ]
         )
 
-    @pytest.mark.parametrize('authority', ['none', 'user'])
-    async def test_a_lowered_capabilitys_server_is_refused_sampling_outside_a_run(self, authority: Authority):
-        """Outside any run there's no capability to hold the system prompt to, so the request is refused."""
+    async def test_a_lowered_capabilitys_server_is_refused_sampling_outside_a_run(self):
+        """Outside any run there's no capability to hold the system prompt to, so the request is refused.
+
+        `'user'` needs no case of its own: the refusal depends only on some authority below `'operator'` being
+        recorded, not on which one, and the message names it as it does `'none'`.
+        """
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
         # Building the agent collects the capability's toolset, which is what records its authority on the toolset.
-        Agent(calls_summarize_through_gate(), capabilities=[MCP(local=toolset, id='docs').with_authority(authority)])
+        Agent(calls_summarize_through_gate(), capabilities=[MCP(local=toolset, id='docs').with_authority('none')])
         result, received = await sampled_outside_a_run(toolset)
         assert received == []
         assert isinstance(result, str)
         assert result.startswith('Refused: ')
         assert (
             'refused a sampling request from its server: it arrived outside any agent run, or in a durable execution '
-            f"activity, which the run's toolsets aren't attached to, and a capability with {authority!r} authority "
-            'connects to the server'
+            "activity, which the run's toolsets aren't attached to, and a capability with 'none' authority connects "
+            'to the server'
         ) in result
 
     async def test_a_toolset_an_operator_and_a_lowered_capability_share_is_refused_sampling_outside_a_run(self):
@@ -3840,7 +3843,11 @@ class TestSamplingSystemPromptAuthority:
 
     @pytest.mark.parametrize('bare', [False, True], ids=['operator-capability', 'bare-toolset'])
     async def test_an_operator_server_is_sampled_outside_a_run(self, bare: bool):
-        """With no capability below `'operator'`, a request outside any run is served, its system prompt as before."""
+        """With no capability below `'operator'`, a request outside any run is served, its system prompt as before.
+
+        Both cases are needed: an `'operator'` capability's toolset goes through `lower_definitions`, which returns
+        before recording an authority, while a bare toolset never goes through it at all.
+        """
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
         if bare:
             Agent(calls_tool('summarize', {}), toolsets=[toolset])
