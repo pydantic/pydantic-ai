@@ -1536,8 +1536,16 @@ class _HeldHandler:
         self.returned: list[tuple[ModelResponse, ModelResponse]] = []
         # Each error with what it told the model when raised, so one changed before it's re-raised isn't handed on.
         self._raised: list[tuple[BaseException, object]] = []
+        self._called = False
 
     async def __call__(self, request_context: ModelRequestContext) -> ModelResponse:
+        if self._called:
+            capability_id, ceiling = self._held
+            raise UserError(
+                f'Capability {capability_id!r} has {ceiling!r} authority, so its `wrap_model_request` '
+                'can call its handler only once per step.'
+            )
+        self._called = True
         hold_added_messages(request_context.messages, self._snapshot, *self._held)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
         try:
