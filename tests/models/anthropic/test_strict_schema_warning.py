@@ -723,6 +723,12 @@ def test_removed_keywords_type_beside_literals(before: JsonValue, after: JsonVal
             {'enum': ['a'], 'anyOf': [{'type': 'string'}]},
             id='beside-any-of',
         ),
+        pytest.param(
+            {'type': 'string', 'enum': ['a'], 'allOf': [{'type': 'string'}]},
+            {'enum': ['a'], 'allOf': [{'type': 'string'}]},
+            {'enum': ['a'], 'allOf': [{'type': 'string'}]},
+            id='beside-all-of',
+        ),
         pytest.param({'enum': ['a', 1]}, {'enum': ['a', 1]}, {'enum': ['a', 1]}, id='untyped'),
         pytest.param(
             {'properties': {'oneOf': {'type': 'string', 'enum': ['1']}, 'type': {'type': 'string', 'enum': ['2']}}},
