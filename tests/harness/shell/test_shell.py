@@ -60,6 +60,7 @@ from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, Shell
 from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
+from pydantic_ai_harness.shell._powershell import literal as powershell_literal
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -2910,7 +2911,35 @@ class _WindowsCommandsBackend:
         raise NotImplementedError
 
 
+_POWERSHELL_SINGLE_QUOTES = ("'", '\u2018', '\u2019', '\u201a', '\u201b')
+
+
+def _read_powershell_literal(text: str) -> str:
+    """The value PowerShell reads from the single-quoted string `text`, which must end where `text` does.
+
+    PowerShell ends a single-quoted string at any of `_POWERSHELL_SINGLE_QUOTES` not followed by another one.
+    """
+    assert text[0] in _POWERSHELL_SINGLE_QUOTES
+    value: list[str] = []
+    index = 1
+    while True:
+        if text[index] in _POWERSHELL_SINGLE_QUOTES:
+            if text[index + 1 : index + 2] not in _POWERSHELL_SINGLE_QUOTES:
+                break
+            index += 1
+        value.append(text[index])
+        index += 1
+    assert index == len(text) - 1, f'the string ends at {index}, before the rest of {text!r}'
+    return ''.join(value)
+
+
 class TestShellOnWindowsWorkspace:
+    @pytest.mark.parametrize('quote', _POWERSHELL_SINGLE_QUOTES)
+    def test_a_powershell_literal_reads_back_as_its_value(self, quote: str) -> None:
+        """PowerShell ends a single-quoted string at a typographic single quote too, so each kind is doubled."""
+        for value in (f'Write-Output "it{quote}s"; exit 3', f'{quote}', f'a{quote}{quote}', ''):
+            assert _read_powershell_literal(powershell_literal(value)) == value
+
     async def test_tools_name_powershell_and_leave_out_run_command(self) -> None:
         """`run_command` wraps commands in `sh`, and the `shell` description would otherwise teach `tail` and `kill`."""
         offered: dict[str, str | None] = {}
