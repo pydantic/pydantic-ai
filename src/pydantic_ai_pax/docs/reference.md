@@ -5639,7 +5639,8 @@ and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.
 ancestors are read, plus a subdirectory's as the agent works there. A capability you pass that
 supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
-minus LLM provider API keys. Model names resolve as in `pax`, the agent's own
+minus LLM provider API keys and any variables a `PAX_DOTENV_VARS` it inherits names
+(see [Environment variables](#environment-variables)). Model names resolve as in `pax`, the agent's own
 and any a run passes, so `openai-codex:` and `github-copilot:` use the sign-ins
 saved with `/login`. Pax's per-model defaults apply too, such as prompt
 caching. Without `model`, every run must pass one.
