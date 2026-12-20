@@ -33,6 +33,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
     DEFAULT_MAX_SCANNED_MESSAGES,
+    SEARCH_DEADLINE_SECONDS,
     newest_sections,
     rank_windows,
 )
@@ -44,8 +45,10 @@ from pydantic_ai_pax.runtime.search_index import SearchIndex
 from pydantic_ai_pax.runtime.session import SessionStepStore
 from pydantic_ai_pax.runtime.workspace_trust import RepositoryGitDirs, TrustScope, repository_git_dirs, trust_scope
 
-_SCAN_SECONDS = 30.0
-"""How long a scan loads runs before it ranks what it has, so a search of a large store answers (#18335)."""
+_SCAN_SECONDS = SEARCH_DEADLINE_SECONDS / 2
+"""How long a scan loads runs before it ranks what it has, so a search of a large store answers (#18335).
+
+Half the tool's own deadline, which would otherwise end the search with no answer, so ranking has time left."""
 
 _SCAN_LIMIT = 5000
 """Maximum saved sessions read from the conversation store before scoping to the current repository."""
