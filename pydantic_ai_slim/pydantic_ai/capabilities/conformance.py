@@ -14,6 +14,7 @@ names: renaming one is a breaking change. Minor releases can add cases and scena
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import KW_ONLY, dataclass
@@ -204,11 +205,18 @@ class _UnavailableFirst(AbstractCapability[None]):
 
 
 def _fallback_model() -> Model:
-    """A model that makes the `echo` call, under whatever name the agent gives the tool, with the scripted ID."""
+    """A model that makes the `echo` call, under whatever name the agent gives the tool, with the scripted ID.
+
+    Below `'operator'`, the one tool it's offered is the gate tool of the capability that holds `echo`, so it makes the
+    call through that.
+    """
 
     def call(info: AgentInfo) -> ToolCallPart:
         [echo] = info.function_tools
-        return ToolCallPart(echo.name, _ECHO[0][1], tool_call_id='call_0')
+        (name, args), *_ = _ECHO
+        if echo.name != name and 'tool_name' in echo.parameters_json_schema.get('properties', {}):
+            args = {'tool_name': name, 'args_json': json.dumps(args)}
+        return ToolCallPart(echo.name, args, tool_call_id='call_0')
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[call(info)])

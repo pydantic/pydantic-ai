@@ -120,6 +120,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             self._adopted_wrapped_id = True
             self.id = self.wrapped.id
             self.defer_loading = self.wrapped.defer_loading
+        elif self.wrapped.defer_loading is True:
+            # An `id` of its own makes the wrapper its own capability, but its tools are still the
+            # wrapped capability's, so it carries the deferral over rather than revealing them early.
+            self.defer_loading = True
 
     def _derived_id_source(self) -> str | None:
         # A wrapper that adopted the wrapped capability's `id` is that capability under the same
@@ -180,15 +184,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _stands_in_for(self, capability: AbstractCapability[AgentDepsT]) -> bool:
         """Whether `capability` is the wrapped capability registering itself under this wrapper's own `id`.
 
-        A deferred group (see `CombinedCapability`) is registered itself and shares its `id` with a
-        wrapper that adopted it, so only the wrapper is registered for the pair.
+        A deferred group (see `CombinedCapability`) is registered itself, and the wrapper over it is
+        deferred too, whether it adopted the group's `id` or carried its deferral over to its own, so
+        only the wrapper is registered for the pair.
         """
-        return (
-            capability is self.wrapped
-            and capability.defer_loading is True
-            and self.id is not None
-            and capability.id == self.id
-        )
+        return capability is self.wrapped and capability.defer_loading is True and self.defer_loading is True
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -244,6 +244,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             type(self).after_model_request is not WrapperCapability.after_model_request
             or self.wrapped._has_after_model_request
         )
+
+    @property
+    def _screens_request_input(self) -> bool:
+        return self.wrapped._screens_request_input
 
     @property
     def _has_compact_history(self) -> bool:

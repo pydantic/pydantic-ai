@@ -15,6 +15,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from typing import TypeGuard
 
 import anyio
 import pytest
@@ -25,6 +26,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    CombinedCapability,
     HandleDeferredToolCalls,
     Instrumentation,
     PrefixTools,
@@ -65,7 +67,9 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolUIVisibility
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -1643,6 +1647,29 @@ async def test_a_prebuilt_toolset_without_an_id_is_gated_under_the_capabilitys_i
     await Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities).run('Hi')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_b3eacd33_tool']]
+
+
+def is_combined(toolset: object) -> TypeGuard[CombinedToolset[None]]:
+    """Whether `toolset` is a `CombinedToolset`, typed over `None` deps as `isinstance` can't narrow it."""
+    return isinstance(toolset, CombinedToolset)
+
+
+def test_a_lowered_servers_toolset_is_lowered_once():
+    """`MCP` lowers its server's definitions itself, so collecting a lowered capability's toolset adds no second layer.
+
+    A unit test of the toolset tree rather than a recorded run: a second layer lowers to the same authority, so the
+    wrapper layering isn't observable in a request.
+    """
+    collected = CombinedCapability[None](
+        [MCP[None](local=docs_server(), id='docs').with_authority('none')]
+    ).get_toolset()
+
+    assert is_combined(collected)
+    [owned] = collected.toolsets
+    assert isinstance(owned, CapabilityOwnedToolset)
+    assert isinstance(owned.wrapped, DefinitionAuthorityToolset)
+    assert owned.wrapped.authority == 'none'
+    assert not isinstance(owned.wrapped.wrapped, DefinitionAuthorityToolset)
 
 
 @pytest.mark.parametrize('native', ['instance', 'function', 'function returning None'])

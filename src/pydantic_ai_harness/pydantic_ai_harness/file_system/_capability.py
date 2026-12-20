@@ -271,7 +271,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
             run = copy.copy(self)
             run._loaded_working_directory = LoadedWorkingDirectory()
             return run
-        return CombinedCapability([self, AnnounceWorkingDirectory()])
+        return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
         """Name the working directory in the loaded block, unless an always-on announcer already does.
