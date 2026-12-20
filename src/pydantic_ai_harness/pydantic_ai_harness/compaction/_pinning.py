@@ -46,7 +46,7 @@ _PINNED_TAG = register_tag('pinned')
 class PinnedPart(DataCapabilityPart[str], namespace='compaction', name='pinned', tag='pinned'):
     """A tool- or model-sourced pin, preserved verbatim across compaction.
 
-    Reaches the model as `<pinned>` data on the user channel with a note in the application's
+    Reaches the model as `<pyai:data kind="compaction.pinned">` data on the user channel with a note in the application's
     voice naming who wrote it (`ToolResultSource` or `ModelSource`), never attributed to the user.
     Find pins in history with [`is_pinned`][pydantic_ai_harness.compaction.is_pinned] or this type.
     """
@@ -77,7 +77,8 @@ def is_pinned(part: object) -> bool:
     """Return True if *part* is a `PinnedPart`, carries the pin metadata marker, or is a `Memory` snapshot.
 
     A snapshot is what the run's `Memory` reads its memory from, so the harness strategies keep it as they keep a pin.
-    Interim: a provider's native compaction still drops it, until core lets a capability's parts survive compaction.
+    Its kind also declares `compaction_survival`, so core adds the latest one again after any other compaction that
+    drops it.
     """
     if isinstance(part, PinnedPart | MemorySnapshotPart):
         return True

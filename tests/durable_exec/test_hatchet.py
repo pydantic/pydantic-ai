@@ -10,19 +10,16 @@ import asyncio
 import dataclasses
 import json
 import re
-import signal
-import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, TypeVar, cast
-from uuid import uuid4
+from typing import Any, Self, cast
 
 import anyio
 import pytest
-from pydantic import BaseModel, Field, Json
+from pydantic import BaseModel, ConfigDict, Json, ValidationError, computed_field
 
 from pydantic_ai import (
     Agent,
@@ -30,6 +27,7 @@ from pydantic_ai import (
     AgentStreamEvent,
     FinalResultEvent,
     FunctionToolResultEvent,
+    ImageUrl,
     InstrumentationSettings,
     ModelMessage,
     ModelRequest,
@@ -46,6 +44,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import (
     Capability,
+    DurableTraits,
     DynamicCapability,
     Instrumentation,
     LocalWorkspace,
@@ -56,6 +55,7 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._utils import (
     mark_resolved_output_mode,
     mark_streamed_before_failing,
@@ -99,35 +99,26 @@ from ..capability_cases import (
 )
 from ..conftest import try_import
 from ..continuation_utils import ScriptedContinuationModel, scripted_response
-from ..hatchet_utils import EMBEDDED_ENGINE_CHECKSUMS, EMBEDDED_ENGINE_VERSION
 
 with try_import() as imports_successful:
     import grpc
     import tenacity
     from fastmcp.client.transports import FastMCPTransport
     from hatchet_sdk import (
-        ClientConfig,
         DurableContext,
         Hatchet,
         Standalone,
         TTLBasedIdempotencyConfig,
-        Worker,
-        embedded,
     )
-    from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
-    from hatchet_sdk.clients.rest.api.durable_tasks_api import DurableTasksApi
-    from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
-    from hatchet_sdk.config import EmbeddedHatchetConfig
     from hatchet_sdk.contracts import workflows_pb2
-    from hatchet_sdk.exceptions import IdempotencyCollisionError, NonDeterminismError, TaskRunError
+    from hatchet_sdk.exceptions import NonDeterminismError, TaskRunError
     from hatchet_sdk.features.streams import StreamEvent
-    from hatchet_sdk.runnables.types import ValidTaskReturnType
     from hatchet_sdk.runnables.workflow import TaskRunRef
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
+    from pydantic_ai.durable_exec._engine_support import dump_function_call_args
     from pydantic_ai.durable_exec._operation import (
         DynamicToolsetCallToolParams,
         ModelCancelSuspendedResponseParams,
@@ -161,25 +152,20 @@ with try_import() as imports_successful:
     from tests.durable_exec.mcp_app_scenario import mcp_app_model, mcp_app_toolset
     from tests.mcp_server import mcp as test_mcp_server
 
+    from .hatchet_worker import (
+        OutputT,
+        Prompt,
+        durable_event_log,
+        embedded_hatchet_worker,
+        finished_in_olap,
+        one_run_per_prompt,
+        start,
+    )
+
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk not installed'),
     pytest.mark.xdist_group(name='hatchet'),
 ]
-
-
-class Prompt(BaseModel):
-    prompt: str
-    trigger_id: str = Field(default_factory=lambda: uuid4().hex)
-    """Different for every `Prompt` a test creates, and the same when the client sends one trigger again."""
-
-
-OutputT = TypeVar('OutputT', bound='ValidTaskReturnType')
-
-
-def _one_run_per_prompt() -> TTLBasedIdempotencyConfig:
-    """The idempotency key of a durable task whose test counts what its run did: see `_start`."""
-    # TTL, not status: the engine releases a status key when the run finishes, which can be before the second trigger.
-    return TTLBasedIdempotencyConfig(key_expression='input.trigger_id', ttl=timedelta(hours=1))
 
 
 class RunOutput(BaseModel):
@@ -290,6 +276,7 @@ class App:
     streams: dict[str, StreamScenario]
     content_flags: dict[bool, ContentFlagScenario]
     cut_short: Scenario
+    replay_patch: Scenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -303,7 +290,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         calls.tools.append(city)
         return f'sunny in {ctx.deps.city_prefix}{city}'
 
-    @hatchet.durable_task(name='pydantic_ai_test_weather', input_validator=Prompt, idempotency=_one_run_per_prompt())
+    @hatchet.durable_task(name='pydantic_ai_test_weather', input_validator=Prompt, idempotency=one_run_per_prompt())
     async def run_weather(input: Prompt, ctx: DurableContext) -> RunOutput:
         result = await weather_agent.run(input.prompt, deps=Deps(city_prefix='downtown '), timeout=60)
         return RunOutput(output=result.output, run_id=result.run_id)
@@ -356,9 +343,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         inline_in_flight_errors.append(str(exc_info.value))
         return 'here'
 
-    @hatchet.durable_task(
-        name='pydantic_ai_test_inline_tool', input_validator=Prompt, idempotency=_one_run_per_prompt()
-    )
+    @hatchet.durable_task(name='pydantic_ai_test_inline_tool', input_validator=Prompt, idempotency=one_run_per_prompt())
     async def run_inline_tool(input: Prompt, ctx: DurableContext) -> dict[str, bool]:
         await inline_agent.run(input.prompt)
         return {'ran': True}
@@ -408,6 +393,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
             worker_content: _build_content_flag(hatchet, worker_content) for worker_content in (False, True)
         },
         cut_short=_build_cut_short(hatchet),
+        replay_patch=_build_replay_patch(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -431,6 +417,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *(workflow for scenario in app.streams.values() for workflow in scenario.workflows),
         *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
         *app.cut_short.workflows,
+        *app.replay_patch.workflows,
     ]
     return app, workflows
 
@@ -460,7 +447,7 @@ def _build_content_flag(hatchet: Hatchet, worker_content: bool) -> ContentFlagSc
     @hatchet.durable_task(
         name=f'pydantic_ai_test_content_flag_{worker_content}',
         input_validator=Prompt,
-        idempotency=_one_run_per_prompt(),
+        idempotency=one_run_per_prompt(),
     )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         # The run's own spans go to a provider of their own: the test reads only what the tool task traces.
@@ -485,7 +472,7 @@ def _build_unserializable(hatchet: Hatchet) -> Scenario:
         return object()
 
     @hatchet.durable_task(
-        name='pydantic_ai_test_unserializable', input_validator=Prompt, idempotency=_one_run_per_prompt()
+        name='pydantic_ai_test_unserializable', input_validator=Prompt, idempotency=one_run_per_prompt()
     )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
@@ -551,7 +538,7 @@ def _build_retrying(hatchet: Hatchet) -> Scenario:
         capabilities=[RetryOnModelErrors(max_attempts=2, initial_delay=0), durability],
     )
 
-    @hatchet.durable_task(name='pydantic_ai_test_retrying', input_validator=Prompt, idempotency=_one_run_per_prompt())
+    @hatchet.durable_task(name='pydantic_ai_test_retrying', input_validator=Prompt, idempotency=one_run_per_prompt())
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             await agent.run(input.prompt)
@@ -589,9 +576,7 @@ def _build_unretryable(hatchet: Hatchet) -> Scenario:
         tool_calls.append(kind)
         raise UNRETRYABLE_ERRORS[kind]
 
-    @hatchet.durable_task(
-        name='pydantic_ai_test_unretryable', input_validator=Prompt, idempotency=_one_run_per_prompt()
-    )
+    @hatchet.durable_task(name='pydantic_ai_test_unretryable', input_validator=Prompt, idempotency=one_run_per_prompt())
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             await agent.run(input.prompt)
@@ -616,7 +601,7 @@ def _build_retried_run(hatchet: Hatchet) -> RetriedScenario:
         return 'ok'
 
     @hatchet.durable_task(
-        name='pydantic_ai_test_retried_run', input_validator=Prompt, retries=1, idempotency=_one_run_per_prompt()
+        name='pydantic_ai_test_retried_run', input_validator=Prompt, retries=1, idempotency=one_run_per_prompt()
     )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         result = await agent.run(input.prompt)
@@ -719,7 +704,7 @@ def _scenario(
     **run_kwargs: Any,
 ) -> Scenario:
     assert agent.name is not None
-    run = _durable_run(hatchet, agent.name, agent, idempotency=_one_run_per_prompt(), **run_kwargs)
+    run = _durable_run(hatchet, agent.name, agent, idempotency=one_run_per_prompt(), **run_kwargs)
     return Scenario(run=run, calls=[] if calls is None else calls, workflows=[run, *durability.workflows])
 
 
@@ -969,7 +954,7 @@ def _build_construct_in_task(hatchet: Hatchet) -> Scenario:
     """A durable task that constructs its agent itself, too late to register the agent's tasks with the worker."""
 
     @hatchet.durable_task(
-        name='pydantic_ai_test_construct_in_task', input_validator=Prompt, idempotency=_one_run_per_prompt()
+        name='pydantic_ai_test_construct_in_task', input_validator=Prompt, idempotency=one_run_per_prompt()
     )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
@@ -1126,6 +1111,49 @@ def _build_json_argument(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+class _Order(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    qty: int
+
+    @computed_field
+    @property
+    def doubled(self) -> int:
+        return self.qty * 2
+
+
+def _build_computed_field_argument(hatchet: Hatchet) -> Scenario:
+    """Function tools whose parameters take a model with a computed field and `extra='forbid'`, and a file item."""
+    calls: list[str] = []
+
+    async def place(order: _Order) -> int:
+        calls.append(type(order).__name__)
+        return order.doubled
+
+    async def ship(orders: list[_Order], note: str) -> str:
+        calls.append(f'list[{type(orders[0]).__name__}]')
+        return f'{note}:{sum(order.doubled for order in orders)}'
+
+    async def show(image: ImageUrl) -> str:
+        calls.append(type(image).__name__)
+        return f'{image.media_type}/{image.identifier}'
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        _call_then_answer(
+            {
+                'place': {'order': {'qty': 2}},
+                'ship': {'orders': [{'qty': 1}, {'qty': 3}], 'note': 'n'},
+                'show': {'image': {'url': 'https://example.com/a', 'media_type': 'image/png', 'identifier': 'i'}},
+            }
+        ),
+        name='computed_field_argument',
+        toolsets=[FunctionToolset([place, ship, show], id='tools')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_file_shaped_data(hatchet: Hatchet) -> Scenario:
     """A tool returning plain data shaped like serialized file parts, which its task must hand back as data."""
     durability = HatchetDurability[Any](hatchet)
@@ -1179,6 +1207,54 @@ def _build_strict_deps(hatchet: Hatchet, name: str, *, deps_type_on_capability: 
     return _scenario(hatchet, agent, durability, calls, deps=StrictDeps(day=date(2026, 1, 1)))
 
 
+def _build_deferred_capability(hatchet: Hatchet, name: str, loads: bool) -> Scenario:
+    """A deferred capability's toolset, which the model loads in `loads` runs and ignores in the others.
+
+    Its `calls` are, in order, the model requests (`model`) and its tool running.
+    """
+    calls: list[str] = []
+
+    class BillingToolset(FunctionToolset[None]):
+        def __init__(self) -> None:
+            super().__init__(id='billing-tools')
+
+            @self.tool_plain
+            def invoice_status() -> str:
+                calls.append('invoice_status')
+                return 'Invoice paid.'
+
+        # Entering a function toolset inside a Hatchet task would be a regression.
+        async def __aenter__(self) -> Self:  # pragma: no cover
+            raise AssertionError('Hatchet entered the deferred function toolset inside a task')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')
+        if not loads:
+            return ModelResponse(parts=[TextPart('Nothing to bill.')])
+        # The load's own return comes back too: answer only once the tool it reveals has returned.
+        if any(
+            isinstance(part, ToolReturnPart) and part.tool_name == 'invoice_status'
+            for message in messages
+            for part in message.parts
+        ):
+            return ModelResponse(parts=[TextPart('Invoice paid.')])
+        if 'invoice_status' in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('invoice_status', {}, tool_call_id='invoice')])
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'billing'}, tool_call_id='load')])
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        FunctionModel(respond),
+        name=name,
+        deps_type=type(None),
+        capabilities=[
+            Capability[None](id='billing', description='Billing.', toolsets=[BillingToolset()], defer_loading=True),
+            durability,
+        ],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenario]:
     continuation, continuation_model = _build_continuation(hatchet)
     CONTINUATION_MODELS.append(continuation_model)
@@ -1206,7 +1282,10 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'retry_after': _build_retry_after(hatchet),
         'durable_sleep': _build_durable_sleep(hatchet),
         'anonymous_capability': _build_anonymous_capability(hatchet),
+        'deferred_quiet': _build_deferred_capability(hatchet, 'deferred_quiet', loads=False),
+        'deferred_loading': _build_deferred_capability(hatchet, 'deferred_loading', loads=True),
         'json_argument': _build_json_argument(hatchet),
+        'computed_field_argument': _build_computed_field_argument(hatchet),
         'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
@@ -1270,64 +1349,10 @@ def _build_streams(hatchet: Hatchet) -> dict[str, StreamScenario]:
 @pytest.fixture(scope='module')
 def app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[App]:
     """An embedded Hatchet engine and a worker serving every durable task and child task in this module."""
-    # A data directory of its own, so the tests never share a database with a developer's embedded engine, and
-    # durable streams enabled for the tenant the engine creates in it. The engine reads the setting from the
-    # environment it inherits.
-    data_dir = tmp_path_factory.mktemp('hatchet') / 'postgres'
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv('SERVER_DEFAULT_TENANT_ENTITLEMENT_DURABLE_STREAMS', 'true')
-        embedded_config = EmbeddedHatchetConfig(
-            version=EMBEDDED_ENGINE_VERSION,
-            checksum=EMBEDDED_ENGINE_CHECKSUMS[embedded._sidecar_asset_name()],  # pyright: ignore[reportPrivateUsage]
-            postgres_data_dir=str(data_dir),
-        )
-        hatchet = Hatchet.from_embedded(ClientConfig(embedded=embedded_config))
-    app, workflows = _build_app(hatchet, tmp_path_factory.mktemp('workspace'))
-    # The worker installs its own signal handlers; put pytest's back once it's done.
-    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGQUIT)}
-    worker: Worker = hatchet.worker('pydantic-ai-test-worker', workflows=workflows)
-    # Wait for the worker to start its action listener process during setup, where its launch belongs to this
-    # module's fixture rather than to the first test.
-    listener_started = threading.Event()
-    start_listener = worker._start_action_listener  # pyright: ignore[reportPrivateUsage]
-
-    def start_action_listener() -> Any:
-        process = start_listener()
-        listener_started.set()
-        return process
-
-    worker._start_action_listener = start_action_listener  # pyright: ignore[reportPrivateUsage]
-    thread = threading.Thread(target=worker.start, daemon=True)
-    thread.start()
-    try:
-        # real-wait: waits for the Hatchet worker thread to start its action listener before the first test runs
-        assert listener_started.wait(READINESS_WAIT_TIMEOUT), f'Hatchet worker did not start: {worker.status}'
+    with embedded_hatchet_worker(
+        tmp_path_factory, lambda hatchet: _build_app(hatchet, tmp_path_factory.mktemp('workspace'))
+    ) as app:
         yield app
-    finally:
-        _stop_worker(worker, thread)
-        sidecars = list(embedded._active_sidecars)  # pyright: ignore[reportPrivateUsage]
-        hatchet.stop_embedded()
-        # TODO: `EmbeddedSidecar.stop()` leaves the sidecar's stdin pipe open; drop this once a release closes it.
-        for sidecar in sidecars:
-            if sidecar.process.stdin is not None:  # pragma: no branch
-                sidecar.process.stdin.close()
-        for sig, handler in handlers.items():
-            signal.signal(sig, handler)
-
-
-def _stop_worker(worker: Worker, thread: threading.Thread) -> None:
-    """Stop the worker started in `thread`, terminating its processes if a graceful exit doesn't finish."""
-    loop = worker._loop  # pyright: ignore[reportPrivateUsage]
-    if loop is None or not loop.is_running():  # pragma: no cover
-        return
-    exiting = asyncio.run_coroutine_threadsafe(worker._exit_gracefully(), loop)  # pyright: ignore[reportPrivateUsage]
-    try:
-        exiting.result(timeout=10)  # real-wait: how long a graceful exit gets before the worker is stopped by force
-    except TimeoutError:
-        # `_exit_forcefully` ends with `sys.exit`, so do what it does short of that.
-        worker._terminate_processes()  # pyright: ignore[reportPrivateUsage]
-        loop.call_soon_threadsafe(loop.stop)
-    thread.join(timeout=READINESS_WAIT_TIMEOUT)
 
 
 @pytest.fixture(autouse=True, scope='module')
@@ -1348,6 +1373,7 @@ def test_hatchet_durability_engine_spec_declares_how_durable_task_code_runs() ->
     """
     spec = HatchetDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
+    assert spec._records_unit_failures is True  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_agent_run_in_durable_task(app: App):
@@ -1361,6 +1387,7 @@ async def test_agent_run_in_durable_task(app: App):
 async def test_child_tasks_are_registered(app: App):
     """Every operation is a task with a valid Hatchet name; the agent's own `<agent>` toolset ID is escaped."""
     assert sorted(task.name for task in app.durability.workflows) == [
+        'weather__external_event.draw_key',
         'weather__function_toolset__-3c-agent-3e-.call_tool',
         'weather__function_toolset__-3c-agent-3e-.validate_args',
         'weather__model.cancel_suspended_response',
@@ -1371,45 +1398,19 @@ async def test_child_tasks_are_registered(app: App):
     ]
 
 
-async def _durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[V1DurableEventLogEntry]:
-    """The entries of a durable task's event log, which the SDK doesn't expose outside its REST client."""
-
-    def list_entries() -> list[V1DurableEventLogEntry]:
-        with hatchet.runs.client() as client:
-            return DurableTasksApi(client).v1_durable_task_event_log_list(
-                tenant=hatchet.runs.client_config.tenant_id, durable_task=task_external_id
-            )
-
-    return await anyio.to_thread.run_sync(list_entries)
-
-
-async def _finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
-    """Wait until Hatchet's OLAP tables hold a single-task run's final status, so `_durable_event_log` can find it.
-
-    `aio_result()` returns once the engine's core tables hold the result, but the event log endpoint finds the task
-    through the OLAP tables, which the engine fills afterwards, and answers 404 until then. The run's event stream
-    ends on the `workflow-run-finished` event the OLAP controller publishes once it has committed the task's final
-    status. Call this before `aio_result()`, while the run still has its child tasks to go: opened after the core tables
-    finalize the run, the stream ends at once on their status.
-    """
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
-            pass
-
-
 async def test_replayed_durable_task_reuses_child_results(app: App):
     """A durable task reset to after its child tasks replays their results instead of running them again.
 
     The run has a `timeout=`, so its deadline crosses into every child task's input, which Hatchet checks on replay.
     """
-    ref = await _start(app.run_weather, 'What is the weather?')
-    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
+    ref = await start(app.run_weather, 'What is the weather?')
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
     first = await ref.aio_result()
     requests, tools = app.calls.model_requests, list(app.calls.tools)
 
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
-    log = await _durable_event_log(app.hatchet, task_run.external_id)
+    log = await durable_event_log(app.hatchet, task_run.external_id)
     # The run's start time, then its two model requests and tool call.
     assert [entry.kind.value for entry in sorted(log, key=lambda entry: entry.node_id)] == ['MEMO', 'RUN', 'RUN', 'RUN']
     # Branch from after the last of them, so the durable task runs again and replays every one.
@@ -1421,6 +1422,105 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
 
     assert replayed == first
     assert (app.calls.model_requests, app.calls.tools) == (requests, tools)
+
+
+async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
+    """A new run records a marker where it first asks for a patch and takes it, and its replay finds the marker.
+
+    Not a VCR test: it pins the entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
+    scenario = app.replay_patch
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+    # The run's start time, a marker for each new patch, then the model request. The released patch records none.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'RUN']
+
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_replay_patch'] == first == {'output': 'done'}
+    assert scenario.calls == ['earlier=True', 'gated=True', 'model', 'earlier=True', 'gated=True']
+
+
+async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkeypatch: pytest.MonkeyPatch):
+    """A run recorded on code that took every patch without a marker replays along its old path, without errors.
+
+    Not a VCR test: it pins the entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
+
+    async def take_every_patch(self: HatchetDurability[None], patch_id: str) -> bool:
+        return True
+
+    scenario = app.replay_patch
+    with monkeypatch.context() as old_code:
+        old_code.setattr(HatchetDurability, '_patched', take_every_patch)
+        ref = await _trigger(scenario)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+    # No marker: the run's start time, then the model request.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'RUN']
+
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_replay_patch'] == first == {'output': 'done'}
+    # The replay kept the old path for the new patches, took the released one, and got the model response back from
+    # the recorded model request.
+    assert scenario.calls == ['earlier=True', 'gated=True', 'model', 'earlier=False', 'gated=False']
+    # And recorded no marker, which would have taken the model request's position.
+    after = await durable_event_log(app.hatchet, task_run.external_id)
+    assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
+        (entry.node_id, entry.kind.value) for entry in log
+    ]
+
+
+async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App, monkeypatch: pytest.MonkeyPatch):
+    """A patch asked just before one whose marker a run recorded finds that other marker there and is not taken.
+
+    The run was recorded on code that asked only `REPLAY_PATCH`, so at the position `EARLIER_PATCH` now asks for its
+    marker the engine holds `REPLAY_PATCH`'s: a memo of the same kind with another key. Not a VCR test: it pins the
+    entries Hatchet records and replays; the model is a `FunctionModel`.
+    """
+    real_patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
+
+    async def without_earlier_patch(self: HatchetDurability[object], patch_id: str) -> bool:
+        return True if patch_id == EARLIER_PATCH else await real_patched(self, patch_id)
+
+    scenario = app.replay_patch
+    with monkeypatch.context() as old_code:
+        old_code.setattr(HatchetDurability, '_patched', without_earlier_patch)
+        ref = await _trigger(scenario)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+    # The run's start time, `REPLAY_PATCH`'s marker, then the model request.
+    assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'RUN']
+
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_replay_patch'] == first == {'output': 'done'}
+    # The engine refused `EARLIER_PATCH`'s marker for the other key, and `REPLAY_PATCH` then found its own.
+    assert scenario.calls == ['earlier=True', 'gated=True', 'model', 'earlier=False', 'gated=True']
+    after = await durable_event_log(app.hatchet, task_run.external_id)
+    assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
+        (entry.node_id, entry.kind.value) for entry in log
+    ]
 
 
 async def test_model_error_keeps_its_type(app: App):
@@ -1501,7 +1601,7 @@ async def test_event_stream_of_cancelled_run(app: App):
 async def test_event_stream_of_retried_run_ends_with_its_result(app: App):
     """A failed attempt that Hatchet retries publishes no error, so subscribers get the retry's result."""
     app.retried_run.attempts.clear()
-    ref = await _start(app.retried_run.run)
+    ref = await start(app.retried_run.run)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await ref.aio_result()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1650,27 +1750,15 @@ def test_stream_agent_events_needs_event_stream(app: App):
         app.durability.stream_agent_events('run-id')
 
 
-async def _start(run: Standalone[Prompt, OutputT], prompt: str = 'hi') -> TaskRunRef[Prompt, OutputT]:
-    """Start one run of `run`, a durable task with the `_one_run_per_prompt` key.
-
-    The client sends a trigger again when it can't read the engine's reply, although the engine may have started the
-    run. The engine rejects the second trigger and names that run, so only one run records what it did.
-    """
-    try:
-        return await run.aio_run(Prompt(prompt=prompt), wait_for_result=False)
-    except IdempotencyCollisionError as collision:
-        return run.get_run_ref(collision.existing_run_external_id)
-
-
 async def _result(run: Standalone[Prompt, OutputT], prompt: str = 'hi') -> OutputT:
-    ref = await _start(run, prompt)
+    ref = await start(run, prompt)
     return await ref.aio_result()
 
 
 async def _trigger(scenario: Scenario) -> TaskRunRef[Prompt, dict[str, Any]]:
     """Forget what `scenario` saw and start one run of its durable task."""
     scenario.calls.clear()
-    return await _start(scenario.run)
+    return await start(scenario.run)
 
 
 async def _run(app: App, name: str) -> dict[str, Any]:
@@ -1736,11 +1824,13 @@ async def test_only_dynamic_tool_call_task_inputs_carry_the_discovered_fingerpri
     assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
 
 
-async def test_only_capability_operation_task_inputs_after_processed_history_carry_the_flag(app: App):
-    """A capability operation's task input carries the history processed flag only when it's set.
+async def test_capability_operation_task_input_from_2_82_decodes_without_the_history_processed_flag(app: App):
+    """A task input dispatched by 2.82.0 carries a `_history_processed` flag, which never reaches the run context.
 
-    Any other input is what it was before the flag was carried, and an input without it decodes as unset.
+    Not a VCR test: the claim is about decoding a task input, which only a 2.82.0 worker or a hand-built one carries,
+    and no provider request is involved.
     """
+    from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
 
     class BeforeModelRequest(AbstractCapability[Any]):
         id = 'before'
@@ -1756,17 +1846,20 @@ async def test_only_capability_operation_task_inputs_after_processed_history_car
     bound = next(cap for cap in leaf_capabilities(agent.root_capability) if isinstance(cap, HatchetDurability))
     declaration = bound._capability_declarations[('before', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
     transport = HatchetParameterTransports(bound).capability_operation(declaration)
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
 
-    unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
-    assert isinstance(unset.params, dict)
-    assert '_history_processed' not in cast(dict[str, Any], unset.params['serialized_run_context'])
-    assert not transport.load(unset, runtime=None).history_processed
+    task_input = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
+    assert isinstance(task_input.params, dict)
+    serialized_run_context = task_input.params['serialized_run_context']
+    assert isinstance(serialized_run_context, dict)
+    assert '_history_processed' not in serialized_run_context
+    serialized_run_context['_history_processed'] = True
 
-    processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
-    assert isinstance(processed.params, dict)
-    assert cast(dict[str, Any], processed.params['serialized_run_context'])['_history_processed'] is True
-    assert transport.load(processed, runtime=None).history_processed
+    params = transport.load(task_input, runtime=None)
+
+    assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
+    assert not hasattr(params.run_context, '_history_processed')
+    assert not params.history_processed
 
 
 async def test_mcp_app_tool_input_crosses_into_its_task(app: App):
@@ -1778,6 +1871,48 @@ async def test_json_tool_argument_crosses_into_its_task(app: App):
     """A `Json` argument crosses as JSON text again, so the tool's task validates it back to the parsed value."""
     assert await _run(app, 'json_argument') == {'output': 'total=3'}
     assert app.scenarios['json_argument'].calls == ['dict']
+
+
+async def test_computed_field_tool_argument_crosses_into_its_task(app: App):
+    """A model argument with a computed field and `extra='forbid'` revalidates in the tool's task.
+
+    A file item keeps the `media_type` and `identifier` its caller set.
+    """
+    assert await _run(app, 'computed_field_argument') == snapshot({'output': 'place=4, ship=n:8, show=image/png/i'})
+    assert sorted(app.scenarios['computed_field_argument'].calls) == snapshot(['ImageUrl', '_Order', 'list[_Order]'])
+
+
+async def test_computed_field_tool_argument_task_input_is_unchanged(app: App):
+    """The task input of a call whose argument has computed fields still carries them, as it did before they were
+    left out at revalidation, so a durable task recorded before that replays its child task with the same input.
+
+    Not a VCR test: no model request is involved, only the transport's dump of a call's arguments.
+    """
+
+    async def place(order: _Order) -> int:  # pragma: no cover - only its schema is used
+        return order.doubled
+
+    transports = HatchetParameterTransports(_bound_durability(app, 'computed_field_inputs'))
+    toolset = FunctionToolset[Any]([place], id='tools')
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['place']
+    tool_args = dump_function_call_args(transports, toolset, tool, {'order': _Order(qty=2)})
+    task_input = transports.function_call(toolset).dump(
+        ToolsetCallToolParams('place', tool_args=tool_args, ctx=ctx, tool=tool)
+    )
+    assert isinstance(task_input.params, dict)
+    assert task_input.params['tool_args'] == {'order': {'qty': 2, 'doubled': 4}}
+
+    # Arguments the schema rejects for anything but a computed field fail the task as they did, as do ones of a call
+    # whose task input didn't carry the tool's definition.
+    for args, call_tool in [
+        ({'order': {'qty': 'many', 'doubled': 4}}, tool),
+        ({'order': {'qty': 2, 'doubled': 4}}, None),
+    ]:
+        with pytest.raises(ValidationError):
+            await transports.prepare_function_call(
+                toolset, ToolsetCallToolParams('place', tool_args=args, ctx=ctx, tool=call_tool)
+            )
 
 
 async def test_file_shaped_tool_data_comes_back_as_data(app: App):
@@ -2170,12 +2305,12 @@ async def test_tools_of_capability_without_id_replay(app: App):
     """A tool from a capability without an `id` crosses under a key a replay reproduces, so its result is replayed."""
     scenario = app.scenarios['anonymous_capability']
     ref = await _trigger(scenario)
-    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
-    log = await _durable_event_log(app.hatchet, task_run.external_id)
+    log = await durable_event_log(app.hatchet, task_run.external_id)
     await app.hatchet.runs.aio_reset_durable_task(
         task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
     )
@@ -2183,6 +2318,38 @@ async def test_tools_of_capability_without_id_replay(app: App):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_anonymous_capability'] == first == {'output': '{"note":"noted"}'}
     assert scenario.calls == ['note']
+
+
+async def _child_task_count(app: App, scenario: Scenario) -> int:
+    """How many child tasks a run of `scenario`'s durable task started, from the durable task's event log."""
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await durable_event_log(app.hatchet, task_run.external_id)
+    return sum(entry.kind.value == 'RUN' for entry in log)
+
+
+async def test_deferred_capability_toolset_runs_in_tasks_only_once_loaded(app: App):
+    """Hatchet runs the tool only after the capability loads.
+
+    A provider cassette can't show which child tasks Hatchet records or whether a task enters the toolset.
+    """
+    quiet, loading = app.scenarios['deferred_quiet'], app.scenarios['deferred_loading']
+
+    # Only the model request, as a child task: nothing was listed, entered or run for the unloaded toolset.
+    assert await _child_task_count(app, quiet) == 1
+    assert quiet.calls == ['model']
+
+    loading_tasks = await _child_task_count(app, loading)
+    # The request that loads the capability comes before the toolset is entered or listed, and the tool, which only the
+    # load makes visible, runs after it.
+    assert loading.calls[0] == 'model'
+    assert loading.calls.count('invoice_status') == 1
+    # Three model requests (the load, the tool call, the answer) and the tool call's task, which the quiet run has none of.
+    assert loading_tasks >= 4
 
 
 async def test_run_cancelled_from_outside_publishes_no_outcome(app: App):
@@ -2387,6 +2554,42 @@ class _CutShortState:
     rejected: list[str] = field(default_factory=list[str])
 
 
+EARLIER_PATCH = 'pydantic_ai_test:earlier_change'
+REPLAY_PATCH = 'pydantic_ai_test:gated_change'
+# Released before Hatchet versioning, so runs recorded before then took it without a marker.
+RELEASED_PATCH = 'pydantic_ai:compacted_size'
+
+
+def _build_replay_patch(hatchet: Hatchet) -> Scenario:
+    """A run whose capability asks for `EARLIER_PATCH`, `REPLAY_PATCH` and `RELEASED_PATCH`, then makes a model request."""
+    calls: list[str] = []
+
+    class Gated(AbstractCapability[None]):
+        def durable_traits(self) -> DurableTraits:
+            return DurableTraits(replay_patches=(EARLIER_PATCH, REPLAY_PATCH, RELEASED_PATCH))
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            calls.append(f'earlier={await replay_patched(ctx, EARLIER_PATCH)}')
+            calls.append(f'gated={await replay_patched(ctx, REPLAY_PATCH)}')
+            if not await replay_patched(ctx, RELEASED_PATCH):  # pragma: no cover
+                calls.append('released patch refused')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('model')
+        return ModelResponse(parts=[TextPart('done')])
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(FunctionModel(respond), name='replay_patch', deps_type=type(None), capabilities=[Gated(), durability])
+
+    @hatchet.durable_task(
+        name='pydantic_ai_test_replay_patch', input_validator=Prompt, idempotency=one_run_per_prompt()
+    )
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        return {'output': (await agent.run(input.prompt)).output}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
+
+
 def _build_cut_short(hatchet: Hatchet) -> Scenario:
     """A `wrap_model_request` that cuts the model's stream short once it showed its first part, unless told to finish.
 
@@ -2446,10 +2649,10 @@ def _build_cut_short(hatchet: Hatchet) -> Scenario:
 
 async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
     """Reset the cut short scenario's durable task to after its last child task, and return what the replay returns."""
-    await _finished_in_olap(app.hatchet, workflow_run_id)
+    await finished_in_olap(app.hatchet, workflow_run_id)
     details = await app.hatchet.runs.aio_get_details(workflow_run_id)
     (task_run,) = details.task_runs.values()
-    log = await _durable_event_log(app.hatchet, task_run.external_id)
+    log = await durable_event_log(app.hatchet, task_run.external_id)
     await app.hatchet.runs.aio_reset_durable_task(
         task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
     )

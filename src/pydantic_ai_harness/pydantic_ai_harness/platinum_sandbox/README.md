@@ -244,10 +244,10 @@ The agent's commands send requests to `api.example.com` with any placeholder key
 | `secrets` | Names of organization secrets a new sandbox may spend. Default: `None`. An attached sandbox keeps the ones it was created with. See [Keep an API key out of the sandbox](#keep-an-api-key-out-of-the-sandbox). |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against, created if it is missing. Default: `'/workspace'`. `None` uses the template's own, `/` on `pt-base`. |
 | `env` | Environment variables every command gets, also on an attached sandbox. A new sandbox keeps them in its own environment too, so its commands still see them after a run with another `env`. Default: `None`. Nothing from your machine reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |
-| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. |
-| `path_authority` | Levels for some directories and files, overriding `authority` under them. The longest matching path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. A mapping gives directories and files their own levels, such as `{'.': 'none', 'AGENTS.md': 'operator'}`: `'.'` is the working directory (`'operator'` when left out), and the most specific path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 
-`client`, `working_dir`, `env`, `authority` and `path_authority` also apply when you reattach, and `destroy` uses `client`. The other options only shape a new sandbox.
+`client`, `working_dir`, `env` and `authority` also apply when you reattach, and `destroy` uses `client`. The other options only shape a new sandbox.
 
 ## Limits
 

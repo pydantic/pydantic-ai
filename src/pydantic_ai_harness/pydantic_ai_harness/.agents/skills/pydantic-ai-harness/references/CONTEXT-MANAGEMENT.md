@@ -292,7 +292,8 @@ default half the window), the rest are reduced by `still_matters` rank (summariz
 results are cut to `truncated_result_chars`), and the remainder dropped. Steps holding a user prompt
 are never dropped. `judge_capabilities` attaches capabilities to the internal judge agent (outer
 capabilities do not run on judge requests; built once at construction). All
-judge requests of one compaction count as one request; judgements are cached per instance by task and
+judge requests of one compaction count as one request, plus each further
+request a judge makes (a retry, say); judgements are cached per instance by task and
 step. Failures, `not_smaller` and the `request_limit` decline work as on `SummarizingCompaction`: only a
 `'manual'` compaction raises a judge error; wrap in `FallbackCompaction` to fall back there.
 
@@ -397,7 +398,7 @@ have run. A call core skipped once a final result was processed also sets it, th
 nothing marks it as skipped yet (#13390). `ResetNoticePart.work_log_incomplete` carries it, so later resets
 keep it set.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
-`<current_state>` frame after the notice; a string is recorded as the callable's output
+`<pyai:data kind="reset_compaction.state">` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
 an exception it raises fails the request. The span gets `compaction.reset.number`.
 
@@ -494,7 +495,8 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
   user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
   these. `Memory`'s `MemorySnapshotPart` counts as
-  pinned too: harness strategies keep it (provider-native compaction drops it).
+  pinned too: harness strategies keep it, and core adds the latest one back after any other compaction,
+  provider-native included.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.
@@ -598,6 +600,10 @@ handle or summary; the payload is part of the operation input, and a custom `Ove
 treat a repeated `write` of a key as an overwrite. Distinct from `ClampOversizedMessages`, which
 clamps model responses, not tool returns. With `CodeMode`, the limits apply to the `run_code` return,
 not to each tool call inside the script.
+In traces, a reduction sets `pydantic_ai.tool_output_limits.action`, `original_size`, `reduced_size` and
+`size_unit` on the call's `execute_tool` span. `fallback_from` names the band's action when it could
+not run: a failing store or summarizer, or `Truncate` or `Summarize` on a binary return. A
+`ToolReturn`'s `content` uses the `pydantic_ai.tool_output_limits.content.*` prefix.
 
 ## WarnOnCacheBusts
 
@@ -665,6 +671,8 @@ else the run raises `UserError`; the names `tool_search`, `tool_describe` and `t
 loses provider-side strict schema validation. Two merge into one (default `id='tool_bridge'`). It orders itself just inside `ToolSearch` and
 outside other wrappers (`SetToolMetadata`, `PrefixTools`); `CodeMode` wraps it. Recognize `tool_call` by its kind,
 `TOOL_CALL_KIND` (`tool_bridge.tool_call`, from `pydantic_ai_harness.tool_bridge`), not its name.
+With `defer_loading=True`, its wrapper is skipped until the model loads it: the agent's tools
+are offered directly, then move behind the dispatchers on the request after the load (moving the cached prefix once).
 
 ## LabelCrossModelHistory
 
@@ -709,8 +717,8 @@ capabilities = [
 
 `ConvertFiles` orders itself ahead of `FileUnderstanding` regardless of list order: a converted image is readable, so `FileUnderstanding` leaves it alone. Converted
 images are cached by content hash and target type (`max_cached`, `max_cached_bytes`, least recently used dropped first). Each
-conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
-`target_bytes` and `cache_hit`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
+conversion emits a `convert_file` span with `pydantic_ai.convert_files.source_media_type`, `target_media_type`, `source_bytes`,
+`target_bytes`, `cache_hit` and `outcome` (`converted` or `failed`); `error` only with `trace_include_content`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
 
 ## Media externalization (not a capability)
 

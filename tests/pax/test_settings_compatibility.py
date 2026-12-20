@@ -20,6 +20,7 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileWritte
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax import DEFAULT_PLUGINS, StreamRenderer
 from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
+from pydantic_ai_pax.builtin_plugins.browser import BrowserSettings
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
@@ -1069,6 +1070,23 @@ def test_saved_coder_declarations_keep_delegation_off(tmp_path: Path) -> None:
         'mine': {'sub_agents': True},
         'other': {},
     }
+
+
+@pytest.mark.parametrize('domains', [[], ['']])
+def test_saved_blank_browser_domains_fail_closed_and_are_kept(tmp_path: Path, domains: list[str]) -> None:
+    """A `browser` saved with no domains, which allowed no host, fails to load with a fix instead of allowing every host.
+
+    Not a VCR test: settings persistence and validation make no model request.
+    """
+    store = SettingsStore(tmp_path / 'settings.db')
+    settings = {'allowed_domains': domains}
+    declaration = {'id': 'browser', 'factory': 'pydantic_ai_pax.builtin_plugins.browser', 'settings': settings}
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('browser', json.dumps(declaration)))
+    [saved] = [plugin for plugin in store.plugins() if plugin.id == 'browser']
+    assert saved.settings == settings
+    with pytest.raises(ValidationError, match='Name at least one domain, or reset to allow every public host'):
+        BrowserSettings.model_validate(saved.settings)
 
 
 def test_database_without_requirement_tags_loads_unchanged(tmp_path: Path) -> None:
@@ -2538,7 +2556,12 @@ def test_database_from_before_folder_trust_keeps_its_settings_and_trusts_nothing
     store = SettingsStore(path)
     assert store.workspace_trust(tmp_path) is None
     store.set_workspace_trust(tmp_path, trusted=True)
+    assert not store.deferred_plugins('chat')
+    store.defer_plugin('chat', 'greeter')
     reopened = SettingsStore(path)
+    assert reopened.deferred_plugins('chat') == {'greeter'}
+    reopened.delete_plugin('greeter')
+    assert not store.deferred_plugins('chat')
     assert reopened.workspace_trust(tmp_path) is True
     assert reopened.overrides() == {'model': 'test'}
     with closing(sqlite3.connect(path)) as connection:
@@ -2554,10 +2577,10 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     previous = store.overrides()
     assert previous == {'display.thinking': False}
     assert store.load().input_bindings == InputBindings()
-    assert store.load().busy_delivery == 'after-turn'
+    assert store.load().busy_delivery == 'next-checkpoint', 'busy prompts steer by default'
     assert store.load().question_placement == 'picker'
     assert store.load().keyboard_labels == 'neutral', 'a store saved before input settings existed loads'
-    store.set('input.busy_delivery', 'next-checkpoint')
+    store.set('input.busy_delivery', 'after-turn')
     store.set('input.questions', 'composer')
     store.set('input.keyboard_labels', 'mac')
     store.set('input.question_submit', 'answer')
@@ -2565,7 +2588,7 @@ def test_input_preferences_roundtrip_and_unknown_settings_survive(
     reopened = SettingsStore(store.path)
     assert reopened.load().keyboard_labels == 'mac'
     assert reopened.load().question_submit == 'answer'
-    assert reopened.load().busy_delivery == 'next-checkpoint'
+    assert reopened.load().busy_delivery == 'after-turn', 'a saved after-turn outlives the new default'
     assert reopened.load().question_placement == 'composer'
     assert reopened.load().input_bindings == InputBindings(
         send='ctrl-s', steer='alt-enter', newline='shift-enter', question='f2', queue='f4'

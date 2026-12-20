@@ -74,6 +74,8 @@ target, to load it.
 
 `home_dir` also walks up, to that workspace directory inclusive, in place of the stopping point `walk_up` names. For a remote sandbox, use its home (for example `home_dir='/home/user'` on E2B), not the agent host's `Path.home()`. If `home_dir`, with its symlinks followed, is not an ancestor of the working directory, only the working directory is scanned.
 
+`exclude_files` names workspace files, matched after symlinks are followed, that the walk-up and nested traversal skip for the next of `filenames` in that directory, such as a home's `.claude/CLAUDE.md` that you load as a user-global file instead.
+
 Precedence is ancestor-first, workspace-last: broadest context first, most specific last. Files are deduped by content hash, so two ancestors with identical content load once. A file in an ancestor is labeled relative to the working directory, such as `../AGENTS.md`, not by its absolute path.
 
 #### Shared instruction symlinks
@@ -115,8 +117,7 @@ agent = Agent(
     capabilities=[
         LocalWorkspace(
             '.',
-            authority='none',
-            path_authority={str(home / '.claude' / 'CLAUDE.md'): 'operator'},
+            authority={'.': 'none', str(home / '.claude' / 'CLAUDE.md'): 'operator'},
         ),
         RepoContext(
             walk_up='repo_root',
@@ -228,24 +229,24 @@ the same note twice.
 
 Walk-up files become part of the agent's instructions, so the model gives them the same weight as the instructions you write yourself. That is what the strategy is for, and it means the working directory and every directory the walk-up reaches (`home_dir`, the repository root for `walk_up='repo_root'`, or every ancestor for `'all'`) should hold only instruction files you would put in your own instructions.
 
-Whatever the workspace's [authority](../workspace.md#workspace-authority), the walk-up reads each file at its own level, `Workspace.authority_of(path)`. A file above the working directory gets the level of the `path_authority` entry covering it, or else the workspace's own level, so a plain workspace loads its ancestors' files as before. Only files at `'operator'` go in the instructions:
+Whatever the workspace's [authority](../workspace.md#workspace-authority), the walk-up reads each file at its own level, `Workspace.authority_of(path)`. A file above the working directory gets the level of the `authority` mapping entry covering it, or else the workspace's own level, so a plain workspace loads its ancestors' files as before. Only files at `'operator'` go in the instructions:
 
 - The working directory's own file below `'operator'` is named in the instructions, by its configured name, and the model reads it with its file tools, so its contents reach it as tool output.
 - An ancestor's or extra source's file below `'operator'` is sent as a `ContextFilePart` with the run's first request: repository data on the user channel, with a note saying who wrote it. It's sent again when its text changed, and put back on the next request when a compaction drops it.
-- When the workspace or a `path_authority` entry puts any file in the working directory below `'operator'`, or the walk-up loads an instruction file below it, the instructions leave out the sentence on how nested instruction files relate ("the more deeply nested one takes precedence"), which would rank repository files over the operator's.
+- When the workspace or an `authority` mapping entry puts any file in the working directory below `'operator'`, or the walk-up loads an instruction file below it, the instructions leave out the sentence on how nested instruction files relate ("the more deeply nested one takes precedence"), which would rank repository files over the operator's.
 
-Give the operator's own files above an untrusted checkout their level with `path_authority`, such as `LocalWorkspace('./checkout', authority='none', path_authority={'~/AGENTS.md': 'operator'})`.
+Give the operator's own files above an untrusted checkout their level in an `authority` mapping, such as `LocalWorkspace('./checkout', authority={'.': 'none', '~/AGENTS.md': 'operator'})`.
 
 Authorize a directory containing only trusted instruction files, such as
 `/opt/agent-context`, rather than `/` or your entire home directory. A repository's
 instruction symlinks can select any readable file beneath an authorized root,
 not just the file you originally linked.
 
-Nested files are different: the model chooses which directories to read, and those can include vendored code or a checkout someone else wrote. Their contents and paths are data read from the workspace, so they reach the model as a user message, not as instructions. A `'pointer'` note is a `ContextFilePathPart` that sends the file's path in a `<context_file_path>` tag, with a note in the application's voice asking the model to read the file if it's relevant (a system message where the model supports one mid-conversation, and `<system>`-tagged user text otherwise). Both kinds of note carry a `WorkspaceSource`: for a workspace the operator doesn't control, it has no authority, and the note also says the file was written by its author, not by the user or the application.
+Nested files are different: the model chooses which directories to read, and those can include vendored code or a checkout someone else wrote. Their contents and paths are data read from the workspace, so they reach the model as a user message, not as instructions. A `'pointer'` note is a `ContextFilePathPart` that sends the file's path in a `<pyai:data kind="repo_context.context_file_path">` frame, with a note in the application's voice asking the model to read the file if it's relevant (a system message where the model supports one mid-conversation, and `<system>`-tagged user text otherwise). Both kinds of note carry a `WorkspaceSource`: for a workspace the operator doesn't control, it has no authority, and the note also says the file was written by its author, not by the user or the application.
 
 Walk-up files are wrapped in `<context-file path="...">` tags in the instructions. The `<` of every opening or closing `<context-file>` tag inside a file, and of every framing tag Pydantic AI writes (`<system>`, `<pyai:context>`, `<pyai:tool_result>` and the rest), is escaped as `&lt;`, and the path is HTML-escaped, so a file stays inside its own block.
 
-A `'contents'` note is a `ContextFilePart` that sends the file in a `<context_file path="...">` tag, with the path HTML-escaped. The file goes out as written: an opening or closing `<context_file>` tag in it, or text that looks like one of Pydantic AI's frames, such as a `<system>` tag, gets a note saying the file's author wrote it, so a file stays inside its own block. Find either kind of note in history by its type.
+A `'contents'` note is a `ContextFilePart` that sends the file in a `<pyai:data kind="repo_context.context_file" path="...">` frame, with the path HTML-escaped. The file goes out as written: an opening or closing `<pyai:data>` tag in it, or text that looks like one of Pydantic AI's frames, such as a `<system>` tag, gets a note saying the file's author wrote it, so a file stays inside its own block. Find either kind of note in history by its type.
 
 ### Pinning accepted files
 
@@ -283,6 +284,7 @@ RepoContext(
     walk_up='repo_root',            # None | 'repo_root' | 'all': how far above the working directory to look
     root_markers=('.git',),         # what marks the repository root for walk_up='repo_root'
     home_dir=None,                  # str | Path | None: walk up to this workspace dir, inclusive
+    exclude_files=(),               # files the walk-up and nested traversal skip
     filenames=('AGENTS.md', 'CLAUDE.md'),  # one per directory: the first that exists
     autoload_instructions=True,     # Strategy 1
     autoload_symlink_roots=(),      # authorized external target roots for Strategy 1 only
@@ -317,7 +319,7 @@ Nested traversal now sends a nested instruction file again when it changed since
 
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. These reads are not traced separately. Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](../logfire.md#workspace-spans). Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
 
 ## Further reading
 

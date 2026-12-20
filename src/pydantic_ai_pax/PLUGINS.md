@@ -155,7 +155,8 @@ readable only by you. Do not put secrets in it: write `$VAR` or `${VAR}` in an
 `env` or `headers` value and Pax fills it from its own environment when it
 connects, so the file holds only the reference; a server whose variable is
 unset shows as `error` until you set it. Stdio server stderr goes to `mcp_logs/NAME.log` next to
-`mcp.json`, which `/mcp logs` reads and `/mcp remove` deletes. The file shape is:
+`mcp.json`, which `/mcp logs` reads and `/mcp remove` deletes. A log over 1 MB moves to `NAME.log.1` when
+the server next starts, replacing the previous one. The file shape is:
 
 ```json
 {"servers": {"local": {"type": "stdio", "command": "uvx", "args": ["my-mcp-server"], "env": {"TOKEN": "$MY_TOKEN"}},
@@ -192,8 +193,9 @@ Without a `description`, the catalog line is `Tools from the NAME MCP server.`, 
 it stays the same when the server connects or fails: the catalog is part of the
 agent's instructions, so it never carries the server's own instructions or title.
 Write a `description`: the agent decides whether to load the server from it.
-A server below `"operator"` authority is listed as `Tools from the NAME MCP server.`
-instead, whatever its `description` (see below). `/mcp tools NAME` lists the tools either way.
+A server below `"operator"` authority is not in the catalog: its entry goes out as a block
+of framed data at the server's authority, reading `Tools from the NAME MCP server.` whatever
+its `description` (see below). `/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -246,8 +248,10 @@ that names a file there, such as the script in `python scripts/server.py` or
 `uv run server.py`. A change to one unloads the servers the same way. That
 includes a file the server writes, such as `./data.db` in
 `--db-path ./data.db`: keep such a file outside the repository, or pass it in
-one word, as in `--db-path=./data.db`, which names no file and is not checked. In the `/mcp` menu, trust
-covers the bytes you reviewed, not the file as it is when you accept.
+one word, as in `--db-path=./data.db`, which names no file and is not checked.
+A file accepted before Pax checked the files its servers run shows as untrusted
+until you accept it again. In the `/mcp` menu, trust covers the bytes you
+reviewed, not the file as it is when you accept.
 A symlinked project file or `.pax`/`.clai` folder is never trusted, so a
 repository cannot point at a file you trusted elsewhere. `/mcp stop` on a
 project server lasts for the session; edit the project file to change it
@@ -261,19 +265,27 @@ Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
 authority what the server adds mid-conversation, such as its instructions, has with
 the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
-instructions. An on-demand server below `"operator"` is listed in the catalog as
-`Tools from the NAME MCP server.`, not by its `description` or its own instructions.
-An unrecognized value is an error. Its tool names and descriptions
-still reach the model as the server wrote them.
+instructions. An on-demand server below `"operator"` is left out of the catalog: its entry goes out as
+framed data at its authority, reading `Tools from the NAME MCP server.` rather than its
+`description` or its own instructions, and the model still loads it by its id.
+An unrecognized value is an error. Below `"operator"` (at `"user"` or `"none"`), the server's tool
+names and descriptions don't reach the model as tool definitions either: it gets
+one `call_mcp_<hash>_tool` gate tool (named by a hash of the server id, which stays out of tool definitions) and the server's tools as a catalog sent as data.
+Because the model calls them through that gate tool, the server's tools are no longer
+callable from code mode's `run_code` or through `ToolBridge`.
 
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
 field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
-in an untrusted or undecided folder, `"operator"` in a trusted one. Outside a Git
-repository, a file Pax finds in a folder above the session's is also capped at that
-folder's own decision, so trusting a subfolder doesn't extend to it. Omitted, it has
-as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
+in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
+`.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
+up to the repository root, Pax uses the session
+folder's trust level, even when a `/workspace` conversation runs in a sandbox.
+Outside a Git repository, a file Pax finds in a parent
+folder is also capped by that folder's own trust decision. Trusting a subfolder
+doesn't extend trust to its parents. If you omit `authority`, the server gets the
+maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.
@@ -738,6 +750,10 @@ Each entry takes:
 - `tools` (tool events only): run only for these tool names; every tool when
   left out.
 - `timeout`: seconds, `60` by default, before the command is stopped.
+- `pin`: in a project's table, run a list command's program or script from a copy of
+  the approved bytes; off by default (see below). A string command, or your own
+  table, cannot set it, and Pax 0.81 and earlier reject a project table that sets
+  it, so they do not start in that repository.
 
 Commands run one after another in the session's folder. A project's list
 command whose program is a relative path containing a `/`, such as
@@ -792,10 +808,25 @@ approving again after every edit too: pass a file the agent edits through a
 that appeared since, does not start: it is reported as a failed command, or for
 `before_tool` as a blocked one, which stops the call instead of letting it
 through. The check runs just before the start, so a change landing between the
-two is not caught. Nor does the approval cover a program outside the project,
+two is not caught, unless a list command sets `"pin": true`. Its program, or
+else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
+PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
+private copy of the bytes checked, made with the rest of its folder and its
+subfolders (keep a pinned script in a small folder of its own) unless that is
+the project's top folder. Pinning holds or refuses: a pinned command does not
+run, refused like a changed file, when it has no such program or script, as with
+an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e` inside
+instead), or when its program or script is a symlink. The copies are in Pax's
+state folder under `hooks/`, removed once the command ends; one left by a Pax
+that was killed mid-run can be deleted. A pinned script's `$0` or `__file__` is
+its copy's path, so a script that finds the project or a top-level sibling from
+its own path, or a program that finds files beside it, such as
+`.venv/bin/python`, breaks when pinned. Nor does the approval cover a program
+outside the project,
 such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
 it, such as a module it imports, or a path a shell string builds at run time. A
-table cannot be approved while one of its programs is missing or unreadable. Pax remembers one approved project table at a time, and
+table cannot be approved while one of the project files its commands run is
+missing or unreadable. Pax remembers one approved project table at a time, and
 it runs only in sessions whose project file declares that very table. Headless
 runs use the same approval, so they only run a project table you already
 approved. A project cannot list the hooks plugin's module in its `plugins`,
@@ -1365,6 +1396,27 @@ file. Reloading a disabled plugin is rejected; enable it first. Drop-in entry
 modules are compiled from current source. Installed modules use `importlib.reload`,
 which can retain globals removed from source; initialize plugin state explicitly.
 
+A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
+have sent anything, is part of the instructions every request carries. One that loads once the
+conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live
+session's change) is bound as an [on-demand
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
+loads from code on the next prompt: its instructions are appended to the conversation. On
+`--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
+conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
+this conversation was closed, Pax has no record of its load here. Resuming can then add its
+instructions to the standing prompt and change the cached prefix. The same applies to a fork whose
+history ends before the load. Reloading it appends what changed; disabling it appends a withdrawal
+note, which doesn't remove the earlier text from the history. Only a capability that contributes
+instructions alone joins the group; one returned as a function, deferred itself, with tools,
+declaring a class authority below operator, or overriding any hook stays bound as before, since a
+group member's hooks apply only while the group is loaded. A `Capability`'s `@capability.state`
+keys join the group with it too, and are stated once the group loads. An instance lowered via `with_authority`
+can join, but its instructions still arrive as framed data. Unloading or reloading a plugin loaded
+before the conversation began still changes the instructions. With `--agent`, an agent that has no
+on-demand capability gains the `load_capability` tool when the first such group is bound, which
+moves the prefix once.
+
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.
 Keep the worktree if asked to remove it. Exit removes a clean `--worktree` checkout with no
@@ -1412,9 +1464,9 @@ settings using the former import paths are redirected to the new modules.
 |---|---|---|---|
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
-| `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
+| `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{"questions": true, "question_timeout_seconds": null}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
-| `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
+| `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
 | `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
@@ -1662,8 +1714,9 @@ hides harness's run-start warning about them. A skill directory or `SKILL.md`
 that cannot be read is skipped with a notice, and the other skills still load.
 Any other error reading the folders when `coder` loads prints
 `Skills are off: ...` and leaves skills out of runs in the launch directory; a
-run elsewhere still loads its own, and if those fail it warns `Skills are off:
-...` and leaves skills out of that run only. The
+run elsewhere still loads its own, and if those fail it emits a Python warning
+(`Skills are off: ...`, written to `pax.log` during an interactive session when
+warnings are enabled) and leaves skills out of that run only. The
 setting is tagged `coder-skill-folders`, so a Pax build without it
 ignores a saved value instead of failing to load `coder`.
 
@@ -1708,7 +1761,7 @@ Saved settings that need features absent from this build use defaults; see
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and the filenames Codex and Claude Code read: one instruction file per directory,
-the first of `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md`. In a trusted folder, where it loads the
+the first of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, and `.claude/CLAUDE.md`. In a trusted folder, where it loads the
 working directory's file, it also tells the model the files are already in its context (and, with
 `nested_traversal` on and `nested_inject` set to `contents`, that a subdirectory's are added when it
 works there), as `Coder` does for the `RepoContext` it bundles. Its settings:
@@ -1907,14 +1960,20 @@ it. See [Keyboard setup](docs/reference.md#keyboard-setup).
 Drag over the question, its header, or an option, or double- or triple-click one, to
 select text; releasing copies it to the clipboard without choosing an answer. Transcript
 text remains selectable too.
-`/plugins disable ask_user` takes the tool away, and a session without a terminal, such as
-`pax --web` or piped output, never gets it. While the [`web` plugin](#web-this-session-in-your-browser)
-is loaded, it asks the questions instead, in the browser and this picker at once.
+`/plugins disable ask_user` takes the tool away and the approval picker with it, and a session
+without a terminal, such as `pax --web` or piped output, never gets the tool. Settings: `questions`
+(default `true`; `false` keeps the approval picker but offers no `ask_user_question`, for a session
+nobody watches) and `question_timeout_seconds` (default empty, wait for an answer; harness
+`AskUser.timeout`, per `ask_user_question` call, which never applies to approvals). They apply to
+this picker only: while the [`web` plugin](#web-this-session-in-your-browser) is loaded, it asks the
+questions instead, in the browser and this picker at once, and its own `ask_user` setting decides
+whether the model may ask.
 
 The same picker asks about the calls [`/permissions`](docs/reference.md#permissions) holds: the plugin also binds
 `runtime/permissions.py`'s `approval_handler`, an `ApprovalHandler` (a core `HandleDeferredToolCalls`) whose handler
-is harness `approval_ask`, which puts each held call to the answerer as a question with `Approve`, `Approve for this
-session`, and `Deny`; a typed answer denies the call with it as the reason. The held command is printed in full above the
+uses harness `ask_permissions` to put each held call to the answerer as a question with `Approve`, `Approve for this
+session`, and `Deny`. A typed answer denies the call with that reason. For `auto` reviews, the session remembers
+commands you deny in this conversation, even after compaction. The held command is printed in full above the
 picker first, since the picker cuts its question to the rows it has (`TerminalAnswerer.ask_approval`); a
 replacement approver should show it in full too. A replacement for this plugin that should answer approvals binds
 `approval_handler` with its own approver; without one, held calls are denied. With `input.questions=composer`,
@@ -2297,16 +2356,17 @@ Pax with a `model` option still load; the option is ignored.
 
 A local path is checked out from that repository. A URL is cloned once into
 `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/clones/` and fetched again for each new workspace, with
-your own Git credentials; a REF names `origin`'s branch first. The new branch tracks nothing, so the
+your own Git credentials; a REF names `origin`'s branch first. Destroying the last workspace checked out
+from a clone deletes the clone, unless a branch, tag, stash or detached `HEAD` there holds commits no remote branch has, or Git cannot tell. The new branch tracks nothing, so the
 first push names its remote branch.
 
 **The registry.** Each workspace has a folder in `$XDG_STATE_HOME/pydantic-ai-pax/workspaces/registry/`
-(`~/.local/state/...` by default), readable by you alone, holding `workspace.json`: kind,
+(`~/.local/state/...` by default), readable by your account alone, holding `workspace.json`: kind,
 repository, ref, branch, folder, creation time, teardown, and `conversation`, the saved session the
 orchestrator runs there, if any. Every Pax reads the same folders, so a workspace made in one
 session can be destroyed from another. `destroy` removes only a checkout named after the workspace
-directly inside the folder it was made in, through `git worktree remove`, which also refuses
-anything that is not a worktree. A `create` whose record fails to save, or is cancelled, removes its
+directly inside the folder it was made in, and only when `git worktree list` shows that folder as a
+linked worktree, through `git worktree remove`. A `create` whose record fails to save, or is cancelled, removes its
 checkout and deletes its new branch.
 
 **From another plugin.** `pydantic_ai_pax.builtin_plugins.workspaces` exports `Workspaces`, what
@@ -2367,8 +2427,8 @@ neither waits for nor cancels it; a later run that prompts the same workspace ta
 | `session_wait(workspace, timeout=300)` | wait, up to an hour, until the turn ends (then its final answer, or its error), the session asks something, or an approval first waits for you; also names the other workspaces this run prompted that are still busy |
 | `session_interrupt(workspace)` | stop the running turn |
 | `session_answer(workspace, request, answers=None)` | answer a question request, not an approval (below); no `answers` declines |
-| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, live state (`no` when not live), archived |
-| `sessions_archive(ids)` | archive them, closing an idle live one first as the sidebar does, reporting each one archived and each refused (the current session, busy ones) with the reason |
+| `sessions_find(query='', project='', older_than_days=None, include_archived=False, limit=50)` | saved sessions of every project, from `host.sessions`, as a table: ID, title (with `(from Claude Code)` or `(from Codex)` for an imported one), project, worktree, last active, live state (`no` when not live), archived; `(kept open)` after the title marks a session the terminal or a page shows, or the launch or default one |
+| `sessions_archive(ids)` | archive them, closing an idle live one first as the sidebar does, reporting each one archived and each refused (`(kept open)` ones, busy ones) with the reason |
 | `sessions_unarchive(ids)` | list them again |
 
 **Cleaning up sessions is archiving.** Archiving can be undone, so it needs no confirmation; the
@@ -2379,7 +2439,11 @@ that of a workspace the orchestrator made. Each change refreshes the sidebar.
 **Destroying asks you.** `workspace_destroy` refuses until an `ask_user_question` answer in the
 orchestrator's current turn picked the option `Destroy ID`, without `Keep ID`, for that workspace;
 the model is told to ask that way. Its questions show only in the orchestrator chat and only you
-answer them there, never the terminal, so the model cannot give the answer itself.
+answer them there, never the terminal. An answer saved in the chat file from an earlier turn
+counts for nothing.
+A workspace's session can write the saved chat file and the
+registry like any file of yours, so outside `/permissions full` a session's write to either asks you
+first, and under `full` it does not.
 `session_start` and `session_send` send prompts only: a `/command` would run in the workspace's
 session with no one there to confirm it (`/worktrees destroy` there, for one), and a `!` shell line
 runs only in the terminal, so the tools refuse both before starting a session, and the model asks you
@@ -2397,8 +2461,8 @@ you. It still sends the session prompts and reads its output, which can steer th
 Problems (an unknown workspace, a session that cannot be followed) come back as `Error: ...` lines
 rather than failing the run.
 
-**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by you
-alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
+**Its conversation** is one file, `$XDG_STATE_HOME/pydantic-ai-pax/orchestrator.json`, readable by your
+account alone, in Pydantic AI's message-history JSON. It survives a reload and a restart and never shows
 among the saved sessions or in `/resume`. Every Pax with the web UI has the same chat: each turn
 starts from the file as it is then, which an open page catches up to, and saves it when it ends,
 unless another Pax changed the file meanwhile: that turn then fails and is not kept, rather than
@@ -3128,7 +3192,8 @@ cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
 also when a hostname resolves to one; so are `file:` URLs. By default, this also
 means the browser cannot open a local development server (see
 `block_private_addresses` below). `allowed_domains`
-narrows it further, to the sites you list and their subdomains:
+narrows it further, to the sites you list and their subdomains (name at least one;
+leave it unset to allow every public host):
 
 ```text
 /plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
@@ -3220,16 +3285,13 @@ Each budget takes these keys:
 
 | Key | Meaning |
 |---|---|
-| `window` | `run` (one prompt, with its tool calls and retries, but not its delegated tasks) or `conversation`; required |
+| `window` | `run` (one prompt, with its tool calls, retries and delegated tasks) or `conversation`; required |
 | `usd` | ceiling in US dollars, as a string or a number |
 | `tokens` | ceiling in total tokens |
 | `name` | tells apart two budgets on one window, such as a strict and a loose one |
 
-A task the model delegates with `delegate_task` runs as its own run and conversation, so it is not
-charged to the prompt or conversation that started it: a `self` delegate gets an allowance of its own,
-and a named agent that doesn't inherit `spend_limits` has none. One prompt that delegates can
-spend past its `run` ceiling. Turn delegation off (`/plugins configure coder`, `sub_agents`) to
-keep every request under one budget.
+A task the model delegates with `delegate_task` is charged to the prompt and conversation that
+started it, whichever agent runs it, so one prompt and its delegated tasks share one `run` budget.
 
 A budget with neither ceiling only counts. `day`, `month` and `total` windows are refused when you
 save them: Pax keeps the counters in memory, so their counts would start again from zero whenever
@@ -3366,7 +3428,7 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/plugins list` | show every plugin and whether it is on |
 | `/plugins add NAME module[:Class] [JSON]` | save it and load it now |
 | `/plugins add GIT_URL` | clone a trusted repository and load its plugin (in a Pax session only); see [where plugins live](#where-plugins-live) |
-| `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration |
+| `/plugins remove NAME` | forget an installed declaration, keeping any Git checkout on disk; persistently disable a drop-in (delete its file yourself to remove it); reset a built-in or project-declared plugin to its declaration. Removing a built-in, a module declaration (loaded or not), or a loaded Git or project plugin also forgets the key choices and sign-ins its `credentials` lists, which `disable` keeps; a drop-in removal is a disable, so it keeps them |
 | `/plugins enable NAME` / `disable NAME` | load or unload, remembered across restarts; enabling (like `add`) opens the plugin's settings menu if it has one |
 | `/plugins configure NAME` | open a loaded plugin's settings menu, if it has one (in a Pax session only); `enable` and `add` open it too |
 | `/plugins reload NAME` | re-import the file and load it again (in a Pax session only; does not fetch Git updates) |
@@ -3430,6 +3492,11 @@ How to write a plugin, everything it can declare, and how to test it: see
 [Writing Pax plugins](docs/writing-plugins.md). Defining a plugin class checks it: a `scope`
 other than `'session'` or `'process'` raises `ValueError`, and a `Plugin[...]` settings argument
 that is not a pydantic `BaseModel` raises `TypeError`. Every moment's event but `TurnStart` is frozen.
+For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus each batched
+follow-up) and `on_turn_end` fires once with `TurnEnd.text` set to the accepted entries joined by
+`\n`; any extra entry whose `TurnStart` fired but that does not join the batch (cancelled, failed,
+blank, overridden, or edited/removed while hooks awaited) gets a matching
+`TurnEnd(outcome='cancelled')` and, if still queued, runs on its own turn later.
 
 ## OpenAI- and Anthropic-compatible servers
 
@@ -3437,7 +3504,9 @@ Open `/model add`, choose `openai-compatible` for a server with OpenAI's Chat Co
 
 An `openai-compatible` model retries each failed request up to 5 times, with exponential backoff and jitter. Besides the usual transient errors (408, 409, 429, 5xx, and connection errors), it retries 403, which a gateway in front of the server, such as Cloudflare, can return under load even for a valid key. A 401 fails at once, and a key that keeps getting 403 fails after the last retry. An `anthropic-compatible` model uses the Anthropic SDK's default retries, which do not retry 403, and refuses to run while `ANTHROPIC_CUSTOM_HEADERS` is set, since the SDK would send those headers, which may hold another service's token, to this server.
 
-`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`.
+An `openai-compatible` model gets Pydantic AI's [OpenAI-compatible model profile](https://ai.pydantic.dev/models/compatible-apis/#other-endpoints), picked from the model name.
+
+`vllm` is the deprecated earlier name of `openai-compatible`: saved `vllm` connections, `/login vllm@PROFILE`, and `vllm:` models keep working, and `/model add` offers a saved `vllm` connection to reuse for `openai-compatible`. A `vllm:` model keeps vLLM's model profile, which sends no file content parts and sends `include_reasoning: false` when thinking summaries are off.
 
 ## openrouter connection
 

@@ -57,7 +57,7 @@ def test_capability_repr_hides_command_environment() -> None:
         ),
         ({'env': {'A=B': 'c'}}, r'^`env`: env keys must be non-empty without `=` or NUL'),
         ({'env': {'PORT': 3000}}, r'^`env`: env keys and values must be strings\.$'),
-        ({'path_authority': {'~/repo': 'none'}}, '`~` is not expanded'),
+        ({'authority': {'~/repo': 'none'}}, '`~` is not expanded'),
     ],
 )
 def test_invalid_settings_fail_at_construction(settings: dict[str, Any], message: str) -> None:
@@ -267,7 +267,6 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'secrets': ['search-api'],
         'working_dir': '/work',
         'env': {'FOO': 'bar'},
-        'authority': 'user',
-        'path_authority': {'vendor': 'none'},
+        'authority': {'.': 'user', 'vendor': 'none'},
     }
     assert PlatinumSandbox[None].from_spec(**spec_fields) == PlatinumSandbox[None](**spec_fields)

@@ -64,11 +64,13 @@ CodeModeBackend = Literal['monty', 'ipython']
 CODE_MODE_BACKENDS: tuple[CodeModeBackend, ...] = get_args(CodeModeBackend)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
-INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md')
+INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md', '.claude/CLAUDE.md')
 """Per directory, the first that exists: Codex reads `AGENTS.override.md`, then `AGENTS.md`, one file per directory.
 
-https://learn.chatgpt.com/docs/agent-configuration/agents-md
+https://learn.chatgpt.com/docs/agent-configuration/agents-md and https://code.claude.com/docs/en/memory
 """
+CLAUDE_GLOBAL_FILE = '~/.claude/CLAUDE.md'
+"""Claude Code's user-global file: only `global_files` loads it, never the walk-up as `~`'s `.claude/CLAUDE.md`."""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.claude/CLAUDE.md',
     '~/.agents/AGENTS.md',
@@ -193,11 +195,12 @@ class Settings(BaseModel):
         description='Keyboard labels only: neutral, mac or pc. Does not detect SSH keys.',
     )
     busy_delivery: BusyDelivery = Field(
-        default='after-turn',
+        default='next-checkpoint',
         description=(
-            'Busy composer prompts: after-turn queues a separate turn; next-checkpoint uses native steering '
-            'after current tool work, before the next feasible model request. Mixed queues and saved edits ask '
-            'whether to steer or keep queue position. Commands retain their own routing.'
+            'Busy composer prompts: next-checkpoint steers them in after current tool work, before the next '
+            'feasible model request, and the steer key queues one after the turn instead; after-turn queues a '
+            'separate turn, and the steer key steers. A prompt the run refuses is queued after the turn. '
+            'Commands retain their own routing.'
         ),
     )
     question_submit: QuestionSubmit = Field(
@@ -267,9 +270,10 @@ class Settings(BaseModel):
     permissions: PermissionMode = Field(
         default='auto',
         description=(
-            'What runs without asking: full runs everything; auto asks before commands that delete, push, '
-            "install, or reach the network, always asks before changes to Pax's own settings, and gives run_code "
-            'the workspace read-only; read-only asks before every file write and command. /permissions sets it.'
+            'What runs without asking: full runs everything; auto has a reviewer model check commands and asks only '
+            'about those it flags as destructive or that delete, push, install, or reach the network, always asks '
+            "before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace "
+            'read-only; read-only asks before every file write and command. /permissions sets it.'
         ),
     )
     instructions: str = Field(

@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TypeAlias
 
+import anyio
+
 
 class Interrupts:
     """Cancel one operation, or request exit on a second press within two seconds."""
@@ -97,8 +99,13 @@ class Interrupts:
                 # `CancelledError` here is always external and must propagate.
                 await asyncio.wait({task})
             except asyncio.CancelledError:
-                task.cancel()
-                await asyncio.wait({task})
+                cancel(False)
+                # Wait out its cleanup without cancelling it again, which would pierce a shield it holds. The shield
+                # stops anyio re-cancelling this wait on every await; a plain `Task.cancel` still lands and is absorbed.
+                with anyio.CancelScope(shield=True):
+                    while not task.done():
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.wait({task})
                 raise
             if interrupted and task.cancelled():
                 return False

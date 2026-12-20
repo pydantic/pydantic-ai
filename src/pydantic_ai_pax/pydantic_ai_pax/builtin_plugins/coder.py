@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unicodedata
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
@@ -50,7 +51,9 @@ from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is
 from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
+from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import INSTRUCTION_FILENAMES
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
@@ -66,6 +69,7 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
+    ClampOversizedParts,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -301,6 +305,37 @@ class CoderSettings(BaseModel):
             if relative:
                 libraries.extend((parent / folder).as_posix() for parent in parents for folder in folders)
         return list(dict.fromkeys(libraries))
+
+
+def _below_home(value: str, *, home: Path) -> bool:
+    """Whether `value` is a `~/` folder inside `home`: not `home` itself (`~/`), nor outside it (`~/../shared`)."""
+    if not value.startswith('~/'):
+        return False
+    folder = Path(os.path.normpath(home / value[2:]))
+    return folder != home and folder.is_relative_to(home)
+
+
+def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
+    """The files in your home that an untrusted folder's `LocalWorkspace` keeps at `'operator'` authority.
+
+    That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
+    (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
+    Codex's global `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they
+    belong to whoever put them there.
+    """
+    # The skill and agent folders under `home`, which are yours whatever the folder you work in.
+    skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
+    agents = [_expand_home(value, home=home) for value in settings.agent_folders if _below_home(value, home=home)] + [
+        (home / f'{prefix}/{value}').as_posix()
+        for value in settings.agent_folders
+        if is_folder_name(value)
+        for prefix in ('.agents', '.claude', '.codex')
+    ]
+    return [
+        *dict.fromkeys([*skills, *agents]),
+        *(str(home / name) for name in INSTRUCTION_FILENAMES),
+        str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
+    ]
 
 
 def _description(key: str) -> str:
@@ -610,13 +645,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
         return tuple(names) if any(name != active for name in names) else ()
 
-    def _sub_agents(self) -> bool | SubAgents[DepsT]:
+    def _sub_agents(self) -> SubAgents[DepsT] | None:
         settings = self.settings
         if not settings.sub_agents:
-            return False
+            return None
         has_options = bool(settings.sub_agent_models or self._saved_models or settings.review_agent)
-        if not has_options and self._cache_monitor is None:
-            return True
         agents: list[SubAgent[object]] = []
         if settings.review_agent:
             reviewer = Agent(
@@ -655,6 +688,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
+        shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
         return SubAgents[DepsT](
@@ -675,9 +709,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             unrestricted_filesystem=settings.unrestricted_filesystem,
             workspace=settings.workspace,
             repo_context=settings.repo_context,
-            sub_agents=sub_agents,
-            agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
-            task_control=TaskControl() if sub_agents is True and settings.task_control else None,
+            # Pax supplies its own `Skills` below, with `skill_folders` and `disabled_skills`.
+            skills=False,
+            sub_agents=sub_agents or False,
             detect_loops=False,
         )
         capabilities: list[AgentCapability[DepsT]] = [coder]

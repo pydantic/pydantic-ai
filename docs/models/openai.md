@@ -514,7 +514,7 @@ print(result.output)
 #> We planned the Q3 launch and agreed to ship the beta first.
 ```
 
-When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items.
+When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items. The same goes for a [state](../capabilities/custom.md#state) key with `on_change='rewrite'`: an earlier statement OpenAI has stored stays in the conversation, and a withdrawn key isn't withdrawn there, so use `on_change='append'` with a conversation.
 
 OpenAI adds a response to its conversation only once the response completes. If a response's stream drops, is cancelled, or ends before OpenAI reports that the response finished, the next request first lists the conversation's newest 100 items and looks for the response's output items there, to check whether OpenAI completed that response anyway. If they're found, only the input after that response is sent. If the listed items are the whole conversation and none of them is the response's, the response is sent again, with the messages since the last response the conversation holds, so a tool call it made reaches the conversation together with its result.
 
@@ -735,7 +735,7 @@ In WebSocket mode, these requests use HTTP instead. The warning column refers to
 | When a request uses HTTP | Warns? |
 | --- | --- |
 | No agent run, `async with agent:` or `async with model:` keeps a socket open, as with a direct [`model.request()`][pydantic_ai.models.Model.request]. | No |
-| A [durable execution](../durable_execution/overview.md) activity, step or task has no explicit model or agent context that outlives the unit on its event loop. See [worker-owned Temporal connections](../durable_execution/temporal.md#responses-websocket-connections). | No |
+| A [durable execution](../durable_execution/overview.md) activity, step or task has no explicit model or agent context that outlives the unit on its event loop. See [worker-owned Temporal connections](../harness/temporal.md#responses-websocket-connections). | No |
 | The request uses [background mode](#background-mode) or resumes a suspended response. | No |
 | No lane is free, or 16 responses are already running on the socket. | No |
 | The model settings' [`extra_headers`][pydantic_ai.settings.ModelSettings.extra_headers] or SDK client's default headers differ from the socket's handshake headers. | No |
@@ -850,6 +850,8 @@ The model can decline a question, such as one asking it to infer a customer's ra
 ## OpenAI-compatible Models
 
 Many other services serve OpenAI-compatible APIs. See [Other compatible APIs](compatible-apis.md) for the ones Pydantic AI has a provider for, and for connecting to any other OpenAI-compatible endpoint.
+
+[`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) as a `system` message, which OpenAI's API accepts at any position on Chat Completions and Responses. gpt-oss is the exception: it gets a `<system>` block on every host, as [Mid-conversation system prompts](../message-history.md#mid-conversation-system-prompts) explains. See [Mid-conversation system messages](compatible-apis.md#mid-conversation-system-messages) for how other OpenAI-compatible servers get it and what to do if yours rejects it.
 
 ### Repairing non-conforming responses {#repairing-responses}
 

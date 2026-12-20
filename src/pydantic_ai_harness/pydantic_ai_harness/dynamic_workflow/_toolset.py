@@ -44,6 +44,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
+from pydantic_ai_harness.spend_limits._capability import delegated_spend_limits
 
 try:
     from pydantic_monty import ResourceLimits
@@ -1186,14 +1187,15 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
             usage_limits = ctx.usage_limits
         # Interim: a general hook for capabilities to pass themselves on to child runs (#13135) replaces this.
         deny = find_deny_unanswered(ctx)
+        agent = self._by_name[agent_name].agent
         run = partial(
-            self._by_name[agent_name].agent.run,
+            agent.run,
             task,
             deps=ctx.deps,
             model=inherited_model,
             usage=ctx.usage if self.forward_usage else None,
             usage_limits=usage_limits,
-            capabilities=[serving_model, *([deny] if deny is not None else [])],
+            capabilities=[serving_model, *([deny] if deny is not None else []), *delegated_spend_limits(ctx, agent)],
         )
         try:
             # Without a schema, `output_type` is left out: core rejects it on an agent with output validators.

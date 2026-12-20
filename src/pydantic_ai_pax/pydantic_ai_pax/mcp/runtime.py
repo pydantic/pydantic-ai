@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from anyio import to_thread
 
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.capabilities import MCP, AbstractCapability, CombinedCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
@@ -190,6 +190,7 @@ class MCPServers:
             connection.error = signed_out
             await to_thread.run_sync(self.log, name, f'start failed: {connection.error}')
             return connection.error
+        await self._rotate_log(name, connection)
         stack = AsyncExitStack()
         try:
             await stack.enter_async_context(connection.toolset)
@@ -325,10 +326,13 @@ class MCPServers:
                 continue
             authority = await self.authority(entry)
             if entry.server.defer_loading:
-                capability = Toolset(
-                    _OnDemandToolset(capability_id=capability_id(entry.name), attach=partial(self._attach, entry)),
+                capability = MCP(
+                    local=_OnDemandToolset(
+                        capability_id=capability_id(entry.name), attach=partial(self._attach, entry)
+                    ),
                     id=capability_id(entry.name),
-                    # Below `'operator'` the catalog would state the repository's or server's own text as the application's.
+                    # Below `'operator'` the loader already keeps the entry out of the catalog; the generic text also keeps the
+                    # repository's or server's own words out of the framed data block it goes out as.
                     description=self.description(entry)
                     if authority == 'operator'
                     else f'Tools from the {entry.name} MCP server.',
@@ -339,7 +343,7 @@ class MCPServers:
                 and self.state(entry) in ('running', 'ready')
                 and (toolset := await self._attach(entry)) is not None
             ):
-                capability = Toolset(toolset, id=capability_id(entry.name))
+                capability = MCP(local=toolset, id=capability_id(entry.name))
             else:
                 continue
             capabilities.append(capability if authority == 'operator' else capability.with_authority(authority))
@@ -364,6 +368,8 @@ class MCPServers:
         if signed_out is not None:
             raise ValueError(signed_out)
         connection = await self._connection(entry)
+        if connection.stack is None:
+            await self._rotate_log(name, connection)
         try:
             async with connection.toolset:
                 tools = await connection.toolset.list_tools()
@@ -374,6 +380,11 @@ class MCPServers:
             raise ValueError(str(required)) from None
         connection.error = None
         return [f'{name}_{tool.name}' for tool in tools]
+
+    async def _rotate_log(self, name: str, connection: _Connection) -> None:
+        """Before a stdio server starts, so its stderr opens a fresh log once the old one is large."""
+        if isinstance(connection.server, StdioServer):
+            await to_thread.run_sync(self.store.rotate_log, name)
 
     def log(self, name: str, message: str) -> None:
         """Append a lifecycle line to the server's log, next to its captured stderr."""
