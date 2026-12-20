@@ -91,25 +91,24 @@ def _strip_request_scoped_parts(messages: Sequence[ModelMessage]) -> list[ModelM
 
 def _leading_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
     """Trusted `SystemPromptPart`s on the conversation's opening request, preserved across model transcript edits."""
-    return (
-        [part for part in messages[0].parts if isinstance(part, SystemPromptPart)]
-        if messages and isinstance(messages[0], ModelRequest)
-        else []
-    )
+    if not messages or not isinstance(messages[0], ModelRequest):  # pragma: no cover
+        return []
+    return [part for part in messages[0].parts if isinstance(part, SystemPromptPart)]
 
 
 def _strip_trusted_system_prompts(
     edited: list[ModelMessage],
     trusted: Sequence[SystemPromptPart],
-) -> list[ModelMessage]:
+) -> tuple[list[ModelMessage], bool]:
     """Remove exact copies of the run's trusted opening `SystemPromptPart`s before untrusted sanitization.
 
     Unchanged server-authored system prompts are restored from trusted history after `sanitize_messages`, so
     removing their exact copies avoids lowering them into duplicate user-level data while still letting
-    `sanitize_messages` lower any forged or modified `SystemPromptPart`.
+    `sanitize_messages` lower any forged or modified `SystemPromptPart`. Returns `(to_sanitize, opening_only_trusted)`
+    where `opening_only_trusted` is `True` when removing the trusted copies emptied `edited[0]`.
     """
     if not trusted or not edited or not isinstance(edited[0], ModelRequest):
-        return edited
+        return edited, False
     trusted_keys = {(part.content, part.dynamic_ref) for part in trusted}
     remaining = [
         part
@@ -117,8 +116,10 @@ def _strip_trusted_system_prompts(
         if not (isinstance(part, SystemPromptPart) and (part.content, part.dynamic_ref) in trusted_keys)
     ]
     if len(remaining) == len(edited[0].parts):
-        return edited
-    return [replace(edited[0], parts=remaining), *edited[1:]]
+        return edited, False
+    if not remaining:
+        return edited[1:], True
+    return [replace(edited[0], parts=remaining), *edited[1:]], False
 
 
 def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
@@ -311,8 +312,9 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
             return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
 
         trusted_system_prompts = _leading_system_prompts(messages)
+        to_sanitize, opening_only_trusted = _strip_trusted_system_prompts(edited, trusted_system_prompts)
         sanitized = sanitize_messages(
-            _strip_trusted_system_prompts(edited, trusted_system_prompts),
+            to_sanitize,
             max_authority='user',
             strip_instructions=True,
             strip_compaction_parts=False,
@@ -322,13 +324,15 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
             strip_workspace_refs=True,
             strip_provider_part_state=True,
         )
+        if opening_only_trusted:
+            sanitized = [ModelRequest(parts=list(trusted_system_prompts)), *sanitized]
         if (problem := _validate_edited_messages(sanitized, tail)) is not None:
             return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
 
         before_len = state.saved_len
         before_bytes = state.saved_bytes
         combined = [*sanitized, *tail]
-        if trusted_system_prompts:
+        if trusted_system_prompts and not opening_only_trusted:
             assert isinstance(combined[0], ModelRequest)
             combined[0] = replace(combined[0], parts=[*trusted_system_prompts, *combined[0].parts])
         state.last_good = list(messages)
