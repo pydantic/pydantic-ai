@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
     InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
     OperatorSource,
     OperatorText,
     ToolCallPart,
@@ -170,36 +171,34 @@ def typed_history(
     """What the model sees of each part the calls put in the history, besides the prompt and what each call returned.
 
     `with_content` compares what each capability part says too, for calls whose content doesn't vary between runs.
-    The history is read from after the prompt part (including any turn-1 `before_model_request` parts that continuing
-    a history merges onto the prompt's request): a compaction puts its part ahead of or in place of the prompt.
+    The history is read from the request after the prompt's: a compaction puts its part in a request ahead of the
+    prompt's, which a history sent again stores as one request with it. A sub-agent's task arrives in a request of its
+    own, ahead of the run's first, so what a capability puts before the prompt lands in the request after it: the
+    requests up to the first response are sent together as the prompt's turn.
     """
-    requests = [message for message in messages if isinstance(message, ModelRequest)]
     # A sub-agent's task reaches it as the delegating agent's message, not a user prompt. A compaction may have
     # summarized the prompt away, with the catalog of a gate tool beside it, so the history is read from after it then.
     prompt = next(
         (
             i
-            for i, request in enumerate(requests)
-            if any(isinstance(p, UserPromptPart | ParentMessagePart) for p in request.parts)
+            for i, message in enumerate(messages)
+            if isinstance(message, ModelRequest)
+            and any(isinstance(p, UserPromptPart | ParentMessagePart) for p in message.parts)
         ),
         None,
     )
     if prompt is None:
         prompt = max(
-            i for i, request in enumerate(requests) if any(isinstance(p, CompactionPart) for p in request.parts)
+            i
+            for i, message in enumerate(messages)
+            if isinstance(message, ModelRequest) and any(isinstance(p, CompactionPart) for p in message.parts)
         )
-        prompt_tail: Sequence[object] = ()
-    else:
-        last_prompt_part = max(
-            i for i, p in enumerate(requests[prompt].parts) if isinstance(p, UserPromptPart | ParentMessagePart)
-        )
-        prompt_tail = requests[prompt].parts[last_prompt_part + 1 :]
+    answered = next((i for i in range(prompt, len(messages)) if isinstance(messages[i], ModelResponse)), len(messages))
     return [
         seen_part(part, with_content=with_content, root=root)
-        for part in (
-            *prompt_tail,
-            *(part for request in requests[prompt + 1 :] for part in request.parts),
-        )
+        for request in messages[answered + 1 :]
+        if isinstance(request, ModelRequest)
+        for part in request.parts
         if not isinstance(part, CARRIERS)
     ]
 

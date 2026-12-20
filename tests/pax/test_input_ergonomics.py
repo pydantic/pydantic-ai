@@ -1841,6 +1841,28 @@ async def test_routing_keys_wait_below_six_rows() -> None:
         assert responses[0].cancelled
 
 
+async def test_paste_while_choosing_answer_or_follow_up_reaches_the_draft() -> None:
+    """A paste, such as a message another tool types into the terminal, is kept rather than consumed by the choice."""
+    async with editor() as (live, _, _):
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('first')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            assert live.questions.routing
+            live.feed('paste', ' second')
+            assert not live.questions.routing
+            assert live.buffer.text == 'first second'
+            live.questions.submit(None)
+        assert responses[0].cancelled
+
+
 def test_focused_question_footer_fits_a_long_send_label() -> None:
     questions = PromptQuestions(paint=lambda: None, preference=lambda: 'ask', remember=lambda _: None, show=print)
     questions.menu = QuestionMenu(question=question_request().questions[0], position=1, total=1)
