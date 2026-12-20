@@ -23,7 +23,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import compatible, connections
 from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, open_add_model_menu
-from tests.pax.dialog_script import Type, script_command_dialogs
+from tests.pax.dialog_script import Back, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 
@@ -75,21 +75,16 @@ def test_url_and_credentials() -> None:
     assert compatible.model('openai-compatible:anonymous').model_name == 'anonymous'
 
 
-@pytest.mark.parametrize('outcome', ['ok', 'cancel', 'eof'])
+@pytest.mark.parametrize('outcome', ['ok', 'cancel', 'back'])
 async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     context, _ = make_context(tmp_path)
-    dialogs = script_command_dialogs(monkeypatch, [] if outcome == 'eof' else [Type(text='secret')])
-
-    class Prompt:
-        async def prompt_async(self, label: str) -> str:
-            if outcome == 'eof':
-                raise EOFError
-            return 'http://localhost:8000'
+    dialogs = script_command_dialogs(
+        monkeypatch, [Back()] if outcome == 'back' else [Type(text='http://localhost:8000'), Type(text='secret')]
+    )
 
     async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, int | None]:
         return {'my/model': None}
 
-    monkeypatch.setattr(compatible, 'PromptSession', Prompt)
     monkeypatch.setattr(compatible, 'discover', discovery)
 
     def choose(names: list[str], *, label: str) -> str | None:
@@ -98,12 +93,18 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
     monkeypatch.setattr(connections, 'choose_discovered_model', choose)
     result = await compatible.connect(context, 'openai-compatible')
     assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
-    assert [asked.secret for asked in dialogs.asked] == ([] if outcome == 'eof' else [True])
+    assert [asked.secret for asked in dialogs.asked] == ([False] if outcome == 'back' else [False, True])
     if outcome != 'ok':
         assert api_keys.load_keys() == {}, 'a typed token is saved only with a chosen model'
     if outcome == 'ok':
         assert context.settings.model == 'openai-compatible:my/model'
         assert api_keys.load_keys()['OPENAI_COMPATIBLE'].get_secret_value() == 'secret'
+
+
+async def test_prompt_connection_validates_url_inline(monkeypatch: pytest.MonkeyPatch) -> None:
+    script_command_dialogs(monkeypatch, [Type(text='not-a-url')])
+    with pytest.raises(AssertionError, match='Enter a valid HTTP\\(S\\) server URL'):
+        await compatible.prompt_connection('openai-compatible')
 
 
 @pytest.mark.parametrize('action', ['browse', 'configure', None])

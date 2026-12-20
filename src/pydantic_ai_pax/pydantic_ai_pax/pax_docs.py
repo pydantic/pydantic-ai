@@ -83,7 +83,6 @@ _HARNESS_DOCS = (
     'permissions',
     'plan_mode',
     'planning',
-    'playwright',
     'posthog',
     'pydantic_ai_docs',
     'pylon',
