@@ -73,8 +73,13 @@ def lower_definitions(toolset: AbstractToolset[AgentDepsT], authority: Authority
     At `'operator'` it's `toolset` itself, so an operator capability's toolset is collected as it always was. A toolset
     that already lowers its own definitions that far, as an `MCP` capability below `'operator'` does, isn't wrapped
     again: lowering is idempotent, so a second wrapper would change nothing but the tree.
+
+    Below `'operator'`, each of its leaves is told the authority (see `AbstractToolset._note_lowered_owner`).
     """
-    if authority == 'operator' or (
+    if authority == 'operator':
+        return toolset
+    toolset.apply(lambda leaf: leaf._note_lowered_owner(authority))  # pyright: ignore[reportPrivateUsage]
+    if (
         isinstance(toolset, DefinitionAuthorityToolset)
         and _lower_authority(toolset.authority, authority) == toolset.authority
     ):
