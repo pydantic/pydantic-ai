@@ -388,7 +388,9 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
     if error := await to_thread.run_sync(problem, name):
         return request.name, [error]
     try:
-        await to_thread.run_sync(partial(context.store.duplicate_model, source=request.name, name=name))
+        await to_thread.run_sync(
+            partial(context.store.duplicate_model, source=request.name, name=name, live_models=context.models())
+        )
     except ValueError as exc:
         return request.name, [str(exc)]
     focus, edited = await edit_model_settings(context, name, runners)

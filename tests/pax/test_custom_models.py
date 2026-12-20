@@ -541,6 +541,21 @@ async def test_rename_without_connection_settings_writes_no_rename_record(tmp_pa
     assert not (isinstance(resolved, str) and 'renamed to' in resolved)
 
 
+async def test_duplicate_model_refuses_when_a_dependent_would_change_endpoint(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:proxy', settings={'base_url': 'https://proxy.example/v1'})
+    context.store.add_model(name='openai@work:dest')
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:proxy')), CLOSE],
+        choices=[],
+        texts=[typed('openai:dest')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'dependent model' in result and 'would use different connection settings' in result
+    assert 'openai:dest' not in context.store.models()
+    assert context.store.model_settings('openai:dest') == {}
+
+
 async def test_duplicate_model_name_taken_at_save_creates_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -548,7 +563,7 @@ async def test_duplicate_model_name_taken_at_save_creates_nothing(
     context.set_setting(['model', 'openai:source'])
     context.store.save_model_settings('openai:source', {'max_tokens': 64})
 
-    def taken(*, source: str, name: str) -> None:
+    def taken(*, source: str, name: str, live_models: Iterable[str] = ()) -> None:
         raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
 
     monkeypatch.setattr(context.store, 'duplicate_model', taken)

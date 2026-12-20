@@ -328,17 +328,24 @@ class SettingsStore:
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             connection.execute('DELETE FROM renamed_models WHERE old = ?', (name,))
 
-    def duplicate_model(self, *, source: str, name: str) -> None:
+    def duplicate_model(self, *, source: str, name: str, live_models: Iterable[str] = ()) -> None:
         """Copy `source`'s saved settings to `name`, carrying inherited connection bindings like a rename."""
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             if _name_taken(connection, name):
                 raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
             settings = _carried_model_settings(connection, old=source, new=name)
+            dependents = _model_connections(connection, old=source, new=name, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             if settings:
                 connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             connection.execute('DELETE FROM renamed_models WHERE old = ?', (name,))
+            for model, before in dependents.items():
+                if _model_connection_settings(connection, model, _stored_model_settings(connection, model)) != before:
+                    raise ValueError(
+                        f'Cannot duplicate {source}: dependent model {model!r} would use different connection '
+                        'settings. Set explicit endpoint and API-key references for it first. Nothing was changed.'
+                    )
 
     def ensure_model(self, name: str) -> None:
         """Insert a bare `models` entry for startup sync, leaving a rename record for `name` intact."""
