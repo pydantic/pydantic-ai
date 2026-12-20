@@ -350,7 +350,9 @@ def delete_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None)
 
 
 def _modified(path: Path) -> int | None:
-    return path.stat().st_mtime_ns if path.is_file() else None
+    with suppress(FileNotFoundError):  # A concurrent save may remove it.
+        return path.stat().st_mtime_ns
+    return None
 
 
 def _migrate(*, root: str, account: str, encrypted: Path, plaintext: Path, seen: int | None) -> str:
