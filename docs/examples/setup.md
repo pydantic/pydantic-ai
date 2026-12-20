@@ -64,8 +64,9 @@ OPENAI_API_KEY='your-api-key' \
 
 ---
 
-You'll probably want to edit examples in addition to just running them. You can copy the examples to a new directory with:
+To edit the examples, copy them to a directory that doesn't already exist.
+The repository already contains `examples/`, so this command uses `my-examples/`.
 
 ```bash
-python/uv-run -m pydantic_ai_examples --copy-to examples/
+python/uv-run -m pydantic_ai_examples --copy-to my-examples/
 ```
