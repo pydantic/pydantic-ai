@@ -1552,8 +1552,20 @@ class _HeldHandler:
         self.returned: list[tuple[ModelResponse, ModelResponse]] = []
         # Each error with what it told the model when raised, so one changed before it's re-raised isn't handed on.
         self._raised: list[tuple[BaseException, object]] = []
+        self._called = False
 
     async def __call__(self, request_context: ModelRequestContext) -> ModelResponse:
+        if self._called:
+            # A second call could hand on a copy of the messages without an edit made to the received request after
+            # the first, which the run still stores: an inner capability that answers the second call without the
+            # model lets it through unheld.
+            capability_id, ceiling = self._held
+            raise UserError(
+                f'Capability {capability_id!r} has {ceiling!r} authority, so it can call its `wrap_model_request` '
+                'handler only once per step.'
+            )
+        # Set before anything can raise or wait, so a concurrent call, or one after an error, is refused too.
+        self._called = True
         hold_added_messages(request_context.messages, self._snapshot, *self._held)
         self._history.hold_added(request_context.messages)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
