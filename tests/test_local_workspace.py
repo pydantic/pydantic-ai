@@ -686,6 +686,35 @@ async def test_deleted_local_environment_rejects_every_operation(tmp_path: Path)
     assert not root.exists()
 
 
+async def test_remove_refuses_the_root_by_identity_when_resolve_keeps_the_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a case-insensitive filesystem `Path.resolve` keeps the spelling it is given, so `<base>/WS` names a root at
+    `<base>/ws` without resolving to it (#17416).
+
+    CI runs on case-sensitive filesystems, so a symlinked parent stands in for the other spelling, with `resolve`
+    keeping it as macOS does for a differently-cased path.
+    """
+    root = tmp_path / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    other_spelling = tmp_path / 'other'
+    other_spelling.symlink_to(tmp_path, target_is_directory=True)
+    backend = LocalWorkspaceBackend(root)
+    await backend.working_dir()
+
+    def keep_spelling(self: Path, strict: bool = False) -> Path:
+        return self.absolute()
+
+    monkeypatch.setattr(Path, 'resolve', keep_spelling)
+    for path in (other_spelling / 'ws', other_spelling / 'ws' / '..'):
+        with pytest.raises(ValueError, match='workspace root'):
+            await backend.remove(str(path))
+    assert (root / 'safe').read_bytes() == b'safe'
+    with pytest.raises(FileNotFoundError):
+        await backend.remove(str(root / 'missing'))
+
+
 async def test_first_local_remove_refuses_canonical_root(tmp_path: Path) -> None:
     root = tmp_path / 'root'
     root.mkdir()
