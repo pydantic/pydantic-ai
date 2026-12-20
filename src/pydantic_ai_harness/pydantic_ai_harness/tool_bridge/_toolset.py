@@ -10,7 +10,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import ToolDefinition
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import ToolSearchFunc, keywords_search
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -159,11 +159,14 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
           `read_file`), and tools that step aside for one (`unless_tool_kind`), so the run's filter sees both;
         - local fallbacks for native tools, and tools that need approval or run outside the agent;
         - code-execution tools, whose program would otherwise travel JSON-escaped in `args_json`;
+        - tools whose definition was written below `'operator'` authority, whose text the listing would carry: the
+          agent's gate tool offers them, and states their catalog as data;
         - deferred tools a capability owns, so core's tool search and capability loading reveal them without
           changing the tool definitions already sent.
         """
         return (
             tool_def.kind == 'function'
+            and tool_def.description_authority == 'operator'
             and tool_def.tool_kind is None
             and tool_def.unless_tool_kind is None
             and not tool_def.unless_native
@@ -272,6 +275,6 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         if isinstance(result, ToolReturn) and result.content and lowers:
             # Held to the bridged tool's capability's authority, as if the model had called the tool itself. Content
             # from a tool no capability below `'operator'` contributes stays as the tool returned it.
-            content = NestedCallContent([(capability_id, result.content)])
+            content = NestedCallContent([NestedCallSegment(capability_id=capability_id, content=result.content)])
             return replace(result, content=content)  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
         return result  # pyright: ignore[reportUnknownVariableType]

@@ -20,6 +20,9 @@ To use [Anthropic](https://anthropic.com) through their API, go to [console.anth
 
 `AnthropicModelName` lists the latest Anthropic models for autocomplete. Any other model id the API accepts works too.
 
+!!! tip
+    For your own code, you can also use a [Claude subscription that includes Claude Code](claude-agent.md) instead of an API key: the `claude-agent:` prefix runs your agent on your logged-in Claude account through your own Claude Code. It's [for your own use only](claude-agent.md#claude-agent): use an API key for anything you offer to others.
+
 ## Environment variable
 
 Once you have the API key, you can set it as an environment variable:
@@ -115,6 +118,8 @@ The `AsyncAnthropic` client that the provider builds also retries failed request
 ## Image input {#image-input}
 
 Claude reads JPEG, PNG, GIF and WebP images, and an `image/jpg` file is sent as `image/jpeg`, the spelling the API accepts. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). `AnthropicModel` also takes PDF and plain-text documents, and no audio or video.
+
+An `ImageUrl` with `force_download=True` is labeled from the downloaded bytes when they are JPEG, PNG, GIF or WebP, unless you pass a `media_type` its URL doesn't imply, which is sent as passed. Other bytes keep the type the URL implies.
 
 ## Model settings
 
@@ -228,6 +233,12 @@ See [Anthropic's Microsoft Foundry documentation](https://platform.claude.com/do
 Every platform verifies Claude's thinking signatures and redacted thinking, so they're sent back whichever client produced them, including [`BedrockConverseModel`](bedrock.md#claude-thinking-from-other-platforms) with a Claude model and a subclass of `AnthropicProvider` that only changes its `name`: all have the `anthropic` [canonical system](../message-history.md#sending-history-to-another-provider). Search, fetch and advisor results go along. Code execution results, and the container and file IDs they refer to, stay with the provider that ran them.
 
 Anthropic Files API file IDs and code execution container IDs aren't sent through the `AsyncAnthropicBedrock`, `AsyncAnthropicVertex` and `AsyncAnthropicFoundry` clients, where [`anthropic_accepts_file_and_container_ids`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_accepts_file_and_container_ids] is `False`: an Anthropic [`UploadedFile`][pydantic_ai.messages.UploadedFile] raises a [`UserError`][pydantic_ai.exceptions.UserError], a [`CodeExecutionTool`][pydantic_ai.native_tools.CodeExecutionTool]'s files aren't uploaded, and no container from the history is reused.
+
+## Tool call IDs
+
+The Claude API only accepts tool call IDs made of ASCII letters, digits, `_` and `-`, and rejects any other ID with a 400 error. Other providers' IDs can hold other characters: Gemini's, as an OpenAI-compatible gateway returns them, carry a base64 thought signature with `+`, `/` and `=` in it. A [message history](../message-history.md) started on another model, or a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] that switches to Claude, can contain such IDs.
+
+To keep these histories working, `AnthropicModel` sets [`restricts_tool_call_id_characters`][pydantic_ai.profiles.ModelProfile.restricts_tool_call_id_characters] for the plain `AsyncAnthropic` client, which also serves the [Pydantic AI Gateway](../gateway.md). Before each request, an ID with another character in it is replaced with a stable hash of it, and every other ID is sent unchanged. The stored message history keeps the original IDs. Every other client, `AsyncAnthropicAWS` (Claude Platform on AWS), both Bedrock clients (`AsyncAnthropicBedrockMantle` and `AsyncAnthropicBedrock`), `AsyncAnthropicVertex`, `AsyncAnthropicFoundry` and `AsyncAnthropicGoogleCloud`, hasn't been verified to reject these IDs, so it sends them as stored; pass `profile={'restricts_tool_call_id_characters': True}` to `AnthropicModel` for one that does.
 
 ## Task Budgets (Beta)
 

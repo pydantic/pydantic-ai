@@ -65,6 +65,7 @@ from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
     is_str_dict as _is_str_dict,
+    is_str_mapping as _is_str_mapping,
     now_utc as _now_utc,
     number_to_datetime,
 )
@@ -1151,13 +1152,22 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
 
         extra_headers, timeout = self._build_request_options(settings)
+        # The SDK types `count`'s `input` and `tools` as narrower unions than `create`'s (no media user message,
+        # no `clock` tool), but the endpoint accepts the `clock` tool of a persistent reasoning request, which
+        # `tests/models/test_openai_persistent.py::test_persistent_reasoning_count_tokens` pins. Sending both in the
+        # body keeps the request identical to what `create` sends; the user's `extra_body` still wins.
+        body: dict[str, object] = {'input': request_params.input}
+        if not isinstance(request_params.tools, Omit):
+            body['tools'] = request_params.tools
+        if (user_body := settings.get('extra_body')) is not None:
+            if not _is_str_mapping(user_body):
+                raise UserError('Responses `count_tokens` `extra_body` must have string keys.')
+            body = {**body, **user_body}
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             response = await with_max_retries(self.client, settings).responses.input_tokens.count(
                 model=request_params.model,
-                input=request_params.input,
                 instructions=request_params.instructions,
                 parallel_tool_calls=request_params.parallel_tool_calls,
-                tools=request_params.tools,
                 tool_choice=request_params.tool_choice,
                 previous_response_id=request_params.previous_response_id,
                 conversation=request_params.conversation,
@@ -1165,7 +1175,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 text=request_params.text,
                 truncation=request_params.truncation,
                 extra_headers=extra_headers,
-                extra_body=settings.get('extra_body'),
+                extra_body=body,
                 timeout=timeout,
             )
 
@@ -1384,23 +1394,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     )
                     if call := map_computer_call(item, model_request_parameters, call_id, self.system):
                         items.append(call)
-                case responses.ResponseCustomToolCall():  # pragma: lax no cover
-                    # Support is being implemented in https://github.com/pydantic/pydantic-ai/pull/2572
-                    pass
-                case responses.response_output_item.LocalShellCall():  # pragma: lax no cover
-                    # Pydantic AI doesn't yet support the `codex-mini-latest` LocalShell built-in tool
-                    pass
                 case responses.ResponseFileSearchToolCall():
                     items.extend(map_file_search_tool_call(item, self.system))
                 case responses.response_output_item.McpCall():
                     items.extend(map_mcp_call(item, self.system))
                 case responses.response_output_item.McpListTools():
                     items.extend(map_mcp_list_tools(item, self.system))
-                case responses.response_output_item.McpApprovalRequest():  # pragma: no cover
-                    # Pydantic AI doesn't yet support McpApprovalRequest (explicit tool usage approval)
-                    pass
-                case _:  # pragma: lax no cover
-                    pass
+                case _:
+                    warnings.warn(
+                        f'Handling of this item type is not yet implemented. Please report on our GitHub: {item.type}',
+                        UserWarning,
+                    )
         return items
 
     def _map_output_message(

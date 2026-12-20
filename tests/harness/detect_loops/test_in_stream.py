@@ -684,7 +684,7 @@ class TestDetectLoops:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = _agent(_script([LOOP] * 60), DetectLoops())
+        agent = _agent(_script([LOOP] * 60), DetectLoops(id='loops'))
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         await agent.run('Explain', event_stream_handler=_drain)
@@ -692,13 +692,15 @@ class TestDetectLoops:
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
         assert dict(span.attributes or {}) == snapshot(
             {
-                'detect_loops.pattern': 'repeated_stream_text',
-                'detect_loops.action': 'nudge',
-                'detect_loops.count': 37,
-                'detect_loops.window': 2048,
-                'detect_loops.tool_names': (),
-                'detect_loops.fingerprints': ('dc3adfd1bb4f501d',),
-                'detect_loops.passage': 'k the config file again before answering. I should chec',
+                'pydantic_ai.capability.id': 'loops',
+                'pydantic_ai.capability.namespace': 'detect_loops',
+                'pydantic_ai.detect_loops.pattern': 'repeated_stream_text',
+                'pydantic_ai.detect_loops.action': 'nudge',
+                'pydantic_ai.detect_loops.count': 37,
+                'pydantic_ai.detect_loops.window': 2048,
+                'pydantic_ai.detect_loops.tool_names': (),
+                'pydantic_ai.detect_loops.fingerprints': ('dc3adfd1bb4f501d',),
+                'pydantic_ai.detect_loops.passage': 'k the config file again before answering. I should chec',
             }
         )
 
@@ -713,9 +715,9 @@ class TestDetectLoops:
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop detected']
         attributes = dict(span.attributes or {})
-        assert 'detect_loops.passage' not in attributes
-        assert 'detect_loops.fingerprints' not in attributes
-        assert attributes['detect_loops.pattern'] == 'repeated_stream_text'
+        assert 'pydantic_ai.detect_loops.passage' not in attributes
+        assert 'pydantic_ai.detect_loops.fingerprints' not in attributes
+        assert attributes['pydantic_ai.detect_loops.pattern'] == 'repeated_stream_text'
 
     @pytest.mark.parametrize(
         ('create', 'message'),
@@ -884,7 +886,7 @@ class TestLoopJudge:
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         script = _script([LOOP] * 60)
-        agent = _agent(script, DetectLoops(stream_detector=LoopJudge(model=FunctionModel(broken))))
+        agent = _agent(script, DetectLoops(stream_detector=LoopJudge(model=FunctionModel(broken)), id='loops'))
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         result = await agent.run('Explain', event_stream_handler=_drain)
@@ -892,7 +894,11 @@ class TestLoopJudge:
         assert result.output == 'done'
         assert [nudge.pattern for nudge in _nudges(result.all_messages())] == ['repeated_stream_text']
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'loop judge failed']
-        assert dict(span.attributes or {}) == {'error.type': 'RuntimeError'}
+        assert dict(span.attributes or {}) == {
+            'pydantic_ai.capability.id': 'loops',
+            'pydantic_ai.capability.namespace': 'detect_loops',
+            'pydantic_ai.detect_loops.judge_error': 'RuntimeError',
+        }
 
     async def test_a_slow_judge_falls_back_to_the_heuristic(self):
         async def slow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

@@ -90,8 +90,8 @@ async def test_no_session_leaves_it_to_the_default_chain(fake_agentcore: FakeAge
         ({'env': {'A=B': 'x'}}, '`env`: env keys must be non-empty without `=` or NUL'),
         ({'defer_loading': True}, '`BedrockAgentCoreSandbox` does not support `defer_loading=True`'),
         (
-            {'path_authority': {'~/repo': 'none'}},
-            "`path_authority` paths are paths on the sandbox or host, so `~` is not expanded: got '~/repo'",
+            {'authority': {'~/repo': 'none'}},
+            "`authority` paths are paths on the sandbox or host, so `~` is not expanded: got '~/repo'",
         ),
     ],
 )
@@ -141,7 +141,7 @@ async def test_agent_runs_start_fresh_sessions_without_history(fake_agentcore: F
 
 
 async def test_a_session_with_lowered_authority_keeps_it_when_attached_again(fake_agentcore: FakeAgentCore) -> None:
-    capability = BedrockAgentCoreSandbox(authority='none', path_authority={'own': 'operator'})
+    capability = BedrockAgentCoreSandbox(authority={'.': 'none', 'own': 'operator'})
     agent = Agent(TestModel(call_tools=['authority_of']), capabilities=[capability])
     seen: list[tuple[str, str]] = []
 
@@ -188,8 +188,7 @@ def test_from_spec_forwards_the_settings() -> None:
             session_timeout=3600,
             working_dir='/work',
             env={'FOO': 'bar'},
-            authority='user',
-            path_authority={'/work/vendor': 'none'},
+            authority={'.': 'user', '/work/vendor': 'none'},
         )
 
     assert build(BedrockAgentCoreSandbox[None].from_spec) == build(BedrockAgentCoreSandbox[None])
