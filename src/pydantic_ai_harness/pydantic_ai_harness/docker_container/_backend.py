@@ -493,8 +493,7 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate(env.values())}
         env_args = [arg for name in carried for arg in ('--env', name)]
         renames = ''.join(
-            f'{name}=${carried_name}; export {name}; unset {carried_name}; '
-            for name, carried_name in zip(env, carried)
+            f'{name}=${carried_name}; export {name}; unset {carried_name}; ' for name, carried_name in zip(env, carried)
         )
         workdir_args = [] if workdir is None else ['--workdir', workdir]
         docker = [self._executable, 'exec', *workdir_args, *env_args, self._name]
