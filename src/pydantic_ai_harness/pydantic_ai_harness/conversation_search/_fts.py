@@ -62,6 +62,7 @@ from pydantic_ai.messages import (
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
     OperatorSource,
+    OperatorText,
     RetryFeedbackPart,
     RetryInfo,
     SpeechPart,
@@ -82,6 +83,9 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
+from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart
+from pydantic_ai_harness.compaction._reset_compaction import CurrentStatePart, ResetNoticePart
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatch,
     delta_keys,
@@ -169,8 +173,32 @@ def _keys_fingerprint() -> str:
             model_name='probe',
             timestamp=at,
         ),
+        # What compaction writes, each alone, so a release that tells its parts apart differently rebuilds the index.
+        *(
+            ModelRequest(parts=[part])
+            for part in [
+                CompactionPart(content='probe', metadata={SUMMARY_METADATA_KEY: True}),
+                CompactionPart(content='probe', kind='truncation'),
+                SystemPromptPart(content=f'{SUMMARY_PREFIX}probe', timestamp=at),
+                CompactionReceiptPart(
+                    content=OperatorText('probe'), source=OperatorSource(), timestamp=at, record_id='probe'
+                ),
+                ResetNoticePart(
+                    content=OperatorText('probe'),
+                    source=OperatorSource(),
+                    number=1,
+                    work_log=None,
+                    kept_responses=0,
+                    timestamp=at,
+                    record_id='probe',
+                ),
+                CurrentStatePart(content='probe', source=OperatorSource(), timestamp=at, record_id='probe'),
+            ]
+        ),
     ]
     keys = [[message_hash(probe), *part_hashes(probe), *delta_keys(probe)] for probe in probes]
+    # Which parts are bookkeeping and which compaction wrote, as the stored keys record them.
+    keys.extend([[str(_keys(probe).consumed), str(_keys(probe).artifacts)] for probe in probes])
     # The dedup keys intentionally omit instruction bookkeeping. Include its wire representation too.
     digest = hashlib.sha256(ModelMessagesTypeAdapter.dump_json(probes))
     digest.update(json.dumps(keys).encode())
@@ -275,11 +303,12 @@ _SCHEMA_OBJECTS = (
     'conversation_search_stored_delete',
 )
 
-_MAX_REMEMBERED_KEYS = 2_000_000
+_MAX_REMEMBERED_KEYS = 200_000
 """How many keys of stored messages one source keeps in memory before starting over.
 
 Each message counts once, plus once per part hash: a request that collects a part per event holds thousands of
-them, at roughly 80 bytes each, so counting messages alone would not bound the memory.
+them, at roughly 80 bytes each, so counting messages alone would not bound the memory. Starting over is cheap, since
+`conversation_search_stored` keeps every key and reading one back is an indexed lookup.
 """
 
 _MAX_PARTS_BYTES = 16_000_000
@@ -612,8 +641,7 @@ class _StoredRecords:
 
     def _remember(self, sha256: str, keys: _Keys) -> _Keys:
         size = 1 + len(keys.parts)
-        # A production cache limit.
-        if self._remembered + size > _MAX_REMEMBERED_KEYS:  # pragma: no cover
+        if self._remembered + size > _MAX_REMEMBERED_KEYS:
             self._keys.clear()
             self._remembered = 0
         self._keys[sha256] = keys
@@ -767,8 +795,7 @@ class _StoredRecords:
         self._layouts[sha256] = (shell, keys)
         self._layout_parts += len(keys)
         while self._layout_parts > _MAX_LAYOUTS:
-            # A production cache limit.
-            self._layout_parts -= len(self._layouts.popitem(last=False)[1][1])  # pragma: no cover
+            self._layout_parts -= len(self._layouts.popitem(last=False)[1][1])
 
     def _drop_layout(self, sha256: str) -> None:
         if (layout := self._layouts.pop(sha256, None)) is not None:
@@ -830,8 +857,7 @@ class _StoredRecords:
             self._parts[key] = entry
             self._parts_size += entry.size
         while self._parts_size > _MAX_PARTS_BYTES:
-            # A production cache limit.
-            self._parts_size -= self._parts.popitem(last=False)[1].size  # pragma: no cover
+            self._parts_size -= self._parts.popitem(last=False)[1].size
         return entry
 
     @staticmethod

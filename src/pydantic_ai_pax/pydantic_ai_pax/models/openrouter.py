@@ -5,7 +5,6 @@ from typing import Annotated
 
 import httpx
 from anyio import to_thread
-from prompt_toolkit import PromptSession
 from pydantic import Field, SecretStr, ValidationError
 from rich.console import Console
 from termflow.tui import MenuBuilder, MenuItem
@@ -15,7 +14,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key
+from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key
 from pydantic_ai_pax.models.connections import (
     ModelList,
     ServedModel,
@@ -25,8 +24,11 @@ from pydantic_ai_pax.models.connections import (
     save_token_connection,
     saved_connection,
 )
-from pydantic_ai_pax.models.profiles import parse_model
+from pydantic_ai_pax.models.key_profiles import saved_key
+from pydantic_ai_pax.models.profiles import key_name, parse_model
 from pydantic_ai_pax.openrouter_auth import OpenRouterAuth
+from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+from pydantic_ai_pax.ui.menus.key_picker import TypedKey, ask_new_key
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -58,12 +60,19 @@ async def discover(connection: Connection, *, transport: httpx.AsyncBaseTranspor
     return names
 
 
-def model(name: str, *, base_url: str | None = None) -> OpenRouterModel:
-    """Resolve a saved OpenRouter selection through core, without global API-key fallbacks."""
+def model(name: str, *, base_url: str | None = None, api_key: str | None = None) -> OpenRouterModel:
+    """Resolve a saved OpenRouter selection through core, without global API-key fallbacks.
+
+    `api_key` names a `/keys` entry saved in `/model settings`, overriding the saved connection's token.
+    """
     ref = parse_model(name)
-    setup = '/model add > openrouter' if ref.profile is None else f'/login {ref.account}'
-    connection = saved_connection(Connection, account=ref.account, setup=setup)
-    provider = OpenRouterProvider(api_key=resolve_key(token=connection.token), base_url=base_url)
+    if api_key is not None:
+        key = saved_key(api_key)
+    else:
+        setup = '/model add > openrouter' if ref.profile is None else f'/login {ref.account}'
+        connection = saved_connection(Connection, account=ref.account, setup=setup)
+        key = resolve_key(token=connection.token)
+    provider = OpenRouterProvider(api_key=key, base_url=base_url)
     return OpenRouterModel(ref.name, provider=provider)
 
 
@@ -86,8 +95,8 @@ async def connect(context: CommandContext, args: list[str], *, console: Console)
     )
 
 
-async def prompt_connection(*, console: Console) -> Connection | None:
-    """Collect connection details without recording them in history.
+async def prompt_connection(*, console: Console, account: str = 'openrouter') -> Connection | None:
+    """Collect connection details without recording them in history; a typed key is kept for `save_token_connection`.
 
     A browser sign-in prints its URL through `console`, the shell's, so it lands in the transcript above
     the paste prompt instead of over the live editor.
@@ -97,33 +106,32 @@ async def prompt_connection(*, console: Console) -> Connection | None:
         return None
     if method.item.value == 'browser':
         return Connection(token=await OpenRouterAuth(console=console).login())
-    prompt: PromptSession[str] = PromptSession()
-    token = await prompt_api_key(prompt=prompt, label='OpenRouter API key (https://openrouter.ai/keys): ')
-    if token is None:
-        return None
-    if isinstance(token, KeyReference):
-        return Connection(token=token)
-    if not token.strip():
+    key = await ask_new_key(
+        name=key_name(account), label='OpenRouter API key (https://openrouter.ai/keys)', dialogs=command_dialogs()
+    )
+    if key == '':
         raise ValueError('An OpenRouter API key is required.')
-    return Connection(token=SecretStr(token.strip()))
+    if isinstance(key, TypedKey):
+        return Connection(token=key.value, pending_key=key)
+    return None if key is None else Connection(token=key)
 
 
 def authentication_menu() -> Menu:
-    """Choose browser authorization or the existing masked API-key prompt."""
+    """Choose browser authorization or selecting/entering an API key through `/keys`."""
+    previews = {
+        'browser': 'Authorize Pax on openrouter.ai.\nCredentials stay out of history.',
+        'key': 'Choose a saved key from /keys,\nor enter a new API key.\nCredentials stay out of history.',
+    }
     return (
         MenuBuilder('OpenRouter authentication')
         .style(markdown_style())
         .items(
             [
                 MenuItem('Sign in with browser', value='browser'),
-                MenuItem('Enter API key', value='key'),
+                MenuItem('Use or enter API key', value='key'),
             ]
         )
-        .preview(
-            lambda item: (
-                'Authorize Pax on openrouter.ai, or enter an existing API key. Credentials stay out of history.'
-            )
-        )
+        .preview(lambda item: previews.get(str(item.value), ''))
         .footer_hint('Enter selects - Esc closes')
         .key_source(menu_key)
         .build()

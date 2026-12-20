@@ -1180,6 +1180,25 @@ class TestStoredMessages:
         stale_sql = "SELECT COUNT(*) FROM conversation_search_documents WHERE words NOT LIKE '%newword%'"
         assert _rows(database, stale_sql) == [(0,)]
 
+    async def test_the_index_is_rebuilt_when_a_release_tells_compaction_parts_apart_differently(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the WALLABY question'), _reply('an answer')], minute=1)
+        assert 'WALLABY' in await _search(_toolset(store), 'wallaby')
+        format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
+        previous = _rows(database, format_sql)
+
+        def later_release(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+            # A release that recognizes no compaction parts at all.
+            return list(messages)
+
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts.without_compaction_artifacts', later_release)
+
+        assert 'WALLABY' in await _search(_toolset(SqliteStepStore(database=database)), 'wallaby')
+        assert _rows(database, format_sql) != previous
+
     async def test_sources_on_two_releases_never_mix_their_keys(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1367,6 +1386,30 @@ class TestDeltaSnapshots:
         assert 'an early MANGO' in rendered
         assert 'a PELICAN draft' in rendered
         assert 'a HERON sighting' in rendered
+
+    async def test_tiny_cache_limits_match_the_scan(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With every cache limit crossed while loading, parts, layouts and keys let go are decoded again."""
+        database = tmp_path / 'sessions.db'
+        memory = InMemoryStepStore()
+        sqlite = SqliteStepStore(database=database)
+        # A request that collects a part per event, stored again with each new part.
+        events = [UserPromptPart(content=f'the KOALA event {index}') for index in range(6)]
+        for store in (memory, sqlite):
+            await _seed(store)
+            await _seed_deltas(store)
+            snapshots: list[list[ModelMessage]] = [
+                [ModelRequest(parts=events[:count])] for count in range(1, len(events) + 1)
+            ]
+            await _seed_run(store, 'events', *snapshots, conversation_id='c4', minute=8)
+        _layout_deltas(database)
+        for name, limit in (('_MAX_PARTS_BYTES', 400), ('_MAX_LAYOUTS', 3), ('_MAX_REMEMBERED_KEYS', 5)):
+            monkeypatch.setattr(f'pydantic_ai_harness.conversation_search._fts.{name}', limit)
+
+        for query in (*_QUERIES, *_DELTA_QUERIES, 'koala event'):
+            expected = await _search(_toolset(memory, context_lines=1), query)
+            actual = await _search(_toolset(sqlite, context_lines=1), query)
+            assert _excerpts(actual) == _excerpts(expected), query
+        assert 'the KOALA event 5' in await _search(_toolset(sqlite, context_lines=0), 'koala')
 
     async def test_a_delta_whose_base_is_gone_is_skipped(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture

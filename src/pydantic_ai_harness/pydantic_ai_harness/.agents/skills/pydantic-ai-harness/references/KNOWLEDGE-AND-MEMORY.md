@@ -32,7 +32,9 @@ history (after the latest compaction boundary). History stays append-only: earli
 a later one for the same memory supersedes them, and a
 change made during a run (including `write_memory`) reaches the model with the next user prompt,
 not after tool results (the exception: re-enqueuing the run's own snapshot when compaction drops
-it mid tool loop; harness strategies keep it as pinned content, provider-native compaction drops it). It is only added before the model's first response in a run, so a deferred `Memory`
+it mid tool loop; harness strategies keep it as pinned content, and core adds the latest one back after any other compaction,
+provider-native included; core doesn't add back a snapshot stored by an earlier release without
+`compaction_survival`, and `Memory`'s re-enqueue covers that case). It is only added before the model's first response in a run, so a deferred `Memory`
 loaded mid-run waits for the next prompt. Snapshots are `MemorySnapshotPart`s (a `DataCapabilityPart` from
 `pydantic_ai_harness.memory`, `<pyai:data kind="memory.snapshot">` frame, `scope_hash` and `memory_id` fields); find them by type. List
 compaction before `Memory`.
@@ -430,6 +432,9 @@ Gotchas:
   telling it to check `list_skills` at the start of a task. The tools re-read only the skills the run started
   with; skips warn once, at run start. With `read_files=True`, `read_skill_file` reads a listed skill's files
   without a `load_capability` first, also as tool output; an `'operator'` skill must still be loaded.
+  A skill at `'user'` authority (e.g. `LocalWorkspace(..., authority='user')`) is additionally listed in the
+  conversation, and `load_skill` adds its body after its result instead of returning it: framed data on the user
+  channel attributed to the user's `SKILL.md`, never in instructions or tool definitions.
 - Instructions that are not `SKILL.md` packages in a directory go in a core deferred
   `Capability(id=..., description=..., instructions=..., defer_loading=True)` instead: ones defined
   in Python, files in a custom format

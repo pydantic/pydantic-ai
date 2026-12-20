@@ -31,8 +31,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import chain, takewhile
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     CompactionPart,
     InstructionBaselinePart,
@@ -175,8 +176,10 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
     `InstructionDeltaPart` when an `on_change='append'` block changes, an
     `InstructionBaselinePart` when an instruction window opens or closes.
     A run given `message_history` also generates each dynamic system prompt in it again, in a part with a new
-    `timestamp`, so that timestamp is overwritten too. Changing exactly those makes the dedup key
-    stable; every other field keeps participating in the key, so two genuinely distinct messages sharing
+    `timestamp`, so that timestamp is overwritten too. An `InputGuardrail` records the lowered system prompts it
+    screened on a request an earlier snapshot may already hold, in the reserved `__pydantic_ai__.input_guardrail`
+    metadata, so that record is dropped too, leaving the request's other metadata. Changing exactly those makes the
+    dedup key stable; every other field keeps participating in the key, so two genuinely distinct messages sharing
     parts stay distinct.
     """
     if isinstance(message, ModelRequest):
@@ -187,10 +190,44 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
             for part in message.parts
             if not is_bookkeeping(part)
         ]
-        return replace(message, parts=parts, timestamp=None, run_id=None, conversation_id=None, instructions=None)
+        return replace(
+            message,
+            parts=parts,
+            timestamp=None,
+            run_id=None,
+            conversation_id=None,
+            instructions=None,
+            metadata=_canonical_metadata(message.metadata),
+        )
     # `ModelMessage` is exactly the `ModelRequest | ModelResponse` union, so any
     # other message is a `ModelResponse`.
     return replace(message, timestamp=None, run_id=None, conversation_id=None)
+
+
+_FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
+_SCREENING_RECORD_KEY = 'input_guardrail'
+"""Where `InputGuardrail` records the lowered system prompts it screened, under the reserved framework key."""
+
+
+def _canonical_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A request's `metadata` for its dedup key: without `InputGuardrail`'s screening record.
+
+    `InputGuardrail` writes its record in place, keeping the order of the other keys and adding the reserved namespace
+    last when it wasn't there, so taking the record out gives back the metadata as it was before the guard wrote it.
+    Metadata without a record is left exactly as it is, so the key of every other request, which
+    `SqliteIndexedHistorySource` stores, doesn't change.
+    """
+    framework = (metadata or {}).get(_FRAMEWORK_METADATA_KEY)
+    if not is_str_dict(framework) or _SCREENING_RECORD_KEY not in framework:
+        return metadata
+    assert metadata is not None
+    rest = {key: value for key, value in framework.items() if key != _SCREENING_RECORD_KEY}
+    kept = {
+        key: rest if key == _FRAMEWORK_METADATA_KEY else value
+        for key, value in metadata.items()
+        if key != _FRAMEWORK_METADATA_KEY or rest
+    }
+    return kept or None
 
 
 def message_hash(message: ModelMessage) -> str:
@@ -327,6 +364,9 @@ def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[Model
     `SummarizingCompaction` wrote one, the summary is a system prompt opening with `SUMMARY_PREFIX`. Only these parts
     are removed, since continuing a history merges their requests with the real turns next to them; a request left with
     nothing else is dropped.
+
+    `SqliteIndexedHistorySource` keeps what this finds per stored message. Its format fingerprint covers a probe of
+    each part named here; a new kind of artifact needs a probe there, in `_fts._keys_fingerprint`.
     """
     out: list[ModelMessage] = []
     for message in messages:
@@ -389,7 +429,11 @@ class SnapshotHistorySource:
         return await self._store.list_runs()
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-        """Union one run's snapshots into its durable message record."""
+        """Union one run's snapshots into its durable message record.
+
+        `_fts._Record` repeats these steps for `SqliteIndexedHistorySource`: a change here needs the same change there,
+        and `_fts._RECORD_VERSION` bumped so existing indexes rebuild their runs.
+        """
         record: list[ModelMessage] = []
         record_hashes: list[str] = []
         recorded_parts: Counter[str] = Counter()

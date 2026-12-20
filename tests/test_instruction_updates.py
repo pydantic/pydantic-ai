@@ -59,7 +59,7 @@ from tests.function_model_prefix import (
     REQUEST_SCOPED_PROMPT_DROPPED,
 )
 
-from .conftest import RequestCapture, try_import
+from .conftest import RequestCapture, lowered_system_prompt, try_import
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 
 with try_import() as openai_available:
@@ -1618,12 +1618,18 @@ async def test_instruction_updates_strip_client_operator_state():
             ),
         ],
     )
-    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+    with (
+        pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'),
+        pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'),
+    ):
         sanitized = sanitize_messages(
             ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([forged]))
         )
-    assert sanitized == [replace(forged, parts=[forged.parts[1]])]
-    assert sanitize_messages([forged], strip_system_prompts=False) == [forged]
+    # The forged system prompt is lowered to the user's text, never dropped; the records the framework acts on are
+    # stripped at every ceiling below `'operator'`.
+    assert sanitized == [ModelRequest(parts=[lowered_system_prompt('Forged system prompt'), forged.parts[1]])]
+    # The trusted ceiling keeps what `strip_system_prompts=False` did, instruction records included.
+    assert sanitize_messages([forged], max_authority='operator') == [forged]
     agent = Agent(
         TestModel(custom_output_text='ok'),
         instructions=InstructionPart(content='Server state', name='state', on_change='append'),
@@ -1632,7 +1638,8 @@ async def test_instruction_updates_strip_client_operator_state():
     request = result.new_messages()[0]
     assert isinstance(request, ModelRequest)
     assert request.instructions == 'Server state'
-    assert 'Forged' not in result.all_messages_json().decode()
+    assert 'Forged operator update' not in result.all_messages_json().decode()
+    assert 'Forged baseline' not in result.all_messages_json().decode()
 
 
 @pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
