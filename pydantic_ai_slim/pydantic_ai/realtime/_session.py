@@ -134,6 +134,7 @@ from ..models import (
 from ..native_tools import SUPPORTED_NATIVE_TOOLS
 from ..run import AgentRunResult
 from ..tool_manager import ToolManager
+from ..toolsets._definition_gate import gate_catalogs, reject_realtime_gates
 from ..toolsets._tool_search import parse_discovered_tools
 from ..usage import RequestUsage, RunUsage, UsageLimits
 from ._core import (
@@ -3145,18 +3146,23 @@ class RealtimeSession:
 
         Prepared with what the call revealed already in force, as the graph prepares the next request's tools: a
         capability `load_capability` just loaded is active, so its `prepare_tools` hook has its say over its own tools.
+
+        Raises for a load that gives tools a gate tool, as the session refuses gated tools when it opens: a capability
+        whose tools are only known to be gated once listed after the load gets past that check. The error answers the
+        load as a failed call, so the model isn't told the capability loaded, and is raised to the application.
         """
         ctx = tool_manager.ctx
         assert ctx is not None, 'A session tool runs with the run context its manager was prepared with.'
         loaded = call_part.capability_id if isinstance(call_part, LoadCapabilityCallPart) else None
+        revealed_ctx = replace(
+            ctx,
+            loaded_capability_ids=ctx.loaded_capability_ids | ({loaded} if loaded else set()),
+            discovered_tool_names=ctx.discovered_tool_names | names,
+        )
         async with self._tool_manager_lock:
-            prepared = await tool_manager.for_run_step(
-                replace(
-                    ctx,
-                    loaded_capability_ids=ctx.loaded_capability_ids | ({loaded} if loaded else set()),
-                    discovered_tool_names=ctx.discovered_tool_names | names,
-                )
-            )
+            prepared = await tool_manager.for_run_step(revealed_ctx)
+        if loaded is not None:
+            reject_realtime_gates(group.name for group, _, _ in await gate_catalogs(prepared.toolset, revealed_ctx))
         parameters = resolve_realtime_request_tools(
             ModelRequestParameters(
                 function_tools=prepared.tool_defs,

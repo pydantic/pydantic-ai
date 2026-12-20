@@ -183,6 +183,12 @@ agent = Agent('{{ anthropic:medium }}', capabilities=[web_research])
 
 Loading `web-research` activates the tools, instructions, and hooks of both capabilities at once. Each capability keeps its own [ordering](custom.md#ordering) position among the agent's capabilities, as if it were passed to the agent directly. The capabilities inside the group can't be deferred themselves: pass a capability to the agent separately if the model should load it on its own.
 
+### Wrapping and repeating a deferred capability {#wrapping-and-repeating}
+
+A deferred capability stays deferred when you wrap it. A [wrapper](custom.md#wrapping-capabilities) such as [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] takes the `id` of the capability it wraps, so the model loads it under that `id`. A wrapper given an `id` of its own, like `PrefixTools(refunds, prefix='refunds', id='prefixed-refunds')`, is loaded under its own `id` instead, and the wrapped capability's tools still wait for that load.
+
+Two capabilities that [merge](custom.md) because they share an `id`, such as `WebSearch(defer_loading=True)` and `WebSearch()` on one agent, are deferred if either of them is, in whichever order you list them.
+
 ## Resumable across runs {#resumable-across-runs}
 
 Loaded-capability and tool-availability state live in message history, not in the agent. When a conversation is persisted to a database and resumed later — possibly on a different process, machine, or model — Pydantic AI reconstructs the loaded capability IDs from each load's record, and the revealed tool names from [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]. A load's record is the model's exchange, or else a delta: when the model loads a capability, its `load_capability` call and return are the record, as with tool search; a [load from code](#loading-from-code), which has no exchange, records a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] instead. Capabilities the model loaded earlier stay loaded; capabilities it never loaded stay collapsed in the catalog. No re-discovery round-trip on resume.
