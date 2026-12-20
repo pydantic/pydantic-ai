@@ -1137,9 +1137,8 @@ class TestStoredMessages:
 
         assert 'QUOKKA' in await _search(_toolset(SqliteStepStore(database=database)), 'quokka')
         assert _rows(database, format_sql) != previous
-        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words NOT LIKE '%newword%'") == [
-            (0,)
-        ]
+        stale_sql = "SELECT COUNT(*) FROM conversation_search_documents WHERE words NOT LIKE '%newword%'"
+        assert _rows(database, stale_sql) == [(0,)]
 
     async def test_sources_on_two_releases_never_mix_their_keys(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
