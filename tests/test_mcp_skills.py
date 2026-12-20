@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 import sys
 from collections.abc import Callable
 from contextlib import AsyncExitStack
@@ -431,23 +432,45 @@ async def test_skill_md_against_its_listing(
     assert skill_instructions(result.all_messages()) == [expected]
 
 
-async def test_dynamic_skills_are_left_out(skills_dir: Path):
-    """A skill whose files are "dynamic" has no digests to check them against, so it isn't in the catalog."""
+async def test_dynamic_and_misnamed_skills_are_left_out(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
+    """A skill whose files are "dynamic" has no digests to check them against, so it isn't in the catalog.
 
-    class DynamicProvider(SkillsDirectoryProvider):
-        async def _list_skill_entries(self, context: Any) -> list[Skill]:
-            entries = list(await super()._list_skill_entries(context))
-            return [*entries, entries[0].model_copy(update={'uri': 'skill://live/SKILL.md', 'resources': 'dynamic'})]
+    Neither is one whose URI breaks the spec's naming, which would make a capability id core refuses, like one with a
+    `:`, or one whose last part isn't the skill's name.
 
-    server = skills_server(DynamicProvider(roots=skills_dir, experimental_skills=True))
+    A unit-level patch: a FastMCP server leaves these out of its listing itself, so only other servers send them.
+    """
+    capability = MCP(local=server, id='docs', include_skills=True)
+    toolset = capability.local
+    assert isinstance(toolset, MCPToolset)
+    list_skills = toolset.client.list_skills
+
+    async def list_other_skills() -> list[Skill]:
+        entries = await list_skills()
+        csv = next(entry for entry in entries if entry.frontmatter.name == 'csv-tools')
+        misnamed = [
+            'skill://example.com:8443/csv-tools/SKILL.md',
+            'skill://csv%3Atools/SKILL.md',
+            'skill://SKILL.md',
+            'skill://other-name/SKILL.md',
+        ]
+        return [
+            *entries,
+            csv.model_copy(update={'uri': 'skill://live/csv-tools/SKILL.md', 'resources': 'dynamic'}),
+            *(csv.model_copy(update={'uri': uri}) for uri in misnamed),
+        ]
+
+    monkeypatch.setattr(toolset.client, 'list_skills', list_other_skills)
     seen: list[str | None] = []
 
     def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen.append(info.instructions)
         return ModelResponse(parts=[TextPart('done')])
 
-    await Agent(FunctionModel(record), capabilities=[MCP(local=server, id='docs', include_skills=True)]).run('Hi')
-    assert 'docs/csv-tools' in (seen[0] or '') and 'docs/live' not in (seen[0] or '')
+    await Agent(FunctionModel(record), capabilities=[capability]).run('Hi')
+    assert re.findall(r'^- (docs/\S*):', seen[0] or '', re.MULTILINE) == snapshot(
+        ['docs/csv-tools', 'docs/pdf-processing']
+    )
 
 
 async def test_prefixed_tool_and_no_tool_without_skills(server: FastMCP):

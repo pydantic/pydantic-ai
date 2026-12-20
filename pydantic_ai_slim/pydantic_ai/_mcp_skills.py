@@ -83,6 +83,15 @@ def is_skills_toolset(toolset: object) -> TypeIs[SkillsMCPToolset[Any]]:
     return isinstance(toolset, SkillsMCPToolset)
 
 
+_SKILL_NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
+
+
+def _well_named(skill: Skill) -> bool:
+    """Whether each part of the skill's path is a skill name, as the spec requires, the last being the skill's own."""
+    parts = skill_key(skill.uri).split('/')
+    return all(_SKILL_NAME.fullmatch(part) for part in parts) and parts[-1] == skill.frontmatter.name
+
+
 def skill_key(uri: str) -> str:
     """A skill's name: its `SKILL.md` URI without the scheme and the file name.
 
@@ -102,9 +111,12 @@ async def skill_capabilities(
     async with toolset:
         published = SKILLS_EXTENSION_ID in (toolset.capabilities.extensions or {})
         listed = await toolset.client.list_skills() if published else []
-    # A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline it.
+    # A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline it. So is
+    # one whose URI breaks the spec's naming, since its key becomes the skill's capability id.
     # Sorted, so the catalog doesn't change when the server lists the same skills in another order.
-    skills = sorted((s for s in listed if isinstance(s.resources, list)), key=lambda s: skill_key(s.uri))
+    skills = sorted(
+        (s for s in listed if isinstance(s.resources, list) and _well_named(s)), key=lambda s: skill_key(s.uri)
+    )
     if not skills:
         return []
     server = _Server(toolset, {f'{server_id}/{skill_key(skill.uri)}': skill for skill in skills})
