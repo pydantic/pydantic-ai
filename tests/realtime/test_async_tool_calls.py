@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.realtime import RealtimeError, RealtimeSession as _RealtimeSession
+from pydantic_ai.realtime._utils import InstructionChangeContext
 from pydantic_ai.realtime.codec import (
     InputTranscript,
     OutputTranscript,
@@ -54,6 +55,7 @@ from .test_session import (
     _LIVENESS_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     BlockingRealtimeConnection,
     FakeRealtimeConnection,
+    FakeRealtimeModel,
     RealtimeSession,
     _until,  # pyright: ignore[reportPrivateUsage]
     drain_events,
@@ -421,31 +423,45 @@ async def test_a_message_that_fails_ahead_of_a_tool_result_keeps_the_tool_return
     assert conn.results() == []
 
 
-async def test_an_instruction_refresh_that_fails_ahead_of_a_tool_result_keeps_the_tool_return(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The refresh ahead of a result is part of delivering it too."""
-    conn = _QueuedConnection()
-    session: _RealtimeSession
+class _DropsTheInstructionChange(_QueuedConnection):
+    """Drops the link as an instruction change goes out ahead of a tool's result."""
 
-    async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
-        await _until(lambda: session._core.speaking_part() is not None)  # pyright: ignore[reportPrivateUsage]
+    transport_errors = (ConnectionResetError,)
+
+    async def send_input(self, content: RealtimeInput) -> None:
+        await super().send_input(content)
+        if isinstance(content, InstructionChangeContext):
+            raise ConnectionResetError('link dropped')
+
+
+async def test_an_instruction_change_that_fails_ahead_of_a_tool_result_keeps_the_tool_return() -> None:
+    """The instruction change the tool made goes out ahead of its result, as part of delivering it."""
+    conn = _DropsTheInstructionChange()
+    agent: Agent[None, str] = Agent()
+    mood = 'calm'
+    sessions: list[_RealtimeSession] = []
+
+    @agent.instructions(name='mood')
+    def current_mood() -> str:
+        return f'Be {mood}.'
+
+    @agent.tool_plain
+    async def slow() -> str:
+        nonlocal mood
+        await _until(lambda: sessions[0]._core.speaking_part() is not None)  # pyright: ignore[reportPrivateUsage]
+        mood = 'cheerful'
         return 'result'
 
-    # A runner session refreshes only ahead of a tool's result: it has no instructions to refresh after a response.
-    async def refresh() -> None:
-        raise RuntimeError('lookup failed')
-
-    session = RealtimeSession(conn, runner)
-    monkeypatch.setattr(session, '_refresh_instructions', refresh)
-    with pytest.raises(RuntimeError, match='lookup failed'):
-        async with session:
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            sessions.append(session)
             consumer = asyncio.create_task(drain_events(session))
             await session.send('Find me a flight.')
             conn.say(_call(), OutputTranscript(text='One moment.', is_final=False))
             await consumer
 
-    assert _returns(session) == [('result', 'success')]
+    assert any(isinstance(content, InstructionChangeContext) for content in conn.sent)
+    assert _returns(sessions[0]) == [('result', 'success')]
     assert conn.results() == []
 
 
