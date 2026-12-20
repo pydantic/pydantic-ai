@@ -195,6 +195,18 @@ def test_rename_keeps_another_sessions_unrelated_change_saved_during_the_move(
     assert other.settings.session_namer_model == 'openai:backup'
 
 
+def test_workspace_sync_does_not_clear_a_rename_record(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.store.save_model_settings('openai:old', {'base_url': 'https://example.com/v1'})
+    stale = context.settings
+    context.rename_model('openai:old', 'openai:new')
+    other = CommandContext(settings=context.settings, store=context.store, apply_setting=lambda key, settings: None)
+    other.use_project(other.project, stale)
+    assert context.store.renamed_to('openai:old') == 'openai:new'
+    assert 'openai:old' not in context.store.models()
+
+
 def test_rename_records_follow_chains_and_clear_when_the_name_is_reused(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     store = context.store

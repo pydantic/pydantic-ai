@@ -96,7 +96,7 @@ class CommandContext:
         self.project = project
         self.settings = settings
         if settings.model:
-            self.store.add_model(name=settings.model)
+            self.store.ensure_model(settings.model)
         for key in SETTING_FIELDS:
             self.apply_setting(key, settings)
 
