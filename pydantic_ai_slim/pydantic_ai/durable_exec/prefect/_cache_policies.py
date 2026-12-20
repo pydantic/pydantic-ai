@@ -17,11 +17,13 @@ from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BaseToolCallPart,
+    BinaryContent,
     BaseToolReturnPart,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
+    FileUrl,
     InstructionDeltaPart,
     ModelRequestAttempt,
     ModelResponse,
@@ -29,6 +31,7 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolsetInstructionSource,
+    UploadedFile,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -40,6 +43,10 @@ if TYPE_CHECKING:
 
 _NON_SERIALIZABLE = '<non-serializable>'
 _BINARY_KEY = '__pydantic_ai_binary__'
+_TYPE_KEY = f'{_BINARY_KEY}type'
+"""Tags a file item's projection with its type. Starts with `_BINARY_KEY`, so an ordinary dict's copy of it is escaped."""
+
+_FILE_ITEM_TYPES = (FileUrl, BinaryContent, UploadedFile)
 
 
 class _ProjectedDict(dict[str, Any]):
@@ -412,7 +419,11 @@ def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
         if f.name not in excluded_fields:
             value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)
             result[f.name] = _strip_cache_excluded_fields(value)
-    return _project_dict(result, lambda item: item)
+    projected = _project_dict(result, lambda item: item)
+    if isinstance(obj, _FILE_ITEM_TYPES):
+        # Otherwise a dict with the same fields would share the file item's key and could replay its result.
+        return _ProjectedDict({_TYPE_KEY: to_qualified_name(type(obj)), **projected})
+    return projected
 
 
 def _hash_binary_values(obj: Any) -> Any:

@@ -16,7 +16,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, cast
@@ -47,6 +47,7 @@ from pydantic_ai import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     FunctionToolset,
+    ImageUrl,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionId,
@@ -3588,6 +3589,30 @@ def test_cache_policy_escapes_reserved_keys_once():
     # Unrelated dictionary inputs retain their existing keys, including non-string keys.
     for value in [{'text': 'hello', 'data': b'abc'}, {1: 'hello'}]:
         assert key_for(value) == INPUTS.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+
+@pytest.mark.parametrize(
+    'item',
+    [ImageUrl('https://example.com/a.png'), BinaryContent(data=b'\xff\xfe', media_type='image/png')],
+    ids=['image_url', 'binary_content'],
+)
+def test_cache_policy_keys_a_file_item_apart_from_a_dict_with_its_fields(item: ImageUrl | BinaryContent):
+    """A file item's key includes its type, so a dict with the same fields can't replay its task's result.
+
+    That holds for a dict copied from the item's projection too. A unit test, since a recorded run can't show which
+    inputs share a key.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    same_fields = {f.name: getattr(item, f.name) for f in fields(item)}
+    projection = dict(_cacheable_value(item))
+    assert key_for(item) == key_for(replace(item))
+    assert key_for(item) not in {key_for(same_fields), key_for(projection)}
+    assert key_for([item]) != key_for([same_fields])
 
 
 async def test_prefect_task_cache_does_not_replay_binary_for_dict():
