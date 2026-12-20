@@ -9028,7 +9028,10 @@ async def test_session_enqueue_empty_call_is_noop() -> None:
 
 
 async def test_session_enqueue_failed_send_loses_only_its_own_message() -> None:
-    """A message leaves the queue only as its own send is attempted, so a failed send doesn't take the others along."""
+    """A message leaves the queue only as its own send is attempted, so a failed send doesn't take the others along.
+
+    Not a VCR test: a recording can't make one send of a drain fail and leave the next to succeed.
+    """
 
     class _FailsFirstSend(BlockingRealtimeConnection):
         transport_errors = (ConnectionResetError,)
@@ -9063,7 +9066,10 @@ async def test_session_enqueue_failed_send_loses_only_its_own_message() -> None:
 
 
 async def test_session_enqueue_change_while_an_earlier_message_sends_is_respected() -> None:
-    """A drain skips a message dequeued, or given another priority, while an earlier one of its own was sending."""
+    """A drain skips a message dequeued, or given another priority, while an earlier one of its own was sending.
+
+    Not a VCR test: a recording can't hold a send open while the application changes the queue.
+    """
 
     class _HoldsFirstSend(BlockingRealtimeConnection):
         def __init__(self) -> None:
