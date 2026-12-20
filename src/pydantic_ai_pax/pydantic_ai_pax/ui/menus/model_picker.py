@@ -1,6 +1,5 @@
 """`/model`: select, add, delete, duplicate, or configure models, and create, edit, rename, or delete fallback chains."""
 
-from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -388,9 +387,8 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
         return request.name, []
     if error := await to_thread.run_sync(problem, name):
         return request.name, [error]
-    settings = deepcopy(await to_thread.run_sync(context.store.model_settings, request.name))
     try:
-        await to_thread.run_sync(partial(context.store.add_model, name=name, settings=settings))
+        await to_thread.run_sync(partial(context.store.duplicate_model, source=request.name, name=name))
     except ValueError as exc:
         return request.name, [str(exc)]
     focus, edited = await edit_model_settings(context, name, runners)

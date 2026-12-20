@@ -503,6 +503,44 @@ async def test_duplicate_model_refuses_taken_names_and_creates_nothing(
     assert 'chain:team' not in context.store.models()
 
 
+async def test_duplicate_model_carries_inherited_connection_settings(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_model_settings('openai:my-vllm', {'base_url': 'https://vllm.internal/v1', 'api_key': 'WORK_KEY'})
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai@work:my-vllm')), CLOSE, CLOSE],
+        choices=[],
+        texts=[typed('openai@work:my-vllm-2')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'Duplicated openai@work:my-vllm as openai@work:my-vllm-2.' in result
+    # base_url inherits from the plain row; api_key does not cross profiles, matching rename.
+    assert context.store.model_settings('openai@work:my-vllm-2') == {'base_url': 'https://vllm.internal/v1'}
+
+
+async def test_duplicate_model_refuses_a_destination_inheriting_a_different_endpoint(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_model_settings('openai:dest', {'base_url': 'https://other.example/v1'})
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai@work:src')), CLOSE],
+        choices=[],
+        texts=[typed('openai@work:dest')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'inherits a different base_url' in result
+    assert 'openai@work:dest' not in context.store.models()
+    assert context.store.model_settings('openai@work:dest') == {}
+
+
+async def test_rename_without_connection_settings_writes_no_rename_record(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:gpt-5', settings={'max_tokens': 10})
+    context.rename_model('openai:gpt-5', 'openai:gpt-5-new')
+    assert context.store.renamed_to('openai:gpt-5') is None
+    other = ModelResolver(console=QUIET, store=SettingsStore(context.store.path))
+    resolved = await other.resolve('openai:gpt-5')
+    assert not (isinstance(resolved, str) and 'renamed to' in resolved)
+
+
 async def test_duplicate_model_name_taken_at_save_creates_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -510,10 +548,10 @@ async def test_duplicate_model_name_taken_at_save_creates_nothing(
     context.set_setting(['model', 'openai:source'])
     context.store.save_model_settings('openai:source', {'max_tokens': 64})
 
-    def taken(*, name: str, settings: dict[str, JsonValue] | None = None) -> None:
+    def taken(*, source: str, name: str) -> None:
         raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
 
-    monkeypatch.setattr(context.store, 'add_model', taken)
+    monkeypatch.setattr(context.store, 'duplicate_model', taken)
     script = Script(
         lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
         choices=[],

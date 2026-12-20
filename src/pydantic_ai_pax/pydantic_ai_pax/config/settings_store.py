@@ -328,6 +328,18 @@ class SettingsStore:
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             connection.execute('DELETE FROM renamed_models WHERE old = ?', (name,))
 
+    def duplicate_model(self, *, source: str, name: str) -> None:
+        """Copy `source`'s saved settings to `name`, carrying inherited connection bindings like a rename."""
+        with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            if _name_taken(connection, name):
+                raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
+            settings = _carried_model_settings(connection, old=source, new=name)
+            connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
+            if settings:
+                connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
+            connection.execute('DELETE FROM renamed_models WHERE old = ?', (name,))
+
     def ensure_model(self, name: str) -> None:
         """Insert a bare `models` entry for startup sync, leaving a rename record for `name` intact."""
         with self._connect() as connection:
@@ -384,6 +396,9 @@ class SettingsStore:
                 raise ValueError(f'{new} already has a saved entry or settings. Nothing was changed.')
             _check_model_plugin_pins(connection, model=old, project_pins=project_plugin_pins)
             settings = _carried_model_settings(connection, old=old, new=new)
+            loses_connection = bool(
+                _model_connection_settings(connection, old, _stored_model_settings(connection, old))
+            )
             dependents = _model_connections(connection, old=old, new=new, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (new,))
             connection.execute('DELETE FROM models WHERE name = ?', (old,))
@@ -392,10 +407,11 @@ class SettingsStore:
                 connection.execute('INSERT INTO model_settings VALUES (?, ?)', (new, setting_json(settings)))
             _rename_stored_model_references(connection, old=old, new=new)
             connection.execute('UPDATE renamed_models SET new = ? WHERE new = ?', (new, old))
-            connection.execute(
-                'INSERT INTO renamed_models VALUES (?, ?) ON CONFLICT(old) DO UPDATE SET new = excluded.new',
-                (old, new),
-            )
+            if loses_connection:
+                connection.execute(
+                    'INSERT INTO renamed_models VALUES (?, ?) ON CONFLICT(old) DO UPDATE SET new = excluded.new',
+                    (old, new),
+                )
             connection.execute('DELETE FROM renamed_models WHERE old = ?', (new,))
             for model, before in dependents.items():
                 if _model_connection_settings(connection, model, _stored_model_settings(connection, model)) != before:
