@@ -19,7 +19,7 @@ import anyio.from_thread
 import anyio.to_thread
 import pytest
 from _pytest.mark import ParameterSet
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
@@ -1561,6 +1561,10 @@ async def test_bedrock_model_other_parameters(allow_model_requests: None, bedroc
     assert result.output == snapshot(
         'The capital of France is Paris. Paris is not only the capital city but also the most populous city in France, known for its significant cultural, political, and economic influence both within the country and globally. It is famous for landmarks such as the Eiffel Tower, the Louvre Museum, and the Notre-Dame Cathedral, among many other historical and architectural treasures.'
     )
+    assert result.response.provider_details == {
+        'finish_reason': 'max_tokens',
+        'additional_model_response_fields': 'test',
+    }
 
 
 async def test_bedrock_unified_service_tier(
@@ -4299,11 +4303,99 @@ async def test_bedrock_empty_list_tool_result_uses_non_empty_content_block(bedro
             {
                 'role': 'user',
                 'content': [
-                    {'toolResult': {'toolUseId': 'id1', 'content': [{'json': []}], 'status': 'success'}},
+                    {
+                        'toolResult': {
+                            'toolUseId': 'id1',
+                            'content': [{'json': {'return_value': []}}],
+                            'status': 'success',
+                        }
+                    },
                 ],
             },
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ('content', 'outcome', 'expected'),
+    [
+        pytest.param([21, 23], 'success', [{'json': {'return_value': 21}}, {'json': {'return_value': 23}}], id='list'),
+        pytest.param(7, 'success', [{'json': {'return_value': 7}}], id='number'),
+        pytest.param(True, 'success', [{'json': {'return_value': True}}], id='bool'),
+        pytest.param({'foo': 'bar'}, 'success', [{'json': {'foo': 'bar'}}], id='object-unchanged'),
+        pytest.param(None, 'success', [{'json': None}], id='null-unchanged'),
+        pytest.param(
+            [{'type': 'missing', 'loc': ['country']}],
+            'retried',
+            [{'json': {'return_value': [{'type': 'missing', 'loc': ['country']}]}}],
+            id='retried',
+        ),
+    ],
+)
+async def test_bedrock_mistral_tool_result_json_block_is_an_object_or_null(
+    bedrock_provider: BedrockProvider, content: Any, outcome: Literal['success', 'retried'], expected: list[Any]
+):
+    """Converse takes only an object, or `null`, in a `toolResult` `json` block, so other values are wrapped.
+
+    A unit test so each kind of value is pinned without a recording per case.
+    """
+    req = [
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='lookup', content=content, tool_call_id='id1', outcome=outcome)],
+            timestamp=IsDatetime(),
+        ),
+    ]
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    _, bedrock_messages = await model._map_messages(req, ModelRequestParameters(), BedrockModelSettings())  # type: ignore[reportPrivateUsage]
+
+    assert bedrock_messages[0]['content'][0]['toolResult']['content'] == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_tool_returning_list(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """A tool returning a list reaches Mistral as a `toolResult` `json` object, which Converse accepts.
+
+    The body is part of the match, so the replay fails when the request stops carrying the recorded object.
+    """
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    agent = Agent(model, model_settings={'temperature': 0.0})
+
+    @agent.tool_plain
+    def get_temperatures() -> list[int]:
+        """Get the temperatures."""
+        return [21, 23]
+
+    result = await agent.run('Get the temperatures and report them.')
+    assert result.output == snapshot(
+        "The current temperatures are **21°C** and **23°C**. Is there anything else you'd like to know or do?"
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_output_validation_retry(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """The validation errors of a retried output tool call reach Mistral as a `toolResult` `json` object.
+
+    The body is part of the match, so the replay fails when the request stops carrying the recorded object.
+    """
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    attempts = 0
+
+    class City(BaseModel):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def reject_first_attempt(cls, value: str) -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ValueError('try again')
+            return value
+
+    agent = Agent(model, output_type=City, model_settings={'temperature': 0.0})
+    result = await agent.run('What is the capital of France?')
+    assert attempts == 2
+    assert result.output == snapshot(City(name='The capital of France is Paris.'))
 
 
 async def test_bedrock_no_tool_choice(bedrock_provider: BedrockProvider):

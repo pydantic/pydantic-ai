@@ -129,6 +129,7 @@ These tools stay regular tool calls:
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole module). Their other tools, such as `read_file`, are folded in.
 - Tools whose metadata sets `NATIVE_IN_CODE_MODE` to `True`, such as `Shell`'s `check_command` and `stop_command`, so a background command is started, checked, and stopped the same way.
 - Every tool of a capability class listed in `native_capabilities`, also behind a wrapper such as `PrefixTools`: `CodeMode(native_capabilities=[FileSystem])` keeps all of `FileSystem`'s tools native without naming them. A deferred `CombinedCapability` contributes its children's tools itself, so they match only its own class.
+- Tools whose definition was written below `'operator'` (`description_authority`), such as a lowered [`MCP`](../capabilities/mcp.md#lowering-an-untrusted-server) server's, which the agent offers through their gate tool with the catalog as data. A gate call runs the tool through every wrapper toolset, as a native call does, so a wrapper outside Code Mode, such as an approval wrapper, handles it.
 
 To fold a code-execution tool, or one marked `NATIVE_IN_CODE_MODE`, anyway, set `FOLD_INTO_CODE_MODE` (from `pydantic_ai_harness`) to `True` in its metadata, for example from `prepare_tools`. It keeps its `code_arg_name`, so instrumentation and other capabilities still treat it as code.
 
@@ -169,7 +170,7 @@ Tools or whole toolsets marked `defer_loading=True` ([Tool Search](../tools-adva
 
 With the default `dynamic_catalog=True`, the signatures of sandboxed tools live in the instructions, not in `run_code`'s description. Each discovery appends to them ([`on_change='append'`](../agent.md#appending-instruction-changes)) and sends the model a short note naming the new functions, so earlier messages stay as sent and the prompt cache survives. A deferred tool that `run_code` will take over isn't declared to the model until found, and is then callable only from `run_code`.
 
-The catalog puts tool definitions, including MCP-supplied names, descriptions, and schemas, into the instructions. The model already receives tool definitions with the same authority, so this grants nothing new; connect only MCP servers you trust.
+The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them, and the instructions give it the application's authority. A tool whose definition was written below `'operator'`, such as one from an [`MCP`](../capabilities/mcp.md#lowering-an-untrusted-server) capability or any other capability lowered with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority], stays a regular tool call, as listed above, so its text isn't in the catalog. An MCP server or another capability at the default `'operator'` authority still has its tool definitions in the catalog as written, as the model already receives them in its tool definitions; connect only MCP servers you trust, or lower them.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 
@@ -197,6 +198,8 @@ from pydantic_ai_harness import CodeMode
 
 CodeMode(tools=lambda ctx, td: td.with_native is None)
 ```
+
+`CodeMode` can itself be an [on-demand capability](../capabilities/on-demand.md), with `CodeMode(defer_loading=True)`. Until the model loads it, its wrapper is skipped: the agent's tools are offered and called directly, and `run_code` isn't offered. On the request after the load, the tools move behind `run_code`, which moves the cached prefix once. A subclass that overrides `get_wrapper_toolset` applies its wrapper before the load instead, and so does a realtime session on a model that keeps its opening tools. See [Wrapper toolsets](../capabilities/on-demand.md#wrapper-toolsets). While `CodeMode` is part of the agent, loaded or deferred, no tool is recorded as [no longer available](../tools-advanced.md#mid-run-tool-removals): a tool it moved leaves the tools the model is sent without leaving the run, so a call to a tool that really left is refused as an unknown tool.
 
 ## Return values
 
@@ -251,7 +254,7 @@ CodeMode(
 )
 ```
 
-Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
+Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override (which warns once per engine per process that it's ignored), because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
 
@@ -501,7 +504,7 @@ The lifecycle is also emitted as [capability events](../capabilities/overview.md
 - `SpeculativeCallSettledEvent`: only while the stream is flowing; a call that finishes later reports on its claimed or evicted event.
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once the snippet runs.
 
-A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into `closed_statement_count` and `sandbox_function_name`.
+`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and `sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still load.
 
 ### Why isn't a call speculating?
 
@@ -792,7 +795,7 @@ def my_os(*, name, args, kwargs, **_):
 agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(os_access=my_os)])
 ```
 
-The callback takes keyword arguments and may be `async`.
+The callback takes keyword arguments and may be `async`. The deprecated positional form, `my_os(name, args, kwargs)`, works until the next breaking release.
 
 The return value decides the call's fate:
 

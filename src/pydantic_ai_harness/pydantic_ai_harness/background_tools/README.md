@@ -144,6 +144,71 @@ agent = Agent(
 )
 ```
 
+### Moving a foreground call to the background
+
+Pass a `RunningCalls` handle to `BackgroundTools(calls=...)` to inspect eligible foreground calls from outside the
+agent loop (for example, a terminal shortcut) and move one to the background without restarting it. Set `tools=[]`
+and `model_facing=False` alongside `calls=...` to keep backgrounding strictly host- or user-driven, without adding
+background instructions, auto-backgrounding marked tools, or exposing `run_in_background` arguments:
+
+```python
+import asyncio
+
+from pydantic_ai import Agent
+from pydantic_ai_harness import BackgroundTools, RunningCalls
+
+calls = RunningCalls()
+agent = Agent(
+    'openai:gpt-5.6-sol',
+    capabilities=[BackgroundTools(tools=[], model_facing=False, calls=calls)],
+)
+
+
+async def background_running_calls() -> None:
+    # Call from the event loop running the agent, e.g. a key handler or a timer.
+    for call in calls.live():
+        if not call.backgrounded:
+            calls.background(call)
+
+
+async def main() -> None:
+    run = asyncio.create_task(agent.run('Run the slow build'))
+    await asyncio.sleep(5)
+    await background_running_calls()
+    print((await run).output)
+```
+
+`calls.live()` returns a `RunningCall` snapshot (`call_id`, `tool_name`, `backgrounded`, `run_id`)
+for each running eligible foreground call and each call moved to the background that has not finished yet; pass
+`conversation_id=...` to filter by conversation. A call is listed once its approval checks and `before_tool_execute`
+hooks have passed and the tool is about to run. Each tracked call gets an opaque `invocation` identity on
+`RunningCall` and `BackgroundCallCompletion`, so concurrent runs and repeated call IDs within one run stay isolated,
+and `calls.background(call)` and `calls.cancel(call)` reject foreign handles and superseded invocations.
+`calls.background(call)` returns `True` only on the first accepted request; unknown, foreign, completed,
+already-backgrounded, superseded, or ineligible calls (output tools, sequential tools or sequential runs, realtime
+sessions, durable runs, and nested tool dispatches) return `False`. `calls.cancel(call)` cancels a live backgrounded
+call tracked by the handle and returns `True` when cancellation was requested (returning `False` for foreground,
+unknown, foreign, finished, or superseded calls); in both drain and detach modes, the cancelled call delivers a failed
+cancellation `BackgroundToolResultPart` for the model.
+
+By default, backgrounded calls stay attached to the originating run (`on_end='drain'`): the run stays open, the same
+task transfers to `ctx.in_flight`, the model receives the started receipt immediately, and the final result arrives
+once as a `BackgroundToolResultPart` before the run ends. Pass `RunningCalls(on_complete=...)` to detach backgrounded
+calls from the originating run instead (`on_end='detach'`): the run can finish while the call keeps running,
+`on_complete` receives a `BackgroundCallCompletion` once it settles (including a failed `BackgroundToolResultPart` when
+cancelled), and `await calls.aclose(conversation_id=..., reason=...)` cancels and drains any detached calls still
+running when the owning session closes.
+
+Detach mode is meant for tools that do not depend on run-scoped resources. Because a detached call's handler chain
+still runs inside the originating run's scopes, a toolset the run entered (for example an MCP session such as
+`MCPToolset`), a toolset `for_run` copy's `__aexit__`, or a capability `wrap_run` cleanup (such as
+[`Shell`](https://pydantic.dev/docs/ai/harness/shell/) with `persist_cwd=True` clearing the run cwd) can close resources or make the call fail after the turn ends. When
+that happens, the call settles through `on_complete` with a failed `BackgroundToolResultPart` -- `outcome='failed'` for
+tool-signalled failures (`ModelRetry`, `ToolFailed`), or `outcome='error'` with `Tool failed with <ExceptionType>.`
+for unhandled exceptions -- and its `background_tools execute` span remains parented to the originating run's span even
+after that span has ended. Use `RunningCalls()` without `on_complete` (drain mode) when backgrounded calls need
+run-scoped resources to stay open.
+
 ## What happens during a run
 
 When a background tool is called, the model immediately receives a started message with a task ID.
@@ -155,9 +220,10 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
   message conversions omit capability parts, so follow-ups stay in server-side history.
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   `ToolReturn.content` (adjacent text joined on separate lines) in
-  `<tool_result tool_name="..." tool_call_id="...">` (adding `outcome="failed"` on handled
-  failures), with a note that the tool wrote it, so the model can tell it apart from user or
-  application text. Text imitating `<tool_result>` or an application frame such as `<system>` is
+  a `<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame (adding `outcome="failed"` on handled
+  failures and `outcome="denied"` when a hook refuses a call with `ToolDenied`), with a note that the
+  tool wrote it, so the model can tell it apart from user or application text. Text imitating the frame's
+  own tag or an application frame such as `<system>` is
   left in place with the same authorship note, so it cannot close the frame or spoof the
   application.
   `ToolReturn.metadata` is kept in the follow-up part's `metadata`, which isn't sent to the model.
@@ -165,8 +231,10 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
   the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
   those hooks, are delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward
   `retries` on delivery, and a result resets the count (the started message does neither, so
-  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions end the run with the original
-  exception, as for a sequential tool; raising `CancelledError` ends it as `RunCancelled`, like
+  `ctx.retry` and `ctx.last_attempt` match sequential tools). A `SkipToolExecution` raised by a hook is
+  delivered as the call's result, counts as a successful call, and resets the retry count. Other tool
+  exceptions end the run with the original exception, as for a sequential tool; raising `CancelledError`
+  ends it as `RunCancelled`, like
   `ctx.cancel()`; exhausted retries end it with `UnexpectedModelBehavior`. Either way, the run ends at its next step after
   any in-flight model request finishes. A tool can call `ctx.cancel()` to stop the run and its
   other background tasks.
@@ -222,7 +290,7 @@ are dropped. Async tools must allow cancellation; ignoring it can prevent the ru
   listed after `BackgroundTools` run inside the background task and see the real result.
   `wrap_tool_execute` hooks of capabilities listed before it, and tool result events, see the
   started message.
-- Follow-ups are delivered on the user channel inside `<tool_result>` framing with an authorship
+- Follow-ups are delivered on the user channel inside `<pyai:data>` framing with an authorship
   note (including on text imitating a frame), but untrusted tool output (such as a fetched web page)
   can still contain prompt-injection text. Sanitize or constrain untrusted output inside the tool
   when needed.
@@ -236,23 +304,25 @@ Pydantic AI's `execute_tool {tool_name}` span for a background call ends when th
 returned. `BackgroundTools` records the tool's actual work as a `background_tools execute {tool_name}`
 span. It goes under the run's span, as the work outlives the call's span, and links to the call's
 `execute_tool` span; `gen_ai.tool.call.id` also matches the two. Spans the tool opens are children
-of the new span.
+of the new span. For a call detached through `RunningCalls(on_complete=...)`, this span stays
+parented to the originating run's span even after that run's span has ended.
 
 | Attribute | Value |
 | --- | --- |
 | `gen_ai.tool.name` | The tool's name. |
 | `gen_ai.tool.call.id` | The call's ID, the same as on the `execute_tool` span and the result's `tool_call_id`. |
-| `pydantic_ai.background_tools.outcome` | How the call ended: `success`, `retried`, `failed`, `interrupted` or `error`. |
+| `pydantic_ai.background_tools.outcome` | How the call ended: `success`, `retried`, `failed`, `denied`, `interrupted` or `error`. |
 
 `retried` is a `ModelRetry` or a validation error: the call asked for a retry, which reaches the model
 as a failed result and counts toward the tool's `max_retries`, unless that budget is spent and the run
 ends. `failed` is a `ToolFailed`, or an `ApprovalRequired` or `CallDeferred`, which can't defer a call
-that is already running. `interrupted` means the task was cancelled before the tool finished, usually
+that is already running. `denied` is a hook skipping the call with `ToolDenied`, so the denial text is
+delivered as the call's result. `interrupted` means the task was cancelled before the tool finished, usually
 because the run stopped it. A tool that raises `CancelledError` itself is also recorded as
 `interrupted`, though it ends the run. `error` is any other exception, which ends the run.
 
-`retried`, `failed` and `error` set the span's status to error; `interrupted` leaves it unset, since the
-run stopped the tool rather than the tool failing. A `BaseException` that isn't an `Exception` also
+`retried`, `failed` and `error` set the span's status to error; `denied` and `interrupted` leave it unset.
+For `interrupted` the run stopped the tool rather than the tool failing. A `BaseException` that isn't an `Exception` also
 leaves it unset, and only `pydantic_ai.background_tools.outcome` says the call failed. An `Exception`'s
 message is recorded only when the run includes content in traces, since it can quote the tool's
 arguments or results. The span has no retry attempt attributes, which a foreground call's span
@@ -328,7 +398,7 @@ agent = Agent.from_file('agent.yaml', custom_capability_types=[BackgroundTools])
 
 ## API
 
-`BackgroundTools` and `BackgroundToolResultPart` are exported from
-`pydantic_ai_harness.background_tools`. See the
+`BackgroundCallCompletion`, `BackgroundTools`, `BackgroundToolResultPart`, `RunningCall`, and `RunningCalls` are
+exported from `pydantic_ai_harness.background_tools`. See the
 [docs page](https://pydantic.dev/docs/ai/harness/background-tools/#api-reference) for signatures
 and defaults.

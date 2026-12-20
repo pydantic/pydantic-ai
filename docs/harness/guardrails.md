@@ -80,6 +80,14 @@ A guard returns `True` (allow), `False` (block), or a `GuardrailResult`, and may
 
 `InputGuardrail` checks the run's user prompt on the first model request. A run without one, such as `agent.run(None)`, checks the latest user prompt in its history. It skips peer messages (recognized by their metadata) and the background results `SubAgents` and `BackgroundTools` deliver as capability parts, so do not treat those as checked user input. Tool and sub-agent output reaches the model as data noting who wrote it, so it is not screened as a prompt either. To screen a `BackgroundTools` result, screen it in the tool itself.
 
+Beyond the prompt, `InputGuardrail` screens every part at the user's authority that enters a model request, each once, when it first enters: a message queued for the run (`ctx.enqueue` with user content, or `AgentRun.enqueue`), and a system prompt a client sent that `sanitize_messages(max_authority='user')` lowered to the user's authority, which comes with the history it is in. A lowered system prompt is screened once: the guard records it in the reserved `__pydantic_ai__` metadata of the request that holds it, so a run that continues the history you kept doesn't screen it again. The record is kept under the guard's `id`, or, without one, under the module-level functions it runs: a guard without an `id` whose function is built in a function, such as a lambda or a configured detector, keeps none and screens such prompts on every run. `sanitize_messages` drops that record from a history a client sends, so a client can't mark its own system prompts as screened.
+
+A message a capability's `before_model_request` hook queues joins that request and is screened before the model reads it; one queued by a hook that runs after the guard's waits for the next request, which screens it. A message queued from outside the run while the request is being prepared, such as with `AgentRun.enqueue` while the guard awaits a verdict, waits for the next model request, which screens it; without an `InputGuardrail`, it would join the request being prepared.
+
+A `block` ends the request as it does for the prompt, but the blocked part's text is also replaced by `[Withheld by input guardrail.]`, in the request and in the history (a blocked multimodal message loses its attachments too), so the history you read with `all_messages()` or save to a conversation store holds the placeholder; the run's own blocked prompt, by contrast, stays as it is in the history. A `replace` is written over the part, in the request and in the history. Operator and system text, tool results and other data below the user's authority are not screened. A user's speech with audio and no transcript can't be screened, so a request that carries it raises a `UserError` instead of reaching the model unchecked: send the transcript with it, or leave `InputGuardrail` off that agent. Speech the guard screens reaches the model as its transcript only, in the request and in the history: the guard reads text, so the recording and word timings, which a model that takes audio would be sent instead, are dropped.
+
+Model-backed compaction, such as `SummarizingCompaction`, runs before `InputGuardrail`, so it can read a lowered client system prompt or a queued message that the guard has not screened yet; if the turn is replaced by the summary, the guard never sees it. It does not screen the earlier user turns of the history passed in, so an application that accepts a client-held history should keep the turns it has already screened on the server, or screen the imported turns itself. Parts with the same text entering one request are screened once, and each distinct text costs one guard call, outside the agent's request limits: an application that accepts a client-held history should bound how many messages and how much text it accepts, which also bounds the model tokens it pays for. Two kinds of user-level input are not screened yet ([#18828](https://github.com/pydantic/pydantic-ai/issues/18828)): the instructions of a capability lowered to the user's authority with `with_authority('user')`, such as an `MCP` server's, which reach the model as instructions rather than as a part, and a sub-agent's parent-message part loaded from a history before `pydantic_ai_harness.sub_agents` is imported, which loads as an unknown capability part.
+
 History passed in `message_history` is trusted as the caller's own, metadata included. Load untrusted client history with a [UI adapter](../ui/overview.md), which never puts client metadata on message content, or [`sanitize_messages`][pydantic_ai.messages.sanitize_messages], which resets `TextContent.metadata` on user prompts.
 
 ## Several guards at once
@@ -156,7 +164,7 @@ It checks a string `return_value` and all text in `content`, which core sends as
 
 A non-text result raises by default. `on_other='allow'` skips the whole result, including the `content` of a `ToolReturn` whose `return_value` is not a string; if that `content` may be sensitive, keep the default and apply the detector to a field instead.
 
-On the input side, a multimodal prompt reaches the guard rendered as text, and `InputGuardrail` refuses a `replace` for it rather than drop the attachments (see [Redaction](#redaction-replace)). Guard the output when prompts can carry attachments.
+On the input side, a prompt made of content items reaches the guard as text: its `str` and `TextContent` items as their text, a `StructuredContent` item as its text plus its value as JSON, and any other item, such as an image, as its repr, joined with spaces (a prompt with no text items at all arrives as the list's repr), and `InputGuardrail` refuses a `replace` for it rather than drop the attachments (see [Redaction](#redaction-replace)). Guard the output when prompts can carry attachments.
 
 **Where a shape is not enough.** `email` matches anything shaped like an address:
 
@@ -551,7 +559,7 @@ In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a d
 
 Each guardrail on a durable-capable agent needs an explicit, distinct `id`, which addresses its operations: `InputGuardrail(guard=no_secrets, id='input-guard')`. Without one, Pydantic AI refuses to bind the agent and names the fix. Outside durable execution `id` is optional.
 
-## Tracing
+## Telemetry
 
 `block`, `replace`, `approve` and an output `retry` are recorded as spans on the run's tracer, so a guardrail decision shows up in [Logfire](https://pydantic.dev/logfire) traces with `pydantic_ai.guardrail.*` attributes:
 
