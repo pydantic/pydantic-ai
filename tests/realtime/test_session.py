@@ -9070,7 +9070,7 @@ async def test_session_enqueue_change_while_an_earlier_message_sends_is_respecte
             super().__init__([])
             self.sending = asyncio.Event()
             self.release = asyncio.Event()
-            self.senders: dict[str, asyncio.Task[Any] | None] = {}
+            self.senders: dict[str, object] = {}
 
         async def send_input(self, content: RealtimeInput) -> None:
             if isinstance(content, str):
