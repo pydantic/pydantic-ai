@@ -16,13 +16,15 @@ sensitive to request bodies, so a VCR test could pass green without pinning the 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, ApprovalRequired, CallDeferred, RunContext, ToolOutput, capture_run_messages
-from pydantic_ai.capabilities import ProcessHistory
+from pydantic_ai.capabilities import AbstractCapability, ProcessHistory, ValidatedToolArgs
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
@@ -41,7 +43,7 @@ from pydantic_ai.messages import (
     repair_messages,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from .conftest import IsDatetime, IsSameStr, IsStr, iter_message_parts, legacy_retry_prompt_part
@@ -2097,3 +2099,160 @@ async def test_history_processor_output_repaired():
             ),
         ]
     )
+
+
+
+@dataclass
+class _AppendsBeforeTool(AbstractCapability[Any]):
+    """Appends a user request to the run's history, `ctx.messages`, before the first call of `tool_name` runs (#18841)."""
+
+    tool_name: str
+    appended: bool = False
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if call.tool_name == self.tool_name and not self.appended:
+            self.appended = True
+            ctx.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
+        return args
+
+
+def _sent(messages: list[ModelMessage]) -> list[tuple[str, object]]:
+    """What a model call sent, without timestamps and IDs, to compare a restart with the original run."""
+    return [(type(part).__name__, getattr(part, 'content', None)) for message in messages for part in message.parts]
+
+
+async def test_restarting_from_history_stored_after_a_tool_hook_appended_runs_the_calls():
+    """A request appended to `ctx.messages` while the tools ran doesn't close their calls out on a restart (#18841).
+
+    Stored at the node boundary after the tools ran, before their results were, the history ends on the appended
+    request. Restarted from it, the run runs the calls again and sends what the original run sent next.
+    """
+    received: list[list[ModelMessage]] = []
+    tool_runs = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('t', {}, tool_call_id='call_t')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def make_agent(*capabilities: AbstractCapability[Any]) -> Agent:
+        agent = Agent(FunctionModel(model_function), capabilities=list(capabilities))
+
+        @agent.tool_plain
+        def t() -> str:
+            nonlocal tool_runs
+            tool_runs += 1
+            return 'ok'
+
+        return agent
+
+    stored: list[ModelMessage] | None = None
+    async with make_agent(_AppendsBeforeTool('t')).iter('hi') as run:
+        async for node in run:
+            if stored is None and Agent.is_model_request_node(node) and len(received) == 1:
+                stored = run.all_messages()
+    assert run.result is not None and run.result.output == 'done'
+    assert stored is not None
+    assert [type(message).__name__ for message in stored] == ['ModelRequest', 'ModelResponse', 'ModelRequest']
+    assert stored[-1].metadata == PAUSE_RECORD
+    assert tool_runs == 1
+    original_second_call = received[1]
+
+    received.clear()
+    restarted = await make_agent().run(message_history=stored)
+
+    assert restarted.output == 'done'
+    assert tool_runs == 2
+    assert _sent(received[0]) == _sent(original_second_call)
+    assert not any(
+        isinstance(part, ToolReturnPart) and part.outcome == 'interrupted'
+        for message in received[0]
+        for part in message.parts
+    )
+
+
+async def test_resuming_a_deferred_pause_after_a_tool_hook_appended_pauses_again():
+    """A request a tool hook appended before the pause doesn't abandon the waiting call on a plain resume (#18841)."""
+    received: list[list[ModelMessage]] = []
+    get_data_runs = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(
+            parts=[
+                ToolCallPart('get_data', {}, tool_call_id='call_data'),
+                ToolCallPart('create_file', {'path': 'x'}, tool_call_id='call_file'),
+            ]
+        )
+
+    agent = Agent(
+        FunctionModel(model_function),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[_AppendsBeforeTool('get_data')],
+    )
+
+    @agent.tool_plain
+    def get_data() -> str:
+        nonlocal get_data_runs
+        get_data_runs += 1
+        return 'data'
+
+    @agent.tool_plain(requires_approval=True)
+    def create_file(path: str) -> str:  # pragma: no cover
+        return 'created'
+
+    result = await agent.run('Do it.')
+    assert isinstance(result.output, DeferredToolRequests)
+    message_history = result.all_messages()
+    assert [message.metadata for message in message_history[2:]] == [PAUSE_RECORD, PAUSE_RECORD]
+
+    resumed = await agent.run(message_history=message_history)
+    assert isinstance(resumed.output, DeferredToolRequests)
+    assert [call.tool_call_id for call in resumed.output.approvals] == ['call_file']
+    assert len(received) == 1
+    assert get_data_runs == 1
+
+
+def _calls_once(tool_name: str) -> FunctionModel:
+    """A model that calls `tool_name` on its first request and answers 'done' on every later one."""
+    calls = 0
+
+    def model_function(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name, {}, tool_call_id='call_t')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(model_function)
+
+
+async def test_a_history_a_tool_rewrote_otherwise_is_not_marked():
+    """Only requests appended after the response are marked: not with a response appended too, or the response gone."""
+    after_a_response = ModelRequest(parts=[UserPromptPart('APPENDED')])
+    agent = Agent(_calls_once('appends_a_response'))
+
+    @agent.tool
+    def appends_a_response(ctx: RunContext[None]) -> str:
+        ctx.messages.extend([after_a_response, ModelResponse(parts=[TextPart('Noted.')])])
+        return 'ok'
+
+    assert (await agent.run('hi')).output == 'done'
+    assert after_a_response.metadata is None
+
+    after_a_copy = ModelRequest(parts=[UserPromptPart('APPENDED')])
+    agent = Agent(_calls_once('replaces_the_response'))
+
+    @agent.tool
+    def replaces_the_response(ctx: RunContext[None]) -> str:
+        response = ctx.messages[-1]
+        assert isinstance(response, ModelResponse)
+        ctx.messages[-1] = replace(response, parts=list(response.parts))
+        ctx.messages.append(after_a_copy)
+        return 'ok'
+
+    assert (await agent.run('hi')).output == 'done'
+    assert after_a_copy.metadata is None

@@ -8189,7 +8189,8 @@ def _merged_reserved_metadata(first: ModelRequest, second: ModelRequest) -> dict
 _DEFERRED_PAUSE_KEY = 'deferred_pause'
 """Marks a request an agent run wrote when it paused for deferred tool calls, in the reserved namespace.
 
-Set on the request holding the results of the step's other calls and on content recorded at the pause. A run
+Set on the request holding the results of the step's other calls and on content recorded at the pause, and on a
+request a tool or hook appended to `ctx.messages` while the calls ran, which sits where a pause record would. A run
 resumed with no new prompt or results whose history ends on such requests after a response with unanswered calls
 runs only those calls, so deferred ones pause it again. Any other request after the response, such as a new user
 message or a request whose model call failed, continues the run instead.

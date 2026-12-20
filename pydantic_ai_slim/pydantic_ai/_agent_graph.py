@@ -2451,7 +2451,8 @@ def _answered_at_pause(history: Sequence[_messages.ModelMessage]) -> tuple[_Tool
     That's when every request after the last response is one a run wrote when it paused, as its reserved
     metadata records (see `_DEFERRED_PAUSE_KEY` in `messages.py`), and some call of the response is still
     unanswered. Those requests hold the results of the step's other calls and content queued at the pause, by
-    that run or by a later one that paused again. Returns `None` for any other history: a new message, or a
+    that run or by a later one that paused again, or what a tool or hook appended to `ctx.messages` while the calls
+    ran (see `_mark_appended_during_tool_calls`). Returns `None` for any other history: a new message, or a
     request whose model call failed, continues the run.
     """
     index = last_response_index(history)
@@ -2494,6 +2495,28 @@ def mark_deferred_pause(request: _messages.ModelRequest) -> None:
         **metadata,
         _PYDANTIC_AI_METADATA_KEY: {**(namespace if is_str_dict(namespace) else {}), _DEFERRED_PAUSE_KEY: True},
     }
+
+
+def _mark_appended_during_tool_calls(
+    history: Sequence[_messages.ModelMessage], response: _messages.ModelResponse
+) -> None:
+    """Mark the requests appended to the history while `response`'s tool calls ran as written at a pause.
+
+    A tool or tool hook can append to `ctx.messages`, which puts a request between the response and the request that
+    will hold its calls' results. Marked, a run restarted from a history that ends there runs the calls, as this run
+    did, and a run resuming a deferred pause pauses again, rather than closing the calls out as a new message would.
+    A history a hook rewrote some other way, such as by appending a response, is left as it is.
+    """
+    index = next((i for i in range(len(history) - 1, -1, -1) if history[i] is response), None)
+    if index is None:
+        return
+    appended = history[index + 1 :]
+    requests = [
+        message for message in appended if isinstance(message, _messages.ModelRequest) and message.state == 'complete'
+    ]
+    if len(requests) == len(appended):
+        for request in requests:
+            mark_deferred_pause(request)
 
 
 def final_tool_results_request(
@@ -7661,6 +7684,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
             raise
 
+        _mark_appended_during_tool_calls(ctx.state.message_history, self.model_response)
         if output_final_result:
             final_result = output_final_result[0]
             self._next_node = self._handle_final_result(ctx, final_result, output_parts)
