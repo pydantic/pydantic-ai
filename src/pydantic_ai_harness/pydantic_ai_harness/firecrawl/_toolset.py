@@ -405,9 +405,9 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
     def _result_body(self, result: Mapping[str, object]) -> str:
         """A result's page markdown in `'full_page'` mode, else its highlight, within the text budget.
 
-        A full page is framed in a `<page_content>` tag and sent as the site served it: a frame-like tag in it
-        isn't escaped, and core notes text in a tool return that looks like one of its frames. A highlight goes
-        on one line. A result whose scrape failed has no markdown, so its highlight stands in.
+        A full page is framed in a `<page_content>` tag and sent as the site served it, nothing escaped. Core
+        notes text in it that looks like a framework frame, such as `<system>`; a `</page_content>` in the page
+        gets no note and can end the frame early. A highlight goes on one line. A result whose scrape failed has no markdown, so its highlight stands in.
         When domain filters are configured, full-page markdown is attached only if the scraped page's final
         URL (`metadata.url`) is present and passes the same domain policy.
         """
