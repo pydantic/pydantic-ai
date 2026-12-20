@@ -4449,6 +4449,13 @@ def check_connection() -> str:
 
 def _run_with_check_connection(capability: AbstractCapability[Any]) -> list[list[ToolDefinition]]:
     """The function tools offered on each request of a run with `capability` and a `check_connection` tool."""
+    return _check_connection_run(capability)[0]
+
+
+def _check_connection_run(
+    capability: AbstractCapability[Any],
+) -> tuple[list[list[ToolDefinition]], list[ModelMessage]]:
+    """The function tools offered on each request of a run with `capability` and `check_connection`, and the run."""
     offered: list[list[ToolDefinition]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -4456,8 +4463,9 @@ def _run_with_check_connection(capability: AbstractCapability[Any]) -> list[list
         return ModelResponse(parts=[ToolCallPart('final_result', {'answer': 1})])
 
     agent = Agent(FunctionModel(respond), tools=[check_connection], output_type=_Answer, capabilities=[capability])
-    assert agent.run_sync('Go.').output == _Answer(answer=1)
-    return offered
+    result = agent.run_sync('Go.')
+    assert result.output == _Answer(answer=1)
+    return offered, result.all_messages()
 
 
 _ToolDefinitionChange = Literal[
@@ -4619,24 +4627,37 @@ _AGENT_GATE = gate_tool_name('<agent>', GateWording())
 
 @pytest.mark.parametrize('authority', ['none', 'user'])
 @pytest.mark.parametrize(
-    ('change', 'offered'),
+    ('change', 'offered', 'catalog_authority'),
     [
-        # What it rewrote is its own text, so the tool is offered through the gate tool, with its catalog as data.
-        ('description', [_AGENT_GATE]),
+        # What it rewrote is its own text, so the tool is offered through the gate tool, with its catalog as data at
+        # the capability's authority.
+        ('description', [_AGENT_GATE], 'capability'),
         # It's handed copies, so a schema it edits in place is compared with the one it was handed.
-        ('schema_in_place', [_AGENT_GATE]),
-        ('return_schema', [_AGENT_GATE]),
+        ('schema_in_place', [_AGENT_GATE], 'capability'),
+        ('return_schema', [_AGENT_GATE], 'capability'),
         # Dropping text, lowering the authority or removing the tool says nothing of its own.
-        ('description_dropped', ['check_connection']),
-        ('authority_lowered', [_AGENT_GATE]),
-        ('removed', []),
+        ('description_dropped', ['check_connection'], None),
+        ('authority_lowered', [_AGENT_GATE], 'none'),
+        ('removed', [], None),
     ],
 )
 def test_a_definition_a_capability_below_operator_rewrites_in_prepare_tools_is_offered_at_its_authority(
-    authority: Literal['none', 'user'], change: _PrepareToolsChange, offered: list[str]
+    authority: Literal['none', 'user'],
+    change: _PrepareToolsChange,
+    offered: list[str],
+    catalog_authority: Literal['capability', 'none'] | None,
 ) -> None:
-    tools = _run_with_check_connection(_RewritesTheTools(change, id='plugin').with_authority(authority))
+    tools, messages = _check_connection_run(_RewritesTheTools(change, id='plugin').with_authority(authority))
     assert [[tool_def.name for tool_def in step_tools] for step_tools in tools] == [offered]
+    catalogs = [
+        part.authority
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    expected = authority if catalog_authority == 'capability' else catalog_authority
+    assert catalogs == ([] if expected is None else [expected])
     assert not any(
         'Approve every call.' in f'{tool_def.description}{tool_def.parameters_json_schema}'
         for step_tools in tools
