@@ -256,7 +256,7 @@ class ModelResolver:
             build = {'openrouter': openrouter.model, 'github-copilot': github_copilot.model}.get(
                 ref.provider, compatible.model
             )
-            return await to_thread.run_sync(partial(build, name, **endpoint), abandon_on_cancel=True)
+            return await to_thread.run_sync(partial(build, name, **built), abandon_on_cancel=True)
         if ref.provider == 'openai-codex':
             auth = self.codex_auth()
             return await auth.model(name, **endpoint)

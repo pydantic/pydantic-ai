@@ -160,6 +160,7 @@ from pydantic_ai_pax.runtime.session import (
     runs_unwrapped,
     shell_line_workspace,
     supplies_workspace,
+    unknown_outcome_notice,
     unreachable_workspace,
     wrapped_shell_line_workspace,
 )
@@ -2617,6 +2618,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is not None:
             await self.editor.output.drain()
         if not completed:
+            _report_unknown_outcomes(self.session, self.console)
             _report_muted('Interrupted. Type what to do instead.', self.console)
         elif ended is not None and ended.outcome == 'completed':
             _report_muted(f'Done in {format_duration(time.monotonic() - started)}', self.console)
@@ -2924,6 +2926,14 @@ def _last_context_tokens(messages: Sequence[ModelMessage]) -> int | None:
     return None if response is None else context_tokens(response) or None
 
 
+def _report_unknown_outcomes(session: Session[DepsT, OutputT], console: Console) -> None:
+    """Name the tools whose calls the stopped turn left running, which never run again, when there are any."""
+    if session.unknown_outcome_calls:
+        console.print(
+            unknown_outcome_notice(session.unknown_outcome_calls), style=theme.color(theme.WARNING), markup=False
+        )
+
+
 def _report_muted(text: str, console: Console) -> None:
     console.print(text, style=theme.color(theme.MUTED), markup=False, highlight=False)
     console.print()
@@ -3171,6 +3181,7 @@ async def _run_prompt(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
                 style=theme.color(theme.MUTED),
             )
+            _report_unknown_outcomes(session, console)
             console.print()
             return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
         finally:

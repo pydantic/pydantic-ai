@@ -45,6 +45,17 @@ def test_url_and_credentials() -> None:
     assert openrouter.model('openrouter:my/model').model_name == 'my/model'
 
 
+def test_authentication_menu_surfaces_keys(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    keys = iter(['down', 'enter'])
+    monkeypatch.setattr(openrouter, 'menu_key', lambda: next(keys))
+    result = openrouter.authentication_menu().run()
+    assert result.item is not None and result.item.value == 'key'
+    assert result.item.label == 'Use or enter API key'
+    rendered = capsys.readouterr().out
+    assert 'Use or enter API key' in rendered
+    assert '/keys' in rendered
+
+
 @pytest.mark.parametrize('outcome', ['ok', 'cancel', 'back', 'args', 'empty'])
 async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     context, _ = make_context(tmp_path)
