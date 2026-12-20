@@ -144,7 +144,7 @@ All of these must hold:
 - The diff removes no test.
 - The diff adds no `skip`, `skipif`, `xfail`, `flaky` or rerun marker.
 - The diff deletes no assertion.
-- The diff loosens no assertion: no wider tolerance, longer timeout or weaker matcher. Replacing a short readiness wait with `READINESS_WAIT_TIMEOUT` from `tests/_timeouts.py`, as `agent_docs/concurrency.md` recommends, is not a longer timeout.
+- The diff loosens no assertion: no wider tolerance, longer timeout or weaker matcher. Replacing a short readiness wait with `READINESS_WAIT_TIMEOUT` from `tests/_timeouts.py`, as `agent_docs/concurrency.md` recommends, is not a longer timeout. Neither is replacing a real wait with `LONG_TIMEOUT` and advancing a `Clock`, both from `tests/clock_utils.py`: the test makes the deadline pass instead of waiting for it.
 - The diff adds no real wait or in-test retry. A `sleep` or a polling loop is a real wait; waiting on an `Event` is not.
 
 If any condition fails, hand the PR to a maintainer.
@@ -163,7 +163,8 @@ Follow the title and template rules in the root `AGENTS.md`.
 
 Put every closing issue reference at the start of the body, immediately after any required
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
-line per issue the PR will close. Put related but non-closing issues in the explanation instead.
+line per issue the PR will close. Follow them with the opening explanation that the PR template
+defines. Put related but non-closing issues in the opening explanation instead.
 
 A delta that states or implies a security rule is confirmed before it ships: list each such
 sentence in the body under a `Security claims` heading, and ask the author to confirm them or to
@@ -176,8 +177,10 @@ written. The heading and its list do not count toward the body limit below.
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
 contents from the count. For a feature or behavior change, use this order:
 
-1. **Why we make these changes** — State the problem and decision in a few sentences. Link the issue.
-2. **New public surface** — List each new maintained symbol. Write `none` when there is none.
+1. **Opening explanation** — Keep it to a few sentences. Link the issue.
+2. **New public surface** — List each new maintained symbol, settings key, and telemetry name
+   (span, attribute or event). Write `none` when there is none. List new model ids under their own
+   item, **Models added**, right after this one.
 3. **User-visible behavior** — Show the smallest before-and-after example. Replace it with a
    call-path diff when the changed call chain explains the behavior; do not include both.
 4. **Verification** — Link the exact proving tests from the PR's Files changed tab so links survive
@@ -186,7 +189,7 @@ contents from the count. For a feature or behavior change, use this order:
 5. **What changes for existing users** — State the effect in one sentence. `Nothing` is valid.
 
 Use one collapsed `<details>` section per goal only when the PR has multiple independent goals.
-For a trivial PR, use the issue link, a short summary, and the test plan.
+For a trivial PR, use the issue link, the opening explanation, and the test plan.
 
 #### User-visible call-path diff
 
@@ -534,6 +537,10 @@ For prose-only documentation, follow the exception above for local review and me
 Capture the PR head SHA after the push. Every post-push gate below must prove it covered that SHA;
 if the head changes, capture the new SHA and restart the loop.
 
+Merge the target branch only when the PR conflicts with it, when the target branch changed a file the
+PR touches, or when a check fails because of a fix on the target branch. Do not merge it on a timer or
+before every push: the merge queue tests the PR against the current target branch.
+
 1. **Synchronize PR metadata.** Update the title, summary, verification, and collapsed PR-decisions
    section for the pushed commit. Compare the dated decision entries in the body with the local log;
    the local log is authoritative.
@@ -588,14 +595,13 @@ if the head changes, capture the new SHA and restart the loop.
    - **Douwebot:** required for every same-repository PR, except an obviously trivial S PR.
      A fork PR gets no douwebot review: recreate it as a same-repository PR.
      Apply either douwebot label, or ask a maintainer to, only after the `CI` workflow has succeeded on the captured SHA (step 2).
-     A head that fails CI gets another push, which leaves douwebot's review of that head stale. First apply the
-     agent-config guard from `.github/workflows/bots.yml` to the captured base-to-head diff. If the
-     PR changes an `AGENTS.md` or `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`,
-     `.claude/`, `.agents/`, or `agent_docs/`, check whether the PR author has write or admin access.
-     Without that access, do not apply `douwebot`: its security guard will refuse the review.
-     Ask a maintainer to apply `douwebot:review-agent-config` on the captured head, following the authorization contract below.
-     The gate remains unsatisfied until that authorized run posts a clean approval. With
-     that access, or when the diff does not change guarded paths, apply the `douwebot` label. Do not
+     A head that fails CI gets another push, which leaves douwebot's review of that head stale.
+     A PR that changes agent config (an `AGENTS.md` or `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`,
+     `.claude/`, `.agents/` or `agent_docs/`) gets an ordinary `douwebot` review, whoever wrote it: the
+     strip step in `.github/workflows/bots.yml` deletes those files from the reviewer's copy of the head, so douwebot reviews
+     their changes from the diff under the base branch's rules, never the PR's own. That review satisfies this requirement
+     like any other, because only a write or admin user can apply `douwebot`. `douwebot:review-agent-config` still works,
+     following the authorization contract below, but is no longer needed for these PRs. Apply the `douwebot` label. Do not
      push or touch review threads while the label is present. Require the triggered run to succeed,
      and verify that the PR head still equals the captured SHA after the label is removed.
      Require a clean douwebot approval on that SHA, as the [Merge bar](#merge-bar) defines it.
@@ -646,33 +652,27 @@ if the head changes, capture the new SHA and restart the loop.
    - Minimize issue-level review dumps when handled. Never silently ignore feedback or close it
      without a reply.
 
-   Thread mechanics — `gh` has no subcommand for either half, so both are GraphQL. Enumerate what
-   is still open, newest page last:
+   Thread mechanics — `gh` has no subcommand for either half, so use the tracked
+   [`review-threads`](review-threads) helper. Run `main`'s copy, never the one in the PR's checkout,
+   which a contributor could change. List the unresolved threads, one JSON object per thread:
 
    ```bash
-   gh api graphql --paginate -f query='
-     query($owner:String!, $name:String!, $pr:Int!, $endCursor:String) {
-       repository(owner:$owner, name:$name) { pullRequest(number:$pr) {
-         reviewThreads(first:100, after:$endCursor) {
-           pageInfo { hasNextPage endCursor }
-           nodes { id isResolved isOutdated path
-                   comments(first:100) { nodes { databaseId author { login } body url } } } } } } }
-     ' -F owner=pydantic -F name=pydantic-ai -F pr="$PR_NUMBER" \
-     --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)'
+   (git fetch -q upstream main || git fetch -q origin main) &&
+     git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads | python3 -I - list "$PR_NUMBER"
    ```
 
    Read the whole `comments` list of a thread before deciding — the first comment is the finding,
-   the rest may already settle it. Reply on a thread with
-   `gh api repos/pydantic/pydantic-ai/pulls/$PR_NUMBER/comments/<databaseId>/replies -F body=@<file>`
-   — `-F` reads the file, `-f` would post the literal string `@<file>`. Pass the text through a file
-   so contributor-quoted `$(...)` and backticks are never expanded by your shell.
-   Then resolve the thread by its node `id`:
+   the rest may already settle it. Write the reply to a file so contributor-quoted `$(...)` and
+   backticks are never expanded by your shell. Reply by the thread's `id`. Add `--resolve` to
+   resolve the thread in the same call, unless a person still owes a response:
 
    ```bash
-   gh api graphql -f query='
-     mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { isResolved } } }
-     ' -F id="$THREAD_ID"
+   (git fetch -q upstream main || git fetch -q origin main) &&
+     git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads |
+     python3 -I - reply "$THREAD_ID" --body-file <file> --resolve
    ```
+
+   Run `resolve <id>...` the same way to resolve threads you answered earlier.
 
    Resolving is not the same as agreeing: resolve a thread you answered with evidence too. Leave
    one open only while a person still owes a response.
@@ -709,7 +709,7 @@ Skip this choice for prose-only documentation, mechanical text/data refreshes de
 The required reviews are not on this menu. Step 3 applies the merge bar to them.
 
 What this section chooses is a second opinion on top of the required reviews, and the choice belongs to the
-person whose PR it is, not to you.
+person whose PR it is, or to whoever they delegated it to in the instructions you run under.
 
 Report the diff first: its size label, how many files it changes, and where the change lands on the
 review rubric — public API, then concepts and behavior, documentation, tests, code quality. Then
@@ -727,8 +727,8 @@ cheap to review, so take one when the call is close.
 | local | No hosted surface fits, or you want a read before the PR moves again. Dispatch `pre-push-review` under the context contract above and triage its findings like any other. |
 | none | No second opinion. The merge bar still gates the PR. |
 
-If the author does not answer, stop and hand the PR back naming the surface still pending. Do not
-pick one yourself to keep moving.
+If neither the author nor a delegation answers, stop and hand the PR back naming the surface still
+pending.
 
 ### Triggering a hosted surface
 
@@ -774,12 +774,12 @@ maintainers run them, not something this repo can show you.
 - **A pydanty remediation commit is a new HEAD.** Fast-forward before acting on the verdict, or you
   will read a head behind the PR. Then treat it as the loop preamble requires of any head change:
   capture the new SHA and restart the loop against it. Classify the remediation delta under the pre-push gate above.
-- **Known `douwebot` refusal:** the job fails without reviewing if the PR touches an `AGENTS.md` or
+- **Agent config is reviewed under the base branch's rules:** when the PR touches an `AGENTS.md` or
   `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`, or anything under `.claude/`,
-  `.agents/` or `agent_docs/` — a security guard against a PR editing the reviewer's own
-  instructions. The guard is skipped for an author with write or admin access on the repo. Don't
-  apply the label to a PR the guard covers; the red check is the guard working.
-- When a maintainer explicitly requests review of those protected paths, apply
+  `.agents/` or `agent_docs/`, the job deletes those from its copy of the head before the reviewer
+  starts, so a PR can't edit the instructions of the reviewer judging it. The review still covers
+  their changes, from the diff. Apply `douwebot` as usual.
+- When a maintainer explicitly requests a one-head review of those paths, apply
   `douwebot:review-agent-config`. It authorizes one review only when its first `labeled` event came
   from a `User` with current write or admin permission and the PR still has the event head. Do not
   treat label presence as approval for an ordinary `douwebot` trigger or a later head. If the run
@@ -826,13 +826,17 @@ Any author-selected additional review must also have settled.
 
 ## After handback — watch until merge or close
 
-Keep watching the PR after you hand it back, until it merges or closes.
+Keep watching the PR after you hand it back, until it merges or closes, unless the instructions you run under hand the watch to another session, as below.
 Poll the PR's state, timeline, comments and reviews every 30 minutes.
 The merge queue can remove the PR after handback, and new reviews can still land.
 Handle a merge-queue removal as [Merge-queue removals](#merge-queue-removals) requires, then keep watching.
 Triage each new comment or review through step 4 of [After you push — the loop](#after-you-push--the-loop).
 A push changes the head, so restart that loop on the new head.
 
+When the instructions you run under hand the PR's watch to another session at the merge bar, do not watch it yourself.
+Record a handoff in `branch-context`, report the PR at the bar, and end your session.
+The session that takes over keeps this section's watch and resumes the PR from `branch-context` when an event needs work on it.
+
 This section exempts a non-interactive run that exits when it hands back.
 A pydanty run and a hosted review workflow are examples.
-If an interactive session ends before the PR merges or closes, its last report states that nothing watches the PR.
+If an interactive session ends before the PR merges or closes and no session took over its watch, its last report states that nothing watches the PR.

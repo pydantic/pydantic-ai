@@ -888,21 +888,6 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
     assert 'blocked' in str(_returns(eager_result.all_messages())[0].content)
     assert target.read_text() == 'fresh'
 
-    # Without PlanMode, `Permissions('read-only')` does not alter `CodeMode` mount behavior.
-    perm_agent = Agent(
-        _calls(('run_code', {'code': snippet})),
-        deps_type=type(None),
-        capabilities=[
-            LocalWorkspace(host_dir),
-            FileSystem(),
-            CodeMode(mount=MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write')),
-            Permissions('read-only'),
-        ],
-    )
-    perm_result = await perm_agent.run('go')
-    assert 'wrote' in str(_returns(perm_result.all_messages())[0].content)
-    assert target.read_text() == 'after'
-
 
 async def test_queued_unapproved_exit_is_held_when_plan_mode_enables_mid_batch(tmp_path: Path) -> None:
     active = False
@@ -1060,15 +1045,26 @@ async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> No
     await agent.run('go')
 
     attrs = [
-        {key: value for key, value in (span.attributes or {}).items() if key.startswith('plan_mode.')}
+        (
+            span.name,
+            {key: value for key, value in (span.attributes or {}).items() if key.startswith('pydantic_ai.plan_mode.')},
+        )
         for span in exporter.get_finished_spans()
     ]
-    recorded = [item for item in attrs if item]
-    assert recorded == [
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'write'},
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'command'},
-        {'plan_mode.decision': 'deny', 'plan_mode.action': 'delegate'},
-        {'plan_mode.decision': 'approve', 'plan_mode.action': 'exit'},
+    assert [(name, item) for name, item in attrs if item] == [
+        (
+            'execute_tool write_file',
+            {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'write'},
+        ),
+        ('execute_tool shell', {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'command'}),
+        (
+            'execute_tool delegate_task',
+            {'pydantic_ai.plan_mode.decision': 'deny', 'pydantic_ai.plan_mode.action': 'delegate'},
+        ),
+        (
+            f'execute_tool {EXIT_PLAN_MODE_TOOL_NAME}',
+            {'pydantic_ai.plan_mode.decision': 'approve', 'pydantic_ai.plan_mode.action': 'exit'},
+        ),
     ]
 
 

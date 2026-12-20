@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import warnings
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
@@ -19,6 +20,7 @@ from pydantic_ai._function_schema import (
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import UserError
@@ -74,6 +76,37 @@ class CapabilityOperationParams:
     _: KW_ONLY
     arguments: dict[str, Any]
     model_id: str | None = None
+    history_processed: bool = False  # TODO(v3): remove history_processed
+    """Deprecated, to be removed in v3: it has no effect.
+
+    Every capability's `process_history` runs before the whole `before_model_request` chain, so no operation needs
+    to know whether the history was already processed.
+    """
+
+    def __post_init__(self) -> None:
+        if self.history_processed:
+            # `stacklevel=3` points the warning at the `CapabilityOperationParams(...)` call:
+            # caller → generated `__init__` → `__post_init__` → `warn`.
+            warnings.warn(
+                '`CapabilityOperationParams.history_processed` is deprecated and has no effect: every '
+                "capability's `process_history` runs before the whole `before_model_request` chain.",
+                PydanticAIDeprecationWarning,
+                stacklevel=3,
+            )
+
+
+_HISTORY_PROCESSED_KEY = '_history_processed'
+
+
+def without_history_processed(serialized_run_context: dict[str, Any]) -> dict[str, Any]:
+    """The serialized run context without the `history_processed` flag a 2.82.0 container carried in it.
+
+    The flag has no effect anymore, so an operation dispatched by a 2.82.0 container runs as any other, and as in
+    2.82.0 the flag never reaches the run context's `deserialize_run_context`, which a subclass may override.
+    """
+    if _HISTORY_PROCESSED_KEY not in serialized_run_context:
+        return serialized_run_context
+    return {key: value for key, value in serialized_run_context.items() if key != _HISTORY_PROCESSED_KEY}
 
 
 @dataclass(frozen=True)
@@ -791,9 +824,11 @@ def _capability_operation_schema(
     # Only the validator is used, so field descriptions would go unread. Reading attribute docstrings is also slow on
     # Python < 3.13, where Pydantic re-parses a dataclass's whole module for each one
     # (https://github.com/pydantic/pydantic/issues/14309), and the `ModelRequestContextProjection` schema reaches every
-    # message type.
+    # message type. The arguments are the run's own values, not the model's, so their files keep `force_download`.
     if ctx_parameter is None and not annotation_replacements:
-        return function_schema(function, GenerateToolJsonSchema, attribute_docstrings=False)
+        return function_schema(
+            function, GenerateToolJsonSchema, attribute_docstrings=False, resets_file_url_force_download=False
+        )
 
     schema_target = _schema_target(function)
     schema_target.__annotations__ = {
@@ -823,7 +858,13 @@ def _capability_operation_schema(
     )
     if cache_key is not None and (cached := _FRAMEWORK_TYPED_SCHEMAS.get(cache_key)) is not None:
         return replace(cached, function=schema_target)
-    schema = function_schema(schema_target, GenerateToolJsonSchema, takes_ctx=False, attribute_docstrings=False)
+    schema = function_schema(
+        schema_target,
+        GenerateToolJsonSchema,
+        takes_ctx=False,
+        attribute_docstrings=False,
+        resets_file_url_force_download=False,
+    )
     if cache_key is not None:
         _FRAMEWORK_TYPED_SCHEMAS[cache_key] = schema
     return schema

@@ -27,12 +27,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import chain, takewhile
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     CompactionPart,
     InstructionBaselinePart,
@@ -91,6 +92,21 @@ class HistoryMatch:
 
     first_index: int | None = None
     """The position of `messages[0]` in its history, to number the excerpt. `None` leaves it unnumbered."""
+
+
+class HistoryMatches(list[HistoryMatch]):
+    """The matches of a search that may have left messages out, such as one bounded to the newest messages.
+
+    `SearchableHistorySource.search` can return one in place of a plain list. When `searched_messages` is below
+    `total_messages`, the tool result says that older messages were not searched.
+    """
+
+    def __init__(self, matches: Iterable[HistoryMatch] = (), *, searched_messages: int, total_messages: int) -> None:
+        super().__init__(matches)
+        self.searched_messages = searched_messages
+        """How many of the newest in-scope messages the search covered."""
+        self.total_messages = total_messages
+        """How many messages are in scope."""
 
 
 @runtime_checkable
@@ -160,8 +176,10 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
     `InstructionDeltaPart` when an `on_change='append'` block changes, an
     `InstructionBaselinePart` when an instruction window opens or closes.
     A run given `message_history` also generates each dynamic system prompt in it again, in a part with a new
-    `timestamp`, so that timestamp is overwritten too. Changing exactly those makes the dedup key
-    stable; every other field keeps participating in the key, so two genuinely distinct messages sharing
+    `timestamp`, so that timestamp is overwritten too. An `InputGuardrail` records the lowered system prompts it
+    screened on a request an earlier snapshot may already hold, in the reserved `__pydantic_ai__.input_guardrail`
+    metadata, so that record is dropped too, leaving the request's other metadata. Changing exactly those makes the
+    dedup key stable; every other field keeps participating in the key, so two genuinely distinct messages sharing
     parts stay distinct.
     """
     if isinstance(message, ModelRequest):
@@ -172,10 +190,44 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
             for part in message.parts
             if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
         ]
-        return replace(message, parts=parts, timestamp=None, run_id=None, conversation_id=None, instructions=None)
+        return replace(
+            message,
+            parts=parts,
+            timestamp=None,
+            run_id=None,
+            conversation_id=None,
+            instructions=None,
+            metadata=_canonical_metadata(message.metadata),
+        )
     # `ModelMessage` is exactly the `ModelRequest | ModelResponse` union, so any
     # other message is a `ModelResponse`.
     return replace(message, timestamp=None, run_id=None, conversation_id=None)
+
+
+_FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
+_SCREENING_RECORD_KEY = 'input_guardrail'
+"""Where `InputGuardrail` records the lowered system prompts it screened, under the reserved framework key."""
+
+
+def _canonical_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A request's `metadata` for its dedup key: without `InputGuardrail`'s screening record.
+
+    `InputGuardrail` writes its record in place, keeping the order of the other keys and adding the reserved namespace
+    last when it wasn't there, so taking the record out gives back the metadata as it was before the guard wrote it.
+    Metadata without a record is left exactly as it is, so the key of every other request, which
+    `SqliteIndexedHistorySource` stores, doesn't change.
+    """
+    framework = (metadata or {}).get(_FRAMEWORK_METADATA_KEY)
+    if not is_str_dict(framework) or _SCREENING_RECORD_KEY not in framework:
+        return metadata
+    assert metadata is not None
+    rest = {key: value for key, value in framework.items() if key != _SCREENING_RECORD_KEY}
+    kept = {
+        key: rest if key == _FRAMEWORK_METADATA_KEY else value
+        for key, value in metadata.items()
+        if key != _FRAMEWORK_METADATA_KEY or rest
+    }
+    return kept or None
 
 
 def message_hash(message: ModelMessage) -> str:

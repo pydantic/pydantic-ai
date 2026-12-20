@@ -47,12 +47,12 @@ Each rule names its source. A PR that changes one changes documented behavior.
 
 - Client history is untrusted, whoever wrote the frontend. Every protocol cleans it in `UIAdapter.sanitize_messages()`, not in its own loader (#5228, #6169). Sanitizing doesn't authenticate the client, or prove that a tool call or approval came from a real paused run. With server-held history, only the client's new turn is sanitized. Caller-supplied `message_history` is trusted and is not sanitized.
 - `sanitize_messages()` runs last. Any step that drops or merges client messages goes before it in `_run_message_history()`, because it strips the unanswered tool calls at the end of the history and has to see the final end.
-- By default it drops client system prompts and instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s, URLs that name a provider-stored file (#6232, #16480) and YouTube URLs (#16934); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; and resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the user-facing list, this one names the sources, and `test_every_message_field_has_a_sanitize_policy` records the decision for every field.
+- By default (`max_authority='user'`) it lowers client system prompts to framed user-level text the client could have typed anyway, with a warning, rather than dropping them, so `ReinjectSystemPrompt` can still recognize a returned copy of the agent's own prompt; drops instruction parts and resets `instructions`; drops `FileUrl`s that are not `http(s)` (#5228); resets `force_download` (#5571); drops `UploadedFile`s, URLs that name a provider-stored file (#6232, #16480) and YouTube URLs (#16934); drops `CapabilityPart`s (#11935) and the reserved `__pydantic_ai__` metadata; resets `workspace_ref` (#6492), `ui_visibility` (#14645) and `answered_by` (#15972); and drops native tool parts, part-level provider ids and `provider_details` keys outside a short list of labels and signatures, keeping native tool search parts with only their queries and the names of the tools found (`strip_provider_part_state`, #17367). [docs/ui/overview.md](../../../docs/ui/overview.md#trust-model-for-client-submitted-messages) owns the user-facing list, this one names the sources, and `test_every_message_field_has_a_sanitize_policy` records the decision for every field.
 - Trusting more is opt-in, one named flag per decision, with the secure value as the default. A new flag is a `UIAdapter` field that `from_request()` and `dispatch_request()` accept, and the `test_*_visible_in_base_adapter_signatures` tests in `tests/test_ui.py` get a sibling.
 - `manage_system_prompt='client'` hands over the system prompt, client `instructions`, and the system voice of `'no_output'` retry feedback. It hands over nothing else: capability parts and the reserved metadata are still dropped.
 - With `'server'`, the server's own prompts in trusted history are kept. Only the prompt that opens the history and copies of the agent's own prompt are replaced (#13798).
-- Client metadata and side-channel payloads are claims. A malformed one degrades to the plain part, or to no part, instead of failing the run (#13367, #10650). Validation in the payload helpers is shape hygiene, not a security check. An open gap is tracked in #17453. Undecodable file content does raise (#15939).
-- A client error is answered as one: 415 for the content type, 422 for an invalid body, and a protocol error event once the stream has started (#8396, #15332, #15605). Open gaps: #15351, #15939.
+- Client metadata and side-channel payloads are claims. A malformed one degrades to the plain part, or to no part, instead of failing the run (#13367, #10650). Validation in the payload helpers is shape hygiene, not a security check. An open gap is tracked in #17453. Undecodable file content is the exception: it raises, see the next rule.
+- A client error is answered as one: 415 for the content type, 422 for an invalid body, including a client file that fails to decode while a client-held history loads (#15939), and a protocol error event once the stream has started (#8396, #15332, #15605). Open gap: #15351.
 - Request bodies must be `application/json`. That forces a CORS preflight, so it narrows which cross-site requests reach the adapter. It stays an allowlist, not content negotiation (#7382, #8396). It isn't the application's CSRF protection: an application that uses cookie authentication still needs its own CSRF policy.
 - `user_id` and `conversation_scope` come from the application's own authentication, never from the request (#15986, #12326).
 - Client `state` reaches `deps` only through a `StateHandler`. Without one it is ignored with a warning.
@@ -72,6 +72,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - A client tool result is kept only for a call the history waits on, and is rebuilt from the stored call, so the client can't rename the tool (#15865).
 - The store is keyed by an id the client picks. With `conversation_scope` set from the application's own authentication, the adapter only loads and saves that scope's conversations, and another scope's conversation answers like a missing one, with a 404 (#12326). Isolating tenants is the application's job: with no scope set, any conversation saved without one is reachable by its id.
 - A save that loses to a concurrent writer is not retried. The client is told to reload (#12326).
+- A turn whose client names a last-seen stored entry (`conversation_entry_id`: Vercel AI `pydanticAiEntryId`, AG-UI `forwardedProps.pydanticAiEntryId`) other than the stored head is rejected before the run, and the client is told to reload. A turn that names none is appended to the head (#14803).
 - A UI message id lives in the reserved metadata so `dump_messages()` returns it on the message the client will resend (#8632, #13161). Activity messages never take it.
 
 ### Deferred tools and approvals
@@ -89,7 +90,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - One part is open at a time. A `PartStartEvent` that arrives while a part is open ends that part first, because a retried durable activity republishes its events (#14426).
 - A response turn and a request turn alternate, and `before_response` / `after_response` / `before_request` / `after_request` fire on each change.
 - When a run ends early, the stream closes the open part, then the pending tool calls, then sends the terminal event. Nothing stays open in the client.
-- A stream ends the way its protocol requires. On AG-UI, exactly one of `RUN_FINISHED` and `RUN_ERROR` ends the run, whoever emits the error (#15399, #15819). On Vercel AI, `finish` follows an `error` chunk. First-party cancellation is not an error. An exception in `on_complete` or `on_cancel` goes to `on_error` (#12541, #15806).
+- A stream ends the way its protocol requires. On AG-UI, exactly one of `RUN_FINISHED` and `RUN_ERROR` ends the run, whoever emits the error (#15399, #15819). On Vercel AI, `finish` follows an `error` chunk, except for a `ContentFilterError`, which finishes `content-filter` with no `error` chunk. First-party cancellation is not an error. An exception in `on_complete` or `on_cancel` goes to `on_error` (#12541, #15806).
 - A call the run discarded is closed without the client running it: `tool-input-error` from `sdk_version=6` (#14638).
 - A rejected response is marked with its own event and is followed by a new message (#15126).
 - Streaming and `dump_messages()` draw the same message boundaries (#11391).
@@ -125,12 +126,12 @@ client-returned `'no_output'` part to the same fenced, attributed user text the 
 wording doesn't matter: what earns the system voice is provenance, and a client part has none, so even
 the framework's own fixed directives don't keep it when a client sends them. The user-voice causes go
 out fenced behind the application attribution line, which a client could write as plain user text
-anyway. A future part belongs in that strip (or that demotion) when it can carry **client-controlled
-content** into the system voice. `ToolAvailabilityDeltaPart` becomes a `SystemPromptPart` too and is deliberately left out: it can only name tools the developer registered,
+anyway. A future part belongs in that demotion (or in the lowering client system prompts get, or the
+strip instruction parts get) when it can carry **client-controlled content** into the system voice. `ToolAvailabilityDeltaPart` becomes a `SystemPromptPart` too and is deliberately left out: it can only name tools the developer registered,
 and [7104](https://github.com/pydantic/pydantic-ai/pull/7104#discussion_r3732386493) settled that as
 the framework's pinned trust model, not an oversight.
 
-`strip_system_prompts=False` (`manage_system_prompt='client'`) therefore lets a client-authored
+`max_authority='operator'` (`manage_system_prompt='client'`) therefore lets a client-authored
 `'no_output'` `RetryFeedbackPart` reach the model in the system voice with whatever text it carries,
 exactly as it already lets a client-authored `SystemPromptPart` through. That is the setting's meaning
 — the client owns the system prompt — so reach for it only when the client is as trusted as the server.
@@ -251,7 +252,7 @@ A reviewer of a PR that touches the area verifies:
 ## Needs a human
 
 - New public surface: an adapter field or property, a `UIEventStream` hook, a reserved activity type, custom event name or `data-*` type. Frontends hard-code the wire names, so they can't be renamed later.
-- A change to a trust default, or a new way to trust client input. This covers signed history and approvals (#8954, #6452) and what is dropped from native tool parts (#17367).
+- A change to a trust default, or a new way to trust client input. This covers signed history and approvals (#8954, #6452).
 - A change to a default that frontends see: `sdk_version`, `manage_message_history`, `default_ui_visibility`, or which fields are sent.
 - A new protocol, or a new major version of an existing one.
 - Sending the client something it wasn't sent before: model names, usage, error text, reasoning.

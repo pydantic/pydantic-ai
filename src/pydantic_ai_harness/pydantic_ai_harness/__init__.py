@@ -5,9 +5,11 @@ from typing import TYPE_CHECKING
 from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
+    from ._code_tools import FOLD_INTO_CODE_MODE, NATIVE_IN_CODE_MODE
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
+    from .agent37_sandbox import Agent37Sandbox, Agent37SandboxBackend
     from .announce_current_time import AnnounceCurrentTime
     from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
@@ -15,7 +17,7 @@ if TYPE_CHECKING:
     from .ask_user import AskUser
     from .aws_lambda import AWSLambdaDurability
     from .azure_durable_task import AzureDurableTaskDurability
-    from .background_tools import BackgroundTools
+    from .background_tools import BackgroundCallCompletion, BackgroundTools, RunningCall, RunningCalls
     from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
@@ -143,7 +145,14 @@ if TYPE_CHECKING:
         RequireVerification,
     )
     from .researcher import DEFAULT_RESEARCHER_INSTRUCTIONS, Researcher
-    from .shell import LLM_API_KEY_ENV_PATTERNS, RUN_SCOPED_TOOL_NAMES, SHELL_TOOL_NAMES, Shell
+    from .shell import (
+        LLM_API_KEY_ENV_PATTERNS,
+        RUN_SCOPED_TOOL_NAMES,
+        SHELL_TOOL_NAMES,
+        Shell,
+        ShellJobReports,
+        ShellJobWatcher,
+    )
     from .skills import Skills
     from .slack import Slack
     from .smart_search import SmartSearch
@@ -153,8 +162,8 @@ if TYPE_CHECKING:
     from .ssh_workspace import SSHWorkspace, SSHWorkspaceBackend
     from .stackone import StackOne
     from .step_persistence import StepPersistence
-    from .sub_agents import DelegationReports, SubAgent, SubAgents
-    from .system_reminders import SystemReminders
+    from .sub_agents import DelegatedTask, DelegationReports, SubAgent, SubAgents
+    from .system_reminders import RestateChangedInstructions, SystemReminders
     from .temporal import TemporalDurability
     from .timers import Timers
     from .tool_bridge import ToolBridge
@@ -171,6 +180,8 @@ __all__ = [
     'AbsurdDurability',
     'AdaptiveReasoning',
     'Advisor',
+    'Agent37Sandbox',
+    'Agent37SandboxBackend',
     'AnnounceCurrentTime',
     'AnnounceWorkingDirectory',
     'ApprovalReviewer',
@@ -178,6 +189,7 @@ __all__ = [
     'AskUser',
     'AWSLambdaDurability',
     'AzureDurableTaskDurability',
+    'BackgroundCallCompletion',
     'BackgroundTools',
     'BedrockAgentCoreSandbox',
     'BedrockAgentCoreSandboxBackend',
@@ -211,6 +223,8 @@ __all__ = [
     'DEFAULT_CONTEXT_WINDOW',
     'DEFAULT_EDIT_COMMANDS',
     'DEFAULT_VERIFICATION_COMMANDS',
+    'FOLD_INTO_CODE_MODE',
+    'NATIVE_IN_CODE_MODE',
     'RIPGREP_TOOL_NAMES',
     'RUN_SCOPED_TOOL_NAMES',
     'CDP_BROWSER_DEFAULT_ALLOWED_METHODS',
@@ -225,6 +239,7 @@ __all__ = [
     'DaytonaSandboxBackend',
     'DBOSDurability',
     'DeduplicateFileReads',
+    'DelegatedTask',
     'DelegationReports',
     'DenyUnanswered',
     'DetectLoops',
@@ -305,12 +320,17 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'RestateChangedInstructions',
+    'RunningCall',
+    'RunningCalls',
     'Slack',
     'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'SHELL_TOOL_NAMES',
     'Shell',
+    'ShellJobReports',
+    'ShellJobWatcher',
     'Skills',
     'SlidingWindowCompaction',
     'SmartSearch',
@@ -354,6 +374,8 @@ _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
     'AdaptiveReasoning': 'adaptive_reasoning',
     'Advisor': 'advisor',
+    'Agent37Sandbox': 'agent37_sandbox',
+    'Agent37SandboxBackend': 'agent37_sandbox',
     'AnnounceCurrentTime': 'announce_current_time',
     'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
@@ -361,6 +383,7 @@ _LAZY_EXPORTS = {
     'AskUser': 'ask_user',
     'AWSLambdaDurability': 'aws_lambda',
     'AzureDurableTaskDurability': 'azure_durable_task',
+    'BackgroundCallCompletion': 'background_tools',
     'BackgroundTools': 'background_tools',
     'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
     'BedrockAgentCoreSandboxBackend': 'bedrock_agentcore_sandbox',
@@ -399,10 +422,13 @@ _LAZY_EXPORTS = {
     'DEFAULT_CONTEXT_WINDOW': 'compaction',
     'DEFAULT_EDIT_COMMANDS': 'require_verification',
     'DEFAULT_VERIFICATION_COMMANDS': 'require_verification',
+    'FOLD_INTO_CODE_MODE': '_code_tools',
+    'NATIVE_IN_CODE_MODE': '_code_tools',
     'RIPGREP_TOOL_NAMES': 'file_system',
     'DEFAULT_ALLOWLIST_REACH': 'cdp_browser',
     'DEFAULT_RESOLVED_KINDS': 'cdp_browser',
     'RUN_SCOPED_TOOL_NAMES': 'shell',
+    'DelegatedTask': 'sub_agents',
     'DelegationReports': 'sub_agents',
     'DenyUnanswered': 'deny_unanswered',
     'DetectLoops': 'detect_loops',
@@ -481,10 +507,15 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'RestateChangedInstructions': 'system_reminders',
+    'RunningCall': 'background_tools',
+    'RunningCalls': 'background_tools',
     'Slack': 'slack',
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
     'Shell': 'shell',
+    'ShellJobReports': 'shell',
+    'ShellJobWatcher': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
     'SmartSearch': 'smart_search',

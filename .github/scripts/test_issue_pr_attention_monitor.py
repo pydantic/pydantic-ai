@@ -2995,8 +2995,8 @@ def _job_run_commands(steps: list[dict[str, Any]]) -> list[str]:
     repo_root = _SCRIPTS.parent.parent
     for step in steps:
         uses = step.get('uses')
-        if isinstance(uses, str) and uses.startswith('./.github/actions/'):
-            action_path = repo_root / uses.removeprefix('./') / 'action.yml'
+        if isinstance(uses, str) and uses.startswith(('./.github/actions/', '$/.github/actions/')):
+            action_path = repo_root / uses.removeprefix('$/').removeprefix('./') / 'action.yml'
             if action_path.is_file():
                 commands.extend(_run_commands(yaml.safe_load(action_path.read_text(encoding='utf-8'))))
     return commands

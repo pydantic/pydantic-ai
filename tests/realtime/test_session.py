@@ -9,6 +9,7 @@ import warnings
 import wave
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from threading import Event as ThreadEvent
@@ -26,7 +27,9 @@ from pydantic_ai import Agent, ConcurrencyLimiter, ModelRetry, RunContext
 from pydantic_ai._agent_graph import resolve_conversation_id
 from pydantic_ai._enqueue import PendingMessage, PendingMessagePriority
 from pydantic_ai._framing import LookalikeSource, lookalike_frame_note, lookalike_note_announcement
+from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, NativeTool, WebFetch
+from pydantic_ai.capabilities.abstract import WrapRunHandler
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -56,6 +59,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -66,6 +70,7 @@ from pydantic_ai.messages import (
     RealtimeSessionErrorEvent,
     SpeechPart,
     SpeechPartDelta,
+    StatePart,
     StructuredContent,
     SystemPromptPart,
     TextContent,
@@ -76,6 +81,7 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -143,6 +149,7 @@ from pydantic_ai.realtime.codec import (
     TruncateOutput,
 )
 from pydantic_ai.realtime.lifecycle import RealtimeFrame, ResponseEnded, ResponseStarted, StaleEvent
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
@@ -849,6 +856,14 @@ async def test_session_reports_the_connected_model_profile() -> None:
     # The same properties exist on the model, for configuring capture/playback before a session exists.
     assert model.audio_input_sample_rate == 16000
     assert model.audio_output_sample_rate == 24000
+
+
+async def test_session_closes_without_a_run_context() -> None:
+    manager = make_tool_manager()
+    manager.ctx = None
+    session = _RealtimeSession(FakeRealtimeConnection([]), tool_manager=manager)
+    assert await collect_events(session) == []
+    assert session.closed
 
 
 async def test_close_ends_views_and_is_idempotent() -> None:
@@ -9449,22 +9464,29 @@ async def test_a_tool_note_goes_inside_the_result_where_context_wouldnt_reach_it
 async def test_session_enqueue_before_prompt_is_delivered_as_append_delivers_it() -> None:
     """A session has no prompt request to place data in, so `'before_prompt'` content is its own turn, as with `'append'`.
 
-    The restriction to data capability parts holds here too.
+    The restriction to data capability parts and statements of state holds here too.
     """
-    conn = FakeRealtimeConnection([ResponseDone()])
+    conn = FakeRealtimeConnection([ResponseDone(), ResponseDone()])
     agent: Agent[None, str] = Agent()
     report = _LiveReportPart(content='found it', source=OperatorSource())
+    state = StatePart(key='mood', content='calm', source=UserSource())
 
     async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
         with pytest.raises(UserError, match="placement='before_prompt'"):
             session.enqueue('plain text', placement='before_prompt')
         assert session.enqueue(report, placement='before_prompt') is not None
+        assert session.enqueue(state, placement='before_prompt') is not None
         _ = [event async for event in session]
 
-    assert [item for item in conn.sent if isinstance(item, str)] == ['<report>\nfound it\n</report>']
-    assert session.new_messages()[-1] == ModelRequest(
-        parts=[report], timestamp=IsDatetime(), conversation_id=IsStr(), run_id=IsStr()
-    )
+    assert [item for item in conn.sent if isinstance(item, str)] == [
+        '<pyai:data kind="test_realtime.report">\nfound it\n</pyai:data>',
+        '<system>The accompanying <pyai:data kind="pydantic_ai.state" key="mood"> is the latest value of the `mood` '
+        "state, which replaces any earlier one. It's from the user: the application attached it on the user's behalf, "
+        "and the user didn't type it now.</system>\n\n"
+        '<pyai:data kind="pydantic_ai.state" key="mood">\ncalm\n</pyai:data>',
+    ]
+    requests = [message for message in session.new_messages() if isinstance(message, ModelRequest)]
+    assert [request.parts for request in requests[-2:]] == [[report], [state]]
 
 
 async def test_session_replays_a_system_prompt_sent_first_where_it_was_sent() -> None:
@@ -9716,7 +9738,7 @@ def test_realtime_pending_capability_part_body_from_a_lower_source_goes_in_as_wr
 
     live = _pending_message_text(PendingMessage(messages=[ModelRequest(parts=[report])]))
 
-    assert '<report>' in live.text and forged in live.text
+    assert '<pyai:data kind="test_realtime.report">' in live.text and forged in live.text
     assert live.framed
     [(source, tags, naming)] = live.lookalikes
     assert (source, tags) == ('tool', ['system'])
@@ -9904,12 +9926,13 @@ async def test_tool_completion_drains_messages_deferred_until_usage_arrives(monk
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[str]]:
+    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
             None,
+            [],
             [],
         )
 
@@ -9966,12 +9989,13 @@ async def test_deferred_asap_drain_failure_after_tool_is_forwarded(
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[str]]:
+    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
             None,
+            [],
             [],
         )
 
@@ -12002,6 +12026,69 @@ async def test_realtime_instruction_refresh_starts_runs_as_the_session_user_not_
     # Once at connect, and again on each refresh after a response.
     assert len(seen) > 1
     assert set(seen) == {'alice'}
+
+
+_SESSION_VAR: ContextVar[str | None] = ContextVar('test_session.session_var', default=None)
+"""Set by a session's `wrap_run` to its deps, so its steps can tell whose `wrap_run` values they see."""
+
+
+async def test_each_step_of_a_realtime_session_sees_its_own_run_context() -> None:
+    """Two sessions opened in one task and read in turn: each one's event listeners, stream wrapper and instruction
+    refresh see that session's context and `wrap_run` values.
+
+    Uses `FakeRealtimeModel` rather than a recording: what it asserts, which session's context variables are current
+    as two sessions are advanced from one task, never appears in a provider exchange.
+    """
+    seen: list[tuple[str, str, str | None, str | None]] = []
+
+    def record(location: str, ctx: RunContext[str]) -> None:
+        current = get_current_run_context()
+        seen.append((location, ctx.deps, current.deps if current is not None else None, _SESSION_VAR.get()))
+
+    @dataclass
+    class Probe(AbstractCapability[str]):
+        async def wrap_run(self, ctx: RunContext[str], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+            token = _SESSION_VAR.set(ctx.deps)
+            try:
+                return await handler()
+            finally:
+                _SESSION_VAR.reset(token)
+
+        async def on_event(self, ctx: RunContext[str], *, event: AgentStreamEvent) -> None:
+            record('on_event', ctx)
+
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[str], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            async for event in stream:
+                record('wrap_run_event_stream', ctx)
+                yield event
+
+    agent: Agent[str, str] = Agent(deps_type=str, capabilities=[Probe()])
+
+    @agent.instructions
+    def instructions(ctx: RunContext[str]) -> str:
+        record('instructions', ctx)
+        return 'be brief'
+
+    def events() -> list[RealtimeCodecEvent]:
+        return [
+            InputTranscript(text='hi', is_final=True),
+            OutputTranscript(text='Hello.', is_final=True),
+            ResponseDone(),
+        ]
+
+    async with (
+        agent.realtime(FakeRealtimeModel(FakeRealtimeConnection(events())), deps='A').session() as session_a,
+        agent.realtime(FakeRealtimeModel(FakeRealtimeConnection(events())), deps='B').session() as session_b,
+    ):
+        for session in (session_a, session_b):
+            async for _ in session:
+                pass
+
+    assert {location for location, *_ in seen} == {'on_event', 'wrap_run_event_stream', 'instructions'}
+    assert {deps for _, deps, *_ in seen} == {'A', 'B'}
+    assert [entry for entry in seen if entry[2:] != (entry[1], entry[1])] == []
 
 
 async def test_a_realtime_session_opened_without_a_user_id_inherits_the_runs() -> None:

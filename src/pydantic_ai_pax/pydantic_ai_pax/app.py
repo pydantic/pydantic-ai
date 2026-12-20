@@ -5,7 +5,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Map
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
-from threading import Thread
 from typing import TypeVar
 
 from anyio import create_task_group, to_thread
@@ -23,25 +22,32 @@ from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.cli.self_update import WebHandoff
 from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
-from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
+from pydantic_ai_pax.config.project_settings import ProjectSettings, opened_project, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loads_after_trust, pending_variables, untrusted_notice
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
-from pydantic_ai_pax.runtime.reloading import reload_clai
+from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail, trust_folder
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    display_path,
+    prompt_detail,
+    trust_folder,
+    trust_scope,
+)
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
-from pydantic_ai_pax.ui.telemetry_log import telemetry_log, unhandled_log
+from pydantic_ai_pax.ui.telemetry_log import runtime_log, telemetry_log, unhandled_log
 from pydantic_ai_pax.ui.terminal_background import TerminalBackground, terminal_background
 
 DepsT = TypeVar('DepsT')
@@ -228,7 +234,8 @@ async def chat(
     ):
         await _decide_trust(shell, console=console)
     fresh = False
-    warming: Thread | None = None
+    before: frozenset[str] | None = None
+    warming: warm_imports.Warming | None = None
     served: WebHandoff | None = None
     with (
         telemetry_log(shell.context.store.path.with_name('telemetry.log'), console=console),
@@ -238,11 +245,13 @@ async def chat(
             notice='The event loop reported problems, such as connections reset while closing',
             console=console,
         ),
+        runtime_log(shell.context.store.path.with_name('pax.log'), console=console),
         relay_stderr() if console.is_terminal else nullcontext(),
     ):
         async with AsyncExitStack() as stack:
             stack.push_async_callback(lambda: shell.process.aclose())
             await stack.enter_async_context(agent)
+            stack.callback(lambda: _stop_warming(warming))
             while True:
                 reason: SessionEndReason = 'error'
                 completed = False
@@ -282,6 +291,7 @@ async def chat(
                                         session_id=session_id,
                                         fork=fork_session,
                                         fresh=fresh,
+                                        before=before,
                                         web=web,
                                         console=console,
                                     )
@@ -299,6 +309,7 @@ async def chat(
                         raise
                     finally:
                         served = terminal.served
+                        before = _loaded_names(shell, terminal)
                         last = await _close_home_shell(
                             shell,
                             terminal,
@@ -308,10 +319,10 @@ async def chat(
                             console=console,
                             on_resumable_exit=on_resumable_exit,
                         )
+                assert warming is not None, 'a finished run started warming'
                 if not last.reload_requested:
                     break
                 last.reload_requested = False
-                assert warming is not None, 'a reload follows a run, which started warming'
                 warming.join()
                 try:
                     reloaded = _reload_shell(
@@ -342,6 +353,12 @@ async def chat(
             if (relaunch := last.relaunch(web=served)) is not None:
                 raise relaunch
             _report_resumable(last, on_resumable_exit)
+
+
+def _stop_warming(warming: warm_imports.Warming | None) -> None:
+    """Stop the import warm-up however the run ends, so exiting waits only for the module being imported."""
+    if warming is not None:
+        warming.stop()
 
 
 def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
@@ -420,6 +437,9 @@ async def _decide_trust(
     """
     trust = shell.session.trust
     if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
+        # No question about the launch folder here; without a question at all (a pinned workspace), `/trust` is the way,
+        # except in the home folder or the filesystem root, whose notice says so.
+        await _say_dotenv_untrusted(console, loads_after_trust(), undecided=trust is not None)
         return
     target, detail = await to_thread.run_sync(
         lambda: (
@@ -434,6 +454,10 @@ async def _decide_trust(
             ),
         )
     )
+    # The launch folder whose `.env` waits for a Yes, when this question is about its trust scope.
+    dotenv = await _dotenv_for_question(console, trust)
+    if dotenv is not None:
+        detail = await _with_dotenv_variables(detail, dotenv)
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
 
@@ -441,6 +465,7 @@ async def _decide_trust(
     else:
         trusted = await ask(target, detail)
     if trusted is None:
+        await _say_dotenv_untrusted(console, dotenv)
         console.print(
             'Untrusted for this session. /trust changes it.',
             style=theme.color(theme.INFO),
@@ -448,9 +473,47 @@ async def _decide_trust(
         )
         return
     await shell.process.decide_trust(trust, trusted=trusted)
-    if not trusted:
-        held = '' if trust.scope.remembered else ' for this session'
-        console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+    if trusted:
+        if dotenv is not None:
+            await to_thread.run_sync(lambda: load_launch_dotenv(dotenv))
+        return
+    await _say_dotenv_untrusted(console, dotenv)
+    held = '' if trust.scope.remembered else ' for this session'
+    console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+
+
+async def _with_dotenv_variables(detail: str, folder: Path) -> str:
+    """`detail`, with the variables a Yes would apply from `folder`'s `.env` named on a line of their own."""
+    dotenv = await to_thread.run_sync(lambda: pending_variables(folder))
+    return detail if dotenv is None else f'{detail}\n{dotenv}'
+
+
+async def _dotenv_for_question(console: Console, trust: WorkspaceTrust) -> Path | None:
+    """The launch folder whose `.env` a Yes to `trust`'s question loads, saying why when the question is about another.
+
+    Only the `pax` command sets a launch folder (`loads_after_trust`); a `chat()` called from code never touches a
+    `.env`. A session that `--resume` moved into another repository is asked about that one, which doesn't cover it.
+    """
+    dotenv = loads_after_trust()
+    if dotenv is None or await to_thread.run_sync(lambda: trust_scope(dotenv).key == trust.scope.key):
+        return dotenv
+    await _say_dotenv_untrusted(console, dotenv, undecided=True)
+    return None
+
+
+async def _say_dotenv_untrusted(console: Console, folder: Path | None, *, undecided: bool = False) -> None:
+    """Say that `folder`'s `.env` is not loaded because the folder isn't trusted, when there is one; `None` says nothing."""
+    if folder is None:
+        return
+    notice = await to_thread.run_sync(lambda: untrusted_notice(folder, undecided=undecided))
+    if notice is not None:
+        console.print(notice, style=theme.color(theme.INFO), markup=False)
+
+
+def _loaded_names(shell: SessionRuntime[DepsT, OutputT], terminal: Terminal[DepsT, OutputT]) -> frozenset[str]:
+    """The plugins loaded in the session `/reload` rebuilds, the one the terminal ended in, to tell a load again."""
+    last = terminal.ended_in or shell
+    return frozenset(entry.name for entry in last.loader.entries() if entry.loaded is not None)
 
 
 async def _start_session(
@@ -461,27 +524,26 @@ async def _start_session(
     session_id: str | None,
     fork: bool,
     fresh: bool,
+    before: Collection[str] | None,
     web: WebHandoff | None,
     console: Console,
 ) -> None:
-    """Apply the launch options to `shell`, then load its plugins and serve `web` again."""
+    """Apply the launch options to `shell`, then load its plugins and serve `web` again.
+
+    `before` names the plugins the previous shell had loaded, after `/reload`; `None` at launch.
+    """
     # Apply launch options first, so plugins start with the conversation they name. The browser waits for
     # plugins, whose models may name its sessions, and until it picks one, telemetry has no session to assign.
     browse = resume == ''
-    restored = bool(resume)
-    notice = ''
-    if not browse and (resume is not None or session_id is not None):
-        notice = await shell.sessions.start(
-            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork, defer_notify=True
-        )
     with shell.defer_identity() if browse else nullcontext():
-        await shell.loader.load_all(fresh=fresh)
-        _report_project_plugins(shell.loader, console)
-        _report_own_plugins(shell.loader, console)
-        await _serve_again(shell.loader, web, console=console)
-        # Now that observability has subscribed, renderers have loaded, and plugins can hear startup events.
-        await shell.sessions.finish_start()
-        if restored:
+        async with shell.sessions.launching(
+            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork
+        ) as notice:
+            await shell.loader.load_all(fresh=fresh, before=before)
+            _report_project_plugins(shell.loader, console)
+            _report_own_plugins(shell.loader, console)
+            await _serve_again(shell.loader, web, console=console)
+        if resume:
             await shell.sessions.show_resumed()
         if browse:
             notice = await shell.sessions.start(resume='', resume_from=resume_from, session_id=session_id, fork=fork)
@@ -533,7 +595,7 @@ def _reload_shell(
 ) -> SessionRuntime[DepsT, OutputT]:
     """Reload Pax's modules and rebuild the session Pax started with from `last`, the session shown last.
 
-    A setting saved since `last` applied it, such as with `/config set`, takes the value `settings_for` starts
+    A setting saved since `last` applied it, such as with `pax config set`, takes the value `settings_for` starts
     Pax with, where launch flags and the project file still win; without `settings_for`, `last` keeps its own.
     """
     settings, usage_limits, project = last.context.settings, last.session.usage_limits, last.context.project
@@ -553,15 +615,16 @@ def _reload_shell(
         # A caller's own cap stays unless the reload changes the limit.
         if settings.request_limit != last.context.settings.request_limit:
             usage_limits = replace(usage_limits or UsageLimits(), request_limit=settings.request_limit)
-    return reload_clai(
-        lambda shell=last: create_shell(
+
+    def rebuild(shell: SessionRuntime[DepsT, OutputT] = last) -> SessionRuntime[DepsT, OutputT]:
+        rebuilt = create_shell(
             rebuild_stock(()) if rebuild_stock is not None else agent,
             deps=deps,
             plugins=plugins,
             usage_limits=usage_limits,
             console=console,
             settings=settings,
-            store=SettingsStore(shell.context.store.path),
+            store=SettingsStore(shell.context.store.path, typed_paths=shell.context.store.typed_paths),
             builtin_plugins=(
                 STOCK_PLUGINS if use_stock_defaults else DEFAULT_PLUGINS if use_defaults else builtin_plugins
             ),
@@ -580,7 +643,11 @@ def _reload_shell(
             # A reload keeps the decision, also one held for the session only, as in your home folder.
             trust=shell.session.trust,
         )
-    )
+        # The same saved conversation: keep the diffs its earlier writes recorded.
+        rebuilt.session.track_write_diffs(shell.session.write_diff_entries())
+        return rebuilt
+
+    return reload_pax(rebuild)
 
 
 def _continued_conversation(
@@ -627,10 +694,8 @@ def _opener(
     launched_in, launch_project = Path(shell.session.workspace), shell.context.project
 
     def build(directory: Path | None) -> SessionRuntime[DepsT, OutputT]:
-        project = (
-            with_current_approvals(launch_project, store=shell.context.store)
-            if directory in (None, launched_in)
-            else load_project_settings(directory, store=shell.context.store)
+        workspace, project = opened_project(
+            directory, launched_in=launched_in, launch_project=launch_project, store=shell.context.store
         )
         return create_shell(
             agent(),
@@ -644,7 +709,7 @@ def _opener(
             project=project,
             headless=True,
             load_plugins=load_plugins,
-            workspace=directory or launched_in,
+            workspace=workspace,
             agent_folder=shell.session.agent_folder,
             process=shell.process,
             signals=False,

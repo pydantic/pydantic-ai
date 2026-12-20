@@ -354,7 +354,7 @@ def _flat_price(response: ModelResponse) -> Decimal:
 
 def _spend_limits(_: Path) -> list[AbstractCapability[None]]:
     """`SpendLimits` with a daily counter and its `get_spend` tool, so the tool reads a budget the run accrues to."""
-    return [SpendLimits[None](budgets=[Budget(window='day', name='daily')], price=_flat_price, expose_tools=True)]
+    return [SpendLimits[None](budgets=[Budget(window='day', name='daily')], price=_flat_price, tools=['get_spend'])]
 
 
 def _summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -451,7 +451,8 @@ CALLS: Mapping[str, Calls] = {
         (('run_code', {'code': "await echo(text='hi')"}),),
         build=_with_echo(_code_mode),
     ),
-    'Coder': Calls(_FILE_EDITS, build=_coder_repo),
+    # Its bundled file and shell tools in one run: the file edits, then a command that reads the edited file.
+    'Coder': Calls((*_FILE_EDITS, ('shell', {'command': 'cat notes.md'})), build=_coder_repo),
     'CompactOnRequest': Calls(
         (('compact_context', {'focus': 'the plan'}),),
         # It only requests compaction: the agent's summarizer compacts, in the run's own compaction step.

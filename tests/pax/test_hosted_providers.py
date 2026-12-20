@@ -15,7 +15,7 @@ from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.api_keys import KeyReference, save_key
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import key_profiles
 from pydantic_ai_pax.models.accounts import accounts, login_choices, sign_out
@@ -163,6 +163,6 @@ async def test_explicit_profile_does_not_fall_back_to_environment(
     resolver = ModelResolver(console=Console(file=io.StringIO()))
     with pytest.raises(UserError, match='is not connected'):
         await resolver.resolve(f'{provider}@missing:model')
-    save_codex_credentials(value=json.dumps({'token': ''}), account=provider)
+    save_credentials(value=json.dumps({'token': ''}), account=provider)
     with pytest.raises(UserError, match='credentials are invalid'):
         await resolver.resolve(f'{provider}:model')
