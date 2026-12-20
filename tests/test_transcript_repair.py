@@ -2178,6 +2178,30 @@ async def test_restarting_from_history_stored_after_a_tool_hook_appended_runs_th
     assert sent.count(('UserPromptPart', 'APPENDED')) == 2
 
 
+async def test_a_new_prompt_on_history_stored_after_a_tool_hook_appended_raises_until_repaired():
+    """A new prompt on that history raises, as on one ending on the response, since its calls can still run (#18841).
+
+    `repair_messages()` closes them out, and the new prompt then goes through.
+    """
+    stored = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(parts=[ToolCallPart('t', {}, tool_call_id='call_t')]),
+        ModelRequest(parts=[UserPromptPart('APPENDED')], metadata=PAUSE_RECORD),
+    ]
+    agent, received = capture_agent()
+
+    with pytest.raises(UserError, match='Cannot provide a new user prompt when the message history'):
+        await agent.run('Next.', message_history=stored)
+
+    result = await agent.run('Next.', message_history=repair_messages(stored))
+    assert result.output == 'All done.'
+    assert any(
+        isinstance(part, ToolReturnPart) and part.outcome == 'interrupted'
+        for message in received[0]
+        for part in message.parts
+    )
+
+
 async def test_resuming_a_deferred_pause_after_a_tool_hook_appended_pauses_again():
     """A request a tool hook appended before the pause doesn't abandon the waiting call on a plain resume (#18841)."""
     received: list[list[ModelMessage]] = []

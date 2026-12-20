@@ -2498,7 +2498,10 @@ def mark_deferred_pause(request: _messages.ModelRequest) -> None:
 
 
 def _mark_appended_during_tool_calls(
-    history: Sequence[_messages.ModelMessage], response: _messages.ModelResponse, before: set[int]
+    history: list[_messages.ModelMessage],
+    response: _messages.ModelResponse,
+    before: set[int],
+    appended_messages: AppendedMessages,
 ) -> None:
     """Mark the requests appended to the history while `response`'s tool calls ran as written at a pause.
 
@@ -2507,18 +2510,25 @@ def _mark_appended_during_tool_calls(
     hooks, so a hook that appended does so again), and a run resuming a deferred pause pauses again, rather than
     closing the calls out as a new message would.
     Only messages not in the history before the calls ran (`before`, their ids) are marked, so a caller's own messages
-    are left unchanged. A history a hook rewrote some other way, such as by appending a response, is left as it is.
+    are left unchanged. Each is replaced by a marked copy, so an object the tool or hook appended, which it may append
+    again elsewhere, isn't changed. A history a hook rewrote some other way, such as by appending a response, is left
+    as it is.
     """
     index = next((i for i in range(len(history) - 1, -1, -1) if history[i] is response), None)
     if index is None:
         return
-    appended = [message for message in history[index + 1 :] if id(message) not in before]
+    appended = [i for i in range(index + 1, len(history)) if id(history[i]) not in before]
     requests = [
-        message for message in appended if isinstance(message, _messages.ModelRequest) and message.state == 'complete'
+        (i, message)
+        for i in appended
+        if isinstance(message := history[i], _messages.ModelRequest) and message.state == 'complete'
     ]
     if len(requests) == len(appended):
-        for request in requests:
-            mark_deferred_pause(request)
+        for i, request in requests:
+            marked = replace(request)
+            mark_deferred_pause(marked)
+            history[i] = marked
+            appended_messages.replace(request, marked)
 
 
 def final_tool_results_request(
@@ -7688,7 +7698,9 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
             raise
 
-        _mark_appended_during_tool_calls(ctx.state.message_history, self.model_response, history_before)
+        _mark_appended_during_tool_calls(
+            ctx.state.message_history, self.model_response, history_before, ctx.state.appended_messages
+        )
         if output_final_result:
             final_result = output_final_result[0]
             self._next_node = self._handle_final_result(ctx, final_result, output_parts)
