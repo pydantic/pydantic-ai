@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
+import os
 import re
 from collections import deque
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
+import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs, durable_operation
@@ -56,8 +61,8 @@ from pydantic_ai.messages import (
     sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.workspaces import Workspace
-from pydantic_ai_harness._workspace import metadata_dir, restrict_metadata_dir
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceError
+from pydantic_ai_harness._workspace import is_inside_dir, metadata_dir, restrict_metadata_dir, stat_or_none
 from pydantic_ai_harness.freehand._instructions import (
     DEFAULT_TRANSCRIPT_SUBDIR,
     TRANSCRIPT_FILENAME,
@@ -129,6 +134,15 @@ class _TranscriptWriteResult:
     workspace_path: str
     sha256: str
     size_bytes: int
+
+
+@dataclass(frozen=True)
+class _TranscriptReadResult:
+    """Recorded outcome of reading `transcript.json` inside a durable unit."""
+
+    status: Literal['missing', 'oversized', 'ok']
+    data_b64: str | None = None
+    size_bytes: int = 0
 
 
 @dataclass
@@ -486,16 +500,6 @@ def _exceeds_json_depth(raw: bytes, max_depth: int) -> bool:
     return False
 
 
-def _check_raw_edit_bounds(raw: bytes, saved_bytes: int) -> str | None:
-    """Reject oversized or deeply nested edited transcripts before JSON parsing and serialization."""
-    max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, saved_bytes)
-    if len(raw) > max_bytes:
-        return f'edited transcript exceeds maximum size ({len(raw)} > {max_bytes} bytes)'
-    if _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
-        return f'edited transcript JSON nesting exceeds maximum depth ({_MAX_EDITED_JSON_DEPTH})'
-    return None
-
-
 def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
     projected: list[ModelMessage] = []
     for message in _strip_request_scoped_parts(messages):
@@ -561,51 +565,50 @@ def _tool_return_ids(request: ModelRequest) -> set[str]:
 
 def _validate_request_returns(
     pending_calls: set[str] | None,
-    seen_returns: set[str],
+    remaining_calls: set[str],
     return_ids: set[str],
 ) -> tuple[str | None, bool]:
-    """Validate `return_ids` against `pending_calls`, returning `(error, all_answered)`."""
+    """Validate `return_ids` against `pending_calls`, updating `remaining_calls` in O(len(return_ids)) time."""
     if not pending_calls:
         if return_ids:
             return f'tool return(s) without preceding tool call: {", ".join(sorted(return_ids))}', False
         return None, False
     if extra := return_ids - pending_calls:
         return f'unexpected tool return(s) without matching tool call: {", ".join(sorted(extra))}', False
-    seen_returns.update(return_ids)
-    return None, pending_calls <= seen_returns
+    remaining_calls.difference_update(return_ids)
+    return None, not remaining_calls
 
 
 def _tool_call_ids(response: ModelResponse) -> set[str]:
     return {part.tool_call_id for part in response.parts if isinstance(part, ToolCallPart)}
 
 
-def _unanswered_calls_error(pending_calls: set[str], seen_returns: set[str], *, saw_request: bool) -> str:
+def _unanswered_calls_error(remaining_calls: set[str], *, saw_request: bool) -> str:
     if saw_request:
-        missing = pending_calls - seen_returns
-        return f'missing tool return(s) for call id(s): {", ".join(sorted(missing))}'
+        return f'missing tool return(s) for call id(s): {", ".join(sorted(remaining_calls))}'
     return 'unanswered tool call(s) before next assistant response'
 
 
 def _validate_tool_pairs(messages: Sequence[ModelMessage]) -> str | None:
     """Ensure every `ToolCallPart` is answered in the following `ModelRequest`(s) and no return is orphaned."""
     pending_calls: set[str] | None = None
-    seen_returns: set[str] = set()
+    remaining_calls: set[str] = set()
     saw_request = False
     for message in messages:
         if isinstance(message, ModelResponse):
             if pending_calls:
-                return _unanswered_calls_error(pending_calls, seen_returns, saw_request=saw_request)
+                return _unanswered_calls_error(remaining_calls, saw_request=saw_request)
             pending_calls = _tool_call_ids(message) or None
-            seen_returns.clear()
+            remaining_calls = set(pending_calls) if pending_calls else set()
             saw_request = False
             continue
         saw_request = True
-        problem, done = _validate_request_returns(pending_calls, seen_returns, _tool_return_ids(message))
+        problem, done = _validate_request_returns(pending_calls, remaining_calls, _tool_return_ids(message))
         if problem is not None:
             return problem
         if done:
             pending_calls = None
-            seen_returns.clear()
+            remaining_calls.clear()
             saw_request = False
     if pending_calls:  # pragma: no cover
         return 'transcript ends with unanswered tool call(s)'
@@ -624,32 +627,122 @@ def _validate_edited_messages(edited: Sequence[ModelMessage], tail: Sequence[Mod
     return _validate_tool_pairs(combined)
 
 
+def _split_inside_working_dir(workspace: Workspace, resolved: str, working_dir: str) -> tuple[str, tuple[str, ...]]:
+    """Return `(anchor_dir, rel_parts)` for `resolved`: anchored at `working_dir` when inside it, else parent dir."""
+    if is_inside_dir(workspace.paths, resolved, working_dir):
+        norm_path = workspace.paths.normpath(resolved)
+        norm_dir = workspace.paths.normpath(working_dir).rstrip(workspace.paths.sep)
+        rel = norm_path[len(norm_dir) :].lstrip(workspace.paths.sep)
+        return working_dir, tuple(part for part in rel.split(workspace.paths.sep) if part)
+    return workspace.paths.dirname(resolved), (workspace.paths.basename(resolved),)
+
+
+async def _ensure_no_symlink_path(
+    workspace: Workspace,
+    anchor: str,
+    rel_parts: Sequence[str],
+    resolved: str,
+    label: str,
+) -> None:
+    """Refuse a transcript path whose leaf or any parent below `anchor` traverses a symbolic link."""
+    real_anchor = await workspace.realpath(anchor)
+    expected_real = workspace.paths.normpath(workspace.paths.join(real_anchor, *rel_parts))
+    actual_real = await workspace.realpath(resolved)
+    if workspace.paths.normcase(actual_real) != workspace.paths.normcase(expected_real):
+        raise WorkspaceError(f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.')
+
+
+def _open_local_dir_nofollow(anchor: Path, parent_parts: Sequence[str], *, create: bool) -> int:
+    """Walk `parent_parts` below `anchor` via `dir_fd` and `O_NOFOLLOW`, refusing symlinks at every step."""
+    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    o_directory = getattr(os, 'O_DIRECTORY', 0)
+    dir_flags = os.O_RDONLY | o_nofollow | getattr(os, 'O_NONBLOCK', 0) | o_directory
+    dir_fd = os.open(anchor, os.O_RDONLY | o_directory)
+    try:
+        for segment in parent_parts:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(segment, dir_fd=dir_fd)
+            next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def _write_local_nofollow(anchor: Path, rel_parts: Sequence[str], data: bytes, label: str) -> None:
+    """Write `data` below `anchor` via `dir_fd` and `O_NOFOLLOW` so no parent or leaf symlink can be followed."""
+    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dir_fd = _open_local_dir_nofollow(anchor, rel_parts[:-1], create=True)
+        try:
+            file_fd = os.open(rel_parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | o_nofollow, 0o666, dir_fd=dir_fd)
+            try:
+                with os.fdopen(file_fd, 'wb') as handle:
+                    file_fd = -1
+                    handle.write(data)
+            finally:
+                if file_fd >= 0:  # pragma: no cover
+                    os.close(file_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise WorkspaceError(
+                f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.'
+            ) from error
+        raise
+
+
+def _read_local_capped(anchor: Path, rel_parts: Sequence[str], max_bytes: int, label: str) -> _TranscriptReadResult:
+    """Read at most `max_bytes` bytes below `anchor` via `dir_fd` and `O_NOFOLLOW` without buffering oversized files."""
+    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dir_fd = _open_local_dir_nofollow(anchor, rel_parts[:-1], create=False)
+        try:
+            fd = os.open(rel_parts[-1], os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    except FileNotFoundError:
+        return _TranscriptReadResult(status='missing')
+    except OSError as error:
+        if error.errno == errno.ELOOP:  # pragma: no branch
+            raise WorkspaceError(
+                f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.'
+            ) from error
+        raise  # pragma: no cover
+    try:
+        st = os.fstat(fd)
+        if st.st_size > max_bytes:
+            return _TranscriptReadResult(status='oversized', size_bytes=st.st_size)
+        with os.fdopen(fd, 'rb') as handle:
+            fd = -1
+            data = handle.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:  # pragma: no cover
+        return _TranscriptReadResult(status='oversized', size_bytes=len(data))
+    return _TranscriptReadResult(status='ok', data_b64=base64.b64encode(data).decode('ascii'), size_bytes=len(data))
+
+
 async def _prepare_transcript_path(
     workspace: Workspace,
     configured_path: str | None,
     conversation_id: str | None,
 ) -> str:
-    """Resolve and prepare the directory holding `transcript.json`, restricting default paths on POSIX."""
+    """Resolve the workspace path for `transcript.json`, restricting default metadata paths on POSIX."""
     if configured_path is not None:
-        resolved = await workspace.resolve(configured_path)
-        await workspace.make_dir(workspace.paths.dirname(resolved))
-        return resolved
+        return await workspace.resolve(configured_path)
     base = await metadata_dir(workspace, DEFAULT_TRANSCRIPT_SUBDIR)
     if conversation_id:
         segment = safe_segment(conversation_id)
         await restrict_metadata_dir(workspace, file=(DEFAULT_TRANSCRIPT_SUBDIR, segment, TRANSCRIPT_FILENAME))
-        directory = workspace.paths.join(base, segment)
-        await workspace.make_dir(directory)
-        return workspace.paths.join(directory, TRANSCRIPT_FILENAME)
+        return workspace.paths.join(base, segment, TRANSCRIPT_FILENAME)
     await restrict_metadata_dir(workspace, file=(DEFAULT_TRANSCRIPT_SUBDIR, TRANSCRIPT_FILENAME))  # pragma: no cover
     return workspace.paths.join(base, TRANSCRIPT_FILENAME)  # pragma: no cover
-
-
-async def _read_bytes_or_none(workspace: Workspace, path: str) -> bytes | None:
-    try:
-        return await workspace.read_bytes(path)
-    except FileNotFoundError:
-        return None
 
 
 def _with_revert_note(messages: Sequence[ModelMessage], display_path: str, error_text: str) -> list[ModelMessage]:
@@ -701,15 +794,46 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
     ) -> _TranscriptWriteResult:
         """Persist `messages` to `transcript.json` inside a durable unit so replays reuse the exact hash."""
         workspace_path = await _prepare_transcript_path(ctx.workspace, configured_path, conversation_id)
+        working_dir = await ctx.workspace.working_dir()
+        anchor, rel_parts = _split_inside_working_dir(ctx.workspace, workspace_path, working_dir)
+        label = configured_path or workspace_path
         raw = _dump_messages(messages)
-        await ctx.workspace.write_bytes(workspace_path, raw)
+        if not ctx.workspace.read_only and isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
+            if anchor != working_dir:
+                await ctx.workspace.make_dir(anchor)
+            await anyio.to_thread.run_sync(_write_local_nofollow, Path(anchor), rel_parts, raw, label)
+        else:
+            await _ensure_no_symlink_path(ctx.workspace, anchor, rel_parts, workspace_path, label)
+            await ctx.workspace.make_dir(ctx.workspace.paths.dirname(workspace_path))
+            await ctx.workspace.write_bytes(workspace_path, raw)
         return _TranscriptWriteResult(workspace_path=workspace_path, sha256=_sha256(raw), size_bytes=len(raw))
 
     @durable_operation('read_transcript')
-    async def _read_transcript_op(self, ctx: RunContext[AgentDepsT], workspace_path: str) -> str | None:
-        """Read `transcript.json` as base64 inside a durable unit so replays observe the same file bytes."""
-        raw = await _read_bytes_or_none(ctx.workspace, workspace_path)
-        return None if raw is None else base64.b64encode(raw).decode('ascii')
+    async def _read_transcript_op(
+        self,
+        ctx: RunContext[AgentDepsT],
+        workspace_path: str,
+        max_bytes: int,
+    ) -> _TranscriptReadResult:
+        """Read `transcript.json` up to `max_bytes` inside a durable unit without buffering oversized files."""
+        if isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
+            working_dir = await ctx.workspace.working_dir()
+            anchor, rel_parts = _split_inside_working_dir(ctx.workspace, workspace_path, working_dir)
+            return await anyio.to_thread.run_sync(
+                _read_local_capped, Path(anchor), rel_parts, max_bytes, workspace_path
+            )
+        entry = await stat_or_none(ctx.workspace, workspace_path)
+        if entry is None:
+            return _TranscriptReadResult(status='missing')
+        if entry.size is not None and entry.size > max_bytes:
+            return _TranscriptReadResult(status='oversized', size_bytes=entry.size)
+        try:
+            raw = await ctx.workspace.read_bytes(workspace_path)
+        except FileNotFoundError:  # pragma: no cover
+            return _TranscriptReadResult(status='missing')
+        if len(raw) > max_bytes:  # pragma: no cover
+            return _TranscriptReadResult(status='oversized', size_bytes=len(raw))
+        return _TranscriptReadResult(status='ok', data_b64=base64.b64encode(raw).decode('ascii'), size_bytes=len(raw))
 
     async def _persist_transcript(
         self,
@@ -756,8 +880,16 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         anchor: int | None = None,
     ) -> list[ModelMessage]:
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-        if (problem := _check_raw_edit_bounds(raw, state.saved_bytes)) is not None:
-            return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
+        if _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
+            return self._reject_edit(
+                ctx,
+                state,
+                messages,
+                disk_sha,
+                display_path,
+                'invalid_structure',
+                f'edited transcript JSON nesting exceeds maximum depth ({_MAX_EDITED_JSON_DEPTH})',
+            )
         trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
         try:
             edited = ModelMessagesTypeAdapter.validate_json(raw)
@@ -817,19 +949,34 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         if anchor is None:
             return None
         candidate_path = await ctx.workspace.resolve(resolve_transcript_path(self.transcript_path, ctx.conversation_id))
-        encoded = await self._read_transcript_op(ctx, candidate_path)
-        if encoded is None:
-            return None
-        raw = base64.b64decode(encoded)
-        disk_sha = _sha256(raw)
         prefix = _strip_request_scoped_parts(messages[:anchor])
         prefix_bytes = _dump_messages(prefix)
+        max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, len(prefix_bytes))
+        read = await self._read_transcript_op(ctx, candidate_path, max_bytes)
+        if read.status == 'oversized':
+            display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
+            state.workspace_path = candidate_path
+            state.saved_len = len(prefix)
+            state.saved_bytes = len(prefix_bytes)
+            return self._reject_edit(
+                ctx,
+                state,
+                messages,
+                f'oversized:{read.size_bytes}',
+                display_path,
+                'invalid_structure',
+                f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)',
+            )
+        if read.data_b64 is None:
+            return None
+        raw = base64.b64decode(read.data_b64)
+        disk_sha = _sha256(raw)
         if disk_sha == _sha256(prefix_bytes):
             return None
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
-        if _check_raw_edit_bounds(raw, state.saved_bytes) is None:
+        if not _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
             anchor_response = messages[anchor]
             assert isinstance(anchor_response, ModelResponse)
             anchor_call_ids = tuple(call.tool_call_id for call in anchor_response.tool_calls)
@@ -849,9 +996,21 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         """Adopt model edits to `transcript.json`, or sync the current history to disk."""
         state = self._state(ctx)
         if state.saved_sha is not None and state.workspace_path is not None:
-            encoded = await self._read_transcript_op(ctx, state.workspace_path)
-            if encoded is not None:
-                raw = base64.b64decode(encoded)
+            max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, state.saved_bytes)
+            read = await self._read_transcript_op(ctx, state.workspace_path, max_bytes)
+            if read.status == 'oversized':
+                display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
+                return self._reject_edit(
+                    ctx,
+                    state,
+                    messages,
+                    f'oversized:{read.size_bytes}',
+                    display_path,
+                    'invalid_structure',
+                    f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)',
+                )
+            if read.data_b64 is not None:
+                raw = base64.b64decode(read.data_b64)
                 disk_sha = _sha256(raw)
                 if disk_sha != state.saved_sha:
                     return await self._adopt_edit(ctx, state, messages, raw, disk_sha)

@@ -74,6 +74,13 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
+    LocalWorkspaceBackend,
+    WindowsWorkspaceBackend,
+    Workspace,
+    WorkspaceError,
+)
 from pydantic_ai_harness import (
     FallbackCompaction,
     Freehand,
@@ -1400,7 +1407,9 @@ class TestFreehandEditableTranscript:
         assert 'call_s2' in tail_returns
         assert tail_returns['call_defer'] == 'approved_result'
 
-    async def test_resume_after_tool_turn_without_edit_keeps_history_unchanged(self, tmp_path: Path) -> None:
+    async def test_resume_after_tool_turn_without_edit_keeps_history_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # Covers the non-edited and missing-file resume paths when history ends on a tool turn.
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('prior')]),
@@ -1465,6 +1474,20 @@ class TestFreehandEditableTranscript:
         notes5 = _note_texts(res5.all_messages())
         assert len(notes5) == 1
         assert 'maximum depth' in notes5[0]
+
+        # 6. File exceeds maximum size on resume -> rejected via stat/capped read without decoding.
+        (tmp_path / 'oversized_resume.json').write_text('[' + ' ' * 2048 + ']', encoding='utf-8')
+        with monkeypatch.context() as mp:
+            mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_TRANSCRIPT_BYTES', 512)
+            agent_oversized = Agent(
+                TestModel(call_tools=[], custom_output_text='ok6'),
+                capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='oversized_resume.json', meter=False)],
+            )
+            res6 = await agent_oversized.run(message_history=history)
+        assert res6.output == 'ok6'
+        notes6 = _note_texts(res6.all_messages())
+        assert len(notes6) == 1
+        assert 'maximum size' in notes6[0]
 
     @pytest.mark.moves_cache_prefix(reason='Freehand does not revert an edited transcript on non-400/422 errors.')
     async def test_non_400_error_propagates_without_revert(self, tmp_path: Path, capfire: CaptureLogfire) -> None:
@@ -1806,13 +1829,12 @@ class TestFreehandEditableTranscript:
         assert edited_return.content == 'TRIMMED_SHELL_OUTPUT'
         assert edited_return.metadata is None
 
+    @pytest.mark.moves_cache_prefix(
+        reason='Freehand adopts a workspace edit that rewrites an earlier transcript entry.'
+    )
     async def test_edited_transcript_rejects_oversized_and_deeply_nested_payloads(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from pydantic_ai_harness.freehand import _transcript
-
-        monkeypatch.setattr(_transcript, '_MAX_EDITED_TRANSCRIPT_BYTES', 512)
-
         step1 = 0
 
         def respond_oversized(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1826,11 +1848,13 @@ class TestFreehandEditableTranscript:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo big'})])
             return ModelResponse(parts=[TextPart('kept')])
 
-        agent_big = Agent(
-            FunctionModel(respond_oversized),
-            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='oversized.json', meter=False)],
-        )
-        res_big = await agent_big.run('small prompt')
+        with monkeypatch.context() as mp:
+            mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_TRANSCRIPT_BYTES', 512)
+            agent_big = Agent(
+                FunctionModel(respond_oversized),
+                capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='oversized.json', meter=False)],
+            )
+            res_big = await agent_big.run('small prompt')
         assert res_big.output == 'kept'
         notes_big = _note_texts(res_big.all_messages())
         assert len(notes_big) == 1
@@ -1854,7 +1878,6 @@ class TestFreehandEditableTranscript:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo deep'})])
             return ModelResponse(parts=[TextPart('kept')])
 
-        monkeypatch.setattr(_transcript, '_MAX_EDITED_TRANSCRIPT_BYTES', 16 * 1024 * 1024)
         agent_deep = Agent(
             FunctionModel(respond_deep),
             capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='deep.json', meter=False)],
@@ -1886,3 +1909,152 @@ class TestFreehandEditableTranscript:
         res_quoted = await agent_quoted.run('original')
         assert res_quoted.output == 'accepted'
         assert 'Loaded edited transcript' in _note_texts(res_quoted.all_messages())[0]
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX symlinks and O_NOFOLLOW')
+    async def test_custom_transcript_path_refuses_symlinks_on_posix(self, tmp_path: Path) -> None:
+        checkout = tmp_path / 'checkout'
+        checkout.mkdir()
+        outside = tmp_path / 'outside'
+        outside.mkdir()
+        victim = outside / 'victim.txt'
+        victim.write_text('UNTOUCHED', encoding='utf-8')
+
+        # 1. Pre-existing leaf symlink in checkout is refused before overwriting victim.
+        (checkout / 'transcript.json').symlink_to(victim)
+        agent_leaf = Agent(
+            TestModel(call_tools=[], custom_output_text='never'),
+            capabilities=[LocalWorkspace(checkout), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        with pytest.raises(WorkspaceError, match='symbolic link'):
+            await agent_leaf.run('hi')
+        assert victim.read_text(encoding='utf-8') == 'UNTOUCHED'
+
+        # 2. Pre-existing parent directory symlink in checkout is refused.
+        (checkout / 'linked_dir').symlink_to(outside)
+        agent_parent = Agent(
+            TestModel(call_tools=[], custom_output_text='never'),
+            capabilities=[LocalWorkspace(checkout), Freehand(transcript_path='linked_dir/t.json', meter=False)],
+        )
+        with pytest.raises(WorkspaceError, match='symbolic link'):
+            await agent_parent.run('hi')
+        assert not (outside / 't.json').exists()
+
+        # 3. Leaf replaced by symlink before the next turn's read is refused by O_NOFOLLOW.
+        def respond_swap(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            target = checkout / 'swapped.json'
+            target.unlink()
+            target.symlink_to(victim)
+            return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo swapped'})])
+
+        agent_swap = Agent(
+            FunctionModel(respond_swap),
+            capabilities=[LocalWorkspace(checkout), Freehand(transcript_path='swapped.json', meter=False)],
+        )
+        with pytest.raises(WorkspaceError, match='symbolic link'):
+            await agent_swap.run('swap')
+        assert victim.read_text(encoding='utf-8') == 'UNTOUCHED'
+
+        # 4. Non-directory file in place of parent propagates OSError (not misclassified as symlink).
+        (checkout / 'not_a_dir').write_text('file', encoding='utf-8')
+        agent_notdir = Agent(
+            TestModel(call_tools=[], custom_output_text='never'),
+            capabilities=[LocalWorkspace(checkout), Freehand(transcript_path='not_a_dir/t.json', meter=False)],
+        )
+        with pytest.raises(NotADirectoryError):
+            await agent_notdir.run('hi')
+
+        # 5. Explicit absolute path outside working_dir writes normally and refuses a symlink leaf.
+        abs_ok = outside / 'abs_sub' / 'transcript.json'
+        agent_abs = Agent(
+            TestModel(call_tools=[], custom_output_text='ok'),
+            capabilities=[LocalWorkspace(checkout), Freehand(transcript_path=str(abs_ok), meter=False)],
+        )
+        res_abs = await agent_abs.run('abs write')
+        assert res_abs.output == 'ok'
+        assert abs_ok.exists()
+
+        abs_link = outside / 'abs_link.json'
+        abs_link.symlink_to(victim)
+        agent_abs_link = Agent(
+            TestModel(call_tools=[], custom_output_text='never'),
+            capabilities=[LocalWorkspace(checkout), Freehand(transcript_path=str(abs_link), meter=False)],
+        )
+        with pytest.raises(WorkspaceError, match='symbolic link'):
+            await agent_abs_link.run('abs symlink')
+        assert victim.read_text(encoding='utf-8') == 'UNTOUCHED'
+
+        # 6. Wrapped workspace (generic Workspace path) also refuses symlinks via realpath.
+        wrapped = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(checkout)), authority='user')
+        agent_wrapped_link = Agent(
+            TestModel(call_tools=[], custom_output_text='never'),
+            capabilities=[Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        with pytest.raises(WorkspaceError, match='symbolic link'):
+            await agent_wrapped_link.run('wrapped link', workspace=wrapped)
+        assert victim.read_text(encoding='utf-8') == 'UNTOUCHED'
+
+    @pytest.mark.moves_cache_prefix(reason='Freehand adopts a workspace edit through a wrapped workspace backend.')
+    async def test_wrapped_workspace_transcript_edit_and_bounds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend = WindowsWorkspaceBackend(tmp_path) if sys.platform == 'win32' else LocalWorkspaceBackend(tmp_path)
+        wrapped = AuthorityWorkspace(Workspace(backend), authority='user')
+
+        # 1. Missing file on resume returns cleanly via stat_or_none on a non-LocalWorkspaceBackend wrapper.
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('prior')]),
+            ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo hi'}, tool_call_id='c1')]),
+            ModelRequest(parts=[ToolReturnPart('shell', content='hi', tool_call_id='c1')]),
+        ]
+        agent_missing = Agent(
+            TestModel(call_tools=[], custom_output_text='ok'),
+            capabilities=[Freehand(transcript_path='wrapped_missing.json', meter=False)],
+        )
+        res_missing = await agent_missing.run(message_history=history, workspace=wrapped)
+        assert res_missing.output == 'ok'
+
+        # 2. Normal edit and oversized edit rejection through the generic Workspace read/write path.
+        step = 0
+
+        @dataclass
+        class _EditOnShell(AbstractCapability[object]):
+            calls: int = 0
+
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: object,
+            ) -> object:
+                self.calls += 1
+                path = anyio.Path(tmp_path / 'wrapped.json')
+                if self.calls == 1:
+                    data = json.loads((await path.read_bytes()).decode('utf-8'))
+                    data[0]['parts'][0]['content'] = 'WRAPPED_EDIT'
+                    await path.write_text(json.dumps(data), encoding='utf-8')
+                else:
+                    await path.write_text('[' + ' ' * 20000 + ']', encoding='utf-8')
+                return result
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step <= 2:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'echo edit{step}'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        with monkeypatch.context() as mp:
+            mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_TRANSCRIPT_BYTES', 2048)
+            agent = Agent(
+                FunctionModel(respond),
+                capabilities=[Freehand(transcript_path='wrapped.json', meter=False), _EditOnShell()],
+            )
+            res = await agent.run('start', workspace=wrapped)
+        assert res.output == 'done'
+        notes = _note_texts(res.all_messages())
+        assert len(notes) == 2
+        assert 'Loaded edited transcript' in notes[0]
+        assert 'maximum size' in notes[1]
