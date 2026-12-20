@@ -91,11 +91,13 @@ async def test_commands_run_in_bwrap_on_the_wrapped_host(tools: FakeRemoteTools,
     shell = await workspace.run('printf "%s" "$GREETING"', shell=True, env={'GREETING': 'hi'})
 
     assert (argv.exit_code, argv.stdout, shell.stdout) == (0, 'a b', 'hi')
+    # The value reaches the sandbox through `bwrap`'s environment, not its command line, which `ps` shows every user.
+    renames = 'sh -c GREETING=$__PYDANTIC_AI_ENV_0; export GREETING; unset __PYDANTIC_AI_ENV_0; exec "$@" sh'
     assert tools.bwrap_calls == [
-        f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} --setenv GREETING hi -- '
-        'sh -c exec "$@" sh printf %s a b',
-        f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} --setenv GREETING hi -- '
-        'sh -c printf "%s" "$GREETING"',
+        f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} -- '
+        f'{renames} sh -c exec "$@" sh printf %s a b',
+        f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} -- '
+        f'{renames} sh -c printf "%s" "$GREETING"',
     ]
     # Without its own session, the command stays in the backend's process group, so a timeout or
     # cancellation that kills the group reaches its foreground descendants (`TestRealBubblewrap` checks
@@ -184,6 +186,15 @@ async def test_the_call_env_reaches_only_the_sandboxed_command(tools: FakeRemote
     assert result.stdout.startswith(str(impostor))
     assert not (impostor / 'escaped').exists()
     assert len(tools.bwrap_calls) == 1
+    assert str(impostor) not in tools.bwrap_calls[0]
+
+
+async def test_an_invalid_env_name_is_refused(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+
+    with pytest.raises(ValueError, match="invalid environment variable name: 'A-B'"):
+        await workspace.run(['true'], env={'A-B': 'x'})
+    assert tools.bwrap_calls == []
 
 
 async def test_an_inherited_path_entry_inside_the_working_dir_is_skipped(

@@ -176,6 +176,9 @@ _KEEPALIVE = 'while :; do sleep 86400; done'
 """The container's main process: it only has to outlive every command, and `--init` reaps their orphans."""
 
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_ENV_'
+"""Names a command's variables have in the `docker` client's environment, before the container renames them."""
 _CLIENT_ENV = (
     'DOCKER_HOST',
     'DOCKER_CONTEXT',
@@ -484,11 +487,21 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         self, argv: Sequence[str], *, env: Mapping[str, str], timeout: float | None, workdir: str | None
     ) -> CommandResult:
         tag = secrets.token_hex(8)
-        env_args = [arg for name, value in env.items() for arg in ('--env', f'{name}={value}')]
+        # The values reach `docker` in its environment, which only this user can read, not on its command line,
+        # which every local user can (`ps`). They travel under names of our own, which `docker` itself doesn't read,
+        # and get their real names inside the container.
+        carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate(env.values())}
+        env_args = [arg for name in carried for arg in ('--env', name)]
+        renames = ''.join(
+            f'{name}=${carried_name}; export {name}; unset {carried_name}; '
+            for name, carried_name in zip(env, carried)
+        )
         workdir_args = [] if workdir is None else ['--workdir', workdir]
         docker = [self._executable, 'exec', *workdir_args, *env_args, self._name]
         try:
-            result = await self._runner.run([*docker, 'sh', '-c', _WRAPPER, 'sh', tag, *argv], timeout=timeout)
+            result = await self._runner.run(
+                [*docker, 'sh', '-c', renames + _WRAPPER, 'sh', tag, *argv], env=carried, timeout=timeout
+            )
         except anyio.get_cancelled_exc_class():
             await self._stop(tag)
             raise

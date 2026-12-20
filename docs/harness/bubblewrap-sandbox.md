@@ -105,7 +105,7 @@ Python's `multiprocessing` listens on a socket with its `forkserver` start metho
 The wrapper keeps an agent from accidentally changing the host outside its working directory. It is not a boundary against an agent trying to harm the host user:
 
 - Commands can read every file the host user can, such as SSH keys and cloud credentials, and show them to the model. Hide those directories with `bwrap_args=['--tmpfs', path]`.
-- Commands can see the host's processes and their command lines, including a call's `env` values. They can also signal, and so stop, the host user's other processes.
+- Commands can see the host's processes and their command lines. A call's `env` values are not on the `bwrap` command line: they travel in the environment of the host process that starts it. They can also signal, and so stop, the host user's other processes.
 - Anything a command writes in the working directory, such as Git hooks, a `Makefile` or an `.envrc`, runs outside the wrapper if you later run it there.
 - When the working directory contains the home directory, everything in it except the paths listed above stays writable. That includes:
   - files only an interactive login runs, such as `~/.profile` and `~/.bash_profile`;

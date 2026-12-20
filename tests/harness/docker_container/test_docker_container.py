@@ -73,6 +73,18 @@ async def test_a_calls_env_goes_on_top_of_the_backends(docker: FakeDocker, conta
     assert result.stdout == "call|it's $HOME"
 
 
+async def test_env_values_stay_off_the_docker_command_line(docker: FakeDocker, container_dir: Path) -> None:
+    """Every local user can read a process's arguments (`ps`), so the values travel in `docker`'s environment."""
+    backend = DockerContainerBackend(image='image', working_dir=str(container_dir), env={'TOKEN': 'backend-secret'})
+
+    result = await backend.run(
+        ['sh', '-c', 'printf "%s|%s|%s" "$TOKEN" "$KEY" "${__PYDANTIC_AI_ENV_0-unset}"'], env={'KEY': 'call-secret'}
+    )
+
+    assert result.stdout == 'backend-secret|call-secret|unset'
+    assert not any('secret' in call for call in docker.calls)
+
+
 async def test_new_containers_keep_dockers_default_network(docker: FakeDocker, container_dir: Path) -> None:
     backend = DockerContainerBackend(image='image', working_dir=str(container_dir))
 

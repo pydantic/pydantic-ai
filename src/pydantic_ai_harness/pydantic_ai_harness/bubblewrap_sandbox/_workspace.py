@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import posixpath
+import re
 from collections.abc import Mapping, Sequence
 from functools import cached_property
 
@@ -194,6 +195,18 @@ same way `_CANONICAL_HOME` resolves `$HOME`, so `_login_path_mounts` can protect
 """
 
 _PROBE_TIMEOUT = 30.0
+
+_ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_ENV_'
+"""Names a command's variables have in the launcher's environment, before the sandbox renames them."""
+
+
+def _checked_env_names(env: Mapping[str, str]) -> list[str]:
+    for name in env:
+        if not _ENV_NAME.fullmatch(name):
+            raise ValueError(f'invalid environment variable name: {name!r}')
+    return list(env)
 """Seconds to wait for the check that `bwrap` can start a sandbox at all."""
 
 
@@ -340,6 +353,7 @@ class BubblewrapWorkspace(WrapperWorkspace):
         cwd: str | None = None,
     ) -> CommandResult:
         check_timeout(timeout)
+        names = _checked_env_names(env or {})
         if isinstance(command, str):
             if not shell:
                 raise TypeError('a string command requires shell=True; pass an argv sequence otherwise')
@@ -354,11 +368,20 @@ class BubblewrapWorkspace(WrapperWorkspace):
         if cwd is not None:
             argv = [*await self._command_in(cwd, argv, shell=False)]
         sandbox = await self._sandbox()
-        # Set inside the sandbox, not on the host launcher, so a call `env` cannot swap out `bwrap`.
-        env_args = [arg for name, value in (env or {}).items() for arg in ('--setenv', name, value)]
+        # The values reach the launcher in its environment, which only this user can read, not on the `bwrap`
+        # command line, which every local user can (`ps`). They travel under names of our own, so a call `env`
+        # cannot set `PATH` and swap out the `bwrap` the launcher picks, and `bwrap` passes them on to the
+        # sandbox, where they get their real names.
+        carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate((env or {}).values())}
+        if carried:
+            renames = ''.join(
+                f'{name}=${carried_name}; export {name}; unset {carried_name}; '
+                for name, carried_name in zip(names, carried)
+            )
+            argv = ['sh', '-c', f'{renames}exec "$@"', 'sh', *argv]
         working_dir = await self.wrapped.working_dir()
         result = await self.wrapped.run(
-            self._launch([*sandbox, *env_args, '--', *argv], working_dir=working_dir), timeout=timeout
+            self._launch([*sandbox, '--', *argv], working_dir=working_dir), env=carried, timeout=timeout
         )
         if result.exit_code != 0 and not self._sandbox_works:
             # `bwrap` exits like the command when it can't start one, so tell the two apart once.
