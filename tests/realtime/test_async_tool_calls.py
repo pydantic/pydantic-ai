@@ -333,7 +333,8 @@ async def test_request_limit_at_the_result_still_records_a_return() -> None:
     )
     ret = session.all_messages()[2]
     assert isinstance(ret, ModelRequest) and isinstance(part := ret.parts[0], ToolReturnPart)
-    assert part.outcome == snapshot('failed')
+    # The tool returned, so its return is recorded as it returned, as a standard run records it.
+    assert part.outcome == snapshot('success')
 
 
 async def test_asap_message_from_the_tool_goes_out_before_its_result() -> None:

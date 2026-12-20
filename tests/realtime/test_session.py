@@ -13197,7 +13197,10 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
 async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() -> None:
     """A tool that returned isn't recorded as failed because the link dropped as its result went out."""
 
-    async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def charge_card() -> str:
         return 'charged, receipt 123'
 
     class _DropsOnResult(BlockingRealtimeConnection):
@@ -13209,9 +13212,8 @@ async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() ->
             await super().send_input(content)
 
     conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
-    session = RealtimeSession(conn, runner)
-    with anyio.fail_after(_LIVENESS_TIMEOUT), pytest.raises(RealtimeError, match='failed while sending'):
-        async with session:
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
             await drain_events(session)
     returns = [part for message in session.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
     assert [(part.content, part.outcome) for part in returns] == [('charged, receipt 123', 'success')]
