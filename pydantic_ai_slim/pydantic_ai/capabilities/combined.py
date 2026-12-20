@@ -2063,7 +2063,8 @@ class _RunHistory:
     snapshot: MessagesSnapshot
     # The capability that runs the hook, and its ceiling.
     held: tuple[str, Authority]
-    # Set once `wrap_run`'s handler returns: the run's history is final then, so nothing is held after it.
+    # Set once `wrap_run`'s handler returns: its `ctx.messages` is then the history the run started from, which the run
+    # has replaced, so nothing appended there is stored or held.
     closed: bool = False
 
     @classmethod
@@ -2109,7 +2110,8 @@ class _RunHistory:
     def handing_on_the_run(self) -> Generator[None]:
         """Around `wrap_run`'s handler: hold what the hook added before calling it, and nothing after it returns.
 
-        The run's history is final by then, as at `after_run`: a message added to it isn't stored or sent.
+        By then the hook's `ctx.messages` is the history the run started from, which the run has replaced, as at
+        `after_run`: a message added to it isn't stored or sent.
         """
         self.hold_added()
         try:

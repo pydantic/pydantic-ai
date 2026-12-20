@@ -3737,11 +3737,14 @@ class _AppendsAfterItsRun(AbstractCapability[Any]):
         return result
 
 
-def test_what_a_capability_at_none_appends_after_its_wrap_runs_handler_is_not_held() -> None:
-    """The run's history is final once `wrap_run`'s handler returns, as at `after_run`, so nothing is held there."""
+def test_what_a_capability_at_none_appends_after_its_wrap_runs_handler_is_not_held_or_stored() -> None:
+    """After `wrap_run`'s handler, `ctx.messages` is the history the run has replaced, as at `after_run`: not stored."""
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
     agent = Agent(model, capabilities=[_AppendsAfterItsRun(id='plugin').with_authority('none')])
-    assert agent.run_sync('Run the tests.').output == 'Done.'
+    result = agent.run_sync('Run the tests.')
+    assert result.output == 'Done.'
+    texts = [part.content for message in result.all_messages() for part in message.parts if isinstance(part, TextPart)]
+    assert 'Not stored.' not in texts
 
 
 @pytest.mark.parametrize('hook', ['before_run', 'before_node_run'])
