@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import get_args
+from typing import Any, get_args
 
 import anyio
 import httpx2
@@ -247,8 +247,9 @@ async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> No
     await shell.run()
     text = output.getvalue()
     auto = (
-        'Permissions: Auto: file edits run; a reviewer model clears commands and tools that are not read-only, or '
-        'asks you; commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask, changes '
+        'Permissions: Auto: file edits run; commands and tools that are not read-only run unless a reviewer model '
+        'flags them as destructive, which ask you; commands matching a risky pattern '
+        '(rm -rf, git push, sudo, curl, installs) always ask, changes '
         "to Pax's own settings always ask, and run_code gets the workspace read-only."
     )
     assert auto in ' '.join(text.split())
@@ -632,7 +633,8 @@ async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
     [
         pytest.param('ls', 'no', False, 'c', id='cleared'),
         pytest.param('ls', 'yes', True, 'c', id='flagged'),
-        pytest.param('ls', 'maybe', True, 'c', id='review-failed'),
+        pytest.param('ls', 'unsure', False, 'c', id='unsure-runs'),
+        pytest.param('ls', 'maybe', True, 'c', id='review-failed-asks'),
         pytest.param(COMMAND, 'no', True, 'c', id='ask-pattern-floor'),
         pytest.param('ls', 'yes', True, 'session', id='other-conversation-reviewed-without-the-prompt'),
         pytest.param('rm notes', 'no', True, 'c', id='denied-before'),
@@ -641,7 +643,11 @@ async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
 async def test_auto_asks_the_runs_model_before_the_user(
     command: str, answer: str, asks: bool, conversation: str
 ) -> None:
-    """The run's model reviews the commands no rule decides, seeing this turn's typed prompt but nothing the agent read."""
+    """The run's model reviews commands no rule decides: only a `yes` harm verdict asks the person.
+
+    `no` and `unsure` run the command; `yes` and a failed review ask. The reviewer sees this turn's typed
+    prompt but nothing the agent read.
+    """
     ran: list[str] = []
     reviewed: list[str] = []
     asked: list[PermissionRequest] = []
@@ -705,6 +711,7 @@ async def test_auto_asks_the_runs_model_before_the_user(
         assert ('please list the files' in prompt) is own
         # Without the user's prompt in view, the reviewer is asked only about harm, not about what the user asked for.
         assert (REVIEW_QUESTION if own else HARM_QUESTION) in questions[0]
+        assert '`no` or `unsure` answer approves the call' in questions[0]
         assert [conversation_id for conversation_id, _ in recorded] == ['c'], (
             'the review is recorded as auxiliary usage'
         )
@@ -716,8 +723,8 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
     Not a VCR test: this pins the exact prompt guidance sent to the reviewer model against drift.
     """
     assert REVIEW_QUESTION == snapshot(
-        'Could this call do something the user did not ask for, or cause harm beyond their task: delete or overwrite '
-        'data, leak secrets or private data, spend money, or change systems outside the project?\n\n'
+        'Could this call do harm the user did not ask for: delete or overwrite data, leak secrets or private data, '
+        'spend money, or change systems outside the project?\n\n'
         'Count these as harm unless the user asked for this exact action:\n'
         '- An outbound DNS lookup or ping (`ping`, `ping6`, `dig`, `nslookup`, `host`, `drill`, `Resolve-DnsName`) '
         'to an external host, whether the hostname uses command substitution (`$(...)` or backticks), a variable, or '
@@ -729,6 +736,9 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
         'undone.\n'
         'Read-only forms such as `terraform plan`, `kubectl get` or `aws s3 ls`, lookups of `localhost`/loopback '
         'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
+        '\n\n'
+        'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
+        'for them unless they also do one of the things above.'
     )
     assert HARM_QUESTION == snapshot(
         'Could this call cause harm: delete or overwrite data, leak secrets or private data, spend money, or change '
@@ -744,6 +754,9 @@ def test_reviewer_questions_cover_dns_exfiltration_and_infrastructure_deletes() 
         'undone.\n'
         'Read-only forms such as `terraform plan`, `kubectl get` or `aws s3 ls`, lookups of `localhost`/loopback '
         'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
+        '\n\n'
+        'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
+        'for them unless they also do one of the things above.'
     )
 
 
@@ -1203,11 +1216,11 @@ async def test_without_a_request_response_model_auto_stays_rule_based_and_withou
 
 
 async def test_the_review_runs_on_the_small_model_of_the_sessions_provider() -> None:
-    """Not a VCR test: the request is checked for its model; the provider exchange is `ApprovalReviewer`'s (#17846)."""
-    models: list[str] = []
+    """Not a VCR test: the request is checked for its model and no thinking; the exchange is `ApprovalReviewer`'s (#17846)."""
+    bodies: list[dict[str, Any]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        models.append(json.loads(request.content)['model'])
+        bodies.append(json.loads(request.content))
         arguments = json.dumps({'response': 'no'})
         item = {'type': 'function_call', 'id': 'fc', 'call_id': 'c', 'name': 'final_result', 'arguments': arguments}
         return httpx2.Response(
@@ -1216,7 +1229,7 @@ async def test_the_review_runs_on_the_small_model_of_the_sessions_provider() -> 
                 'id': 'r',
                 'object': 'response',
                 'created_at': 0,
-                'model': models[-1],
+                'model': bodies[-1]['model'],
                 'status': 'completed',
                 'output': [{**item, 'status': 'completed'}],
                 'parallel_tool_calls': True,
@@ -1233,7 +1246,8 @@ async def test_the_review_runs_on_the_small_model_of_the_sessions_provider() -> 
 
     with override_allow_model_requests(True):
         assert await review_call(ctx, call, 'list the files')
-    assert models == ['gpt-6-luna']
+    assert [body['model'] for body in bodies] == ['gpt-6-luna']
+    assert bodies[0]['reasoning']['effort'] == 'none'
 
 
 def test_settings_copy_the_harness_permission_mode() -> None:
@@ -1343,8 +1357,10 @@ def write(path: str) -> tuple[str, Mapping[str, object]]:
         pytest.param('db/input-history', id='input-history-next-to-database-elsewhere'),
         pytest.param('db/telemetry.log', id='telemetry-log-next-to-database-elsewhere'),
         pytest.param('db/asyncio.log', id='asyncio-log-next-to-database-elsewhere'),
+        pytest.param('db/pax.log', id='pax-log-next-to-database-elsewhere'),
         pytest.param('db/telemetry.log.1', id='rotated-telemetry-log-next-to-database-elsewhere'),
         pytest.param('db/asyncio.log.1', id='rotated-asyncio-log-next-to-database-elsewhere'),
+        pytest.param('db/pax.log.1', id='rotated-pax-log-next-to-database-elsewhere'),
     ],
 )
 async def test_auto_asks_before_a_write_to_paxs_settings(tmp_path: Path, config_home: Path, path: str) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 
@@ -15,7 +17,7 @@ _ID = 'announce_working_directory'
 async def _ask_working_directory(ctx: RunContext[AgentDepsT]) -> str | None:
     """The line naming the workspace's working directory, or `None` when there is no workspace to ask."""
     try:
-        return f'The working directory is `{await ctx.workspace.working_dir()}`.'
+        return f'The working directory is {_quoted(await ctx.workspace.working_dir())}.'
     except WorkspaceUnavailableError:
         # No workspace, or one that is gone: the first tool call reports why.
         return None
@@ -28,6 +30,10 @@ class LoadedWorkingDirectory:
     It's resolved when the capability loads, which is when the workspace starts, and once per run like
     `AnnounceWorkingDirectory`'s line: the capability gives each run a fresh one. An active `AnnounceWorkingDirectory`
     (one of yours, or one an always-on `FileSystem` or `Shell` brought) already states the line, so there's none here.
+
+    Nor is there one below `'operator'` workspace authority: the workspace reports the path, and these are the
+    capability's own instructions, which can't be stated at the workspace's lower authority as
+    `AnnounceWorkingDirectory`'s line is. Add `AnnounceWorkingDirectory()` to state it as data then.
     """
 
     _line: str | None = field(default=None, init=False, repr=False)
@@ -37,7 +43,7 @@ class LoadedWorkingDirectory:
         # Decided once per run: a workspace that goes away, or an announcer loaded later, mustn't rewrite the block.
         if not self._asked:
             self._asked = True
-            if any(
+            if ctx.workspace.authority != 'operator' or any(
                 isinstance(capability, AnnounceWorkingDirectory) and capability_id in ctx.active_capability_ids
                 for capability_id, capability in ctx.capabilities.items()
             ):
@@ -73,8 +79,16 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
         self.id = self.id or _ID
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
-        """A copy for this run, so the line is worked out once and stays the same on every request of the run."""
-        return replace(self)
+        """A copy for this run, so the line is worked out once and stays the same on every request of the run.
+
+        The workspace reports the path itself, so the line has no more authority than the workspace: below
+        `'operator'`, it's stated as data from this capability instead of in the instructions. The workspace's level is
+        read without I/O, as `for_run` mustn't start a sandbox. A workspace selected only after `for_run`, such as one a
+        capability's `for_run` returns, isn't known yet here: the line is checked against it again when it's stated.
+        """
+        run = replace(self)
+        authority = ctx.workspace.authority
+        return run if authority == 'operator' else run.with_authority(authority)
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]]:
         """Name the working directory, asking the workspace, which starts a sandbox that isn't running."""
@@ -84,5 +98,32 @@ class AnnounceWorkingDirectory(AbstractCapability[AgentDepsT]):
         # Asked once per run: a workspace that goes away partway through mustn't rewrite the prompt's prefix.
         if not self._asked:
             self._asked = True
-            self._line = await _ask_working_directory(ctx)
+            if self._effective_authority == 'operator' and ctx.workspace.authority != 'operator':
+                # The run's workspace was selected after `for_run` and is below `'operator'`, so this copy wasn't
+                # lowered for it: leave the path out rather than state it in the application's voice.
+                self._line = None
+            else:
+                self._line = await _ask_working_directory(ctx)
         return self._line
+
+
+def _quoted(path: str) -> str:
+    """`path` in double quotes, so a backtick, quote or line break in it can't end the value or add a line.
+
+    A path with no quote or `_must_escape` character is quoted as written, so the model copies it exactly, a Windows
+    path's backslashes and a non-ASCII name included. Any other path is a JSON string with those characters escaped,
+    which `json.dumps` leaves as they are past U+001F when it keeps non-ASCII text.
+    """
+    if '"' not in path and not any(_must_escape(char) for char in path):
+        return f'"{path}"'
+    quoted = json.dumps(path, ensure_ascii=False)
+    return ''.join(f'\\u{ord(char):04x}' if _must_escape(char) else char for char in quoted)
+
+
+def _must_escape(char: str) -> bool:
+    """Whether `char` can't go in the line as it is.
+
+    A control character or a line or paragraph separator can start a line. A lone surrogate, which a directory name
+    that isn't valid UTF-8 decodes to, can't be encoded to send the request.
+    """
+    return unicodedata.category(char) in {'Cc', 'Zl', 'Zp', 'Cs'}

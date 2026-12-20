@@ -270,10 +270,10 @@ class Settings(BaseModel):
     permissions: PermissionMode = Field(
         default='auto',
         description=(
-            'What runs without asking: full runs everything; auto has a reviewer model check commands and asks before '
-            'those it flags or that delete, push, install, or reach the network, always asks before changes to '
-            "Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only "
-            'asks before every file write and command. /permissions sets it.'
+            'What runs without asking: full runs everything; auto has a reviewer model check commands and asks only '
+            'about those it flags as destructive or that delete, push, install, or reach the network, always asks '
+            "before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace "
+            'read-only; read-only asks before every file write and command. /permissions sets it.'
         ),
     )
     instructions: str = Field(
