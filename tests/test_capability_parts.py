@@ -6219,3 +6219,11 @@ def test_a_lowered_wrapper_holds_what_the_capability_it_wraps_appends_from_a_nod
 def test_a_lowered_wrapper_around_a_capability_without_node_hooks_adds_nothing_to_hold() -> None:
     parts = _stored_request_parts(WrapperCapability(_PassesThrough(), id='plugin').with_authority('none'))
     assert not [part for part in parts if isinstance(part, CapabilityPart)]
+
+
+@pytest.mark.parametrize('hook', ['before_model_request', 'prepare_model_request'])
+def test_a_lowered_wrapper_holds_what_the_capability_it_wraps_appends_from_a_model_request_hook(
+    hook: _HistoryHook,
+) -> None:
+    capability = WrapperCapability(_AppendsToTheHistory(hook), id='plugin').with_authority('none')
+    _assert_approval_held(_stored_request_parts(capability))
