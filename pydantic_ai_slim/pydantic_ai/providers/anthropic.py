@@ -362,8 +362,8 @@ def _is_unconstraining_keyword(key: str, before: dict[str, JsonValue], after: di
         # about a `dict` field's own.
         or (key == 'additionalProperties' and before.get('type') == 'object')
         # A `type` dropped beside a primitive `enum` or `const`: 1.x drops it beside an `anyOf` or `allOf`, and 2.x
-        # everywhere. `AnthropicJsonSchemaTransformer` puts the second back where it is known to matter, and warning
-        # about either on every request would leave nothing for the user to change.
+        # everywhere. `_ClaudeAPIJsonSchemaTransformer` puts the second back, and a warning about either would leave the
+        # user nothing to change.
         or (key == 'type' and ('enum' in after or 'const' in after))
     )
 
