@@ -1907,6 +1907,18 @@ jobs:
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-lowest-versions-${{ matrix.shard }}
+          # Each worker's memory around every test module (see `tests/rss_log.py`).
+          PYDANTIC_AI_RSS_LOG: ${{ runner.temp }}/rss-log
+
+      - name: store per-module memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rss-log-${{ matrix.python-version }}-lowest-versions-${{ matrix.shard }}
+          path: ${{ runner.temp }}/rss-log
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
 
       # Only `main` push runs are ever read back as the baseline (`shard_durations.py fetch`).
       - name: store test durations
