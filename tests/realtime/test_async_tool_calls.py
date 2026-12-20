@@ -35,11 +35,13 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model
+from pydantic_ai.realtime import RealtimeError
 from pydantic_ai.realtime import RealtimeSession as _RealtimeSession
 from pydantic_ai.realtime.codec import (
     InputTranscript,
     OutputTranscript,
     RealtimeCodecEvent,
+    RealtimeInput,
     ResponseDone,
     SessionUsage,
     ToolCall,
@@ -376,6 +378,79 @@ async def test_asap_message_from_the_tool_goes_out_before_its_result() -> None:
             ('ModelResponse', ['Done.']),
         ]
     )
+
+
+class _DropsTheNote(_QueuedConnection):
+    """Drops the link as the note a tool enqueued goes out ahead of its result."""
+
+    transport_errors = (ConnectionResetError,)
+
+    async def send_input(self, content: RealtimeInput) -> None:
+        await super().send_input(content)
+        if content == 'a note for the model':
+            raise ConnectionResetError('link dropped')
+
+
+def _returns(session: _RealtimeSession) -> list[tuple[object, str]]:
+    return [
+        (part.content, part.outcome)
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+async def test_a_message_that_fails_ahead_of_a_tool_result_keeps_the_tool_return() -> None:
+    """The queued message ahead of a result is part of delivering it, so history still records what the tool returned."""
+    conn = _DropsTheNote()
+    session: _RealtimeSession
+
+    async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
+        await _until(lambda: session._core.speaking_part() is not None)  # pyright: ignore[reportPrivateUsage]
+        session.enqueue('a note for the model')
+        return 'result'
+
+    session = RealtimeSession(conn, runner)
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with session:
+            consumer = asyncio.create_task(drain_events(session))
+            await session.send('Find me a flight.')
+            conn.say(_call(), OutputTranscript(text='One moment.', is_final=False))
+            await consumer
+
+    assert _returns(session) == [('result', 'success')]
+    assert conn.results() == []
+
+
+async def test_an_instruction_refresh_that_fails_ahead_of_a_tool_result_keeps_the_tool_return(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refresh ahead of a result is part of delivering it too."""
+    conn = _QueuedConnection()
+    session: _RealtimeSession
+    returned = False
+
+    async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
+        nonlocal returned
+        await _until(lambda: session._core.speaking_part() is not None)  # pyright: ignore[reportPrivateUsage]
+        returned = True
+        return 'result'
+
+    async def refresh() -> None:
+        if returned:
+            raise RuntimeError('lookup failed')
+
+    session = RealtimeSession(conn, runner)
+    monkeypatch.setattr(session, '_refresh_instructions', refresh)
+    with pytest.raises(RuntimeError, match='lookup failed'):
+        async with session:
+            consumer = asyncio.create_task(drain_events(session))
+            await session.send('Find me a flight.')
+            conn.say(_call(), OutputTranscript(text='One moment.', is_final=False))
+            await consumer
+
+    assert _returns(session) == [('result', 'success')]
+    assert conn.results() == []
 
 
 async def test_user_turn_while_the_call_runs_follows_the_calling_response() -> None:
