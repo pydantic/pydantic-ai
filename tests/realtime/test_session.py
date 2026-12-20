@@ -9063,7 +9063,7 @@ async def test_session_enqueue_failed_send_loses_only_its_own_message() -> None:
 
 
 async def test_session_enqueue_change_while_an_earlier_message_sends_is_respected() -> None:
-    """A drain doesn't take a message dequeued, or given another priority, while an earlier one of its own was sending."""
+    """A drain skips a message dequeued, or given another priority, while an earlier one of its own was sending."""
 
     class _HoldsFirstSend(BlockingRealtimeConnection):
         def __init__(self) -> None:
