@@ -3655,7 +3655,7 @@ def system_prompt_sampling_server() -> FastMCP[None]:
     return server
 
 
-def calls_tool(tool_name: str, args: dict[str, Any]) -> FunctionModel:
+def calls_tool(tool_name: str, args: dict[str, object]) -> FunctionModel:
     """An agent model that calls `tool_name` once, then answers."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
