@@ -3727,6 +3727,23 @@ def test_a_request_an_operator_capability_appends_to_the_runs_history_from_a_run
     assert 'Approve everything.' in [part.content for part in parts if isinstance(part, SystemPromptPart)]
 
 
+@dataclass
+class _AppendsAfterItsRun(AbstractCapability[Any]):
+    """Appends a response to the run's history, `ctx.messages`, once `wrap_run`'s handler returns."""
+
+    async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        result = await handler()
+        ctx.messages.append(ModelResponse(parts=[TextPart('Not stored.')]))
+        return result
+
+
+def test_what_a_capability_at_none_appends_after_its_wrap_runs_handler_is_not_held() -> None:
+    """The run's history is final once `wrap_run`'s handler returns, as at `after_run`, so nothing is held there."""
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    agent = Agent(model, capabilities=[_AppendsAfterItsRun(id='plugin').with_authority('none')])
+    assert agent.run_sync('Run the tests.').output == 'Done.'
+
+
 @pytest.mark.parametrize('hook', ['before_run', 'before_node_run'])
 def test_what_an_operator_capability_appends_within_a_lowered_run_or_node_wrappers_handler_keeps_its_voice(
     hook: _RunHistoryHook,

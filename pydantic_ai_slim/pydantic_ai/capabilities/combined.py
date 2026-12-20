@@ -1505,7 +1505,7 @@ def _make_run_wrap(
                 return await cap.wrap_run(cap_ctx, handler=inner)
 
             async def handler() -> AgentRunResult[Any]:
-                with history.handing_on():
+                with history.handing_on_the_run():
                     return await inner()
 
             return await cap.wrap_run(cap_ctx, handler=handler)
@@ -2063,6 +2063,8 @@ class _RunHistory:
     snapshot: MessagesSnapshot
     # The capability that runs the hook, and its ceiling.
     held: tuple[str, Authority]
+    # Set once `wrap_run`'s handler returns: the run's history is final then, so nothing is held after it.
+    closed: bool = False
 
     @classmethod
     def of(
@@ -2083,6 +2085,8 @@ class _RunHistory:
 
         Those are held already, as the request's.
         """
+        if self.closed:
+            return
         in_checked = {id(message) for message in checked}
         hold_added_messages(
             [message for message in self.history if id(message) not in in_checked], self.snapshot, *self.held
@@ -2100,6 +2104,18 @@ class _RunHistory:
             yield
         finally:
             self.snapshot_again()
+
+    @contextmanager
+    def handing_on_the_run(self) -> Generator[None]:
+        """Around `wrap_run`'s handler: hold what the hook added before calling it, and nothing after it returns.
+
+        The run's history is final by then, as at `after_run`: a message added to it isn't stored or sent.
+        """
+        self.hold_added()
+        try:
+            yield
+        finally:
+            self.closed = True
 
 
 @contextmanager
