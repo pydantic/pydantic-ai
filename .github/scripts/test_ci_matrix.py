@@ -382,6 +382,18 @@ def _all_extras_splits(version: str, route: str) -> int:
     return 2
 
 
+def _all_extras_test_paths(route: str, shard: object) -> str:
+    if route != 'harness_only':
+        return ''
+    if shard != 1:
+        return 'tests/harness tests/pax'
+    # The root tests that scan the Harness and Pax source, which no other job on this route runs (#18929).
+    return (
+        'tests/harness tests/pax tests/test_role_sites.py tests/test_no_direct_model_calls.py '
+        'tests/test_capability_decides_from_the_record.py'
+    )
+
+
 @pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
 @pytest.mark.parametrize('route', ('full', 'harness_only'))
 def test_all_extras_shards_match_the_partition(event_name: str, route: str):
@@ -408,7 +420,7 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
         assert _render(env['SHARD'], context) == leg['shard']
         assert _render(job['name'], context) == f'test on {version} (all-extras, shard {leg["shard"]}/{splits})'
         assert _render(env['COLLECT_COVERAGE'], context) is (version in ('3.11', '3.14'))
-        assert _render(env['TEST_PATHS'], context) == ('tests/harness tests/pax' if route == 'harness_only' else '')
+        assert _render(env['TEST_PATHS'], context) == _all_extras_test_paths(route, leg['shard'])
         step_context = {**context, 'env': {'COLLECT_COVERAGE': _text(_render(env['COLLECT_COVERAGE'], context))}}
         for step in map(_mapping, _list(job['steps'])):
             if step.get('name') in ('combine coverage files', 'store coverage files'):
