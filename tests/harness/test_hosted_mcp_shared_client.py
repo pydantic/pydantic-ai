@@ -17,15 +17,12 @@ from typing_extensions import Unpack
 
 from pydantic_ai.mcp import MCPToolsetClient
 from pydantic_ai.toolsets import AbstractToolset
-from pydantic_ai_harness._mcp import own_session
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.posthog import PostHog
 from pydantic_ai_harness.stackone import StackOne
 
 from ._hosted_mcp import mcp_connection
 from ._mcp_server import MCPServer
-
-pytestmark = pytest.mark.anyio
 
 
 class DroppingTransport(FastMCPTransport):
@@ -92,7 +89,10 @@ CAPABILITIES: dict[str, HostedMCP] = {
 
 @pytest.mark.parametrize('capability', CAPABILITIES.values(), ids=CAPABILITIES.keys())
 async def test_a_run_connects_while_another_holds_a_dropped_session(server: MCPServer, capability: HostedMCP) -> None:
-    """A sub-agent starting while its parent's session has dropped connects on its own (#18864)."""
+    """A sub-agent starting while its parent's session has dropped connects on its own (#18864).
+
+    In-memory rather than VCR: the failure is in the local FastMCP session, not a recorded provider HTTP exchange.
+    """
     transport = DroppingTransport(server)
     hosted = capability(client=Client(transport))
     parent, child = (mcp_connection(hosted.get_toolset()) for _ in range(2))
@@ -102,8 +102,10 @@ async def test_a_run_connects_while_another_holds_a_dropped_session(server: MCPS
             assert [tool.name for tool in await child.client.list_tools()] == ['read']
 
 
-async def test_a_client_that_cannot_open_a_session_of_its_own_is_kept(server: MCPServer) -> None:
+@pytest.mark.parametrize('capability', CAPABILITIES.values(), ids=CAPABILITIES.keys())
+async def test_a_client_that_cannot_open_a_session_of_its_own_is_kept(server: MCPServer, capability: HostedMCP) -> None:
+    """Stdio and connected clients connect as given; in-memory, as no provider HTTP exchange is recorded."""
     stdio = Client(StdioTransport('python', []))
-    assert own_session(stdio) is stdio
+    assert mcp_connection(capability(client=stdio).get_toolset()).client is stdio
     async with Client(server) as connected:
-        assert own_session(connected) is connected
+        assert mcp_connection(capability(client=connected).get_toolset()).client is connected
