@@ -1219,6 +1219,16 @@ async def test_native_field_controls(kind: str, controls: dict[str, JsonValue]):
         ({'type': 'string', 'format': 'duration'}, {'unit': 'months'}, 'Use seconds for `timedelta` field'),
         ({'type': 'array', 'items': {'type': 'string'}}, {'decimals': 2}, 'Incompatible `ClairicField` controls'),
         (
+            {'type': 'array', 'items': {'type': 'integer'}},
+            {'integer': False},
+            '`ClairicField.integer=False` conflicts with `int` field',
+        ),
+        (
+            {'type': 'array', 'items': {'type': 'integer'}},
+            {'decimals': 2},
+            '`ClairicField.decimals` conflicts with integer precision',
+        ),
+        (
             {'type': 'array', 'items': {'type': 'number'}},
             {'null_threshold': 0.5},
             'Incompatible `ClairicField` controls',
@@ -1394,32 +1404,59 @@ def live_model(
 
 
 @pytest.mark.vcr()
-async def test_live_unit_on_text_list():
+async def test_live_unit_on_text_list(request_capture: RequestCapture):
     class Output(BaseModel):
         tags: Annotated[list[str], ClairicField(unit='USD')]
 
-    result = await Agent(live_model(), output_type=Output).run('Tags: red, blue.')
+    model = live_model(http_client=request_capture.http_client(timeout=120))
+    result = await Agent(model, output_type=Output).run('Tags: red, blue.')
+    fields = _sent_fields(request_capture.body('/ai/run/@cf/cloudflare/clairic'))
+    assert fields['tags'] == snapshot(
+        {'type': 'list', 'items': 'text', 'unit': 'USD', 'nullable': False, 'instructions': 'Field: tags'}
+    )
     assert result.output.tags == ['red', 'blue']
 
 
 @pytest.mark.vcr()
-async def test_live_unit_on_date_estimate():
+async def test_live_unit_on_date_estimate(request_capture: RequestCapture):
     class Output(BaseModel):
         when: Annotated[
             ClairicDateEstimate,
             ClairicField(min=date(2026, 1, 1), max=date(2027, 1, 1), step='month', unit='USD'),
         ]
 
-    result = await Agent(live_model(), output_type=Output).run('Payment dates range over early 2026.')
+    model = live_model(http_client=request_capture.http_client(timeout=120))
+    result = await Agent(model, output_type=Output).run('Payment dates range over early 2026.')
+    fields = _sent_fields(request_capture.body('/ai/run/@cf/cloudflare/clairic'))
+    assert fields['when'] == snapshot(
+        {
+            'type': 'estimate',
+            'max': '2027-01-01',
+            'min': '2026-01-01',
+            'step': 'month',
+            'unit': 'USD',
+            'nullable': False,
+            'instructions': """\
+Field: when
+
+Native date distribution. Configure date bounds with `ClairicField`.\
+""",
+        }
+    )
     assert result.output.when.value == date(2026, 5, 1)
 
 
 @pytest.mark.vcr()
-async def test_live_integer_on_float_list():
+async def test_live_integer_on_float_list(request_capture: RequestCapture):
     class Output(BaseModel):
         amounts: Annotated[list[float], ClairicField(integer=True)]
 
-    result = await Agent(live_model(), output_type=Output).run('Amounts: 3, 5.')
+    model = live_model(http_client=request_capture.http_client(timeout=120))
+    result = await Agent(model, output_type=Output).run('Amounts: 3, 5.')
+    fields = _sent_fields(request_capture.body('/ai/run/@cf/cloudflare/clairic'))
+    assert fields['amounts'] == snapshot(
+        {'type': 'list', 'items': 'number', 'integer': True, 'nullable': False, 'instructions': 'Field: amounts'}
+    )
     assert result.output.amounts == [3, 5]
 
 

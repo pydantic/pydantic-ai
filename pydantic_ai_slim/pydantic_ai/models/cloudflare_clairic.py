@@ -863,7 +863,10 @@ def _check_decimals(spec: dict[str, JsonValue], name: str) -> None:
 def _check_number_controls(spec: dict[str, JsonValue], schema: dict[str, JsonValue], name: str) -> None:
     if 'integer' in spec and not isinstance(spec['integer'], bool):
         raise UserError(f'`ClairicField.integer` must be a boolean for field {name!r}.')
-    if schema.get('type') == 'integer' and spec.get('integer') is False:
+    items = schema.get('items')
+    if (schema.get('type') == 'integer' or (isinstance(items, dict) and items.get('type') == 'integer')) and spec.get(
+        'integer'
+    ) is False:
         raise UserError(f'`ClairicField.integer=False` conflicts with `int` field {name!r}.')
     _check_decimals(spec, name)
     # The input schema bounds `null_threshold` to (0, 1].
