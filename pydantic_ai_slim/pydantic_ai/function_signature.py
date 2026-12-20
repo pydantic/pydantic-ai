@@ -606,12 +606,6 @@ _JSON_SIMPLE_TYPE_TO_PYTHON: dict[str, SimpleTypeName] = {
     'null': 'None',
 }
 
-_JSON_TYPE_TO_PYTHON: dict[str, str] = {
-    **_JSON_SIMPLE_TYPE_TO_PYTHON,
-    'array': 'list',
-    'object': 'dict',
-}
-
 
 # Names of the non-object defs currently being resolved inline. A non-object def has no
 # TypedDict to point at, so a self-referential one (`type Json = str | list[Json]`) would
