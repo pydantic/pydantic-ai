@@ -1,4 +1,9 @@
-"""Decode Windows console keys from `msvcrt`, including VT escape sequences."""
+"""Decode Windows console keys from `msvcrt`, including VT escape sequences.
+
+Carried in Pax for now to ship the Windows menu fix without an external `termflow-md` PyPI release and dependency
+cooldown exemption (all Pax menus route through `menu_worker.menu_key`, while `/tasks` uses `WindowsConsoleIO` via
+`ReadConsoleInputW`); upstream consolidation into `termflow-md` is tracked in #18880.
+"""
 
 import time
 from collections.abc import Callable
