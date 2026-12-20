@@ -44,6 +44,7 @@ from .messages import (
     ModelSettingsDeltaPart,
     OperatorSource,
     OperatorText,
+    PendingMessagePlacement,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
@@ -79,17 +80,6 @@ PendingMessagePriority: TypeAlias = Literal['asap', 'when_idle']
     more request.
 - `'when_idle'`: Delivered only when the agent would otherwise terminate, after
     any `'asap'` messages. Doesn't interrupt in-flight work.
-"""
-
-PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
-"""Where a pending message lands when it's delivered into the request being prepared.
-
-- `'append'`: after what the history already holds: as its own messages, or, for content enqueued during a tool
-    call, right after that call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart].
-- `'before_prompt'`: inside the request being sent, right before its
-    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so context the model should read first comes before the
-    user's question. When that request holds no user prompt, it lands as `'append'` would put it. Only for
-    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds.
 """
 
 QueueChangeMethod: TypeAlias = Literal['dequeue', 'set_enqueue_priority']
@@ -455,7 +445,7 @@ def _check_state_keys(messages: Sequence[ModelMessage], *, stated: Callable[[], 
 
 
 def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages: bool) -> None:
-    """Raise unless `messages` is content that can go before the user's prompt: data capability parts.
+    """Raise unless `messages` is content that can go before the user's prompt: data capability parts and state.
 
     Instructions and system prompts are left out: on a model with sealed system blocks, a request's own system
     prompts are sent after the user's words on purpose (`_system_prompts_after_user_words`), so they stay with
@@ -464,15 +454,17 @@ def _check_before_prompt(messages: Sequence[ModelMessage], *, complete_messages:
     if complete_messages:
         raise UserError(
             "`placement='before_prompt'` puts the content inside the request being sent, so enqueue "
-            '`DataCapabilityPart`s, not a complete `ModelRequest` or `ModelResponse`.'
+            '`DataCapabilityPart`s or `StatePart`s, not a complete `ModelRequest` or `ModelResponse`.'
         )
     for message in messages:
         assert isinstance(message, ModelRequest)  # Parts and user content always build one request.
         for part in message.parts:
-            if not isinstance(part, DataCapabilityPart):
+            # A statement of state is data the model reads, so it can go before the prompt too.
+            if not isinstance(part, DataCapabilityPart | StatePart):
                 raise UserError(
                     "`placement='before_prompt'` is for data the model reads before the user's question: a "
-                    f'`DataCapabilityPart` kind, not `{type(part).__name__}`. Instructions, system prompts and '
+                    f'`DataCapabilityPart` kind or a `StatePart`, not `{type(part).__name__}`. Instructions, system '
+                    'prompts and '
                     "user content keep the default `placement='append'`."
                 )
 

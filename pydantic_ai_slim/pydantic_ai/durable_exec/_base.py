@@ -406,6 +406,14 @@ handler's, tool call's or next model request's. Engines with a patch primitive (
 only where it is set.
 """
 
+REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH = 'pydantic_ai:refuse_calls_to_withdrawn_tools'
+"""Patch ID marking durable histories in which a call to a still-defined tool that history records as withdrawn is refused.
+
+A history recorded before ran that call, like one to a tool a `before_model_request` hook left out of the request,
+so its next recorded unit is the tool's. Engines with a patch primitive (Temporal, DBOS) refuse only where it is
+set. Probed only when the refusal would apply to a tool that's still defined.
+"""
+
 COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
 """Patch ID marking durable histories in which a compaction records the size of the history it left.
 
