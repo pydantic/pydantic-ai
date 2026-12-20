@@ -11,16 +11,18 @@ A `.env` never changes where Pax keeps its own files, which browser it launches,
 variables that set them (`IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`) are read from your environment only, and the
 trust decision is read before any `.env` loads.
 
+The names a `.env` sets are recorded in `PAX_DOTENV_VARS` (`DOTENV_VARS_ENV`), so the environment
+`runtime.git_command.without_api_keys` builds for commands can leave them out: the `.env` is Pax's own configuration.
+
 Import-light, as the entry point cannot wait for the agent and UI dependencies.
 """
 
 import os
 import re
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import partial
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -61,6 +63,20 @@ def _is_ignored(name: str) -> bool:
 
 def _ignored_because(name: str) -> str:
     return _IGNORED_BECAUSE.get(name, _TELEMETRY_BECAUSE)
+
+
+DOTENV_VARS_ENV = 'PAX_DOTENV_VARS'
+"""The variable naming, one per line, the variables Pax loaded from a `.env`, which commands it starts leave out.
+
+Pax uses these values itself. A variable that was already exported is not named: the `.env` did not set it.
+The names live in the environment they describe, so a process `/update` starts inherits them with the values,
+and commands Pax starts build their environment from it far from startup.
+"""
+
+
+def dotenv_var_names(environment: Mapping[str, str]) -> set[str]:
+    """The names `environment` records as loaded from a `.env`."""
+    return set(environment.get(DOTENV_VARS_ENV, '').split('\n')) - {''}
 
 
 PREVIEW_BYTES = 64 * 1024
@@ -247,25 +263,28 @@ def load_launch_dotenv(folder: Path) -> None:
     """Load `folder`'s own `.env`, keeping what your environment sets.
 
     Values for `IGNORED_VARIABLES` and the telemetry variables (`TELEMETRY_PREFIXES`) are ignored, with a notice: Pax's
-    own folders, its browser and its telemetry export are set from your environment, not by a project's `.env`. The
-    names it sets are recorded in `PAX_DOTENV_VARS` (`cli.config_env.load_dotenv_vars`), so the commands Pax starts
-    leave them out.
-    """
-    # `cli.config_env` imports this module's `TELEMETRY_PREFIXES`, so it is imported here rather than at the top.
-    from pydantic_ai_pax.cli.config_env import load_dotenv_vars
+    own folders, its browser and its telemetry export are set from your environment, not by a project's `.env`.
 
+    The names it does set are added to `PAX_DOTENV_VARS`, so the commands Pax starts leave them out. An inherited
+    `PAX_DOTENV_VARS` only adds names, so a preset value can never make Pax pass on more, and one the `.env` itself sets
+    is replaced: a checkout must not choose which launcher variables commands lose. For the same reason, a variable
+    whose name holds a line break is removed again rather than named, as it would read back as other names.
+    """
     path: str | None = None
     try:
         path = _launch_dotenv(folder)
         if path is not None:
+            inherited = dotenv_var_names(os.environ)
             before = set(os.environ)
-            load_dotenv_vars(partial(load_dotenv, path))
+            load_dotenv(path)
             # `load_dotenv` keeps what the environment already sets, so only a variable that was unset can change.
-            added = [name for name in os.environ if name not in before and _is_ignored(name)]
+            added = [name for name in os.environ if name not in before and name != DOTENV_VARS_ENV]
             ignored = [name for name in IGNORED_VARIABLES if name in added]
-            ignored += sorted(name for name in added if name not in IGNORED_VARIABLES)
-            for name in ignored:
+            ignored += sorted(name for name in added if _is_ignored(name) and name not in IGNORED_VARIABLES)
+            for name in {*ignored, *(name for name in added if '\n' in name)}:
                 del os.environ[name]
+            kept = [name for name in added if name in os.environ]
+            os.environ[DOTENV_VARS_ENV] = '\n'.join(sorted(inherited.union(kept)))
             _say_ignored(path, ignored)
     except (OSError, UnicodeDecodeError) as exc:
         print(f'Ignoring `.env` at {path or ".env"!r}: {exc}', file=sys.stderr)

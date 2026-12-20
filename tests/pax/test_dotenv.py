@@ -28,12 +28,12 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_pax import app
 from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai_pax.cli.config_env import DOTENV_VARS_ENV
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import (
     _IGNORED_BECAUSE,  # pyright: ignore[reportPrivateUsage]
+    DOTENV_VARS_ENV,
     IGNORED_VARIABLES,
     load_launch_dotenv,
     loading_after_trust,

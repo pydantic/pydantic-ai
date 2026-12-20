@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from fnmatch import fnmatchcase
 
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS
-from pydantic_ai_pax.cli.config_env import DOTENV_VARS_ENV, dotenv_var_names
+from pydantic_ai_pax.dotenv_loading import DOTENV_VARS_ENV, dotenv_var_names
 from pydantic_ai_pax.models import hosted
 
 
