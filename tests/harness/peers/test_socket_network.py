@@ -480,7 +480,7 @@ class TestLocalSocketPeerNetwork:
             assert stat.S_IMODE(fresh.lstat().st_mode) & 0o777 == 0o700
 
     @pytest.mark.parametrize('mode', [0o750, 0o705, 0o777, 0o500, 0o600, 0o100, 0o300])
-    async def test_a_directory_others_can_open_is_refused(self, group: Path, mode: int) -> None:
+    async def test_a_group_directory_not_exactly_0700_is_refused(self, group: Path, mode: int) -> None:
         group.chmod(mode)
         with pytest.raises(UserError, match='0700'):
             async with LocalSocketPeerNetwork(group).join(handle='alice'):
@@ -654,7 +654,7 @@ class TestLocalSocketPeerNetwork:
             async with LocalSocketPeerNetwork(group / 'file' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason='root can write everywhere')
+    @pytest.mark.skipif(os.name == 'nt' or os.geteuid() == 0, reason='root can write everywhere')
     async def test_a_directory_that_cannot_be_created_is_a_user_error(self, group: Path) -> None:
         locked = group / 'locked'
         locked.mkdir()
