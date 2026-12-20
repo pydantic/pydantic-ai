@@ -1343,11 +1343,15 @@ class SqliteIndexedHistorySource:
 
         `conversation_ids`, when given, limits the search to the runs of those conversations before history they
         share is told apart, so a fork is not hidden behind history it shares with a conversation left out, as it
-        would be if the matches were filtered afterwards. It is not part of `SearchableHistorySource`, so
-        `ConversationSearch` never passes it.
+        would be if the matches were filtered afterwards. It replaces `conversation_id`, which must then be `None`.
+        It is not part of `SearchableHistorySource`, so `ConversationSearch` never passes it.
         """
         if isinstance(conversation_ids, str):
             raise TypeError('`conversation_ids` takes a collection of conversation ids, not one id as a string.')
+        if conversation_ids is not None and conversation_id is not None:
+            raise UserError(
+                'Pass either `conversation_id` or `conversation_ids` to `SqliteIndexedHistorySource.search`, not both.'
+            )
         runs = await self._store.list_runs(conversation_id=conversation_id)
         if run_id is not None:
             runs = [run for run in runs if run.run_id == run_id]
