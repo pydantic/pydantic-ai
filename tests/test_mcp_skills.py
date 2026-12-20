@@ -28,7 +28,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from ._inline_snapshot import snapshot
-from .conftest import IsStr, try_import
+from .conftest import Instrumented, IsStr, try_import
 from .restart_replay import assert_restart_reproduces_every_request
 
 with try_import() as imports_successful:
@@ -504,3 +504,21 @@ def test_include_skills_refused_under_durable_execution(server: FastMCP):
     assert str(error.value) == snapshot(
         '`MCP` does not support durable execution with Journal: with `include_skills`, it lists and reads the MCP server skills in the run, outside a durable operation. Use it on an agent that runs outside the journal.'
     )
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_skill_ids_are_content_in_traces(server: FastMCP, instrumented: Instrumented, include_content: bool):
+    """A skill's id names a skill the server wrote, so the attributes that name the run's capabilities leave it out
+    of a trace without content."""
+    instrumentation, exporter = instrumented(include_content)
+    capability = MCP(local=server, id='docs', include_skills=True)
+    await Agent(calls_then_text(load()), capabilities=[capability, instrumentation]).run('Fill in the form.')
+
+    named = [
+        str(value)
+        for span in exporter.get_finished_spans()
+        for key, value in (span.attributes or {}).items()
+        if key in ('pydantic_ai.capabilities', 'pydantic_ai.active_capabilities')
+    ]
+    assert named
+    assert any('docs/pdf-processing' in value for value in named) is include_content

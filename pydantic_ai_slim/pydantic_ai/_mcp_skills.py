@@ -174,10 +174,6 @@ class _MCPSkill(AbstractCapability[Any]):
         self.defer_loading = True
         self.instructions = ''
 
-    @classmethod
-    def get_serialization_name(cls) -> str | None:
-        return None
-
     def _id_is_content(self) -> bool:
         return True  # It names a skill of the server.
 
@@ -217,10 +213,6 @@ class _SkillFiles(AbstractCapability[Any]):
                 )
             ]
         )
-
-    @classmethod
-    def get_serialization_name(cls) -> str | None:
-        return None
 
     def get_toolset(self) -> AbstractToolset[Any]:
         return self._toolset
