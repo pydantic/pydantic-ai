@@ -78,7 +78,8 @@ async def test_env_values_stay_off_the_docker_command_line(docker: FakeDocker, c
     backend = DockerContainerBackend(image='image', working_dir=str(container_dir), env={'TOKEN': 'backend-secret'})
 
     result = await backend.run(
-        ['sh', '-c', 'printf "%s|%s|%s" "$TOKEN" "$KEY" "${__PYDANTIC_AI_ENV_0-unset}"'], env={'KEY': 'call-secret'}
+        ['sh', '-c', 'printf "%s|%s|%s" "$TOKEN" "$KEY" "${__PYDANTIC_AI_DOCKER_ENV_0-unset}"'],
+        env={'KEY': 'call-secret'},
     )
 
     assert result.stdout == 'backend-secret|call-secret|unset'
@@ -323,7 +324,7 @@ async def test_a_calls_env_is_validated_before_anything_runs(docker: FakeDocker)
         await DockerContainerBackend(image='image').run(['true'], env={'A-B': 'x'})
     # The names that carry values to the container are reserved, so a call's own can't collide with them.
     with pytest.raises(ValueError, match='are reserved'):
-        await DockerContainerBackend(image='image').run(['true'], env={'__PYDANTIC_AI_ENV_0': 'x'})
+        await DockerContainerBackend(image='image').run(['true'], env={'__PYDANTIC_AI_DOCKER_ENV_0': 'x'})
 
     assert docker.calls == []
 

@@ -19,6 +19,9 @@ as is and once with `PYDANTIC_AI_HARNESS_DOCKER_EXECUTABLE=podman`:
 - Both refuse a second `--network` next to `--network none`.
 - A `--tmpfs` mount is mode 1777, so a non-root `--user` can write it, also with `--read-only`.
 - BusyBox's `kill` rejects `--` before a negative process group, as does dash's after `-0`.
+
+Commands also rely on `exec --env NAME`, without `=`, taking `NAME`'s value from the client's own environment
+and skipping it when it's unset there, as both CLIs document. The live run above hasn't re-checked that yet.
 """
 
 from __future__ import annotations as _annotations
@@ -177,7 +180,7 @@ _KEEPALIVE = 'while :; do sleep 86400; done'
 
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
-_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_ENV_'
+_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_DOCKER_ENV_'
 """Names a command's variables have in the `docker` client's environment, before the container renames them."""
 _CLIENT_ENV = (
     'DOCKER_HOST',

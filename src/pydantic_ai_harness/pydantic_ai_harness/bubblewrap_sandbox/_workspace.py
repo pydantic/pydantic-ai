@@ -200,7 +200,7 @@ _PROBE_TIMEOUT = 30.0
 
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
-_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_ENV_'
+_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_BWRAP_ENV_'
 """Names a command's variables have in the launcher's environment, before the sandbox renames them."""
 
 

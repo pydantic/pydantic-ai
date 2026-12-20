@@ -92,7 +92,9 @@ async def test_commands_run_in_bwrap_on_the_wrapped_host(tools: FakeRemoteTools,
 
     assert (argv.exit_code, argv.stdout, shell.stdout) == (0, 'a b', 'hi')
     # The value reaches the sandbox through `bwrap`'s environment, not its command line, which `ps` shows every user.
-    renames = 'sh -c GREETING=$__PYDANTIC_AI_ENV_0; export GREETING; unset __PYDANTIC_AI_ENV_0; exec "$@" sh'
+    renames = (
+        'sh -c GREETING=$__PYDANTIC_AI_BWRAP_ENV_0; export GREETING; unset __PYDANTIC_AI_BWRAP_ENV_0; exec "$@" sh'
+    )
     assert tools.bwrap_calls == [
         f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} -- '
         f'{renames} sh -c exec "$@" sh printf %s a b',
@@ -206,7 +208,7 @@ async def test_an_invalid_env_name_is_refused(tools: FakeRemoteTools, tmp_path: 
     with pytest.raises(ValueError, match="invalid environment variable name: 'A-B'"):
         await workspace.run(['true'], env={'A-B': 'x'})
     with pytest.raises(ValueError, match='are reserved'):
-        await workspace.run(['true'], env={'__PYDANTIC_AI_ENV_0': 'x'})
+        await workspace.run(['true'], env={'__PYDANTIC_AI_BWRAP_ENV_0': 'x'})
     assert tools.bwrap_calls == []
 
 
