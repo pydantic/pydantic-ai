@@ -696,7 +696,7 @@ async def test_duplicate_model_refuses_a_destination_inheriting_a_different_endp
         texts=[typed('openai@work:dest')],
     )
     result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'inherits a different base_url' in result
+    assert 'Cannot duplicate openai@work:src' in result and 'inherits a different base_url' in result
     assert 'openai@work:dest' not in context.store.models()
     assert context.store.model_settings('openai@work:dest') == {}
 

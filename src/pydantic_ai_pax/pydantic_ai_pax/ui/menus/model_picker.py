@@ -485,7 +485,7 @@ class ModelsSource:
         if row.key in (_ADD, _REMOVE):
             return ''
         overrides = self._context.store.model_settings(row.key)
-        return ', '.join(setting_label(key) for key in overrides) or 'Defaults'
+        return ', '.join(setting_label(key) for key in overrides if key != 'display_name') or 'Defaults'
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Why `/model TEXT` would be refused, or `None`; the add and remove rows take no text."""

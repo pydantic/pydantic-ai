@@ -355,7 +355,7 @@ class SettingsStore:
             connection.execute('BEGIN IMMEDIATE')
             if _name_taken(connection, name):
                 raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
-            settings = _carried_model_settings(connection, old=source, new=name)
+            settings = _carried_model_settings(connection, old=source, new=name, verb='duplicate')
             dependents = _model_connections(connection, old=source, new=name, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             if settings:
@@ -910,7 +910,9 @@ def _model_connection_settings(
     return settings
 
 
-def _carried_model_settings(connection: sqlite3.Connection, *, old: str, new: str) -> dict[str, JsonValue]:
+def _carried_model_settings(
+    connection: sqlite3.Connection, *, old: str, new: str, verb: str = 'change'
+) -> dict[str, JsonValue]:
     """Carry inherited saved connection bindings while moving a model's own overrides."""
     settings = _stored_model_settings(connection, old)
     before = _model_connection_settings(connection, old, settings)
@@ -920,7 +922,7 @@ def _carried_model_settings(connection: sqlite3.Connection, *, old: str, new: st
             continue
         if key not in before:
             raise ValueError(
-                f'Cannot change {old}: {new} inherits a different {key}. Set explicit connection settings first. Nothing was changed.'
+                f'Cannot {verb} {old}: {new} inherits a different {key}. Set explicit connection settings first. Nothing was changed.'
             )
         settings[key] = before[key]
     return settings
