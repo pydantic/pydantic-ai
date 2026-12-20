@@ -925,7 +925,7 @@ reads Logfire managed variables through the plugin's instance then reads them
 from that key's project; write tokens cannot read variables. The key is used only
 when something reads a variable. If it is missing, the plugin warns and the SDK
 reads `LOGFIRE_API_KEY` as if no key were chosen. The **Variables API key** row
-sets it. The stock agent is named `pax`, the name its run spans carry.
+opens the `/keys` picker to select a saved key or paste a new one as `LOGFIRE_API_KEY`. The stock agent is named `pax`, the name its run spans carry.
 Each model request span records only the messages of its own request; the run
 span keeps the stored history, not what compaction or history processors sent.
 At most 512 finished spans wait for export, so a stalled exporter drops the
@@ -3510,7 +3510,7 @@ An `openai-compatible` model gets Pydantic AI's [OpenAI-compatible model profile
 
 ## openrouter connection
 
-Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
+Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Use or enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
 
 Manual entry still accepts a key from https://openrouter.ai/keys in a masked prompt. After either method, select a model from the live catalog. Pax validates the key with `/api/v1/key` before fetching `/api/v1/models`. Cancelling before model selection leaves the saved connection unchanged.
 
@@ -3544,7 +3544,7 @@ the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for th
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, a compatible server's token prompt, OpenRouter's **Enter API key** flow,
+When saved keys exist, a compatible server's token prompt, OpenRouter's **Use or enter API key** flow,
 and plugins such as [`google_workspace`](#google_workspace-gmail-calendar-and-drive-tools),
 [`grain`](#grain-meetings-with-a-saved-sign-in), [`linear`](#linear-issues-and-projects),
 [`logfire_mcp`](#logfire-query-your-telemetry), [`notion`](#notion-workspace-tools),
