@@ -473,14 +473,12 @@ async def prepared_toolset(
 class _RunAsCapability(WrapperToolset[None]):
     """Runs a capability's wrapper toolset as the capability's own code, as a run does, but not its tool calls.
 
-    A run attributes the wrapper's `for_run`, `for_run_step` and `get_tools` to the capability that returned it, so
-    `run_code` is attributed to `CodeMode`. A tool call is attributed through its tool's `capability_id` instead.
+    A run attributes the wrapper's `for_run_step` and `get_tools` to the capability that returned it, so `run_code` is
+    attributed to `CodeMode`. A tool call is attributed through its tool's `capability_id` instead. The fixture
+    doesn't call `for_run`, so it isn't overridden here.
     """
 
     capability: AbstractCapability[None]
-
-    async def for_run(self, ctx: RunContext[None]) -> AbstractToolset[None]:
-        return await super().for_run(ctx.attributed_to(self.capability))
 
     async def for_run_step(self, ctx: RunContext[None]) -> AbstractToolset[None]:
         return await super().for_run_step(ctx.attributed_to(self.capability))
