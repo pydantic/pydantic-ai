@@ -201,6 +201,8 @@ def _checked_env(env: Mapping[str, str]) -> dict[str, str]:
     for name in env:
         if not _ENV_NAME.fullmatch(name):
             raise ValueError(f'invalid environment variable name: {name!r}')
+        if name.startswith(_CARRIED_ENV_PREFIX):
+            raise ValueError(f'environment variable names starting with {_CARRIED_ENV_PREFIX!r} are reserved: {name!r}')
     return dict(env)
 
 

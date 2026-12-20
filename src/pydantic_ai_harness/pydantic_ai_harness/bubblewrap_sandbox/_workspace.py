@@ -207,6 +207,8 @@ def _check_env_names(env: Mapping[str, str]) -> None:
     for name in env:
         if not _ENV_NAME.fullmatch(name):
             raise ValueError(f'invalid environment variable name: {name!r}')
+        if name.startswith(_CARRIED_ENV_PREFIX):
+            raise ValueError(f'environment variable names starting with {_CARRIED_ENV_PREFIX!r} are reserved: {name!r}')
 
 
 def _carrying_env(argv: list[str], env: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:

@@ -205,6 +205,8 @@ async def test_an_invalid_env_name_is_refused(tools: FakeRemoteTools, tmp_path: 
 
     with pytest.raises(ValueError, match="invalid environment variable name: 'A-B'"):
         await workspace.run(['true'], env={'A-B': 'x'})
+    with pytest.raises(ValueError, match='are reserved'):
+        await workspace.run(['true'], env={'__PYDANTIC_AI_ENV_0': 'x'})
     assert tools.bwrap_calls == []
 
 
