@@ -59,6 +59,12 @@ Automatic compaction is off by default so the model controls its own context. Be
 
 Pax ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand` for a single launch) to replace `coder` and `compaction` with `Freehand`, and configure `instructions`, `meter`, and `default_timeout` via `/plugins configure freehand`.
 
+Opting in trades several default Pax capabilities for the minimal single-tool loop:
+
+- Because `freehand` replaces `coder`, a Freehand session has no file tools, no Agent Skills or `/skill` commands, no sub-agents, no Review, and no conversation search.
+- Because it also replaces `compaction`, automatic compaction is off and context stays bounded only by the model editing `transcript.json`.
+- The transcript file holds full prompts and tool output in the workspace's git-ignored `.pydantic-ai-harness/` folder.
+
 ## Telemetry
 
 `Freehand` uses `telemetry_namespace = 'freehand'` and records three decision spans via `ctx.instrumentation.record_decision` when the model edits its transcript:
