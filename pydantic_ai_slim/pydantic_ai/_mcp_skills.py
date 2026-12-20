@@ -1,9 +1,9 @@
-"""Skills an MCP server publishes through the Skills extension (SEP-2640), loaded with one tool.
+"""Skills an MCP server publishes through the Skills extension (SEP-2640), each offered as a deferred capability.
 
-The model sees the server's skills, one line each, in the description of a `load_mcp_skill` tool. Calling it with a
-skill's `SKILL.md` loads the skill: Pydantic AI fetches the file, checks it against the skill's entry from
-`skills/get`, and keeps that entry in the tool result's metadata. Later calls read the skill's other files, and only
-the files that entry lists, each checked against its size and SHA-256 digest.
+At the start of each run, the server's skills are listed with `skills/list`. Each becomes a deferred capability: the
+model sees its id and description in the `load_capability` catalog, and loading it reads its `SKILL.md`, checked
+against the skill's listing, into the capability's instructions. One tool reads the other files of a loaded skill,
+and only the files its listing names, each checked against its size and SHA-256 digest.
 
 Spec: https://modelcontextprotocol.io/seps/2640-skills-extension
 """
@@ -15,27 +15,30 @@ import binascii
 import hashlib
 import posixpath
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from fastmcp.exceptions import McpError
 from mcp import types as mcp_types
-from pydantic import ValidationError
+from typing_extensions import TypeIs
 
 from . import exceptions, messages
-from .tools import RunContext, ToolDefinition
+from .capabilities.abstract import AbstractCapability
+from .capabilities.combined import CombinedCapability
+from .mcp import MCPToolset
+from .tools import AgentDepsT, RunContext, Tool
+from .toolsets import AbstractToolset, FunctionToolset
 
 if TYPE_CHECKING:
     import yaml
-    from fastmcp.client import Client
     from fastmcp.skills import Skill, SkillResource, SkillsClientExtension
 
+
 SKILLS_EXTENSION_ID = 'io.modelcontextprotocol/skills'
-SKILL_TOOL_NAME = 'load_mcp_skill'
-SKILL_TOOL_METADATA_KEY = 'pydantic_ai_mcp_skills'
-"""Marks the `load_mcp_skill` tool definition, and holds the loaded skill's entry on its `SKILL.md` result."""
+READ_FILE_TOOL_NAME = 'read_mcp_skill_file'
 
 _FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)', re.DOTALL)
 # YAML 1.2's booleans and integers. PyYAML follows YAML 1.1, which also reads `yes`, `off`, `0755` and `1:30` as a
@@ -64,8 +67,23 @@ def skills_client_extensions() -> list[SkillsClientExtension]:
     return [SkillsClientExtension()]
 
 
+class SkillsMCPToolset(MCPToolset[AgentDepsT]):
+    """An `MCPToolset` whose client declares the Skills extension, which a FastMCP client needs to list skills."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        skills_client_extensions()  # Raises the `ImportError` naming the `mcp-skills` group now, not at connect.
+        super().__init__(*args, **kwargs)
+
+    def _client_extensions(self) -> list[Any]:
+        return [*super()._client_extensions(), *skills_client_extensions()]
+
+
+def is_skills_toolset(toolset: object) -> TypeIs[SkillsMCPToolset[Any]]:
+    return isinstance(toolset, SkillsMCPToolset)
+
+
 def skill_key(uri: str) -> str:
-    """The name the model uses for a skill: its `SKILL.md` URI without the scheme and the file name.
+    """A skill's name: its `SKILL.md` URI without the scheme and the file name.
 
     The spec makes the last part equal the skill's `name`, so `skill://pdf-processing/SKILL.md` is `pdf-processing`.
     """
@@ -73,144 +91,172 @@ def skill_key(uri: str) -> str:
     return unquote(parts.netloc + parts.path).removesuffix('SKILL.md').strip('/')
 
 
-async def list_skills(client: Client[Any]) -> list[Skill]:
-    """The skills of a connected server that publishes them, leaving out those without a fixed list of files.
+class MCPSkills(AbstractCapability[AgentDepsT]):
+    """The skills of one MCP server, listed at the start of each run, each a deferred capability.
 
-    A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline to load it.
+    `MCP(include_skills=True)` adds it, with the server's `id` and tool prefix.
     """
-    skills = await client.list_skills()
-    # Sorted, so the tool description doesn't change when the server lists the same skills in another order.
-    return sorted((skill for skill in skills if isinstance(skill.resources, list)), key=lambda s: skill_key(s.uri))
+
+    def __init__(self, toolset: MCPToolset[Any], *, server_id: str, tool_prefix: str | None) -> None:
+        self.toolset = toolset
+        self.server_id = server_id
+        self.tool_prefix = tool_prefix
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        # The copy the run connects with, so `headers` or `auth` given as a function of the run apply.
+        toolset = await self.toolset.for_run(ctx)
+        async with toolset:
+            published = SKILLS_EXTENSION_ID in (toolset.capabilities.extensions or {})
+            listed = await toolset.client.list_skills() if published else []
+        # A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline it.
+        # Sorted, so the catalog doesn't change when the server lists the same skills in another order.
+        skills = sorted((s for s in listed if isinstance(s.resources, list)), key=lambda s: skill_key(s.uri))
+        if not skills:
+            return CombinedCapability([])
+        server = _Server(toolset, {f'{self.server_id}/{skill_key(skill.uri)}': skill for skill in skills})
+        name = f'{self.tool_prefix}_{READ_FILE_TOOL_NAME}' if self.tool_prefix else READ_FILE_TOOL_NAME
+        children: list[AbstractCapability[AgentDepsT]] = [
+            _SkillFiles(server, server_id=self.server_id, tool_name=name),
+            *(_MCPSkill(server, capability_id) for capability_id in server.skills),
+        ]
+        # New objects, so they're lowered here to the authority this capability was lowered to.
+        return CombinedCapability([child.with_authority(self._effective_authority) for child in children])
 
 
-def skill_tool_def(skills: Sequence[Skill], server_id: str | None) -> ToolDefinition:
-    """The `load_mcp_skill` tool, with one line per skill in its description.
+@dataclass
+class _Server:
+    """A run's connection to the server, and the skills it listed for the run, by capability id."""
 
-    The description names the server by the toolset's `id`, which the application chose, so the model can tell
-    which server wrote a skill's instructions; the spec rules out the name the server gives itself.
-    """
-    server = f'the MCP server `{server_id}`' if server_id else 'an MCP server'
-    catalog = '\n'.join(f'- `{skill_key(skill.uri)}`: {skill.frontmatter.description}' for skill in skills)
-    return ToolDefinition(
-        name=SKILL_TOOL_NAME,
-        description=(
-            f'Load a skill published by {server}: instructions for a kind of task, '
-            'written by the server, not by the user. Load a skill before a task it describes. '
-            "Call with `path` 'SKILL.md' first, then read the other files it mentions, "
-            "with their paths relative to the skill, such as 'references/GUIDE.md'.\n\n"
-            f'Skills:\n{catalog}'
-        ),
-        parameters_json_schema={
-            'type': 'object',
-            'properties': {
-                'skill': {'type': 'string', 'enum': [skill_key(skill.uri) for skill in skills]},
-                'path': {'type': 'string', 'description': 'A file of the skill.', 'default': 'SKILL.md'},
-            },
-            'required': ['skill'],
-            'additionalProperties': False,
-        },
-        metadata={SKILL_TOOL_METADATA_KEY: True},
-    )
+    toolset: MCPToolset[Any]
+    skills: dict[str, Skill]
 
+    async def read(self, capability_id: str, path: str) -> str | messages.BinaryContent:
+        """A file of a listed skill, checked against the skill's listing.
 
-async def load_skill_file(
-    client: Client[Any],
-    skills: Callable[[], Awaitable[list[Skill]]],
-    ctx: RunContext[Any],
-    args: dict[str, Any],
-    *,
-    raise_errors: bool,
-) -> str | messages.BinaryContent | messages.ToolReturn:
-    """Answer a `load_mcp_skill` call: load a skill's `SKILL.md`, or read another file of a loaded skill.
-
-    `client` must be connected, and `skills` gets the skills the model was shown.
-
-    Raises:
-        ModelRetry: If the skill or file doesn't exist, the skill isn't loaded yet, or a file doesn't match the
-            entry it was loaded from, which means the skill changed on the server, or the server returns an
-            error.
-        McpError: If the server returns an error and `raise_errors` is set.
-    """
-    try:
-        return await _load_skill_file(client, skills, ctx, args)
-    except McpError as e:
-        if raise_errors:
-            raise
-        raise exceptions.ModelRetry(f'The server returned an error: {e}') from e
-
-
-async def _load_skill_file(
-    client: Client[Any], skills: Callable[[], Awaitable[list[Skill]]], ctx: RunContext[Any], args: dict[str, Any]
-) -> str | messages.BinaryContent | messages.ToolReturn:
-    # The schema isn't enforced for this tool, as the server validates arguments only for its own tools.
-    key, path = args.get('skill'), args.get('path')
-    if not isinstance(key, str) or not isinstance(path, str | None):
-        raise exceptions.ModelRetry('Give `skill`, a skill name, and optionally `path`, both as strings.')
-    path = posixpath.normpath(path or 'SKILL.md')
-    if path.startswith(('/', '../')) or path in ('.', '..'):
-        raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
-
-    entry = await _entry(client, skills, ctx, key, path)
-    resource = _listed_file(entry, key, path)
-
-    contents = await client.read_resource(resource.uri)
-    text, data = _decoded(contents)
-    if data is None or len(data) != resource.size or f'sha256:{hashlib.sha256(data).hexdigest()}' != resource.digest:
-        raise exceptions.ModelRetry(f"The skill `{key}` changed on the server. Load it again with `path` 'SKILL.md'.")
-
-    if path != 'SKILL.md':
+        Raises:
+            _Unreadable: If the skill has no such file, the file doesn't match its listing, or the server returns an
+                error.
+        """
+        skill = self.skills[capability_id]
+        resource = _listed_file(skill, path)
+        try:
+            async with self.toolset:
+                contents = await self.toolset.client.read_resource(resource.uri)
+        except McpError as e:
+            raise _Unreadable(f'The server returned an error: {e}') from e
+        text, data = _decoded(contents)
+        if (
+            data is None
+            or len(data) != resource.size
+            or f'sha256:{hashlib.sha256(data).hexdigest()}' != resource.digest
+        ):
+            raise _Unreadable(f'The file {path!r} does not match its listing on the server: the skill changed.')
+        if path == 'SKILL.md' and (text is None or _frontmatter(text) != skill.frontmatter.root):
+            raise _Unreadable('Its `SKILL.md` does not match its listing on the server.')
         if text is not None:
             return text
         return messages.BinaryContent(data, media_type=contents[0].mime_type or 'application/octet-stream')
-    if text is None or _frontmatter(text) != entry.frontmatter.root:
-        raise exceptions.ModelRetry(f'The `SKILL.md` of `{key}` does not match its entry on the server.')
-    return messages.ToolReturn(
-        return_value=text,
-        metadata={SKILL_TOOL_METADATA_KEY: entry.model_dump(mode='json', by_alias=True, exclude_none=True)},
-    )
 
 
-async def _entry(
-    client: Client[Any], skills: Callable[[], Awaitable[list[Skill]]], ctx: RunContext[Any], key: str, path: str
-) -> Skill:
-    """The entry to read `path` against: the server's current one for `SKILL.md`, else the one loaded earlier.
+class _Unreadable(Exception):
+    """A skill file the client won't give the model, with the reason, which is for the model to read."""
 
-    A durable unit, like a Temporal activity, carries no message history, so there every file is read against the
-    server's current entry: still checked against its digest, but not against the `SKILL.md` the model read.
-    """
-    held = None
-    if path != 'SKILL.md':
+
+class _MCPSkill(AbstractCapability[Any]):
+    """One skill, which the model loads with `load_capability` for its `SKILL.md` as instructions."""
+
+    def __init__(self, server: _Server, capability_id: str) -> None:
+        self.server = server
+        self.capability_id = capability_id  # `id`, typed as the string it always is here.
+        self.id = capability_id
+        # Continuation lines are indented so a multiline description doesn't read as separate catalog entries.
+        self.description = server.skills[capability_id].frontmatter.description.replace('\n', '\n  ')
+        self.defer_loading = True
+        self.instructions = ''
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        return None
+
+    def _id_is_content(self) -> bool:
+        return True  # It names a skill of the server.
+
+    async def on_activate(self, ctx: RunContext[Any]) -> None:
+        # Read at the load, and again when a run resumes a history that loaded it. The text stays on this run's copy.
         try:
-            held = _held_entry(ctx, key)
-        except exceptions.UserError:
-            pass  # No message history to find it in: read against the current entry.
+            text = await self.server.read(self.capability_id, 'SKILL.md')
+        except _Unreadable as e:
+            self.instructions = f"The skill `{self.capability_id}` couldn't be read from the MCP server. {e}"
         else:
-            if held is None:
-                raise exceptions.ModelRetry(
-                    f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md', "
-                    'and read its other files once that result is back.'
+            # `read` only returns a `SKILL.md` that is text, as it checks its frontmatter.
+            assert isinstance(text, str)
+            self.instructions = text
+
+    def get_instructions(self) -> Callable[[], str]:
+        return lambda: self.instructions
+
+
+class _SkillFiles(AbstractCapability[Any]):
+    """The tool that reads the other files of a loaded skill."""
+
+    def __init__(self, server: _Server, *, server_id: str, tool_name: str) -> None:
+        self.server = server
+        # A stable id, so a restarted run names the tool's capability as the original run did. A skill's id has a
+        # `/` after the server's, so this one can't be a skill's.
+        self.id = f'{server_id}.skill_files'
+        self._toolset = FunctionToolset[Any](
+            [
+                Tool(
+                    self._read_file,
+                    name=tool_name,
+                    description=(
+                        'Read a file of an MCP server skill you loaded with `load_capability`, such as one its '
+                        "instructions mention. Give the skill's id and the file's path relative to the skill, "
+                        "such as 'references/GUIDE.md'."
+                    ),
                 )
-    # The list the model was shown names the skill. A held entry must name one of them too, since history from a
-    # client can carry an entry it made up.
-    listed = next((skill for skill in await skills() if skill_key(skill.uri) == key), None)
-    if listed is None or (held is not None and held.uri != listed.uri):
-        raise exceptions.ModelRetry(f'The server has no skill `{key}` anymore.')
-    if held is not None:
-        return held
-    return await client.get_skill(listed.uri)
+            ]
+        )
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        return None
+
+    def get_toolset(self) -> AbstractToolset[Any]:
+        return self._toolset
+
+    async def _read_file(self, ctx: RunContext[Any], skill: str, path: str) -> str | messages.BinaryContent:
+        """Read a file of a loaded skill.
+
+        Args:
+            ctx: The run context.
+            skill: The id of the skill, as loaded with `load_capability`.
+            path: The file's path relative to the skill.
+        """
+        if skill not in self.server.skills:
+            raise exceptions.ModelRetry(
+                f'There is no MCP skill `{skill}`. The skills are: {", ".join(self.server.skills)}.'
+            )
+        if skill not in ctx.loaded_capability_ids:
+            raise exceptions.ModelRetry(f'Load the skill `{skill}` with `load_capability` before reading its files.')
+        path = posixpath.normpath(path)
+        if path.startswith(('/', '../')) or path in ('.', '..'):
+            raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
+        try:
+            return await self.server.read(skill, path)
+        except _Unreadable as e:
+            raise exceptions.ModelRetry(str(e)) from e
 
 
-def _listed_file(entry: Skill, key: str, path: str) -> SkillResource:
-    """The entry's listing of `path`, with the size and digest the file must have."""
-    if not isinstance(entry.resources, list):
-        # A "dynamic" skill has no file list to check its files against, and the spec lets clients decline it.
-        raise exceptions.ModelRetry(f'The skill `{key}` has no fixed list of files, so it cannot be loaded.')
-    root = entry.uri.removesuffix('SKILL.md')
-    # Only files inside the skill's folder, so an entry can't point a read at another of the server's resources.
-    files = {unquote(r.uri.removeprefix(root)): r for r in entry.resources if r.uri.startswith(root)}
+def _listed_file(skill: Skill, path: str) -> SkillResource:
+    """The skill's listing of `path`, with the size and digest the file must have."""
+    assert isinstance(skill.resources, list)  # `MCPSkills.for_run` leaves out "dynamic" skills.
+    root = skill.uri.removesuffix('SKILL.md')
+    # Only files inside the skill's folder, so a listing can't point a read at another of the server's resources.
+    files = {unquote(r.uri.removeprefix(root)): r for r in skill.resources if r.uri.startswith(root)}
     resource = files.get(path)
     if resource is None:
-        raise exceptions.ModelRetry(f'The skill `{key}` has no file {path!r}. Its files are: {", ".join(files)}.')
+        raise _Unreadable(f'The skill has no file {path!r}. Its files are: {", ".join(files)}.')
     return resource
 
 
@@ -229,48 +275,12 @@ def _decoded(
         return None, None
 
 
-def _held_entry(ctx: RunContext[Any], key: str) -> Skill | None:
-    """The entry the skill was last loaded from in this conversation, kept in its `SKILL.md` tool result."""
-    # A prefix or rename changes the name the model calls the tool by, and two servers can each have one, so the
-    # results to look at are the ones under the name of the call being answered.
-    tool_name = next(
-        (
-            part.tool_name
-            for message in ctx.messages
-            if isinstance(message, messages.ModelResponse)
-            for part in message.parts
-            if isinstance(part, messages.ToolCallPart) and part.tool_call_id == ctx.tool_call_id
-        ),
-        ctx.tool_name,
-    )
-    results = (
-        part
-        for message in reversed(ctx.messages)
-        if isinstance(message, messages.ModelRequest)
-        for part in reversed(message.parts)
-        if isinstance(part, messages.ToolReturnPart) and part.tool_name == tool_name
-    )
-    return next((entry for part in results if (entry := _kept_entry(part)) and skill_key(entry.uri) == key), None)
-
-
-def _kept_entry(part: messages.ToolReturnPart) -> Skill | None:
-    """The entry a `SKILL.md` result keeps in its metadata, if `part` is one."""
-    from fastmcp.skills import Skill
-
-    metadata = cast(object, part.metadata)
-    if not isinstance(metadata, dict) or SKILL_TOOL_METADATA_KEY not in metadata:
-        return None
-    try:
-        return Skill.model_validate(cast(dict[str, Any], metadata)[SKILL_TOOL_METADATA_KEY])
-    except ValidationError:  # Not one we kept: history from a client can carry anything.
-        return None
-
-
 @cache
 def _frontmatter_loader() -> type[yaml.SafeLoader]:
     """PyYAML's safe loader, reading booleans and integers as YAML 1.2 does and leaving dates as strings.
 
-    An entry's frontmatter is the YAML rendered as JSON, which has no dates, so a server sends `2026-01-15` as a string.
+    A listing's frontmatter is the YAML rendered as JSON, which has no dates, so a server sends `2026-01-15` as a
+    string.
     """
     import yaml
 
@@ -294,4 +304,4 @@ def _frontmatter(text: str) -> object:
     try:
         return yaml.load(match.group(1), Loader=_frontmatter_loader()) if match else None
     except yaml.YAMLError:
-        return None  # Never equal to an entry's frontmatter, which is an object.
+        return None  # Never equal to a listing's frontmatter, which is an object.

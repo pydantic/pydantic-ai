@@ -115,7 +115,39 @@ This is best-effort: models usually treat framed data as information, but some s
 
 ## Server skills
 
-Pass `include_skills=True` to give the model the [skills the server publishes](../mcp/client.md#server-skills) through a `load_mcp_skill` tool. With `allowed_tools`, list `'load_mcp_skill'` as well. Like `include_instructions`, this applies to the local toolset the capability builds; native MCP doesn't carry skills.
+A server can publish [skills](https://modelcontextprotocol.io/extensions/skills/overview) next to its tools: instructions for a kind of task, in a `SKILL.md` file with other files beside it. Pass `include_skills=True` to offer them to the model:
+
+```python {title="mcp_capability_include_skills.py" test="skip - the docs tests replace the MCP toolset with a fake one, which has no Skills extension"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import MCP
+
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[MCP(url='http://localhost:8000/mcp', id='docs', include_skills=True)],
+)
+```
+
+Each skill becomes a [deferred capability](on-demand.md) with the id `<capability id>/<skill name>`, such as `docs/pdf-processing`. The model sees each skill's id and description in the `load_capability` catalog, and loading one adds its `SKILL.md` to the instructions. The model reads the skill's other files, such as `references/FORMS.md`, with a `read_mcp_skill_file` tool, and only after it loaded the skill. Files are fetched only when the model asks for them. Like any loaded capability, a skill stays loaded for the rest of the conversation, and a run that continues the message history shows its `SKILL.md` again.
+
+The skills are listed at the start of each run. Pydantic AI checks each file before showing it:
+
+- A file is read only if the run's listing of the skill names it, and only when its size and SHA-256 digest match that listing. If the skill changed on the server since, the file isn't shown.
+- The frontmatter of `SKILL.md` must match the one the server listed.
+- A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered.
+
+These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored. The skills' instructions carry the capability's authority, so for a server you don't trust, [lower the capability](#lowering-an-untrusted-server): below `'operator'`, the catalog entries and each `SKILL.md` go out as framed data rather than in the system prompt.
+
+!!! warning
+    A skill can tell the model to run scripts or commands. If the agent has tools that run code or shell commands or write files, put them behind [tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) or in a sandbox when `include_skills=True` is on.
+
+`include_skills` needs:
+
+- An `id`, which names the skills.
+- The local toolset the capability builds, from `url=` or from a client, transport or server passed as `local=`. A toolset you build yourself, or native MCP alone, raises a `UserError`, since that toolset's client has to declare the Skills extension.
+- A capability that isn't deferred, since a deferred capability can't hold others: leave `defer_loading` off.
+- FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and PyYAML, all installed by the `mcp-skills` optional group: `pip install "pydantic-ai-slim[mcp-skills]"`.
+
+Give each server with skills a [`tool_prefix`](#tool-names) when an agent uses more than one, so their `read_mcp_skill_file` tools get different names. Server skills don't run under [durable execution](../durable_execution/overview.md) yet: an agent with them raises a `UserError` there.
 
 ## Per-user credentials
 

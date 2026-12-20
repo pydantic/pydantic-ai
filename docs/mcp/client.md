@@ -451,32 +451,7 @@ A toolset for a server URL that you don't give an `id` takes the URL's hostname 
 
 ## Server skills
 
-A server can publish [skills](https://modelcontextprotocol.io/extensions/skills/overview) next to its tools: instructions for a kind of task, in a `SKILL.md` file with other files beside it. Set `include_skills=True` to give them to the model:
-
-```python {title="mcp_server_include_skills.py"}
-from pydantic_ai import Agent
-from pydantic_ai.mcp import MCPToolset
-
-toolset = MCPToolset('http://localhost:8000/mcp', include_skills=True, id='docs')
-agent = Agent('{{ openai:medium }}', toolsets=[toolset])
-```
-
-The model gets one `load_mcp_skill` tool. Its description lists each skill's name and description, so the model knows what's there without loading any of them. Calling it with a skill's name returns that skill's `SKILL.md`, and calling it again with a `path`, such as `references/FORMS.md`, returns another file of the skill. Files are fetched only when the model asks for them.
-
-Pydantic AI checks each file before returning it:
-
-- A file is read only after its skill's `SKILL.md` was loaded, and only if the skill's entry listed it then. The entry is kept in the metadata of the `SKILL.md` tool result, so a later run on the same message history can still read the skill's files. The [Vercel AI](../ui/vercel-ai.md) and [AG-UI](../ui/ag-ui.md) adapters don't keep tool result metadata in the history they send back, so in apps built on them the model loads `SKILL.md` again before reading the skill's other files in a later turn.
-- A file's size and SHA-256 digest must match the entry. If the skill changed on the server since it was loaded, the model is asked to load it again.
-- A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered.
-
-The server writes the skills, so they reach the model as tool results, not as instructions, and the tool description says they come from the server. These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored. The description names the server by the `id` you give the toolset, so the model can tell which server a skill came from; an `id` taken from the URL is left out.
-
-!!! warning
-    A skill can tell the model to run scripts or commands. If the agent has tools that run code or shell commands or write files, put them behind [tool approval](../deferred-tools.md#human-in-the-loop-tool-approval) or in a sandbox when `include_skills=True` is on.
-
-Each toolset with skills adds a tool named `load_mcp_skill`, so give each such server a [`tool_prefix`](#tool-prefixes-to-avoid-naming-conflicts) when an agent uses more than one. [Temporal](../harness/temporal.md) activities and Hatchet tasks don't carry the run's message history, so under those engines a skill's other files are checked against the server's current entry instead of the one its `SKILL.md` was loaded with. When Harness [Code Mode](../harness/code-mode.md) calls the tool, only `SKILL.md` can be loaded, since Code Mode keeps the results of the calls it makes inside its own tool result. Skill calls don't go through [`process_tool_call`](#tool-call-customization).
-
-Skills need FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and PyYAML, all installed by the `mcp-skills` optional group: `pip install "pydantic-ai-slim[mcp-skills]"`. If you pass your own `fastmcp.Client`, build it with `extensions=[SkillsClientExtension()]` from `fastmcp.skills`. Only the skills the server lists can be loaded, so a server that lists none gets no `load_mcp_skill` tool. The extension also lets a host load a skill by its URI alone; Pydantic AI doesn't, so a message history can't point the tool at a skill the model wasn't shown. The [`MCP`](../capabilities/mcp.md) capability takes `include_skills` too.
+A server can publish [skills](https://modelcontextprotocol.io/extensions/skills/overview) next to its tools. The [`MCP`](../capabilities/mcp.md#server-skills) capability offers them to the model with `include_skills=True`, each as a deferred capability the model loads.
 
 ## Tool metadata
 

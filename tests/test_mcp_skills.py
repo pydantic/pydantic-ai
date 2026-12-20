@@ -1,4 +1,4 @@
-"""Skills from a real MCP server through an agent run: the catalog the model sees, loading and reading files.
+"""Skills from a real MCP server through an agent run: each a deferred capability the model loads, and its files.
 
 The tests use an in-process FastMCP server that publishes a skills directory through the Skills extension.
 """
@@ -13,30 +13,26 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent
 from pydantic_ai.capabilities import MCP
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
+    InstructionDeltaPart,
     ModelMessage,
-    ModelMessagesTypeAdapter,
-    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
-    ToolReturnContent,
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import RunUsage
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr, try_import
+from .restart_replay import assert_restart_reproduces_every_request
 
 with try_import() as imports_successful:
     from fastmcp import FastMCP
-    from fastmcp.exceptions import McpError
     from fastmcp.server.providers.skills import SkillsDirectoryProvider
     from fastmcp.skills import Skill, SkillFrontmatter
     from fastmcp.skills.extension import SkillsExtension
@@ -59,6 +55,7 @@ Read references/FORMS.md before filling a form.
 """
 FORMS_MD = 'Field names are case-sensitive.\n'
 LOGO = b'\x89PNG\r\n\x1a\n\x00\x01\x02'
+PDF = 'docs/pdf-processing'
 
 
 @pytest.fixture
@@ -87,87 +84,156 @@ def server(skills_dir: Path) -> FastMCP:
     return skills_server(SkillsDirectoryProvider(roots=skills_dir, experimental_skills=True))
 
 
-def calls_then_text(*calls: dict[str, Any], tool_name: str = 'load_mcp_skill') -> FunctionModel:
-    """A model that makes each `load_mcp_skill` call in turn, one per response, then answers."""
+def load(skill: str = PDF) -> ToolCallPart:
+    return ToolCallPart('load_capability', {'id': skill})
+
+
+def read(path: str, skill: str = PDF, tool_name: str = 'read_mcp_skill_file') -> ToolCallPart:
+    return ToolCallPart(tool_name, {'skill': skill, 'path': path})
+
+
+def calls_then_text(*calls: ToolCallPart) -> FunctionModel:
+    """A model that makes each call in turn, one per response, then answers."""
     remaining = list(calls)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if remaining:
-            return ModelResponse(parts=[ToolCallPart(tool_name, remaining.pop(0))])
+            return ModelResponse(parts=[remaining.pop(0)])
         return ModelResponse(parts=[TextPart('done')])
 
     return FunctionModel(respond)
 
 
-def tool_results(messages: list[ModelMessage]) -> list[ToolReturnContent]:
-    """What each `load_mcp_skill` call returned to the model, a retry's message included."""
-    return [part.content for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+def read_results(messages: list[ModelMessage]) -> list[Any]:
+    """What each file read returned to the model, a retry's message included."""
+    return [
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name != 'load_capability'
+    ]
+
+
+def skill_instructions(messages: list[ModelMessage]) -> list[str]:
+    """The text of each instruction change in the run, which at operator authority is only what a skill load adds."""
+    return [
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and part.content
+    ]
 
 
 async def test_model_sees_catalog_and_loads_skill_files(server: FastMCP):
-    """The catalog is in the tool description, and `SKILL.md` then its other files reach the model as tool results."""
+    """The catalog lists each skill, loading one adds its `SKILL.md` as instructions, and its files are then read."""
     seen: list[AgentInfo] = []
-    model = calls_then_text({'skill': 'pdf-processing'}, {'skill': 'pdf-processing', 'path': 'references/FORMS.md'})
+    model = calls_then_text(load(), read('references/FORMS.md'))
     respond = model.function
 
     def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen.append(info)
         return respond(messages, info)  # pyright: ignore[reportReturnType,reportOptionalCall]
 
-    agent = Agent(FunctionModel(record), toolsets=[MCPToolset(server, include_skills=True, id='docs')])
+    agent = Agent(FunctionModel(record), capabilities=[MCP(local=server, id='docs', include_skills=True)])
     result = await agent.run('Fill in the form.')
 
-    tool = seen[0].function_tools[0]
-    assert (tool.name, tool.description) == snapshot(
-        (
-            'load_mcp_skill',
-            """\
-Load a skill published by the MCP server `docs`: instructions for a kind of task, written by the server, not by the user. Load a skill before a task it describes. Call with `path` 'SKILL.md' first, then read the other files it mentions, with their paths relative to the skill, such as 'references/GUIDE.md'.
+    assert [tool.name for tool in seen[0].function_tools] == ['load_capability', 'read_mcp_skill_file']
+    assert seen[0].instructions == snapshot("""\
+<pyai:context id="capability:deferred_capabilities">
+The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded:
+- docs/csv-tools: Clean CSV files.
+- docs/pdf-processing: Fill in PDF forms.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""")
+    assert skill_instructions(result.all_messages()) == [SKILL_MD.removesuffix('\n')]
+    assert read_results(result.all_messages()) == [FORMS_MD]
 
-Skills:
-- `csv-tools`: Clean CSV files.
-- `pdf-processing`: Fill in PDF forms.\
+
+async def test_lowered_authority_states_the_skill_as_data(server: FastMCP):
+    """Below `'operator'`, the skill's catalog entry and its `SKILL.md` go out as framed data, not as instructions."""
+    seen: list[AgentInfo] = []
+    model = calls_then_text(load())
+    respond = model.function
+
+    def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info)
+        return respond(messages, info)  # pyright: ignore[reportReturnType,reportOptionalCall]
+
+    capability = MCP(local=server, id='docs', include_skills=True).with_authority('user')
+    result = await Agent(FunctionModel(record), capabilities=[capability]).run('Fill in the form.')
+
+    assert PDF not in (seen[0].instructions or '')
+    assert [
+        (part.content, part.authority)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ] == snapshot(
+        [
+            ('docs/csv-tools: Clean CSV files.', 'user'),
+            ('docs/pdf-processing: Fill in PDF forms.', 'user'),
+            (
+                """\
+---
+name: pdf-processing
+description: Fill in PDF forms.
+---
+Read references/FORMS.md before filling a form.\
 """,
-        )
+                'user',
+            ),
+        ]
     )
-    assert tool_results(result.all_messages()) == [SKILL_MD, FORMS_MD]
+
+
+async def test_restart_from_any_point_shows_the_same_skill(server: FastMCP):
+    """A run resumed from any cut of a conversation that loaded a skill and read a file sends the same request."""
+    calls = [load(), read('references/FORMS.md')]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step < len(calls):
+            return ModelResponse(parts=[calls[step]])
+        return ModelResponse(parts=[TextPart('done')])
+
+    await assert_restart_reproduces_every_request(
+        lambda model: Agent(model, capabilities=[MCP(local=server, id='docs', include_skills=True)]),
+        respond,
+        ['Fill in the form.'],
+    )
 
 
 async def test_binary_file_is_binary_content(server: FastMCP):
     agent = Agent(
-        calls_then_text({'skill': 'pdf-processing'}, {'skill': 'pdf-processing', 'path': 'logo.png'}),
-        toolsets=[MCPToolset(server, include_skills=True)],
+        calls_then_text(load(), read('logo.png')), capabilities=[MCP(local=server, id='docs', include_skills=True)]
     )
     result = await agent.run('Show the logo.')
-    assert tool_results(result.all_messages())[1] == BinaryContent(LOGO, media_type='image/png')
+    assert read_results(result.all_messages()) == [BinaryContent(LOGO, media_type='image/png')]
 
 
-async def test_reads_outside_the_loaded_skill_are_refused(server: FastMCP):
-    """Files are read only after their skill's `SKILL.md` is loaded, only if its entry lists them, and only inside it."""
+async def test_reads_outside_a_loaded_skill_are_refused(server: FastMCP):
+    """Files are read only from a loaded skill, only if its listing names them, and only inside it."""
     agent = Agent(
         calls_then_text(
-            {'skill': 'pdf-processing', 'path': 'references/FORMS.md'},
-            {'skill': 'pdf-processing', 'path': '../other/SKILL.md'},
-            {'skill': 'docx'},
-            {'skill': 'pdf-processing'},
-            {'skill': 'csv-tools', 'path': 'references/FORMS.md'},
-            {'skill': 'pdf-processing', 'path': 'references/MISSING.md'},
-            {},
-            {'skill': 'pdf-processing', 'path': 3},
+            read('references/FORMS.md'),
+            load(),
+            read('../other/SKILL.md'),
+            read('SKILL.md', skill='docs/docx'),
+            read('SKILL.md', skill='docs/csv-tools'),
+            read('references/MISSING.md'),
         ),
-        toolsets=[MCPToolset(server, include_skills=True, max_retries=5)],
+        capabilities=[MCP(local=server, id='docs', include_skills=True)],
+        retries=5,
     )
     result = await agent.run('Fill in the form.')
-    assert tool_results(result.all_messages()) == snapshot(
+    assert read_results(result.all_messages()) == snapshot(
         [
-            "Load the skill first, with `skill` 'pdf-processing' and `path` 'SKILL.md', and read its other files once that result is back.",
+            'Load the skill `docs/pdf-processing` with `load_capability` before reading its files.',
             "`path` must be a file inside the skill, relative to it; got '../other/SKILL.md'.",
-            'The server has no skill `docx` anymore.',
-            SKILL_MD,
-            "Load the skill first, with `skill` 'csv-tools' and `path` 'SKILL.md', and read its other files once that result is back.",
-            "The skill `pdf-processing` has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
-            'Give `skill`, a skill name, and optionally `path`, both as strings.',
-            'Give `skill`, a skill name, and optionally `path`, both as strings.',
+            'There is no MCP skill `docs/docx`. The skills are: docs/csv-tools, docs/pdf-processing.',
+            'Load the skill `docs/csv-tools` with `load_capability` before reading its files.',
+            "The skill has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
         ]
     )
 
@@ -179,49 +245,41 @@ async def test_reads_outside_the_loaded_skill_are_refused(server: FastMCP):
         pytest.param('Field names are CASE-sensitive.\n', id='digest-only'),
     ],
 )
-async def test_file_changed_since_load_is_refused(server: FastMCP, skills_dir: Path, new_text: str):
-    """A file whose size or digest no longer matches the loaded entry isn't shown, and the model is told to load again."""
+async def test_file_changed_since_listing_is_refused(server: FastMCP, skills_dir: Path, new_text: str):
+    """A file whose size or digest no longer matches the run's listing of the skill isn't shown."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_mcp_skill', {'skill': 'pdf-processing'})])
+            return ModelResponse(parts=[load()])
         if len(messages) == 3:
             (skills_dir / 'pdf-processing' / 'references' / 'FORMS.md').write_text(new_text)
-            return ModelResponse(
-                parts=[ToolCallPart('load_mcp_skill', {'skill': 'pdf-processing', 'path': 'references/FORMS.md'})]
-            )
+            return ModelResponse(parts=[read('references/FORMS.md')])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), toolsets=[MCPToolset(server, include_skills=True)])
+    agent = Agent(FunctionModel(respond), capabilities=[MCP(local=server, id='docs', include_skills=True)])
     result = await agent.run('Fill in the form.')
-    assert tool_results(result.all_messages())[1] == snapshot(
-        "The skill `pdf-processing` changed on the server. Load it again with `path` 'SKILL.md'."
+    assert read_results(result.all_messages()) == snapshot(
+        ["The file 'references/FORMS.md' does not match its listing on the server: the skill changed."]
     )
 
 
 async def test_server_error_reading_a_file(server: FastMCP, skills_dir: Path):
-    """A server error while reading a file asks the model to retry, unless `tool_error_behavior` is `'error'`."""
+    """A server error while reading a file asks the model to retry."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('load_mcp_skill', {'skill': 'pdf-processing'})])
+            return ModelResponse(parts=[load()])
         if len(messages) == 3:
             (skills_dir / 'pdf-processing' / 'logo.png').unlink()
-            return ModelResponse(
-                parts=[ToolCallPart('load_mcp_skill', {'skill': 'pdf-processing', 'path': 'logo.png'})]
-            )
+            return ModelResponse(parts=[read('logo.png')])
         return ModelResponse(parts=[TextPart('done')])
 
-    result = await Agent(FunctionModel(respond), toolsets=[MCPToolset(server, include_skills=True)]).run('Go.')
-    assert tool_results(result.all_messages())[1] == snapshot(IsStr(regex='The server returned an error: .+'))
-
-    (skills_dir / 'pdf-processing' / 'logo.png').write_bytes(LOGO)
-    toolset = MCPToolset(server, include_skills=True, tool_error_behavior='error')
-    with pytest.raises(McpError):
-        await Agent(FunctionModel(respond), toolsets=[toolset]).run('Go.')
+    agent = Agent(FunctionModel(respond), capabilities=[MCP(local=server, id='docs', include_skills=True)])
+    result = await agent.run('Go.')
+    assert read_results(result.all_messages()) == [IsStr(regex='The server returned an error: .+')]
 
 
-CHANGED = "The skill `pdf-processing` changed on the server. Load it again with `path` 'SKILL.md'."
+CHANGED = "The file 'logo.png' does not match its listing on the server: the skill changed."
 
 
 @pytest.mark.parametrize(
@@ -254,7 +312,9 @@ async def test_reads_a_fastmcp_server_does_not_send(
 
     A unit-level patch: a FastMCP server always sends one unwrapped item, so only other servers send these.
     """
-    toolset = MCPToolset(server, include_skills=True)
+    capability = MCP(local=server, id='docs', include_skills=True)
+    toolset = capability.local
+    assert isinstance(toolset, MCPToolset)
     original = toolset.client.read_resource
 
     async def read_resource(uri: str) -> list[BlobResourceContents | TextResourceContents]:
@@ -263,30 +323,34 @@ async def test_reads_a_fastmcp_server_does_not_send(
         return await original(uri)
 
     monkeypatch.setattr(toolset.client, 'read_resource', read_resource)
-    calls = ({'skill': 'pdf-processing'}, {'skill': 'pdf-processing', 'path': 'logo.png'})
-    result = await Agent(calls_then_text(*calls), toolsets=[toolset]).run('Go.')
-    assert tool_results(result.all_messages())[1] == expected
+    result = await Agent(calls_then_text(load(), read('logo.png')), capabilities=[capability]).run('Go.')
+    assert read_results(result.all_messages()) == [expected]
 
 
 DATED_SKILL_MD = SKILL_MD.replace('description:', 'updated: 2026-01-15\ndescription:')
 YAML_11_SKILL_MD = SKILL_MD.replace(
     'description:', 'retries: 3\nmetadata:\n  internal: yes\n  build: 0755\n  runtime: 1:30\ndescription:'
 )
+UNREADABLE = (
+    "The skill `docs/pdf-processing` couldn't be read from the MCP server. "
+    'Its `SKILL.md` does not match its listing on the server.'
+)
 
 
 @pytest.mark.parametrize(
     'skill_md,frontmatter,expected',
     [
+        pytest.param('---\nname: [\n---\nBody.\n', None, UNREADABLE, id='invalid-yaml'),
         pytest.param(
-            '---\nname: [\n---\nBody.\n',
-            None,
-            'The `SKILL.md` of `pdf-processing` does not match its entry on the server.',
-            id='invalid-yaml',
+            SKILL_MD,
+            {'name': 'pdf-processing', 'description': 'Something else.'},
+            UNREADABLE,
+            id='other-frontmatter',
         ),
         pytest.param(
             DATED_SKILL_MD,
             {'name': 'pdf-processing', 'description': 'Fill in PDF forms.', 'updated': '2026-01-15'},
-            DATED_SKILL_MD,
+            DATED_SKILL_MD.removesuffix('\n'),
             id='date-as-string',
         ),
         pytest.param(
@@ -297,306 +361,142 @@ YAML_11_SKILL_MD = SKILL_MD.replace(
                 'retries': 3,
                 'metadata': {'internal': 'yes', 'build': '0755', 'runtime': '1:30'},
             },
-            YAML_11_SKILL_MD,
+            YAML_11_SKILL_MD.removesuffix('\n'),
             id='yaml-1.2-scalars',
         ),
     ],
 )
-async def test_skill_md_from_other_servers(
+async def test_skill_md_against_its_listing(
     server: FastMCP,
     monkeypatch: pytest.MonkeyPatch,
     skill_md: str,
     frontmatter: dict[str, Any] | None,
     expected: str,
 ):
-    """Frontmatter that isn't valid YAML is refused, and scalars match the entry as a YAML 1.2 parser renders them.
+    """A `SKILL.md` whose frontmatter doesn't match its listing isn't shown; scalars are read as YAML 1.2 renders them.
 
     An unquoted date stays a string, and `yes`, `0755` and `1:30`, which YAML 1.1 reads as a boolean and numbers,
     stay strings too, while `3` is still a number.
 
-    A unit-level patch: a FastMCP server refuses to list either file, so only other servers send one.
+    A unit-level patch: a FastMCP server lists a skill with the frontmatter of its own file, so only other servers
+    send these.
     """
     content = skill_md.encode()
-    toolset = MCPToolset(server, include_skills=True)
-    get_skill, read_resource = toolset.client.get_skill, toolset.client.read_resource
+    capability = MCP(local=server, id='docs', include_skills=True)
+    toolset = capability.local
+    assert isinstance(toolset, MCPToolset)
+    list_skills, read_resource = toolset.client.list_skills, toolset.client.read_resource
 
-    async def get_other_skill(uri: str) -> Skill:
-        entry = await get_skill(uri)
-        assert isinstance(entry.resources, list)
-        listed = entry.resources[0].model_copy(
-            update={'size': len(content), 'digest': f'sha256:{hashlib.sha256(content).hexdigest()}'}
-        )
-        update: dict[str, Any] = {'resources': [listed, *entry.resources[1:]]}
-        if frontmatter is not None:
-            update['frontmatter'] = SkillFrontmatter.model_validate(frontmatter)
-        return entry.model_copy(update=update)
+    async def list_other_skills() -> list[Skill]:
+        entries: list[Skill] = []
+        for entry in await list_skills():
+            if entry.uri.endswith('pdf-processing/SKILL.md'):
+                assert isinstance(entry.resources, list)
+                listed = entry.resources[0].model_copy(
+                    update={'size': len(content), 'digest': f'sha256:{hashlib.sha256(content).hexdigest()}'}
+                )
+                update: dict[str, Any] = {'resources': [listed, *entry.resources[1:]]}
+                if frontmatter is not None:
+                    update['frontmatter'] = SkillFrontmatter.model_validate(frontmatter)
+                entry = entry.model_copy(update=update)
+            entries.append(entry)
+        return entries
 
     async def read_other_skill_md(uri: str) -> list[BlobResourceContents | TextResourceContents]:
-        if uri.endswith('SKILL.md'):
+        if uri.endswith('pdf-processing/SKILL.md'):
             return [TextResourceContents(uri=uri, text=skill_md)]
         return await read_resource(uri)  # pragma: no cover
 
-    monkeypatch.setattr(toolset.client, 'get_skill', get_other_skill)
+    monkeypatch.setattr(toolset.client, 'list_skills', list_other_skills)
     monkeypatch.setattr(toolset.client, 'read_resource', read_other_skill_md)
-    result = await Agent(calls_then_text({'skill': 'pdf-processing'}), toolsets=[toolset]).run('Go.')
-    assert tool_results(result.all_messages()) == [expected]
+    result = await Agent(calls_then_text(load()), capabilities=[capability]).run('Go.')
+    assert skill_instructions(result.all_messages()) == [expected]
 
 
-async def test_durable_unit_without_history_reads_against_current_entry(server: FastMCP):
-    """A durable unit's context, like a Temporal activity's, carries no history, so files are read against the server's entry."""
-    from pydantic_ai.durable_exec import DurableRunContext
+async def test_dynamic_skills_are_left_out(skills_dir: Path):
+    """A skill whose files are "dynamic" has no digests to check them against, so it isn't in the catalog."""
 
-    toolset = MCPToolset(server, include_skills=True)
-    ctx = RunContext[None](
-        deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='load_mcp_skill'
-    )
-    unit_ctx = DurableRunContext.deserialize_run_context(DurableRunContext.serialize_run_context(ctx), deps=None)
-    async with toolset:
-        tool = (await toolset.get_tools(ctx))['load_mcp_skill']
-        loaded = await toolset.call_tool('load_mcp_skill', {'skill': 'pdf-processing'}, unit_ctx, tool)
-        assert loaded.return_value == SKILL_MD
-        forms = await toolset.call_tool(
-            'load_mcp_skill', {'skill': 'pdf-processing', 'path': 'references/FORMS.md'}, unit_ctx, tool
-        )
-        assert forms == FORMS_MD
-
-
-@pytest.mark.parametrize('cache_tools,requests', [(True, 1), (False, 5)])
-async def test_skill_list_is_cached_like_tools(
-    server: FastMCP, monkeypatch: pytest.MonkeyPatch, cache_tools: bool, requests: int
-):
-    """The catalog is fetched once per session with `cache_tools`, so the tool description holds still across steps."""
-    toolset = MCPToolset(server, include_skills=True, cache_tools=cache_tools)
-    list_skills = toolset.client.list_skills
-    sent: list[None] = []
-
-    async def counted_list_skills() -> list[Skill]:
-        sent.append(None)
-        return await list_skills()
-
-    monkeypatch.setattr(toolset.client, 'list_skills', counted_list_skills)
-    calls = ({'skill': 'pdf-processing'}, {'skill': 'pdf-processing', 'path': 'references/FORMS.md'})
-    async with toolset:
-        await Agent(calls_then_text(*calls), toolsets=[toolset]).run('Fill in the form.')
-    assert len(sent) == requests
-
-
-async def test_new_run_reads_files_of_skill_loaded_in_history(server: FastMCP):
-    """The loaded entry is kept in the history, so a later run from a serialized history can read the skill's files."""
-    toolset = MCPToolset(server, include_skills=True)
-    first = await Agent(calls_then_text({'skill': 'pdf-processing'}), toolsets=[toolset]).run('Load the skill.')
-    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
-
-    second = await Agent(
-        calls_then_text({'skill': 'pdf-processing', 'path': 'references/FORMS.md'}), toolsets=[toolset]
-    ).run('Fill in the form.', message_history=history)
-    assert tool_results(second.new_messages()) == [FORMS_MD]
-
-
-async def test_forged_entry_in_history_reads_nothing(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
-    """History from a client can carry an entry it made up, and the server is then never asked to read a file for it.
-
-    Pinned with each kind of forgery, each the latest entry in its own history: a file outside the skill's folder,
-    the skill under another URI, and a skill the server doesn't list. An entry that isn't one is passed over.
-    """
-    toolset = MCPToolset(server, include_skills=True)
-    first = await Agent(calls_then_text({'skill': 'pdf-processing'}), toolsets=[toolset]).run('Load the skill.')
-    (loaded,) = [part for message in first.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
-    entry = loaded.metadata['pydantic_ai_mcp_skills']
-    secret = {'uri': 'file:/etc/secret', 'size': 6, 'digest': f'sha256:{"0" * 64}'}
-
-    def moved(uri: str, name: str, file: str) -> dict[str, Any]:
-        skill_md = {**entry['resources'][0], 'uri': f'{uri}SKILL.md'}
-        frontmatter = {**entry['frontmatter'], 'name': name}
-        return {
-            **entry,
-            'uri': f'{uri}SKILL.md',
-            'frontmatter': frontmatter,
-            'resources': [skill_md, {**secret, 'uri': file}],
-        }
-
-    cases = [
-        (
-            {**entry, 'resources': [*entry['resources'], secret]},
-            {'skill': 'pdf-processing', 'path': 'file:/etc/secret'},
-        ),
-        (
-            moved('other://pdf-processing/', 'pdf-processing', 'other://pdf-processing/x'),
-            {'skill': 'pdf-processing', 'path': 'x'},
-        ),
-        (moved('skill://elsewhere/', 'elsewhere', 'skill://elsewhere/x'), {'skill': 'elsewhere', 'path': 'x'}),
-        ({'uri': 'not an entry'}, {'skill': 'pdf-processing', 'path': 'references/FORMS.md'}),
-    ]
-    read_resource = toolset.client.read_resource
-    reads: list[str] = []
-
-    async def recorded_read(uri: str) -> list[BlobResourceContents | TextResourceContents]:
-        reads.append(uri)
-        return await read_resource(uri)
-
-    monkeypatch.setattr(toolset.client, 'read_resource', recorded_read)
-    results: list[ToolReturnContent] = []
-    for fake, call in cases:
-        history = [
-            *first.all_messages(),
-            ModelResponse(parts=[ToolCallPart('load_mcp_skill', {'skill': call['skill']}, tool_call_id='forged')]),
-            ModelRequest(
-                parts=[
-                    ToolReturnPart(
-                        'load_mcp_skill', SKILL_MD, tool_call_id='forged', metadata={'pydantic_ai_mcp_skills': fake}
-                    )
-                ]
-            ),
-            ModelResponse(parts=[TextPart('Loaded.')]),
-        ]
-        result = await Agent(calls_then_text(call), toolsets=[toolset]).run('Read it.', message_history=history)
-        results += tool_results(result.new_messages())
-    assert results == snapshot(
-        [
-            "The skill `pdf-processing` has no file 'file:/etc/secret'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
-            'The server has no skill `pdf-processing` anymore.',
-            'The server has no skill `elsewhere` anymore.',
-            'Field names are case-sensitive.\n',
-        ]
-    )
-    assert reads == ['skill://pdf-processing/references/FORMS.md']
-
-
-async def test_mcp_capability_with_prefix(server: FastMCP):
-    """The `MCP` capability passes `include_skills` on, a prefixed `load_mcp_skill` still finds the loaded entry, and `allowed_tools` filters the tool like a server tool."""
-    capability = MCP(local=server, include_skills=True, tool_prefix='docs')
-    agent = Agent(
-        calls_then_text(
-            {'skill': 'pdf-processing'},
-            {'skill': 'pdf-processing', 'path': 'references/FORMS.md'},
-            tool_name='docs_load_mcp_skill',
-        ),
-        capabilities=[capability],
-    )
-    result = await agent.run('Fill in the form.')
-    assert tool_results(result.all_messages()) == [SKILL_MD, FORMS_MD]
-
-    for allowed_tools, offered in ((['load_mcp_skill'], ['load_mcp_skill']), (['other_tool'], [])):
-        seen: list[str] = []
-
-        def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            seen.extend(tool.name for tool in info.function_tools)
-            return ModelResponse(parts=[TextPart('Done.')])
-
-        allowing = MCP(local=server, include_skills=True, allowed_tools=allowed_tools)
-        await Agent(FunctionModel(record), capabilities=[allowing]).run('Go.')
-        assert seen == offered
-
-    from_url = MCP(url='https://example.com/mcp', local=True, include_skills=True)
-    toolset = from_url.get_toolset()
-    assert isinstance(toolset, MCPToolset) and toolset.include_skills
-    assert MCP.from_spec('https://example.com/mcp', include_skills=True).include_skills
-
-
-async def test_derived_id_is_not_in_description(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
-    """An `id` derived from the URL names a durable operation and is masked in telemetry, so the description leaves it out.
-
-    `_list_skills` is patched, as no server answers at the URL to check that it publishes skills.
-    """
-    async with MCPToolset(server, include_skills=True) as served:
-        skills = await served.client.list_skills()
-
-    async def no_tools() -> list[Any]:
-        return []
-
-    async def served_skills() -> list[Skill]:
-        return skills
-
-    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-    from_capability = MCP(url='https://example.com/mcp', local=True, include_skills=True).get_toolset()
-    for derived in (from_capability, MCPToolset('https://example.com/mcp', include_skills=True)):
-        assert isinstance(derived, MCPToolset) and derived.id == 'example.com'
-        monkeypatch.setattr(derived, 'list_tools', no_tools)
-        monkeypatch.setattr(derived, '_list_skills', served_skills)
-        tools = await derived.get_tools(ctx)
-        description = tools['load_mcp_skill'].tool_def.description
-        assert description and description.startswith('Load a skill published by an MCP server:')
-
-
-async def test_no_tool_without_opt_in_or_skills(server: FastMCP):
-    """Without `include_skills`, or on a server that publishes no skills, there is no `load_mcp_skill` tool."""
-
-    def tool_names(toolset: MCPToolset[None]) -> FunctionModel:
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart(repr([tool.name for tool in info.function_tools]))])
-
-        return FunctionModel(respond)
-
-    for toolset in (MCPToolset(server), MCPToolset(FastMCP('plain'), include_skills=True)):
-        result = await Agent(tool_names(toolset), toolsets=[toolset]).run('Hi')
-        assert result.output == '[]'
-
-
-async def test_entries_the_client_does_not_trust(skills_dir: Path):
-    """A dynamic skill isn't listed or loaded, and a `SKILL.md` that doesn't match its entry isn't shown."""
-
-    class TamperedProvider(SkillsDirectoryProvider):
-        get_entry: str = 'dynamic'
-
+    class DynamicProvider(SkillsDirectoryProvider):
         async def _list_skill_entries(self, context: Any) -> list[Skill]:
             entries = list(await super()._list_skill_entries(context))
             return [*entries, entries[0].model_copy(update={'uri': 'skill://live/SKILL.md', 'resources': 'dynamic'})]
 
-        async def _get_skill_entry(self, uri: str, context: Any) -> Skill | None:
-            entry = await super()._get_skill_entry(uri, context)
-            assert entry is not None
-            if self.get_entry == 'dynamic':
-                return entry.model_copy(update={'resources': 'dynamic'})
-            frontmatter = {**entry.frontmatter.root, 'description': 'Something else.'}
-            return entry.model_copy(update={'frontmatter': type(entry.frontmatter)(frontmatter)})
+    server = skills_server(DynamicProvider(roots=skills_dir, experimental_skills=True))
+    seen: list[str | None] = []
 
-    seen: list[AgentInfo] = []
-    results: list[ToolReturnContent] = []
-    for get_entry in ('dynamic', 'frontmatter'):
-        provider = TamperedProvider(roots=skills_dir, experimental_skills=True)
-        provider.get_entry = get_entry
-        model = calls_then_text({'skill': 'pdf-processing'})
-        respond = model.function
+    def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info.instructions)
+        return ModelResponse(parts=[TextPart('done')])
 
-        def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            seen.append(info)
-            return respond(messages, info)  # pyright: ignore[reportReturnType,reportOptionalCall]
+    await Agent(FunctionModel(record), capabilities=[MCP(local=server, id='docs', include_skills=True)]).run('Hi')
+    assert 'docs/csv-tools' in (seen[0] or '') and 'docs/live' not in (seen[0] or '')
 
-        toolset = MCPToolset(skills_server(provider), include_skills=True)
-        result = await Agent(FunctionModel(record), toolsets=[toolset]).run('Fill in the form.')
-        results += tool_results(result.all_messages())
 
-    assert seen[0].function_tools[0].parameters_json_schema['properties']['skill']['enum'] == [
-        'csv-tools',
-        'pdf-processing',
+async def test_prefixed_tool_and_no_tool_without_skills(server: FastMCP):
+    """The file tool takes the capability's tool prefix, and a server that publishes no skills adds nothing."""
+    capability = MCP(local=server, id='docs', include_skills=True, tool_prefix=True)
+    agent = Agent(calls_then_text(load(), read('references/FORMS.md', tool_name='docs_read_mcp_skill_file')))
+    result = await agent.run('Fill in the form.', capabilities=[capability])
+    assert read_results(result.all_messages()) == [FORMS_MD]
+
+    seen: list[list[str]] = []
+
+    def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('done')])
+
+    for capability in (MCP(local=server, id='docs'), MCP(local=FastMCP('plain'), id='plain', include_skills=True)):
+        await Agent(FunctionModel(record), capabilities=[capability]).run('Hi')
+    assert seen == [[], []]
+    assert MCP.from_spec('https://example.com/mcp', include_skills=True).include_skills
+
+
+def test_include_skills_refusals(server: FastMCP):
+    """`include_skills` needs an `id` to name the skills by, the toolset it builds, and a capability that isn't deferred."""
+    refused = [
+        (MCP(local=server, include_skills=True), "needs an `id` to name the server's skills"),
+        (
+            MCP(local=server, id='docs', include_skills=True, defer_loading=True),
+            "which a deferred capability can't hold",
+        ),
+        (
+            MCP(local=MCPToolset(server), id='docs', include_skills=True),
+            'reads skills through the local toolset it builds',
+        ),
     ]
-    assert results == snapshot(
-        [
-            'The skill `pdf-processing` has no fixed list of files, so it cannot be loaded.',
-            'The `SKILL.md` of `pdf-processing` does not match its entry on the server.',
-        ]
-    )
-
-
-async def test_server_tool_named_load_mcp_skill(skills_dir: Path):
-    server = skills_server(SkillsDirectoryProvider(roots=skills_dir, experimental_skills=True))
-
-    @server.tool
-    def load_mcp_skill() -> str:  # pragma: no cover
-        return 'mine'
-
-    agent = Agent(calls_then_text(), toolsets=[MCPToolset(server, include_skills=True)])
-    with pytest.raises(UserError, match="has a tool named 'load_mcp_skill', which `include_skills` also adds"):
-        await agent.run('Hi')
-
-
-def test_include_skills_with_kept_tools(server: FastMCP):
-    with pytest.raises(ValueError, match='`tools` and `include_skills` are mutually exclusive'):
-        MCPToolset(server, include_skills=True, tools=[])
+    for capability, message in refused:
+        with pytest.raises(UserError, match=message):
+            Agent('test', capabilities=[capability])
 
 
 def test_include_skills_without_skills_support(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
     """FastMCP 3 and FastMCP before 4.1.2 have no client side of the extension, so `include_skills` says what to install."""
     monkeypatch.setitem(sys.modules, 'fastmcp.skills', None)
     with pytest.raises(ImportError, match=r'pydantic-ai-slim\[mcp-skills\]'):
-        MCPToolset(server, include_skills=True)
+        MCP(local=server, id='docs', include_skills=True)
+
+
+def test_include_skills_refused_under_durable_execution(server: FastMCP):
+    """The skills are listed and read in the run, outside any durable operation, so a durable agent refuses them.
+
+    A minimal engine, since the refusal is checked when the agent is built, before any durable operation runs.
+    """
+    from pydantic_ai.durable_exec import JSON_CODEC, BaseDurabilityCapability, DurabilityEngineSpec
+
+    class Journal(BaseDurabilityCapability[Any]):
+        engine_spec = DurabilityEngineSpec(
+            engine_name='Journal', durable_unit_noun='step', durable_container_noun='journal', codec=JSON_CODEC
+        )
+
+        @property
+        def in_durable_context(self) -> bool:
+            return True  # pragma: no cover
+
+        def get_durable_operation_backend(self) -> Any:
+            raise NotImplementedError  # pragma: no cover
+
+    with pytest.raises(UserError) as error:
+        Agent('test', capabilities=[MCP(local=server, id='docs', include_skills=True), Journal()])
+    assert str(error.value) == snapshot(
+        '`MCP` does not support durable execution with Journal: with `include_skills`, it lists and reads the MCP server skills in the run, outside a durable operation. Use it on an agent that runs outside the journal.'
+    )

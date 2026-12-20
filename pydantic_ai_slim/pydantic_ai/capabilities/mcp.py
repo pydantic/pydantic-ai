@@ -14,11 +14,15 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording
 
 from ._native_restrictions import NativeRestriction
+from .abstract import AbstractCapability
+from .combined import CombinedCapability
 from .native_or_local import NativeOrLocalTool
 
 if TYPE_CHECKING:
     # Imported lazily at runtime: `pydantic_ai.mcp` pulls in `fastmcp` and `mcp`, which would
     # otherwise dominate the time it takes to `import pydantic_ai`.
+    from pydantic_ai.agent import AbstractAgent
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.mcp import MCPHeadersFunc, MCPToolset, MCPToolsetClient
     from pydantic_ai.messages import Authority
 
@@ -98,13 +102,16 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     """
 
     include_skills: bool = False
-    """Whether to give the model the skills the server publishes, through a `load_mcp_skill` tool.
+    """Whether to offer the skills the server publishes, each as a deferred capability the model loads.
 
-    Off by default. See [`MCPToolset.include_skills`][pydantic_ai.mcp.MCPToolset.include_skills].
-    With `allowed_tools`, list `'load_mcp_skill'` too.
+    Off by default. Servers publish skills through the MCP [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview),
+    which needs FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and the
+    `mcp-skills` optional group. The skills are listed at the start of each run, and a skill's instructions,
+    which the server writes, carry this capability's authority, like `include_instructions`. See
+    [Server skills](../capabilities/mcp.md#server-skills).
 
-    Applies to the local toolset the capability builds, like `include_instructions`. Native MCP doesn't
-    carry skills.
+    Needs an `id`, which names the skills, and a local toolset the capability builds, from `url=` or a
+    non-toolset `local=` input. Not with `defer_loading`, or under durable execution.
     """
 
     _telemetry_url_derived_id: str | None = field(init=False, repr=False, compare=False, default=None)
@@ -185,16 +192,11 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             and not isinstance(local, AbstractToolset)
             and not callable(local)
         ):
-            from pydantic_ai.mcp import MCPToolset
-
             # Stamp the derived id so this leaf can be used with durable execution too. `self.url` is
             # usually `None` here (the input carries its own connection), so the id comes from an
             # explicit `id=` or a native `MCPServerTool`, matching the `_build_local` URL path.
-            local = MCPToolset(
-                local,
-                include_instructions=include_instructions,
-                include_skills=include_skills,
-                id=self._derive_id(self.url),
+            local = _toolset_class(include_skills)(
+                local, include_instructions=include_instructions, id=self._derive_id(self.url)
             )
             # Without a URL of its own the capability has no marker to give, so a client or transport the
             # toolset derived its `id` from keeps the toolset's own.
@@ -346,23 +348,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
 
         try:
             # `MCPToolset` infers SSE vs Streamable HTTP from the URL.
-            from pydantic_ai.mcp import MCPToolset
-
-            # Stamp the derived id onto the local toolset so it can be used with durable execution
-            # (which wraps leaf toolsets by `id`). `url` is always concrete here, so derivation from
-            # it succeeds even when `self.url` is `None` (the `local='https://…'` override path).
-            toolset = MCPToolset(
-                url,
-                headers=local_headers,
-                include_instructions=self.include_instructions,
-                include_skills=self.include_skills,
-                id=self._derive_id(url),
-            )
-            if self.id is None and not isinstance(self.native, MCPServerTool):
-                toolset._telemetry_url_derived_id = toolset.id  # pyright: ignore[reportPrivateUsage]
-            else:
-                toolset._telemetry_url_derived_id = self._telemetry_url_derived_id  # pyright: ignore[reportPrivateUsage]
-            return toolset
+            toolset_class = _toolset_class(self.include_skills)
         except ImportError as e:
             raise UserError(
                 'Please install the `mcp` package to run MCP servers locally, you can use the '
@@ -370,6 +356,47 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 'For native-only MCP (no local — no extra needed), pass '
                 "`MCP(url='…', native=True, local=False)`."
             ) from e
+        # Stamp the derived id onto the local toolset so it can be used with durable execution
+        # (which wraps leaf toolsets by `id`). `url` is always concrete here, so derivation from
+        # it succeeds even when `self.url` is `None` (the `local='https://…'` override path).
+        toolset = toolset_class(
+            url, headers=local_headers, include_instructions=self.include_instructions, id=self._derive_id(url)
+        )
+        if self.id is None and not isinstance(self.native, MCPServerTool):
+            toolset._telemetry_url_derived_id = toolset.id  # pyright: ignore[reportPrivateUsage]
+        else:
+            toolset._telemetry_url_derived_id = self._telemetry_url_derived_id  # pyright: ignore[reportPrivateUsage]
+        return toolset
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        if self.include_skills:
+            # Checked before `for_agent` adds the capability that lists and reads the skills.
+            return 'with `include_skills`, it lists and reads the MCP server skills in the run, outside a durable operation'
+        return super().durable_unsupported_reason(spec)
+
+    def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> AbstractCapability[AgentDepsT]:
+        """Bring the server's skills along, with `include_skills`."""
+        bound = super().for_agent(agent)
+        if not self.include_skills:
+            return bound
+        from pydantic_ai._mcp_skills import MCPSkills, is_skills_toolset
+
+        if self.id is None:
+            raise UserError("MCP(include_skills=True) needs an `id` to name the server's skills. Pass `id='…'`.")
+        if self.defer_loading:
+            raise UserError(
+                'MCP(include_skills=True) offers each skill as a deferred capability, which a deferred capability '
+                "can't hold. Leave `defer_loading` off."
+            )
+        local = self.local
+        if not is_skills_toolset(local):
+            raise UserError(
+                'MCP(include_skills=True) reads skills through the local toolset it builds, which declares the Skills '
+                'extension. Pass `url=`, or the client, transport or server as `local=`, not a toolset or native MCP alone.'
+            )
+        prefix = self.id if self.tool_prefix is True else self.tool_prefix or None
+        skills = MCPSkills[AgentDepsT](local, server_id=self.id, tool_prefix=prefix)
+        return CombinedCapability([bound, skills.with_authority(self._effective_authority)])
 
     def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:
         if self._effective_authority != 'operator':
@@ -495,6 +522,17 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             include_skills=include_skills,
             defer_loading=defer_loading,
         )
+
+
+def _toolset_class(include_skills: bool) -> type[MCPToolset[Any]]:
+    """The toolset class to build: one whose client declares the Skills extension, with `include_skills`."""
+    if include_skills:
+        from pydantic_ai._mcp_skills import SkillsMCPToolset
+
+        return SkillsMCPToolset
+    from pydantic_ai.mcp import MCPToolset
+
+    return MCPToolset
 
 
 def _local_headers(authorization_token: str | None, headers: dict[str, str] | None) -> dict[str, str] | None:
