@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Literal, NamedTuple, Protocol
+from typing import Annotated, Literal, NamedTuple, Protocol
 from urllib.parse import quote, urlencode
 
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
@@ -30,7 +30,7 @@ from publish_douwebot_review import (
     REVIEW_ENGINES,
 )
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
 ReviewGate = Literal['douwebot', 'github-dir', 'dispositions', 'cooldown']
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
@@ -521,7 +521,19 @@ def _package_name(name: str) -> str:
     return normalized if _NORMALIZED_NAME.fullmatch(normalized) else json.dumps(normalized)
 
 
-Cutoff = bool | datetime | date | str
+def _accepted_cutoff(value: object) -> object:
+    """A cutoff in a form uv accepts: a bool, a string, a date or a datetime.
+
+    uv rejects any other type (a number, a list, a table) and drops the whole `[tool.uv]` table, so such a
+    value stays as a spelling `_later` cannot order and counts as later. Without this a lax parse reads `0`
+    as `False` and `2` as a datetime, and changing `false` to `0` passes the gate.
+    """
+    if value is None or isinstance(value, (bool, str, date, datetime)):
+        return value
+    return f'unreadable {json.dumps(value, sort_keys=True, default=str)}'
+
+
+Cutoff = Annotated[bool | datetime | date | str, BeforeValidator(_accepted_cutoff)]
 
 
 class _Cutoffs(BaseModel):

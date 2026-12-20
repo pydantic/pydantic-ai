@@ -135,6 +135,7 @@ from ._capability_loads import (
     deferred_capability_ids,
     keep_loaded_state,
     keep_lowered_instructions,
+    keep_surviving_parts,
     latest_compaction_index,
 )
 from ._capability_parts import has_capability_parts
@@ -1520,7 +1521,8 @@ def _keep_capability_loads(
 
     Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
     now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
-    them, which ends the kept tail after them.
+    them, which ends the kept tail after them. The capability parts that must survive compaction it dropped are added
+    again in the same place (see `CompactionSurvival`).
 
     The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
     compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
@@ -1530,6 +1532,7 @@ def _keep_capability_loads(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
+    messages = keep_surviving_parts(original, messages, kept_from=kept_from)
     if messages is not compacted:
         inserted = len(messages) - len(compacted)
         index = next(
@@ -5566,9 +5569,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request_context.messages = mirrored_messages
         try:
             # A load from code in `process_history` or `before_model_request` is recorded on the request being
-            # prepared, below.
-            with capability_load_window(
-                run_context.pending_messages, continues_suspended=self._resume_suspended is not None
+            # prepared, below. With a capability that screens what enters the request, what the hooks enqueue is
+            # recorded, so only that joins this request (see below).
+            holds_outside_enqueues = ctx.deps.root_capability._screens_request_input  # pyright: ignore[reportPrivateUsage]
+            with (
+                capability_load_window(
+                    run_context.pending_messages, continues_suspended=self._resume_suspended is not None
+                ),
+                _enqueue.recording_hook_enqueues(_enqueue.run_queue(run_context))
+                if holds_outside_enqueues
+                else nullcontext(None) as hook_enqueue_ids,
             ):
                 # Every capability processes the history before any `before_model_request` runs, so a processor
                 # sees persisted history, never what an earlier capability's hook added for this request only.
@@ -5592,9 +5602,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         persistent_messages_after_processing = len(ctx.state.message_history)
         # The drain capability ran ahead of the other hooks, so `'asap'` content a `before_model_request` hook
         # enqueued would wait for the next request. Delivering it now puts it in this request and in history with
-        # one call, which is what a request-scoped reminder needs.
+        # one call, which is what a request-scoped reminder needs. With a capability that screens what enters the
+        # request, only what the hooks enqueued themselves: content enqueued from outside while they ran (say, while an
+        # input guardrail awaited its verdict) was never screened, so it waits for the next request, whose hooks see it.
         if not _enqueue.resumes_suspended_response(processed_context):
-            processed_context = _enqueue.deliver_asap_messages(run_context, processed_context)
+            processed_context = _enqueue.deliver_asap_messages(
+                run_context, processed_context, enqueue_ids=hook_enqueue_ids
+            )
         # Content enqueued during a tool call replaces the request it went into with a copy. Keep this node on the
         # copy, so what's recorded on its request below, like the instructions sent, lands in history.
         self.request = _enqueue.run_queue(run_context).request_in_history(self.request)
@@ -8035,7 +8049,9 @@ def _keep_loaded_state_across_response_compaction(
     `_keep_capability_loads`). Restored when the next request is prepared rather than when the response is committed,
     which would put a request between the response's tool calls and their results, or after a final answer. A no-op
     once recorded. Returns the records ahead of `delivered`, the loads already on `request`: a discovery's reveal
-    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed.
+    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed. The capability parts that must
+    survive compaction it dropped go on `request` too, ahead of the records, unless a newer part of the same key is
+    on its way: on `request` already, or queued `'asap'`, which this step delivers once hooks run.
     """
     history = ctx.state.message_history
     index = latest_compaction_index(history)
@@ -8057,8 +8073,24 @@ def _keep_loaded_state_across_response_compaction(
         for part in message.parts
         if isinstance(part, _enqueue.CapabilityLoadRecord)
     ]
+    surviving = [
+        part
+        for message in keep_surviving_parts(
+            history[:index],
+            history,
+            kept_from=len(history),
+            upcoming=[
+                message
+                for pending in list(ctx.state.pending_messages)
+                if pending.priority == 'asap'
+                for message in pending.messages
+            ],
+        )
+        if isinstance(message, _messages.ModelRequest) and id(message) not in existing
+        for part in message.parts
+    ]
     kept = len(request.parts) - len(delivered)
-    request.parts = [*request.parts[:kept], *records, *request.parts[kept:]]
+    request.parts = [*request.parts[:kept], *surviving, *records, *request.parts[kept:]]
     return [*records, *delivered]
 
 
