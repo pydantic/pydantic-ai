@@ -791,7 +791,7 @@ jobs:
   # version-specific miss is low-impact and easy to repair, while multiplying this job across
   # the support matrix would recreate much of the CI cost this reduced path avoids.
   # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests,
-  # so this job runs every test that reads the docs pages (#18929).
+  # so this job also runs the root tests that check the docs pages themselves (#18929).
   # The core skill's Markdown counts as docs here, so this job also lints its examples.
   docs-only:
     name: docs-only checks on Python 3.13
@@ -839,6 +839,8 @@ jobs:
           tests/test_docs_navigation.py
           tests/test_docs_comparison_counts.py
           tests/test_docs_model_aliases.py
+          tests/test_docs_skip_reasons.py
+          tests/test_skill_references.py
           tests/harness/test_docs_installation.py
           tests/harness/test_docs_parity.py
           tests/harness/test_doc_snippets.py
