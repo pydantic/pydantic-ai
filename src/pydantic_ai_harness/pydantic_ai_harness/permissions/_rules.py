@@ -7,9 +7,11 @@ import ntpath
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
+from enum import Enum
 from fnmatch import fnmatchcase
+from pathlib import PurePath
 from typing import Any, Generic, Literal, NamedTuple, Required
 
 from typing_extensions import TypedDict, TypeIs
@@ -71,7 +73,19 @@ class PermissionRule(Generic[AgentDepsT]):
     """
 
     args: Mapping[str, str] = field(default_factory=dict[str, str])
-    """Globs for string arguments by name, such as `{'path': 'docs/*'}`; a missing or non-string argument doesn't match.
+    """Globs for string arguments by name, such as `{'path': 'docs/*'}`; see below for missing and non-string ones.
+
+    A function tool's arguments are matched by their Python names, and only a string matches an `'allow'` rule. An
+    `'ask'` or `'deny'` rule also matches the text the model sent, which covers a parameter's alias and a value
+    validation turns into another type, such as a URL or a `Path`, and matches a path or an enum member by its string.
+
+    An `'ask'` or `'deny'` rule whose `tools` is a list of names raises `UserError` when the agent prepares its tools
+    if one of those tools is offered and its schema types one of these arguments as something other than a string,
+    since it would match none of that tool's calls. On a call to one of those tools, an argument no glob can match
+    and none of those tools declares counts as matching: a misspelled name, or an aliased parameter named by its
+    Python name whose value isn't text or `None`. A tool declares the names in its schema's `properties`, and any
+    name when its schema sets `additionalProperties` to anything but `false`; a named tool the step doesn't offer
+    declares any.
 
     An `'allow'` rule that globs a shell tool's command argument never matches: use `command` to allow commands.
 
@@ -415,13 +429,36 @@ def _command_rule(
     return deciders[0] if deciders else None
 
 
+def tool_names(rule: PermissionRule[Any]) -> Sequence[str] | None:
+    """The names `rule` selects its tools by, or `None` when it selects them by `'all'`, metadata or a predicate."""
+    tools = rule.tools
+    if tools == 'all' or callable(tools) or isinstance(tools, dict):
+        return None
+    return [tools] if isinstance(tools, str) else list(tools)
+
+
+def _text(rule: PermissionRule[Any], value: object) -> str | None:
+    """The string an argument is globbed as: a path's or a string enum's too for `'ask'` and `'deny'`, else `None`."""
+    if isinstance(value, str):
+        return value
+    if rule.verdict == 'allow':
+        return None
+    if isinstance(value, PurePath):
+        return str(value)
+    if isinstance(value, Enum) and isinstance(value.value, str):
+        return value.value
+    return None
+
+
 def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: bool) -> bool:
     """Whether a string argument matches `glob` as given and as a normalized path: both for `'allow'`, else either.
 
-    For `'ask'` and `'deny'` the glob also matches the end of a longer path, such as an absolute one. On Windows
-    paths and globs are compared case-insensitively, with `/` for separators.
+    For `'ask'` and `'deny'` the glob also matches the end of a longer path, such as an absolute one, and a path or
+    string enum argument is matched by its string. On Windows paths and globs are compared case-insensitively, with
+    `/` for separators.
     """
-    if not isinstance(value, str):
+    value = _text(rule, value)
+    if value is None:
         return False
     if len(value) > _GLOB_LIMIT:
         return rule.verdict != 'allow'
@@ -434,6 +471,27 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
     return any(fnmatchcase(form, glob) or fnmatchcase(form, f'*/{glob}') for form in forms)
 
 
+def _arg_holds(
+    rule: PermissionRule[Any],
+    name: str,
+    glob: str,
+    *,
+    args: Mapping[str, Any],
+    sent: Mapping[str, Any],
+    posix: bool,
+    takes: Callable[[PermissionRule[Any], str], bool],
+) -> bool:
+    """Whether a call's argument `name` matches `rule`'s `glob`; see `decide` for `sent` and `takes`."""
+    value = args.get(name)
+    if rule.verdict == 'allow':
+        return _arg_matches(rule, value, glob, posix=posix)
+    if _arg_matches(rule, value, glob, posix=posix) or _arg_matches(rule, sent.get(name), glob, posix=posix):
+        return True
+    # No glob can match this argument, so the rule could never fire on this tool; a parameter left at `None` still can.
+    unmatchable = name not in sent and _text(rule, value) is None and (name not in args or value is not None)
+    return unmatchable and tool_names(rule) is not None and not takes(rule, name)
+
+
 def decide(
     rules: Sequence[PermissionRule[Any]],
     *,
@@ -441,11 +499,18 @@ def decide(
     command_arg: str | None,
     args: Mapping[str, Any],
     posix: bool,
+    sent: Mapping[str, Any],
+    takes: Callable[[PermissionRule[Any], str], bool],
     strict: bool = False,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
 
     With `strict`, as for managed rules, a deny matched only inside quoted text in `command` stays a deny.
+
+    An ask or deny rule also globs the value the model `sent`, which is the text of one validation turned into
+    another type, such as a URL, and holds a function tool parameter by its alias. One that names its tools also
+    matches on an argument no glob could match, missing or not text, that the model didn't send and that `takes`
+    says no tool the rule names declares: a misspelled name, or an aliased parameter named by its Python name.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
     With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
@@ -454,7 +519,10 @@ def decide(
         rule
         for rule in rules
         if not (rule.verdict == 'allow' and command_arg in rule.args)
-        and all(_arg_matches(rule, args.get(name), glob, posix=posix) for name, glob in rule.args.items())
+        and all(
+            _arg_holds(rule, name, glob, args=args, sent=sent, posix=posix, takes=takes)
+            for name, glob in rule.args.items()
+        )
     ]
     found = [rule for rule in applicable if rule.command is None]
     command_rules = [rule for rule in applicable if rule.command is not None]

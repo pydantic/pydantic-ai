@@ -495,7 +495,8 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
   user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
   these. `Memory`'s `MemorySnapshotPart` counts as
-  pinned too: harness strategies keep it (provider-native compaction drops it).
+  pinned too: harness strategies keep it, and core adds the latest one back after any other compaction,
+  provider-native included.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.
@@ -670,6 +671,8 @@ else the run raises `UserError`; the names `tool_search`, `tool_describe` and `t
 loses provider-side strict schema validation. Two merge into one (default `id='tool_bridge'`). It orders itself just inside `ToolSearch` and
 outside other wrappers (`SetToolMetadata`, `PrefixTools`); `CodeMode` wraps it. Recognize `tool_call` by its kind,
 `TOOL_CALL_KIND` (`tool_bridge.tool_call`, from `pydantic_ai_harness.tool_bridge`), not its name.
+With `defer_loading=True`, its wrapper is skipped until the model loads it: the agent's tools
+are offered directly, then move behind the dispatchers on the request after the load (moving the cached prefix once).
 
 ## LabelCrossModelHistory
 
@@ -714,8 +717,8 @@ capabilities = [
 
 `ConvertFiles` orders itself ahead of `FileUnderstanding` regardless of list order: a converted image is readable, so `FileUnderstanding` leaves it alone. Converted
 images are cached by content hash and target type (`max_cached`, `max_cached_bytes`, least recently used dropped first). Each
-conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
-`target_bytes` and `cache_hit`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
+conversion emits a `convert_file` span with `pydantic_ai.convert_files.source_media_type`, `target_media_type`, `source_bytes`,
+`target_bytes`, `cache_hit` and `outcome` (`converted` or `failed`); `error` only with `trace_include_content`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
 
 ## Media externalization (not a capability)
 

@@ -430,9 +430,7 @@ async def test_agent_spec_builds_a_read_only_ssh_workspace(tools: FakeRemoteTool
 
 
 async def test_authority_reaches_the_runs_workspace(tools: FakeRemoteTools, tmp_path: Path) -> None:
-    capability = SSHWorkspace(
-        'box', working_dir=str(tmp_path), read_only=True, authority='none', path_authority={'docs': 'user'}
-    )
+    capability = SSHWorkspace('box', working_dir=str(tmp_path), read_only=True, authority={'.': 'none', 'docs': 'user'})
     agent = Agent(TestModel(call_tools=['probe']), capabilities=[capability])
 
     @agent.tool
@@ -450,4 +448,4 @@ async def test_authority_reaches_the_runs_workspace(tools: FakeRemoteTools, tmp_
 
 def test_a_home_relative_path_authority_fails_at_construction(tools: FakeRemoteTools) -> None:
     with pytest.raises(UserError, match='`~` is not expanded'):
-        SSHWorkspace('box', path_authority={'~/.config/app': 'operator'})
+        SSHWorkspace('box', authority={'~/.config/app': 'operator'})
