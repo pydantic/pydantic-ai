@@ -9743,7 +9743,11 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
 
 
 async def test_agent_realtime_session_approved_tool_that_raises_records_who_approved_it() -> None:
-    """The failed return of an approved call that raised names its approver, as a successful one does."""
+    """The failed return of an approved call that raised names its approver, as a successful one does.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
     agent: Agent[None, str] = Agent()
 
     @agent.tool_plain(requires_approval=True)
