@@ -44,6 +44,7 @@ from pydantic_ai_harness import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS,
     CodeMode,
     FileSystem,
+    LocalStack,
     Permissions,
     PlanMode,
     Planning,
@@ -1063,8 +1064,6 @@ async def test_capability_authoring_denied_while_plan_mode_active(
 
 async def test_localstack_aws_cli_denied_while_plan_mode_active(tmp_path: Path) -> None:
     """`aws_cli` changes the emulated AWS environment, so it is denied while plan mode is active."""
-    from pydantic_ai_harness.localstack import LocalStack
-
     stub = tmp_path / 'aws'
     stub.write_text('#!/bin/sh\ntouch "$0.ran"\n')
     stub.chmod(0o755)
