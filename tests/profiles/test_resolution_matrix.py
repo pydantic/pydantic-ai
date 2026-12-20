@@ -1383,7 +1383,13 @@ def test_gateway_zai_glm_5_3_inline_defs():
     assert _normalize(TogetherProvider.model_profile('zai-org/GLM-5.3')) == expected
     assert _normalize(NebiusProvider.model_profile('zai-org/GLM-5.3')) == expected
     assert _normalize(VercelProvider.model_profile('zai/glm-5.3')) == expected
-    assert _normalize(LiteLLMProvider.model_profile('zai-org/GLM-5.3')) == expected
+    assert _normalize(LiteLLMProvider.model_profile('zai-org/GLM-5.3')) == snapshot(
+        {
+            'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+            'may_tokenize_special_tokens_in_content': True,
+            'openai_chat_reports_cost': True,
+        }
+    )
     assert _normalize(OpenAICompatibleProvider.model_profile('zai-org/GLM-5.3')) == expected
 
     fireworks_expected = snapshot(
@@ -3749,6 +3755,7 @@ def test_litellm_openai_gpt():
             'omits_handoff_evidence': True,
             'ignores_stated_runtime_constraints': True,
             'may_tokenize_special_tokens_in_content': False,
+            'openai_chat_reports_cost': True,
         }
     )
 
@@ -3796,6 +3803,7 @@ def test_litellm_openai_gpt():
                         }
                     ),
                     'may_tokenize_special_tokens_in_content': False,
+                    'openai_chat_reports_cost': True,
                 }
             ),
             id='gemini',
@@ -3839,6 +3847,7 @@ def test_litellm_openai_gpt():
                         }
                     ),
                     'may_tokenize_special_tokens_in_content': False,
+                    'openai_chat_reports_cost': True,
                 }
             ),
             id='vertex_ai-gemini',
@@ -3889,6 +3898,7 @@ def test_litellm_openai_gpt():
                     ),
                     'tool_deferral_mode': 'standalone',
                     'may_tokenize_special_tokens_in_content': False,
+                    'openai_chat_reports_cost': True,
                 }
             ),
             id='vertex_ai-claude',
@@ -3929,6 +3939,7 @@ def test_litellm_magistral():
             'supports_thinking': True,
             'thinking_always_enabled': True,
             'may_tokenize_special_tokens_in_content': True,
+            'openai_chat_reports_cost': True,
         }
     )
 
@@ -3949,6 +3960,7 @@ def test_litellm_mistral_small_latest():
             ),
             'tool_call_id_length': 9,
             'may_tokenize_special_tokens_in_content': True,
+            'openai_chat_reports_cost': True,
         }
     )
 
@@ -4393,7 +4405,10 @@ def test_openai_compatible_vendor_family(model_name: str, expected: dict[str, An
     """
     profile = OpenAICompatibleProvider.model_profile(model_name)
     assert _normalize(profile) == expected
-    assert LiteLLMProvider.model_profile(model_name) == profile
+    assert _normalize(LiteLLMProvider.model_profile(model_name)) == {
+        **_normalize(profile),
+        'openai_chat_reports_cost': True,
+    }
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -6211,7 +6226,11 @@ def test_openai_compatible_open_weight_family(model_name: str, thinking: dict[st
     default = _normalize(OpenAICompatibleProvider.model_profile('nvidia/nemotron-mini-4b-instruct'))
     profile = OpenAICompatibleProvider.model_profile(model_name)
     assert _normalize(profile) == default | thinking
-    assert LiteLLMProvider.model_profile(model_name) == profile
+    assert _normalize(LiteLLMProvider.model_profile(model_name)) == {
+        **default,
+        **thinking,
+        'openai_chat_reports_cost': True,
+    }
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
