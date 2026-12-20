@@ -74,6 +74,7 @@ from pydantic_ai.messages import (
     CapabilityPartRendering,
     CapabilitySource,
     CompactionPart,
+    CompactionSurvival,
     DataCapabilityPart,
     FilePart,
     ImportedSource,
@@ -280,6 +281,15 @@ def test_shadowing_a_base_field_is_refused() -> None:
         @dataclass(kw_only=True)
         class Shadow(DataCapabilityPart, namespace='ok', tag='x'):
             source: str  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+def test_a_kind_cannot_declare_its_own_compaction_survival_field() -> None:
+    """`compaction_survival` stores a part's survival policy, so a kind's own field by that name is refused."""
+    with pytest.raises(UserError, match='reserved for the part envelope: compaction_survival'):
+
+        @dataclass(kw_only=True)
+        class Odds(DataCapabilityPart, namespace='ok', tag='x'):
+            compaction_survival: float = 0.5  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 def test_duplicate_kind_is_refused() -> None:
@@ -983,6 +993,13 @@ def _with_kind(rendered: Sequence[object], kind: str) -> list[object]:
     return json.loads(json.dumps(rendered).replace('test_parts.task_report', kind))
 
 
+def test_message_json_schema_names_each_capability_part_kind_once() -> None:
+    """Each capability part kind is one `$defs` entry under its class name, the same in every process."""
+    defs = ModelMessagesTypeAdapter.json_schema()['$defs']
+    assert [name for name in defs if re.search(r'_\d+$', name) or 'compaction_survival' in name] == []
+    assert {'StatePart', '_CapabilityContentPart', '_CapabilityInstructionPart'} <= set(defs)
+
+
 def test_kind_defined_after_the_schema_was_built_loads_as_itself() -> None:
     """A message schema built before a kind was defined still validates and dumps that kind as its own class."""
     adapter = TypeAdapter(list[ModelMessage], config=ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'))
@@ -1014,6 +1031,128 @@ def test_envelope_field_cannot_be_an_attribute() -> None:
         @dataclass(kw_only=True)
         class Bad(DataCapabilityPart, namespace='ok', tag='x', attributes=('content',)):
             pass
+
+
+# Surviving compaction
+
+
+@dataclass(kw_only=True)
+class BoardPart(
+    DataCapabilityPart[str],
+    namespace='test_parts',
+    tag='board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board', 'column')),
+):
+    board: str
+    column: int
+
+
+def test_keep_latest_by_is_stamped_on_each_part_and_inherited() -> None:
+    @dataclass(kw_only=True)
+    class ArchivedBoardPart(BoardPart, name='archived_board'):
+        pass
+
+    @dataclass(kw_only=True, slots=True)
+    class SlottedSurvivorPart(
+        DataCapabilityPart,
+        namespace='test_slots',
+        tag='slotted_survivor',
+        compaction_survival=CompactionSurvival(keep_latest_by=()),
+    ):
+        pass
+
+    @dataclass(kw_only=True)
+    class LatestNudgePart(
+        InstructionCapabilityPart, namespace='test_parts', compaction_survival=CompactionSurvival(keep_latest_by=())
+    ):
+        pass
+
+    expected = CompactionSurvival(keep_latest_by=('board', 'column'))
+    assert BoardPart(content='x', source=OperatorSource(), board='b', column=1).compaction_survival == expected
+    assert ArchivedBoardPart(content='x', source=OperatorSource(), board='b', column=1).compaction_survival == expected
+    assert SlottedSurvivorPart(content='x', source=OperatorSource()).compaction_survival == CompactionSurvival(
+        keep_latest_by=()
+    )
+    assert LatestNudgePart(content='Be brief.', source=OperatorSource()).compaction_survival == CompactionSurvival(
+        keep_latest_by=()
+    )
+    # A kind without a policy has none, and serializes as it did before policies existed.
+    assert report().compaction_survival is None
+    assert (
+        'compaction_survival'
+        not in ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[report()])])[0]['parts'][0]
+    )
+
+
+def test_keep_latest_by_round_trips_with_the_part_whether_or_not_its_kind_is_imported() -> None:
+    part = BoardPart(content='Two cards.', source=OperatorSource(), board='b', column=1)
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
+    assert dumped[0]['parts'][0]['compaction_survival'] == {'keep_latest_by': ['board', 'column']}
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
+
+    dumped[0]['parts'][0]['kind'] = 'elsewhere.board'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.board'"):
+        loaded = ModelMessagesTypeAdapter.validate_python(dumped)
+    unknown = loaded[0].parts[0]
+    assert isinstance(unknown, UnknownCapabilityPart)
+    assert unknown.compaction_survival == CompactionSurvival(keep_latest_by=('board', 'column'))
+    assert ModelMessagesTypeAdapter.dump_python(loaded, mode='json') == dumped
+
+
+def test_compaction_survival_requires_keep_latest_by() -> None:
+    with pytest.raises(TypeError, match=r"missing 1 required keyword-only argument: 'keep_latest_by'"):
+        CompactionSurvival()  # pyright: ignore[reportCallIssue]
+
+
+def test_keep_latest_by_must_name_declared_fields() -> None:
+    with pytest.raises(UserError, match=r"keeps its latest part per 'content', but declares no such field"):
+
+        @dataclass(kw_only=True)
+        class Envelope(
+            DataCapabilityPart,
+            namespace='ok',
+            tag='x',
+            compaction_survival=CompactionSurvival(keep_latest_by=('content',)),
+        ):
+            pass
+
+    with pytest.raises(UserError, match=r"not a string: pass `keep_latest_by=\('board',\)`"):
+
+        @dataclass(kw_only=True)
+        class Bare(
+            DataCapabilityPart,
+            namespace='ok',
+            tag='x',
+            compaction_survival=CompactionSurvival(keep_latest_by='board'),  # pyright: ignore[reportArgumentType]
+        ):
+            board: str
+
+    with pytest.raises(UserError, match=r'takes `compaction_survival` as a `CompactionSurvival`'):
+
+        @dataclass(kw_only=True)
+        class Unwrapped(  # pyright: ignore[reportGeneralTypeIssues]
+            DataCapabilityPart,
+            namespace='ok',
+            tag='x',
+            compaction_survival=('board',),  # pyright: ignore[reportArgumentType]
+        ):
+            board: str
+
+
+def test_keep_latest_by_needs_key_values_and_conversation_scope() -> None:
+    @dataclass(kw_only=True)
+    class ScopedNudgePart(
+        InstructionCapabilityPart,
+        namespace='test_parts',
+        compaction_survival=CompactionSurvival(keep_latest_by=('topic',)),
+    ):
+        topic: object = None
+
+    with pytest.raises(UserError, match=r'keeps its latest part per `topic`, so it must be a string or an integer'):
+        ScopedNudgePart(content='Be brief.', source=OperatorSource(), topic=['a'])
+    with pytest.raises(UserError, match=r"keeps its latest part across compaction, so it can't have `scope='request'`"):
+        ScopedNudgePart(content='Be brief.', source=OperatorSource(), scope='request')
 
 
 def test_unknown_kind_without_rendering_renders_as_data_of_its_kind() -> None:

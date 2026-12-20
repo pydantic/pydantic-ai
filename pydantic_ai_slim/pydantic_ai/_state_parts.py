@@ -456,8 +456,23 @@ def record_state(
         if _needs_statement(part, visible.values.statements.get(key), visible.parts.get(key), live=key in live)
     ]
     for target in targets:
-        target.parts = [*target.parts, *changes]
+        target.parts = placed(target.parts, changes)
     return changes
+
+
+def placed(parts: Sequence[ModelRequestPart], statements: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
+    """`parts` with `statements` added where each one's `placement` puts it.
+
+    A `'before_prompt'` statement goes right before the first `UserPromptPart`, after the instructions and system
+    prompts that open the request, and an `'append'` one at the end. Without a user prompt, as in a request that
+    carries tool results, every statement goes at the end, in order.
+    """
+    prompt_at = next((i for i, part in enumerate(parts) if isinstance(part, UserPromptPart)), None)
+    if prompt_at is None:
+        return [*parts, *statements]
+    before = [part for part in statements if isinstance(part, StatePart) and part.placement == 'before_prompt']
+    after = [part for part in statements if not (isinstance(part, StatePart) and part.placement == 'before_prompt')]
+    return [*parts[:prompt_at], *before, *parts[prompt_at:], *after]
 
 
 def _owner_gone(capability_id: str | None, owners: Collection[str] | None) -> bool:
@@ -514,7 +529,7 @@ def record_enqueued_state(
         )
     ]
     for target in targets:
-        target.parts = [*target.parts, *changes]
+        target.parts = placed(target.parts, changes)
     return emptied
 
 
@@ -651,7 +666,9 @@ def restate_state_hooks_dropped(
         again = _fresh(last, content=None if last.withdrawn else last.content)
         if _needs_statement(again, visible.values.statements.get(key), visible.parts.get(key), live=False):
             changes.append(again)
-    _state.record_on(targets, changes)
+    if changes:
+        for target in targets:
+            target.parts = placed(target.parts, changes)
 
 
 def record_state_after_compaction(
@@ -918,6 +935,9 @@ def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
 _STATE_FIELDS = frozenset(f.name for f in fields(StatePart)) - frozenset(f.name for f in fields(UnknownCapabilityPart))
 """The fields a `StatePart` has on top of every capability part's, which an unknown part keeps in its `data`."""
 
+_OPTIONAL_STATE_FIELDS = frozenset({'placement'})
+"""The `_STATE_FIELDS` a statement stored before they existed lacks, which take their defaults."""
+
 
 def _revived(part: ModelRequestPart) -> ModelRequestPart:
     """`part` as the statement it records, if it's one of a `StatePart` kind this process hasn't imported.
@@ -929,7 +949,7 @@ def _revived(part: ModelRequestPart) -> ModelRequestPart:
         not isinstance(part, UnknownCapabilityPart)
         or part.data is None
         or part.data.get('base_kind') != _BASE_KIND
-        or not _STATE_FIELDS <= part.data.keys()
+        or not _STATE_FIELDS - _OPTIONAL_STATE_FIELDS <= part.data.keys()
         or not isinstance(part.content, str | StructuredContent)
     ):
         return part
@@ -939,6 +959,7 @@ def _revived(part: ModelRequestPart) -> ModelRequestPart:
         base_hash=part.data['base_hash'],
         change=part.data['change'],
         on_change=part.data['on_change'],
+        placement=part.data.get('placement', 'before_prompt'),
         withdrawn=part.data['withdrawn'],
         description=part.data.get('description'),
         source=part.source,

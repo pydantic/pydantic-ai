@@ -40,7 +40,6 @@ from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
     QueueChangeMethod,
@@ -55,6 +54,7 @@ from ._run_durability import RunDurability
 from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
+from .messages import PendingMessagePlacement
 
 _DurableOperationDispatch = Callable[
     ['RunContext[Any]', tuple[Any, ...], dict[str, Any]],
@@ -1567,6 +1567,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     system prompts keep `'append'`, since a model with sealed system blocks reads a
                     request's own system prompts after the user's words, and so does plain user content,
                     which ahead of the user's prompt would read as the user speaking.
+                A [`StatePart`][pydantic_ai.messages.StatePart] can be placed `'before_prompt'` too. This
+                argument decides where an enqueued one lands; its own
+                [`placement`][pydantic_ai.messages.StatePart.placement] applies to the statements recorded from
+                `get_state()` and the `state` decorators.
 
         Returns:
             The `enqueue_id` of the queued message, echoed on the
