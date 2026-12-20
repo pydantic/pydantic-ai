@@ -3714,7 +3714,7 @@ def test_a_request_a_capability_at_none_appends_to_the_runs_history_from_a_node_
     capability = _AppendsInARunHook(hook, then_raise=True, id='plugin').with_authority('none')
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
     with capture_run_messages() as messages:
-        with pytest.raises(ValueError, match='Not this one.'):
+        with pytest.raises(ValueError, match=r'Not this one\.'):
             Agent(model, capabilities=[capability]).run_sync('Run the tests.')
     _assert_approval_held(_request_parts(messages))
 
@@ -3795,7 +3795,7 @@ def test_a_request_a_capability_appends_to_the_runs_history_from_an_error_hook_i
     capability = _AppendsInAnErrorHook(hook, then_raise, id='plugin').with_authority(ceiling)
     agent = Agent(_fails_once(), capabilities=[capability])
     with capture_run_messages() as messages:
-        with pytest.raises(ValueError, match='The model is down.') if then_raise else nullcontext():
+        with pytest.raises(ValueError, match=r'The model is down\.') if then_raise else nullcontext():
             agent.run_sync('Run the tests.')
     parts = _request_parts(messages)
     if ceiling == 'operator':
