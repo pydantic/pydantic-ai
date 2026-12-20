@@ -766,8 +766,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     incremental: bool = True
     """When `True`, feed any existing summary from a prior compaction back as an anchored
     `<previous-summary>` block with an update instruction (preserve still-true, remove stale,
-    merge new, carry the user's requirements over until they lift or replace one) so it is
-    updated in place rather than re-summarized -- avoiding
+    merge new, and, when the summary prompt has a Requirements section, carry the user's
+    requirements over until they lift or replace one) so it is updated in place rather than
+    re-summarized -- avoiding
     summary-of-summary decay.
     """
 
