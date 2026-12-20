@@ -44,7 +44,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
-from pydantic_ai.toolsets._capability_owned import capability_wrapper_toolset
+from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -453,8 +453,9 @@ async def prepared_toolset(
     ctx._in_flight = registry  # pyright: ignore[reportPrivateUsage]
     run_capability = await capability.for_run(ctx)
     ctx.capabilities = {'code_mode': run_capability}
-    root = capability_wrapper_toolset(run_capability, FunctionToolset[None](tools=tools))
-    assert root is not None
+    wrapper = run_capability.get_wrapper_toolset(FunctionToolset[None](tools=tools))
+    assert isinstance(wrapper, CodeModeToolset)
+    root = _RunAsCapability(wrapped=wrapper, capability=run_capability)
     try:
         async with root:
             manager = await ToolManager(toolset=root).for_run_step(ctx)
@@ -466,6 +467,26 @@ async def prepared_toolset(
             yield run_capability, active, ctx, run_code
     finally:
         await registry._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
+
+
+@dataclass
+class _RunAsCapability(WrapperToolset[None]):
+    """Runs a capability's wrapper toolset as the capability's own code, as a run does, but not its tool calls.
+
+    A run attributes the wrapper's `for_run`, `for_run_step` and `get_tools` to the capability that returned it, so
+    `run_code` is attributed to `CodeMode`. A tool call is attributed through its tool's `capability_id` instead.
+    """
+
+    capability: AbstractCapability[None]
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+        return await super().for_run(ctx.attributed_to(self.capability))
+
+    async def for_run_step(self, ctx: RunContext[None]) -> AbstractToolset[None]:
+        return await super().for_run_step(ctx.attributed_to(self.capability))
+
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        return await super().get_tools(ctx.attributed_to(self.capability))
 
 
 async def observe(capability: CodeMode[None], ctx: RunContext[None], events: Sequence[AgentStreamEvent]) -> None:
