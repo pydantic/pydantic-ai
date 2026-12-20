@@ -358,6 +358,13 @@ ROLE_SITES: dict[Site, str] = {
         "UNVERIFIED: maps the browser-use sub-agent's own `SystemMessage` 1:1; browser-use keeps page state in user "
         'messages, which was not checked against its source (the package is not installed here)'
     ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint', SYSTEM_PART): (
+        "builds a fixed `'probe'` message only to fingerprint how the search index derives its keys; it is never sent"
+    ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#2', SYSTEM_PART): (
+        'builds a fixed probe of a compaction summary only to fingerprint how the search index derives its keys; it '
+        'is never sent'
+    ),
     (HARNESS + 'tool_output_limits/_payload.py', 'measure', SYSTEM_PART): (
         'builds a throwaway request only to estimate tokens of `text`; it is never sent'
     ),

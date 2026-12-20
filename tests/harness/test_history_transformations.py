@@ -98,11 +98,6 @@ from .capability_runs import (
 
 with try_import():
     from pydantic_ai.ui.ag_ui import AGUIAdapter
-    from pydantic_ai.ui.ag_ui._utils import (
-        DEFAULT_AG_UI_VERSION,
-        ENCRYPTED_VALUE_VERSION,
-        parse_ag_ui_version,
-    )
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 Transformation = Literal[
@@ -303,22 +298,6 @@ async def _vercel_ai(native: NativeRun, directory: Path) -> list[ModelMessage]:
     return VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(native.messages))
 
 
-def _ag_ui_exempt() -> dict[str, Exempt]:
-    """Below ag-ui-protocol 0.1.11 a typed tool return reloads as its base `ToolReturnPart`, as the adapter warns.
-
-    There's no `encrypted_value` field to carry the part's kind, so only the cases whose tools return typed parts
-    are affected, and only on the kept-unchanged and nothing-new checks.
-    """
-    if not ui_imports_successful() or parse_ag_ui_version(DEFAULT_AG_UI_VERSION) >= ENCRYPTED_VALUE_VERSION:
-        return {}
-    known = Known(
-        'ag-ui-protocol < 0.1.11 has no `encrypted_value`, so a typed tool return reloads as `ToolReturnPart`: '
-        'https://github.com/pydantic/pydantic-ai/issues/16674',
-        checks=frozenset({'kept_unchanged', 'nothing_new'}),
-    )
-    return dict.fromkeys(('Coder', 'ComputerUse', 'DeduplicateFileReads', 'FileSystem', 'RepoContext'), known)
-
-
 async def _ag_ui(native: NativeRun, directory: Path) -> list[ModelMessage]:
     with warnings.catch_warnings():
         # The lowest supported ag-ui-protocol can't carry encrypted reasoning, which the adapter warns about.
@@ -396,7 +375,6 @@ _TRANSFORMS: dict[Transformation, Transform] = {
         # holds one.
         drops=_instruction_record,
         removes=_instruction_record,
-        exempt=_ag_ui_exempt(),
         functions=('pydantic_ai.ui.ag_ui._adapter.AGUIAdapter.load_messages',),
     ),
     'sub_agent_handoff': Transform(
@@ -452,7 +430,10 @@ def _matrix(check: Check) -> Iterator[ParameterSet]:
         for transformation, transform in transforms().items():
             marks: list[pytest.MarkDecorator] = []
             if (finding := _finding(transform, name, check)) is not None:
-                marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=finding.reason))
+                # No case has a known finding while the lowered probes keep typed returns out of the UI adapters.
+                marks.append(  # pragma: no cover
+                    pytest.mark.xfail(strict=True, raises=AssertionError, reason=finding.reason)
+                )
             if transformation in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
                 marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
             # Running the calls rewrites earlier history, or launches a kernel, as the case says.
@@ -818,6 +799,10 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         "leaves a rewrite key's replaced statements out of copies of the request a `before_model_request` hook built; "
         'the history stays as it is'
     ),
+    'pydantic_ai.capabilities.combined._HeldHandler._messages': (
+        'lists the messages a lowered `wrap_model_request` received and handed on, to check what it added to them; '
+        'the history stays as it is'
+    ),
     **dict.fromkeys(
         [
             'pydantic_ai.messages.narrow_message_parts',
@@ -860,6 +845,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     **dict.fromkeys(
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
+            'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',
         ],

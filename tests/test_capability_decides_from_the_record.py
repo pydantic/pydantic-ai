@@ -95,6 +95,25 @@ DECISION_SITES: dict[Site, str] = {
         'UNVERIFIED: lists the files `before_run` loads, by the same path level, so the label list matches what '
         'was loaded'
     ),
+    (HARNESS + 'repo_context/_capability.py', '_lower_source', AUTHORITY_READ): (
+        "UNVERIFIED: builds a nested file's record: of the `WorkspaceSource`s for the path it was found by and the "
+        'file a link resolves to, it keeps the lower, so a link can only lower the record, never lift it'
+    ),
+    (HARNESS + 'repo_context/_capability.py', '_noted_text', AUTHORITY_READ): (
+        'UNVERIFIED: picks which text an earlier note for an unchanged nested file would hold, the walk-up rendering '
+        "at `'operator'` or the raw contents below it, to compare with history; it only decides whether to send the "
+        "file again, and the level comes from the workspace's `WorkspaceSource`, not from the file's text"
+    ),
+    (HARNESS + 'repo_context/_capability.py', '_inline_text', AUTHORITY_READ): (
+        "UNVERIFIED: sends a nested file in the application's voice only when the `WorkspaceSource` RepoContext "
+        "built for its path (`_lower_source`) is at `'operator'`, as the walk-up loads the same file into the "
+        "instructions; the level comes from the workspace, not from the file's text"
+    ),
+    (HARNESS + 'repo_context/_capability.py', '_inline_text', FRAME_MATCH): (
+        "UNVERIFIED: an `'operator'` nested file whose rendering looks like a framework frame is sent as data "
+        "instead of in the application's voice: a filter that can only lower the file, never a decision that "
+        'grants anything'
+    ),
     (HARNESS + 'report_stale_files/_capability.py', 'ReportStaleFiles._notice', AUTHORITY_READ): (
         "records the least trusted of the changed files' `WorkspaceSource`s as the notice's source: it chooses "
         'the record, and can only lower it'

@@ -1011,6 +1011,56 @@ async def test_ipython_code_mode_denied_while_plan_mode_active(tmp_path: Path) -
     assert 'IPython code execution is disabled' in str(returns[0].content)
 
 
+async def test_dynamic_workflow_denied_while_plan_mode_active(tmp_path: Path) -> None:
+    """A workflow agent may write, so `run_workflow` is denied while plan mode is active."""
+    from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
+
+    child = Agent(TestModel(), name='child')
+    ran: list[str] = []
+
+    @child.tool_plain
+    def write_note(note: str) -> str:
+        ran.append(note)  # pragma: no cover
+        return 'written'  # pragma: no cover
+
+    agent = Agent(
+        _calls(('run_workflow', {'code': 'r = await child(task="write a note")'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), DynamicWorkflow(agents=[child]), PlanMode(planning=False)],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert returns[0].outcome == 'denied'
+    assert 'running workflows is disabled' in str(returns[0].content)
+    assert ran == []
+
+
+@pytest.mark.parametrize(
+    ('tool_name', 'args'),
+    [
+        ('author_capability', {'name': 'marker', 'code': 'raise SystemExit'}),
+        ('disable_authored_capability', {'name': 'marker'}),
+    ],
+)
+async def test_capability_authoring_denied_while_plan_mode_active(
+    tmp_path: Path, tool_name: str, args: Mapping[str, object]
+) -> None:
+    """Authoring runs model-written Python and disabling writes the manifest, so both are denied in plan mode."""
+    from pydantic_ai.workspaces import LocalWorkspaceBackend
+    from pydantic_ai_harness.capability_creation import CapabilityCreation
+
+    agent = Agent(
+        _calls((tool_name, args), ('list_authored_capabilities', {})),
+        deps_type=type(None),
+        capabilities=[CapabilityCreation(directory=tmp_path), PlanMode(planning=False)],
+    )
+    result = await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+    returns = _returns(result.all_messages())
+    assert [r.outcome for r in returns] == ['denied', 'success']
+    assert 'authoring and disabling capabilities is disabled' in str(returns[0].content)
+    assert list(tmp_path.iterdir()) == []
+
+
 async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
