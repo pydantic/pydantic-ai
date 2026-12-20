@@ -387,11 +387,11 @@ def _all_extras_test_paths(route: str, shard: object) -> str:
         return ''
     if shard != 1:
         return 'tests/harness tests/pax'
-    # The root tests that read the Harness source, skills or docs, which no other job on this route runs (#18929).
+    # The root tests that read the Harness source or skills, which no other job on this route runs (#18929).
     return (
         'tests/harness tests/pax tests/test_role_sites.py tests/test_no_direct_model_calls.py '
         'tests/test_capability_decides_from_the_record.py tests/test_download_guard.py '
-        'tests/test_skill_references.py tests/test_docs_navigation.py'
+        'tests/test_skill_references.py'
     )
 
 

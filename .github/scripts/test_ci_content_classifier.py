@@ -785,6 +785,9 @@ def test_docs_only_job_runs_docs_and_skill_example_tests():
         'tests/harness/test_docs_installation.py',
         'tests/test_docs_parity.py',
         'tests/test_docs_navigation.py',
+        # They read the docs pages, which a harness-only change can edit (#18929).
+        'tests/test_docs_comparison_counts.py',
+        'tests/test_docs_model_aliases.py',
         'tests/harness/test_docs_parity.py',
         'tests/harness/test_doc_snippets.py',
         'tests/harness/test_workspace_quickstarts.py',

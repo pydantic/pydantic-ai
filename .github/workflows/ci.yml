@@ -790,7 +790,8 @@ jobs:
   # Documentation examples are runtime-checked on one representative Python version. A
   # version-specific miss is low-impact and easy to repair, while multiplying this job across
   # the support matrix would recreate much of the CI cost this reduced path avoids.
-  # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests.
+  # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests,
+  # so this job runs every test that reads the docs pages (#18929).
   # The core skill's Markdown counts as docs here, so this job also lints its examples.
   docs-only:
     name: docs-only checks on Python 3.13
@@ -836,6 +837,8 @@ jobs:
           tests/test_examples.py
           tests/test_docs_parity.py
           tests/test_docs_navigation.py
+          tests/test_docs_comparison_counts.py
+          tests/test_docs_model_aliases.py
           tests/harness/test_docs_installation.py
           tests/harness/test_docs_parity.py
           tests/harness/test_doc_snippets.py
@@ -1165,9 +1168,9 @@ jobs:
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
   # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
-  # root of `tests/` that read the Harness source, its bundled skills or its docs pages, which such a
-  # change can break and no other job on its route runs (#18929). They only read files, so once per
-  # version is enough.
+  # root of `tests/` that read the Harness source or its bundled skills, which such a change can
+  # break and no other job on its route runs (#18929). They only read files, so once per version is
+  # enough.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
@@ -1212,7 +1215,7 @@ jobs:
       TEST_PATHS: >-
         ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
         tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
-        tests/test_download_guard.py tests/test_skill_references.py tests/test_docs_navigation.py'
+        tests/test_download_guard.py tests/test_skill_references.py'
         || 'tests/harness tests/pax') || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
