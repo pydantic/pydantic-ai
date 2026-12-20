@@ -2081,9 +2081,8 @@ def _native_tool_copy(tool: AbstractNativeTool) -> AbstractNativeTool:
     """
     copied = copy(tool)
     for tool_field in fields(tool):
-        value = getattr(tool, tool_field.name)
-        if isinstance(value, list | dict):
-            setattr(copied, tool_field.name, deepcopy(value))
+        if isinstance(getattr(tool, tool_field.name), list | dict):
+            setattr(copied, tool_field.name, deepcopy(getattr(tool, tool_field.name)))
     return copied
 
 
