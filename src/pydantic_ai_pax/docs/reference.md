@@ -4988,7 +4988,10 @@ path: a file inside the workspace goes through, and one outside it asks first in
 permission mode, since a page can send an uploaded file to any site it may reach. In a
 `/workspace` sandbox conversation every upload asks first, since Chrome reads this machine's
 files, not the sandbox's.
-Settings saved for `cdp_browser` (or the retired Playwright `browser`) carry over automatically; `/plugins disable browser`
+Settings saved for `cdp_browser` carry over automatically; legacy Playwright `browser`
+declarations keep their settings (`chromium_sandbox` migrates to `chrome_sandbox`) but start
+disabled so you opt in explicitly with `/plugins enable browser` given `CDPBrowser`'s
+session-long browser state and workspace uploads in `full` mode. `/plugins disable browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`)
 of the launch directory and its ancestors into the agent's

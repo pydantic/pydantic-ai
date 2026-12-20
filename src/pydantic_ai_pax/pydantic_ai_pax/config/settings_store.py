@@ -39,6 +39,9 @@ _CURRENT_PACKAGE = re.compile(r'^pydantic_ai_pax(?=[.:]|$)')
 _LOGFIRE_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.logfire(?::\w+)?')
 _LOGFIRE_SERVICE_NAME = 'logfire-service-name'
 """The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
+_PLAYWRIGHT_BROWSER_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.browser(?::\w+)?')
+_DROP_CONFLICTING_PLAYWRIGHT_BROWSER = 'drop-conflicting-playwright-browser'
+"""The `applied_migrations` row recording that a retired Playwright `browser` row was dropped when `cdp_browser` existed."""
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
 MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
@@ -214,11 +217,7 @@ class SettingsStore:
             # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
             connection.execute('CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)')
             connection.execute('BEGIN IMMEDIATE')
-            if not connection.execute(
-                'SELECT 1 FROM applied_migrations WHERE name = ?', (_LOGFIRE_SERVICE_NAME,)
-            ).fetchone():
-                _migrate_logfire_service_name(connection)
-                connection.execute('INSERT INTO applied_migrations VALUES (?)', (_LOGFIRE_SERVICE_NAME,))
+            _run_migrations(connection)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -674,6 +673,35 @@ def _model_in_use(connection: sqlite3.Connection, name: str) -> bool:
     placeholders = ', '.join('?' * len(MODEL_PREFERENCES))
     rows = connection.execute(f'SELECT value_json FROM settings WHERE key IN ({placeholders})', MODEL_PREFERENCES)
     return any(_JSON.validate_json(row[0]) == name for row in rows)
+
+
+def _run_migrations(connection: sqlite3.Connection) -> None:
+    """Apply pending one-time data migrations inside the caller's transaction."""
+    for name, migrate in (
+        (_LOGFIRE_SERVICE_NAME, _migrate_logfire_service_name),
+        (_DROP_CONFLICTING_PLAYWRIGHT_BROWSER, _drop_conflicting_playwright_browser),
+    ):
+        if not connection.execute('SELECT 1 FROM applied_migrations WHERE name = ?', (name,)).fetchone():
+            migrate(connection)
+            connection.execute('INSERT INTO applied_migrations VALUES (?)', (name,))
+
+
+def _drop_conflicting_playwright_browser(connection: sqlite3.Connection) -> None:
+    """Drop a retired Playwright `browser` row when a `cdp_browser` row is also present.
+
+    Both plugins existed side by side before `cdp_browser` became `browser`; without this, `browser` would shadow
+    `cdp_browser` under `_PLUGIN_NAMES`. Custom plugins declared under `browser` (such as
+    `pydantic_ai_harness.playwright:PlaywrightBrowser`) are untouched.
+    """
+    if connection.execute('SELECT 1 FROM plugins WHERE id = ?', ('cdp_browser',)).fetchone() is None:
+        return
+    row = connection.execute('SELECT declaration FROM plugins WHERE id = ?', ('browser',)).fetchone()
+    if row is None:
+        return
+    factory = _saved_declaration(row[0]).get('factory')
+    if isinstance(factory, str) and _PLAYWRIGHT_BROWSER_FACTORY.fullmatch(factory):
+        connection.execute('DELETE FROM plugins WHERE id = ?', ('browser',))
+        connection.execute('DELETE FROM plugin_requirements WHERE id = ?', ('browser',))
 
 
 def _migrate_logfire_service_name(connection: sqlite3.Connection) -> None:

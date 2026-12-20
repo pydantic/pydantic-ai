@@ -3166,17 +3166,28 @@ in every permission mode.
 
 **Where it can go.** By default the browser refuses private, loopback, link-local,
 and other reserved addresses (`block_private_addresses: true`). Set
-`allowed_domains` to restrict navigation and page data requests to specific
-domains and their subdomains, or set `block_private_addresses: false` to reach a
-local dev server.
+`allowed_domains` to limit top-level navigation and page data requests (`fetch`,
+XHR, EventSource, `sendBeacon`, WebSocket) to specific domains and their
+subdomains, or set `block_private_addresses: false` to reach a local dev server.
+Neither setting is a security boundary: `allowed_domains` does not limit passive
+subresources (images, scripts, styles) or sub-frame documents, so a page can still
+send data out in those URLs, and speculative connections, `103 Early Hints`, and
+non-HTTP/WebSocket traffic remain outside the guard. See
+[Egress and SSRF](../pydantic_ai_harness/pydantic_ai_harness/cdp_browser/README.md#egress-and-ssrf)
+for everything the guard covers (including its local SOCKS5 proxies against DNS
+rebinding) and what it leaves open.
 
 **Untrusted pages.** [`/permissions`](docs/reference.md#permissions) holds every
 browser tool call for approval outside `full` mode and while plan mode is on.
 Chrome runs where Pax runs, including for a
-[`/workspace`](docs/reference.md#sandboxes-workspace) conversation, with its
-renderer sandbox on unless you set `chrome_sandbox: false`. Saved `cdp_browser`
-settings and legacy `chromium_sandbox` settings from earlier builds carry over
-automatically.
+[`/workspace`](docs/reference.md#sandboxes-workspace) conversation: pages load
+over this machine's network, not the sandbox's, so a server the model starts in
+the sandbox is out of the browser's reach. Chrome's renderer sandbox stays on
+unless you set `chrome_sandbox: false`. Saved `cdp_browser` settings carry over
+automatically; legacy Playwright `browser` declarations preserve their settings
+(migrating `chromium_sandbox` to `chrome_sandbox`) but start disabled so you opt
+in explicitly with `/plugins enable browser` given `CDPBrowser`'s session-long
+browser state and workspace uploads in `full` mode.
 
 ### `macroscope`: local code review through Macroscope
 
