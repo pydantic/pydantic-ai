@@ -1239,7 +1239,7 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(
                 'capability__workspace.call',
                 'capability__freehand_transcript.write_transcript',
-                *_workspace_steps(7),
+                *_workspace_steps(16),
                 'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
                 'capability__freehand_transcript.write_transcript',

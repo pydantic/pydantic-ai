@@ -950,6 +950,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.freehand._transcript.EditableTranscript._reject_edit',
             'pydantic_ai_harness.freehand._transcript.EditableTranscript.process_history',
             'pydantic_ai_harness.freehand._transcript._strip_request_scoped_parts',
+            'pydantic_ai_harness.freehand._transcript._strip_trusted_system_prompts',
             'pydantic_ai_harness.freehand._transcript._with_revert_note',
         ],
         'Freehand transcript sync writes/reads workspace JSON and sanitizes model-edited history with `sanitize_messages`',

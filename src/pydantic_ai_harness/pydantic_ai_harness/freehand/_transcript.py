@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     OperatorSource,
     OperatorText,
+    SystemPromptPart,
     ToolCallPart,
     ToolReturnPart,
     sanitize_messages,
@@ -86,6 +87,38 @@ def _strip_request_scoped_parts(messages: Sequence[ModelMessage]) -> list[ModelM
         if kept:
             cleaned.append(replace(message, parts=kept) if len(kept) != len(message.parts) else message)
     return cleaned
+
+
+def _leading_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+    """Trusted `SystemPromptPart`s on the conversation's opening request, preserved across model transcript edits."""
+    return (
+        [part for part in messages[0].parts if isinstance(part, SystemPromptPart)]
+        if messages and isinstance(messages[0], ModelRequest)
+        else []
+    )
+
+
+def _strip_trusted_system_prompts(
+    edited: list[ModelMessage],
+    trusted: Sequence[SystemPromptPart],
+) -> list[ModelMessage]:
+    """Remove exact copies of the run's trusted opening `SystemPromptPart`s before untrusted sanitization.
+
+    Unchanged server-authored system prompts are restored from trusted history after `sanitize_messages`, so
+    removing their exact copies avoids lowering them into duplicate user-level data while still letting
+    `sanitize_messages` lower any forged or modified `SystemPromptPart`.
+    """
+    if not trusted or not edited or not isinstance(edited[0], ModelRequest):
+        return edited
+    trusted_keys = {(part.content, part.dynamic_ref) for part in trusted}
+    remaining = [
+        part
+        for part in edited[0].parts
+        if not (isinstance(part, SystemPromptPart) and (part.content, part.dynamic_ref) in trusted_keys)
+    ]
+    if len(remaining) == len(edited[0].parts):
+        return edited
+    return [replace(edited[0], parts=remaining), *edited[1:]]
 
 
 def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
@@ -277,8 +310,9 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         if (problem := _validate_edited_messages(edited, tail)) is not None:
             return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
 
+        trusted_system_prompts = _leading_system_prompts(messages)
         sanitized = sanitize_messages(
-            edited,
+            _strip_trusted_system_prompts(edited, trusted_system_prompts),
             max_authority='user',
             strip_instructions=True,
             strip_compaction_parts=False,
@@ -294,6 +328,9 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         before_len = state.saved_len
         before_bytes = state.saved_bytes
         combined = [*sanitized, *tail]
+        if trusted_system_prompts:
+            assert isinstance(combined[0], ModelRequest)
+            combined[0] = replace(combined[0], parts=[*trusted_system_prompts, *combined[0].parts])
         state.last_good = list(messages)
         state.edit_pending = True
         ctx.instrumentation.record_decision(
