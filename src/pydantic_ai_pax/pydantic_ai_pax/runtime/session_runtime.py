@@ -1099,6 +1099,10 @@ _WAKES_HELD = (
     'Automatic wake-ups are paused after this error, so it does not repeat. '
     'What woke this turn waits for your next prompt.'
 )
+_WAKES_HELD_AFTER_CANCEL = (
+    'Automatic wake-ups are paused after this interrupt. '
+    'Pending timers, task reports, and shell jobs wait for your next prompt.'
+)
 
 
 def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None:
@@ -2631,6 +2635,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if ended.outcome == 'completed':
             self._failed_turns = 0
             self._wakes_held = False
+            return
+        if ended.outcome == 'cancelled':
+            if not self._wakes_held:
+                self._wakes_held = True
+                _report_muted(_WAKES_HELD_AFTER_CANCEL, self.console)
             return
         if ended.outcome != 'failed':
             return
