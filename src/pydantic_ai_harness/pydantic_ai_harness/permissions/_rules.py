@@ -585,7 +585,7 @@ def _arg_holds(
     *,
     args: Mapping[str, Any],
     sent: Mapping[str, Any],
-    resolved: Mapping[str, Sequence[str]],
+    resolved: Mapping[str, Sequence[tuple[str, str]]],
     posix: bool,
     takes: Callable[[PermissionRule[Any], str], bool],
 ) -> bool:
@@ -595,7 +595,11 @@ def _arg_holds(
         return _arg_matches(rule, value, glob, posix=posix)
     if _arg_matches(rule, value, glob, posix=posix) or _arg_matches(rule, sent.get(name), glob, posix=posix):
         return True
-    if any(_arg_matches(rule, location, glob, posix=posix) for location in resolved.get(name, ())):
+    # An absolute glob matches the absolute location; any other the location relative to the working directory, so
+    # matching the end of a longer path can't reach the folders the workspace itself is in.
+    anchored = glob.startswith(('/', '\\')) or (not posix and ntpath.splitdrive(glob)[0] != '')
+    locations = resolved.get(name, ())
+    if any(_arg_matches(rule, location[anchored], glob, posix=posix) for location in locations):
         return True
     # No glob can match this argument, so the rule could never fire on this tool; a parameter left at `None` still can.
     unmatchable = name not in sent and _text(rule, value) is None and (name not in args or value is not None)
@@ -611,7 +615,7 @@ def decide(
     posix: bool,
     sent: Mapping[str, Any],
     takes: Callable[[PermissionRule[Any], str], bool],
-    resolved: Mapping[str, Sequence[str]] | None = None,
+    resolved: Mapping[str, Sequence[tuple[str, str]]] | None = None,
     strict: bool = False,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
@@ -624,7 +628,9 @@ def decide(
     says no tool the rule names declares: a misspelled name, or an aliased parameter named by its Python name.
 
     An ask or deny rule also globs each of the `resolved` locations of an argument, such as where a file tool's
-    `path` leads once resolved against the working directory and with symlinks followed. An allow rule doesn't, so
+    `path` leads once resolved against the working directory and with symlinks followed: an absolute glob the
+    second of each pair, an absolute path, and any other the first, relative to the working directory when inside
+    it. An allow rule doesn't, so
     they can only make a call stricter.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.

@@ -214,6 +214,9 @@ class RememberedApproval(NamedTuple):
     workspace: WorkspaceRef | None = None
     """The workspace the approval holds in, `None` for a run without one.
 
+    Also `None` for a tool call that is neither a command nor a file write, whose approval doesn't depend on the
+    workspace.
+
     An approval doesn't carry over to another workspace, even one with a file at the same path.
     """
 
@@ -675,13 +678,13 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     async def _resolved(
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, list[str]]:
+    ) -> dict[str, list[tuple[str, str]]]:
         """Where a `FileSystem` tool's `path` leads, for an `'ask'` or `'deny'` rule on it to match too.
 
         Resolved against the working directory and with symlinks followed, so a relative path, `..` or a link
-        doesn't get past a rule on the file it reaches. A location inside the working directory is relative to it,
-        so a rule doesn't match the names of the folders the workspace itself is in. Read only when such a rule
-        globs `path`.
+        doesn't get past a rule on the file it reaches. Each location is paired with its absolute form, for an
+        absolute glob; for any other glob, one inside the working directory is relative to it, so the rule doesn't
+        match the names of the folders the workspace itself is in. Read only when such a rule globs `path`.
         """
         path = args.get('path')
         if (
@@ -693,7 +696,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         workspace = ctx.workspace
         locations = await write_locations(workspace, path)
         root = await working_dir(workspace)
-        return {'path': [_from_root(workspace.paths, location, root) for location in locations]}
+        return {'path': [(_from_root(workspace.paths, location, root), location) for location in locations]}
 
     def _held_by_mode(self, asked: _Asked, person: PermissionMode) -> _Decision:
         """What the person's mode asks; in `'auto'`, `review` decides a tool that is not read-only first."""
@@ -853,7 +856,7 @@ async def _decided(
     tool_def: ToolDefinition,
     args: dict[str, Any],
     sent: dict[str, Any],
-    resolved: dict[str, list[str]],
+    resolved: dict[str, list[tuple[str, str]]],
     command: str | None,
     posix: bool,
     strict: bool = False,
@@ -1085,7 +1088,8 @@ async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[str, Work
     elif asked.action == 'command':
         # A workspace has its ref once it exists: name the one the command runs in, not none.
         await working_dir(workspace)
-    return subject, workspace.ref
+    # A tool's approval doesn't depend on the workspace, which may not exist yet when it is given.
+    return subject, None if asked.action == 'tool' else workspace.ref
 
 
 def _from_root(paths: WorkspacePaths, location: str, root: str | None) -> str:

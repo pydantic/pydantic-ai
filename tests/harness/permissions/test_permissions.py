@@ -5566,6 +5566,17 @@ class TestRulesMatchTheFileACallReaches:
         assert isinstance(result.output, str)
         assert result.output.startswith('A permission rule denied this')
 
+    async def test_an_absolute_glob_matches_the_absolute_file(self, tmp_path: Path) -> None:
+        (tmp_path / 'secrets').mkdir()
+        (tmp_path / 'secrets' / 'key').write_text('hunter2')
+        (tmp_path / 'link').symlink_to('secrets')
+        rules = [PermissionRule[None]('deny', tools=['read_file'], args={'path': f'{tmp_path}/secrets/*'})]
+
+        result = await _agent(tmp_path, _calls(('read_file', {'path': 'link/key'})), 'full', rules=rules).run('go')
+
+        assert isinstance(result.output, str)
+        assert result.output.startswith('A permission rule denied this')
+
     async def test_an_ask_rule_asks_about_a_link_into_its_folder(self, tmp_path: Path) -> None:
         (tmp_path / 'export').mkdir()
         (tmp_path / 'link').symlink_to('export')
