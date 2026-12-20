@@ -34,8 +34,13 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolReturnPart,
     OperatorSource,
     OperatorText,
+    RetryFeedbackPart,
+    RetryInfo,
+    StatePart,
+    StructuredContent,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -55,6 +60,7 @@ from pydantic_ai_harness import (
     FreehandTranscriptNotePart,
     SummarizingCompaction,
 )
+from pydantic_ai_harness.compaction import PinnedPart
 from pydantic_ai_harness.freehand import DEFAULT_MAX_OUTPUT_CHARS
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
@@ -859,17 +865,46 @@ class TestFreehandEditableTranscript:
             ModelRequest(
                 metadata={'secret': 'req-secret'},
                 parts=[
+                    SystemPromptPart('visible system prompt', metadata={'secret': 'sys-meta-secret'}),
+                    CompactionPart('visible req summary', metadata={'secret': 'req-compaction-secret'}),
+                    StatePart(
+                        content=StructuredContent({'state': 'visible'}, metadata={'secret': 'state-structured-secret'}),
+                        key='state_key',
+                        metadata={'secret': 'state-meta-secret'},
+                    ),
+                    PinnedPart(
+                        content='visible pinned data',
+                        source=OperatorSource(),
+                        metadata={'secret': 'data-meta-secret'},
+                    ),
+                    FreehandTranscriptNotePart(
+                        content=OperatorText('visible conversation note'),
+                        source=OperatorSource(),
+                        scope='conversation',
+                        metadata={'secret': 'note-meta-secret'},
+                    ),
+                    RetryFeedbackPart('visible retry hint', retry=RetryInfo(cause='validation_error')),
                     UserPromptPart(
                         content=[
                             'plain prefix',
                             TextContent('visible user text', metadata={'secret': 'user-text-secret'}),
+                            StructuredContent({'user': 'visible'}, metadata={'secret': 'user-structured-secret'}),
                         ]
-                    )
+                    ),
                 ],
             ),
             ModelResponse(
                 metadata={'secret': 'resp-secret'},
-                parts=[ToolCallPart('shell', {'command': 'echo prior'}, tool_call_id='call_prior')],
+                parts=[
+                    CompactionPart('visible resp summary', metadata={'secret': 'resp-compaction-secret'}),
+                    NativeToolReturnPart(
+                        'web_search',
+                        content=[TextContent('visible native return', metadata={'secret': 'native-text-secret'})],
+                        tool_call_id='native_prior',
+                        metadata={'secret': 'native-meta-secret'},
+                    ),
+                    ToolCallPart('shell', {'command': 'echo prior'}, tool_call_id='call_prior'),
+                ],
             ),
             ModelRequest(
                 parts=[
@@ -879,6 +914,7 @@ class TestFreehandEditableTranscript:
                             'nested': [
                                 TextContent('visible tool text', metadata={'secret': 'tool-text-secret'}),
                                 TextContent('plain tool text'),
+                                StructuredContent({'tool': 'visible'}, metadata={'secret': 'tool-structured-secret'}),
                             ]
                         },
                         tool_call_id='call_prior',
@@ -897,18 +933,59 @@ class TestFreehandEditableTranscript:
         assert result.output == 'follow-up'
 
         disk_text = (tmp_path / transcript_rel).read_text(encoding='utf-8')
-        assert 'visible user text' in disk_text
-        assert 'visible tool text' in disk_text
-        assert 'plain tool text' in disk_text
-        for secret in ('req-secret', 'resp-secret', 'user-text-secret', 'tool-text-secret', 'tool-meta-secret'):
+        for visible in (
+            'visible system prompt',
+            'visible req summary',
+            'visible pinned data',
+            'visible conversation note',
+            'visible retry hint',
+            'visible user text',
+            'visible resp summary',
+            'visible native return',
+            'visible tool text',
+            'plain tool text',
+        ):
+            assert visible in disk_text
+        for secret in (
+            'req-secret',
+            'sys-meta-secret',
+            'req-compaction-secret',
+            'state-structured-secret',
+            'state-meta-secret',
+            'data-meta-secret',
+            'note-meta-secret',
+            'user-text-secret',
+            'user-structured-secret',
+            'resp-secret',
+            'resp-compaction-secret',
+            'native-text-secret',
+            'native-meta-secret',
+            'tool-text-secret',
+            'tool-structured-secret',
+            'tool-meta-secret',
+        ):
             assert secret not in disk_text
 
         # Server-side history keeps its original metadata intact when the model does not edit `transcript.json`.
         returned = result.all_messages()
         assert isinstance(returned[0], ModelRequest)
         assert returned[0].metadata == {'secret': 'req-secret'}
+        assert isinstance(returned[0].parts[0], SystemPromptPart)
+        assert returned[0].parts[0].metadata == {'secret': 'sys-meta-secret'}
+        assert isinstance(returned[0].parts[1], CompactionPart)
+        assert returned[0].parts[1].metadata == {'secret': 'req-compaction-secret'}
+        assert isinstance(returned[0].parts[2], StatePart)
+        assert returned[0].parts[2].metadata == {'secret': 'state-meta-secret'}
+        assert isinstance(returned[0].parts[3], PinnedPart)
+        assert returned[0].parts[3].metadata == {'secret': 'data-meta-secret'}
+        assert isinstance(returned[0].parts[4], FreehandTranscriptNotePart)
+        assert returned[0].parts[4].metadata == {'secret': 'note-meta-secret'}
         assert isinstance(returned[1], ModelResponse)
         assert returned[1].metadata == {'secret': 'resp-secret'}
+        assert isinstance(returned[1].parts[0], CompactionPart)
+        assert returned[1].parts[0].metadata == {'secret': 'resp-compaction-secret'}
+        assert isinstance(returned[1].parts[1], NativeToolReturnPart)
+        assert returned[1].parts[1].metadata == {'secret': 'native-meta-secret'}
         assert isinstance(returned[2], ModelRequest)
         tool_ret = returned[2].parts[0]
         assert isinstance(tool_ret, ToolReturnPart)

@@ -15,18 +15,24 @@ from pydantic_ai.exceptions import ModelHTTPError, RetryModelRequest
 from pydantic_ai.messages import (
     BaseToolReturnPart,
     CapabilityPart,
+    CompactionPart,
+    DataCapabilityPart,
     InstructionCapabilityPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     OperatorSource,
     OperatorText,
+    StatePart,
+    StructuredContent,
     SystemPromptPart,
     TextContent,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
     sanitize_messages,
 )
@@ -128,30 +134,56 @@ def _strip_trusted_system_prompts(
     return [replace(edited[0], parts=remaining), *edited[1:]], False
 
 
-def _strip_nested_text_metadata(content: Any) -> Any:
-    """Clear server-only `TextContent.metadata` recursively inside tool-return content."""
-    if isinstance(content, TextContent):
+def _strip_nested_content_metadata(content: Any) -> Any:
+    """Clear server-only `metadata` recursively on nested `TextContent` and `StructuredContent` values."""
+    if isinstance(content, TextContent | StructuredContent):
         return replace(content, metadata=None) if content.metadata is not None else content
     if isinstance(content, Mapping):
         mapping: Mapping[str, Any] = content  # pyright: ignore[reportUnknownVariableType]
-        return {key: _strip_nested_text_metadata(value) for key, value in mapping.items()}
+        return {key: _strip_nested_content_metadata(value) for key, value in mapping.items()}
     if isinstance(content, Sequence) and not isinstance(content, str | bytes | bytearray):
         sequence: Sequence[Any] = content  # pyright: ignore[reportUnknownVariableType]
-        return [_strip_nested_text_metadata(item) for item in sequence]
+        return [_strip_nested_content_metadata(item) for item in sequence]
     return content
 
 
-def _strip_part_metadata(part: ModelRequestPart) -> ModelRequestPart:
+def _strip_capability_part_metadata(part: CapabilityPart) -> CapabilityPart:
+    """Clear server-only metadata fields from a `CapabilityPart` and any nested content."""
+    if isinstance(part, StatePart | UnknownCapabilityPart):
+        return replace(part, metadata=None, content=_strip_nested_content_metadata(part.content))
+    if isinstance(part, DataCapabilityPart):
+        data_part: DataCapabilityPart[Any] = part  # pyright: ignore[reportUnknownVariableType]
+        return replace(data_part, metadata=None, content=_strip_nested_content_metadata(data_part.content))
+    return replace(part, metadata=None)
+
+
+def _strip_request_part_metadata(part: ModelRequestPart) -> ModelRequestPart:
     """Clear server-only metadata fields from a request part before writing `transcript.json`."""
     if isinstance(part, UserPromptPart):
         if isinstance(part.content, str):
             return part
         return replace(
             part,
-            content=[replace(item, metadata=None) if isinstance(item, TextContent) else item for item in part.content],
+            content=[
+                replace(item, metadata=None) if isinstance(item, TextContent | StructuredContent) else item
+                for item in part.content
+            ],
         )
     if isinstance(part, BaseToolReturnPart):
-        return replace(part, metadata=None, content=_strip_nested_text_metadata(part.content))
+        return replace(part, metadata=None, content=_strip_nested_content_metadata(part.content))
+    if isinstance(part, SystemPromptPart | CompactionPart):
+        return replace(part, metadata=None)
+    if isinstance(part, CapabilityPart):
+        return _strip_capability_part_metadata(part)
+    return part
+
+
+def _strip_response_part_metadata(part: ModelResponsePart) -> ModelResponsePart:
+    """Clear server-only metadata fields from a response part before writing `transcript.json`."""
+    if isinstance(part, BaseToolReturnPart):
+        return replace(part, metadata=None, content=_strip_nested_content_metadata(part.content))
+    if isinstance(part, CompactionPart):
+        return replace(part, metadata=None)
     return part
 
 
@@ -160,10 +192,12 @@ def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
     for message in _strip_request_scoped_parts(messages):
         if isinstance(message, ModelRequest):
             projected.append(
-                replace(message, parts=[_strip_part_metadata(part) for part in message.parts], metadata=None)
+                replace(message, parts=[_strip_request_part_metadata(part) for part in message.parts], metadata=None)
             )
         else:
-            projected.append(replace(message, metadata=None))
+            projected.append(
+                replace(message, parts=[_strip_response_part_metadata(part) for part in message.parts], metadata=None)
+            )
     return ModelMessagesTypeAdapter.dump_json(projected, indent=2) + b'\n'
 
 
