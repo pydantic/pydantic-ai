@@ -5024,13 +5024,15 @@ On Windows, the agent's workspace is a `WindowsWorkspace` on the launch director
 in PowerShell; Pax does not provide repository context or skills there yet.
 `coder` clears old tool results as the context fills, and exposes Harness
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
-over the current conversation and every earlier unarchived saved session, so the model can recall
+over the current conversation and every earlier unarchived saved session that Pax has run, so the model can recall
 turns compaction dropped or prior decisions from any repository. It searches a full-text index in
 `sessions.db` that Pax builds in the background from session start; on a large existing `sessions.db`
 the first build can take many minutes, and until it finishes, search covers the
 current conversation and the saved sessions in the same repository (including verified linked and
 removed worktrees) or directory outside Git. That search reads the sessions newest first and stops after
-30 seconds, answering from what it read and saying that older messages were not searched. A build that is cut short, by quitting for example,
+30 seconds, answering from what it read and saying that older messages were not searched. Imported
+sessions that were never continued have no records to index, so only that search before the build
+finishes finds them. A build that is cut short, by quitting for example,
 resumes where it stopped the next time Pax starts. The index needs a Python whose SQLite has FTS5;
 without it, search keeps covering only this repository's sessions. Deleting a session and
 `pax sessions prune` remove what they delete from the index too. While **Conversation
