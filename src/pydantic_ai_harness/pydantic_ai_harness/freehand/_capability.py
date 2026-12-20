@@ -9,7 +9,7 @@ from typing import Any
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._coding_helpers import DefaultCaching, SetToolStrict
+from pydantic_ai_harness._coding_helpers import _DefaultCaching, _SetToolStrict
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.freehand._instructions import FreehandGuidance, validate_transcript_path
@@ -116,9 +116,9 @@ class Freehand(CombinedCapability[AgentDepsT]):
         if meter:
             capabilities.append(TurnMeter[AgentDepsT](context_window=context_window))
         if caching:
-            capabilities.append(DefaultCaching[AgentDepsT]())
+            capabilities.append(_DefaultCaching[AgentDepsT]())
         if strict is not None:
-            capabilities.append(SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset({'shell'})))
+            capabilities.append(_SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset({'shell'})))
         super().__init__(capabilities)
 
     @classmethod

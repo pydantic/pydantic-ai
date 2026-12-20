@@ -14,7 +14,7 @@ from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.workspaces import Workspace
-from pydantic_ai_harness._coding_helpers import DefaultCaching, SetToolStrict
+from pydantic_ai_harness._coding_helpers import _DefaultCaching, _SetToolStrict
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
@@ -460,9 +460,9 @@ class Coder(CombinedCapability[AgentDepsT]):
             *_bundled(wrap_up_at_limits, WrapUpAtLimits[AgentDepsT]),
         ]
         if caching:
-            capabilities.append(DefaultCaching[AgentDepsT]())
+            capabilities.append(_DefaultCaching[AgentDepsT]())
         if strict is not None:
-            capabilities.append(SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset(tool_names)))
+            capabilities.append(_SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset(tool_names)))
         super().__init__(capabilities)
 
     # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no

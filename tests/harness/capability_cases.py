@@ -1200,8 +1200,10 @@ CASES: dict[str, CapabilityCase] = {
             'than merging'
         )
     ),
-    'DefaultCaching': CapabilityCase(Anonymous('Coding-harness caching default; it yields to any `cache` already set')),
-    'SetToolStrict': CapabilityCase(
+    '_DefaultCaching': CapabilityCase(
+        Anonymous('Coding-harness caching default; it yields to any `cache` already set')
+    ),
+    '_SetToolStrict': CapabilityCase(
         Anonymous('Coding-harness strict default; it only fills a `strict` still unset, so the first wins')
     ),
     '_ReportExhaustedRetries': CapabilityCase(
