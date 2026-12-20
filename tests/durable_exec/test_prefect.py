@@ -70,6 +70,7 @@ from pydantic_ai import (
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
+    UploadedFile,
     UserPromptPart,
 )
 from pydantic_ai._capability_state import CapabilityStateValues
@@ -3593,10 +3594,16 @@ def test_cache_policy_escapes_reserved_keys_once():
 
 @pytest.mark.parametrize(
     'item',
-    [ImageUrl('https://example.com/a.png'), BinaryContent(data=b'\xff\xfe', media_type='image/png')],
-    ids=['image_url', 'binary_content'],
+    [
+        ImageUrl('https://example.com/a.png'),
+        BinaryContent(data=b'\xff\xfe', media_type='image/png'),
+        UploadedFile(file_id='file-abc123', provider_name='openai'),
+    ],
+    ids=['image_url', 'binary_content', 'uploaded_file'],
 )
-def test_cache_policy_keys_a_file_item_apart_from_a_dict_with_its_fields(item: ImageUrl | BinaryContent):
+def test_cache_policy_keys_a_file_item_apart_from_a_dict_with_its_fields(
+    item: ImageUrl | BinaryContent | UploadedFile,
+):
     """A file item's key includes its type, so a dict with the same fields can't replay its task's result.
 
     That holds for a dict copied from the item's projection too. A unit test, since a recorded run can't show which
