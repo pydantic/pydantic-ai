@@ -2422,15 +2422,13 @@ def _sampling_request(
         if run_context is None and (authority := toolset._lowest_owner_authority) is not None:  # pyright: ignore[reportPrivateUsage]
             raise exceptions.UserError(
                 f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, and a '
-                f'capability with {authority!r} authority connects to the server, so its system prompt can\'t be held '
+                f"capability with {authority!r} authority connects to the server, so its system prompt can't be held "
                 "to that authority. Serve sampling inside an agent run: call the server's tools from a run, and don't "
                 'open its connection outside one, as `async with agent:` does.'
             )
     pai_messages = _mcp.map_from_mcp_params(params)
     if (
-        run_context is not None
-        and toolset is not None
-        and (owner := toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
+        run_context is not None and toolset is not None and (owner := toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
     ):
         pai_messages = _held_system_prompts(pai_messages, *owner)
     return run_context, pai_messages
