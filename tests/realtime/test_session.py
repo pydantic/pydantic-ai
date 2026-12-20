@@ -9044,18 +9044,16 @@ async def test_session_enqueue_failed_send_loses_only_its_own_message() -> None:
     agent: Agent[None, str] = Agent()
     still_queued: list[str] = []
 
-    with anyio.fail_after(5), pytest.raises(RealtimeError, match='failed while sending'):
+    with pytest.raises(RealtimeError, match='failed while sending'):
         async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
             enqueue_ids: dict[str, str] = {}
             for text in ('one', 'two', 'three'):
                 enqueue_id = session.enqueue(text)
                 assert enqueue_id is not None
                 enqueue_ids[text] = enqueue_id
-            while not conn.failed:
-                await asyncio.sleep(0)
-            # Let the other drains the enqueues started run too.
-            for _ in range(20):
-                await asyncio.sleep(0)
+            await _until(lambda: conn.failed)
+            # Let the other drains the enqueues started finish too.
+            await asyncio.gather(*session._background_tasks, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
             still_queued = [text for text, enqueue_id in enqueue_ids.items() if session.dequeue(enqueue_id)]
 
     sent = [item for item in conn.sent if isinstance(item, str)]
