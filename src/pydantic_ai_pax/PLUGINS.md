@@ -820,8 +820,9 @@ instead), or when its program or script is a symlink. The copies are in Pax's
 state folder under `hooks/`, removed once the command ends; one left by a Pax
 that was killed mid-run can be deleted. The agent's shell runs as you, so it
 could rewrite a copy before it runs: outside `/permissions full`, a file write
-or shell command naming that folder asks you first, as for Pax's settings, but
-one reaching it another way, such as a path a script builds, is not caught. A pinned script's `$0` or `__file__` is
+to that folder, or a shell command that names it other than to read it, asks you
+first, as for Pax's settings, but one reaching it another way, such as a path a
+script builds, is not caught. A pinned script's `$0` or `__file__` is
 its copy's path, so a script that finds the project or a top-level sibling from
 its own path, or a program that finds files beside it, such as
 `.venv/bin/python`, breaks when pinned. Nor does the approval cover a program

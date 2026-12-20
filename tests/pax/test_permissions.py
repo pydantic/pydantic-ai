@@ -1382,9 +1382,7 @@ def state_home(tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatc
         pytest.param('state/pydantic-ai-pax/hooks/0123/scripts/guard.sh', id='pinned-hook-copy'),
     ],
 )
-async def test_auto_asks_before_a_write_to_the_orchestrator_chat_or_a_workspace_record(
-    tmp_path: Path, state_home: Path, path: str
-) -> None:
+async def test_auto_asks_before_a_write_to_protected_state(tmp_path: Path, state_home: Path, path: str) -> None:
     (tmp_path / path).parent.mkdir(parents=True)
     person = await run(tmp_path, write(path))
     [asked] = person.asked
@@ -1393,10 +1391,9 @@ async def test_auto_asks_before_a_write_to_the_orchestrator_chat_or_a_workspace_
 
 
 @pytest.mark.parametrize('name', [HISTORY, 'hooks/0123/scripts/guard.sh'])
-async def test_auto_asks_before_a_command_that_writes_the_orchestrator_chat(
+async def test_auto_asks_before_a_command_that_writes_protected_state(
     tmp_path: Path, state_home: Path, name: str
 ) -> None:
-    """Or a pinned hook's copy, which would run in place of the approved bytes."""
     state_home.mkdir(parents=True)
     command = f'echo forged > {state_home / name}'
     person = await run(tmp_path, ('run_command', {'command': command}))
