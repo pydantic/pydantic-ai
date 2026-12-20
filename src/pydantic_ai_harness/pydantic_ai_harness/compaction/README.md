@@ -980,7 +980,8 @@ from pydantic_ai_harness import ClearToolResults, DeduplicateFileReads, Summariz
 def my_file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -1328,7 +1329,8 @@ from pydantic_ai_harness import DeduplicateFileReads
 def file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(

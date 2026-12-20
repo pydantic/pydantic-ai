@@ -3376,6 +3376,26 @@ class TestDeduplicateFileReads:
         result = await _handle(cap, _make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[superseded file read]', 'b body', 'second a']
 
+    async def test_a_key_that_is_not_a_string_counts_as_not_a_file_read(self):
+        """A model can send a list as the path, and a `file_key` that passes it through doesn't fail the compaction."""
+
+        def raw_path(call: ToolCallPart) -> Any:
+            return call.args_as_dict().get('path') if call.tool_name == 'read_file' else None
+
+        cap = DeduplicateFileReads(file_key=raw_path)
+        listed = ToolCallPart(tool_name='read_file', args={'path': ['a.py', 'b.py']}, tool_call_id='tc2')
+        messages: list[ModelMessage] = [
+            _read_call('tc1', 'a.py'),
+            _read_return('tc1', 'first a'),
+            ModelResponse(parts=[listed]),
+            _read_return('tc2', 'a and b'),
+            _read_call('tc3', 'a.py'),
+            _read_return('tc3', 'second a'),
+        ]
+        rc = _make_request_context(messages)
+        result = await _handle(cap, _make_ctx(rc.messages), rc)
+        assert _return_contents(result.messages) == ['[superseded file read]', 'a and b', 'second a']
+
     async def test_non_file_read_ignored(self):
         cap = DeduplicateFileReads(file_key=_file_key)
         messages: list[ModelMessage] = [
