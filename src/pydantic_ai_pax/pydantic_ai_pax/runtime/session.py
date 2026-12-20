@@ -1521,9 +1521,9 @@ class Session(Generic[DepsT, OutputT]):
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
         self._published = (self.conversation_id, self.title)
-        self.step_store: StepStore | None = (
-            step_store(conversations, search_index=search_index) if conversations else None
-        )
+        self.step_store: StepStore | None = step_store(conversations) if conversations else None
+        if isinstance(self.step_store, SessionStepStore):
+            self.step_store.search_index = search_index
         self.auxiliary_store: AuxiliaryUsageStore | None = (
             AuxiliaryUsageStore(database=conversations.database) if conversations else None
         )
