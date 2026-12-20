@@ -1857,7 +1857,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         A sampling request's system prompt is the server's text, so it reaches the sampling model with no more authority
         than that capability's. It's looked up in the run's toolsets for each request rather than stored on the toolset,
         which more than one capability can share, such as a capability and the copy `with_authority()` makes of it. When
-        several do, the lowest authority wins, and of those the capability nearest the toolset.
+        several do, the lowest authority wins, and of those the last one in the run's toolset tree, which is the
+        innermost when they nest.
         """
         if (tool_manager := run_context.tool_manager) is None:
             return None

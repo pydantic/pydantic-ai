@@ -685,6 +685,10 @@ _COMPACTION_REQUEST = (
 _PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet (#17374)"
 
 TRANSFORM_EXEMPT: dict[str, str] = {
+    'pydantic_ai.mcp._held_system_prompts': (
+        "holds the system prompt of an MCP server's sampling request to its capability's authority: the request goes "
+        'to the sampling model and never into history'
+    ),
     'pydantic_ai._capability_loads.keep_surviving_parts': (
         'PENDING: restores the latest dropped part per key after local or provider compaction. A run-level case '
         'must compare the original and compacted histories and account for pending tool enqueues (#17374).'
@@ -836,12 +840,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _BUILDS,
     ),
     **dict.fromkeys(
-        [
-            'pydantic_ai._mcp.map_from_mcp_params',
-            'pydantic_ai.mcp._held_system_prompts',
-            'pydantic_ai_harness.browser_use._model._map_messages',
-        ],
-        _FOREIGN,
+        ['pydantic_ai._mcp.map_from_mcp_params', 'pydantic_ai_harness.browser_use._model._map_messages'], _FOREIGN
     ),
     **dict.fromkeys(
         [
