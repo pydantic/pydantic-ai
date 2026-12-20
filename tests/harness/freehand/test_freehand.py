@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
 
+import anyio
 import pytest
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
@@ -296,20 +296,25 @@ class TestFreehandBasics:
 
 class TestFreehandMeter:
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
-    async def test_meter_reports_turn_context_tokens_and_elapsed(self, tmp_path: Path) -> None:
+    async def test_meter_reports_turn_context_tokens_and_elapsed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         base_time = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        now = base_time + timedelta(seconds=90)
+        monkeypatch.setattr('pydantic_ai._agent_graph.now_utc', lambda: now)
         step = 0
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal step
+            nonlocal now, step
             step += 1
             if step == 1:
+                now = base_time + timedelta(seconds=150)
                 return ModelResponse(
                     parts=[ToolCallPart('shell', {'command': 'echo hello'})],
                     usage=RequestUsage(input_tokens=1000, cache_read_tokens=400, output_tokens=50),
-                    timestamp=base_time + timedelta(seconds=30),
+                    timestamp=base_time + timedelta(seconds=120),
                 )
-            return ModelResponse(parts=[TextPart('done')], timestamp=base_time + timedelta(seconds=90))
+            return ModelResponse(parts=[TextPart('done')], timestamp=base_time + timedelta(seconds=180))
 
         agent = Agent(
             FunctionModel(respond),
@@ -329,8 +334,10 @@ class TestFreehandMeter:
         assert len(meters) == 2
         assert 'turn 1 | context ' in meters[0]
         assert '/ 10,000 tokens' in meters[0]
+        assert meters[0].endswith('| 1.5 min')
         assert 'turn 2 | context ' in meters[1]
         assert 'total in 1,000 (cached 400) out 50' in meters[1]
+        assert meters[1].endswith('| 2.5 min')
 
     async def test_meter_without_known_window_and_with_cost(self, tmp_path: Path) -> None:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -591,8 +598,11 @@ class TestFreehandEditableTranscript:
         rejected = _finished_spans(capfire, 'freehand transcript edit rejected')
         assert [dict(s.attributes or {})['pydantic_ai.freehand.reason'] for s in rejected] == ['invalid_structure']
 
-    @pytest.mark.moves_cache_prefix(reason='Freehand reverts an edited transcript after a provider 400 error.')
-    async def test_api_400_after_edit_reverts_and_retries_once(self, tmp_path: Path, capfire: CaptureLogfire) -> None:
+    @pytest.mark.parametrize('status_code', [pytest.param(400, id='400'), pytest.param(422, id='422')])
+    @pytest.mark.moves_cache_prefix(reason='Freehand reverts an edited transcript after a provider 400 or 422 error.')
+    async def test_api_error_after_edit_reverts_and_retries_once(
+        self, tmp_path: Path, capfire: CaptureLogfire, status_code: int
+    ) -> None:
         transcript_rel = 'revert.json'
         seen_prompts: list[str] = []
         seen_rendered: list[list[str]] = []
@@ -616,7 +626,7 @@ class TestFreehandEditableTranscript:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edited'})])
             if step == 2 and not failed_once:
                 failed_once = True
-                raise ModelHTTPError(status_code=400, model_name='test', body='rejected edited message')
+                raise ModelHTTPError(status_code=status_code, model_name='test', body='rejected edited message')
             if step == 3:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo after_revert'})])
             return ModelResponse(parts=[TextPart('ok')])
@@ -641,10 +651,13 @@ class TestFreehandEditableTranscript:
 
         reverted_spans = _finished_spans(capfire, 'freehand transcript reverted')
         assert len(reverted_spans) == 1
-        assert dict(reverted_spans[0].attributes or {})['pydantic_ai.freehand.status_code'] == 400
+        assert dict(reverted_spans[0].attributes or {})['pydantic_ai.freehand.status_code'] == status_code
 
-    @pytest.mark.moves_cache_prefix(reason='Freehand reverts an edited transcript after a provider 400 error.')
-    async def test_api_400_revert_followed_by_final_response_persists_reverted_history(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('status_code', [pytest.param(400, id='400'), pytest.param(422, id='422')])
+    @pytest.mark.moves_cache_prefix(reason='Freehand reverts an edited transcript after a provider 400 or 422 error.')
+    async def test_api_error_revert_followed_by_final_response_persists_reverted_history(
+        self, tmp_path: Path, status_code: int
+    ) -> None:
         transcript_rel = 'revert_final.json'
         step = 0
         failed_once = False
@@ -660,7 +673,7 @@ class TestFreehandEditableTranscript:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edited'})])
             if step == 2 and not failed_once:
                 failed_once = True
-                raise ModelHTTPError(status_code=400, model_name='test', body='rejected edited message')
+                raise ModelHTTPError(status_code=status_code, model_name='test', body='rejected edited message')
             return ModelResponse(parts=[TextPart('final after revert')])
 
         agent = Agent(
@@ -923,18 +936,19 @@ class TestFreehandEditableTranscript:
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
                 args: ValidatedToolArgs,
-                result: Any,
-            ) -> Any:
+                result: object,
+            ) -> object:
                 self.calls += 1
                 if self.calls == 3:
-                    # Runs after `after_model_request` synced the compacted history to disk.
-                    raw = (tmp_path / transcript_rel).read_bytes()
+                    # Runs after `before_tool_execute` synced the compacted history to disk.
+                    transcript_file = anyio.Path(tmp_path / transcript_rel)
+                    raw = await transcript_file.read_bytes()
                     loaded = ModelMessagesTypeAdapter.validate_json(raw)
                     disk_before_edit.append(loaded)
                     data = json.loads(raw.decode('utf-8'))
                     # Edit the compacted transcript (appending a concise user note while preserving the compaction).
                     data[0]['parts'].append({'part_kind': 'user-prompt', 'content': 'EDITED_AFTER_COMPACTION'})
-                    (tmp_path / transcript_rel).write_text(json.dumps(data), encoding='utf-8')
+                    await transcript_file.write_text(json.dumps(data), encoding='utf-8')
                 return result
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -972,13 +986,12 @@ class TestFreehandEditableTranscript:
         result = await agent.run('start long task')
         assert result.output == 'done after compaction and edit'
 
-        # Before step 3's shell edited `transcript.json`, `after_model_request` had already synced the compacted file.
+        # Before step 3's shell edited `transcript.json`, `before_tool_execute` had already synced the compacted file.
         assert len(disk_before_edit) == 1
         assert len(disk_before_edit[0]) < 5
         assert isinstance(disk_before_edit[0][0], ModelRequest)
-        compaction_on_disk = [p for p in disk_before_edit[0][0].parts if isinstance(p, CompactionPart)]
-        assert len(compaction_on_disk) == 1
-        assert compaction_on_disk[0].content == 'COMPACTED_SUMMARY'
+        assert isinstance(disk_before_edit[0][0].parts[0], CompactionPart)
+        assert disk_before_edit[0][0].parts[0].content == 'COMPACTED_SUMMARY'
 
         # Step 4 sees the compacted summary, the model's post-compaction edit, AND step 3's shell call and result.
         req4 = observed_requests[3]
