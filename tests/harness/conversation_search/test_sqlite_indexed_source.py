@@ -1028,6 +1028,33 @@ class TestStoredMessages:
 
         assert 'a long OTTER note' in await _search(_toolset(store), 'otter')
 
+    async def test_concurrent_searches_restore_externalized_text_with_the_default_pool_taken(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """More concurrent searches than worker threads all finish, though each restores text on the default pool.
+
+        The index runs on worker threads of its own, so a search waiting to restore text never holds the default
+        pool's only thread, which the restore needs.
+        """
+        store = SqliteStepStore(database=tmp_path / 'sessions.db', media_threshold_bytes=8)
+        for i in range(8):
+            await _seed_run(
+                store, f'r{i}', [_user(f'a long OTTER note {i} that the store keeps outside')], conversation_id=f'c{i}'
+            )
+        monkeypatch.setattr(anyio.to_thread.current_default_thread_limiter(), 'total_tokens', 1)
+        toolset = _toolset(store, scope='conversation')
+        found: dict[str, str] = {}
+
+        async def search(conversation_id: str) -> None:
+            found[conversation_id] = await _search(toolset, 'otter', conversation_id=conversation_id)
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                for i in range(8):
+                    tg.start_soon(search, f'c{i}')
+
+        assert all(f'a long OTTER note {i}' in found[f'c{i}'] for i in range(8))
+
     async def test_a_sqlite_error_reading_externalized_text_propagates(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

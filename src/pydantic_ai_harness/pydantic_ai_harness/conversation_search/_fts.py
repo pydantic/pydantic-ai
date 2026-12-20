@@ -333,6 +333,9 @@ Counted in parts, not messages: a request that collects a part per event holds t
 _PartKey = tuple[str, bytes]
 """A decoded part's cache key: its message's kind and a digest of the part's stored JSON, not the JSON itself."""
 
+_INDEX_WORKERS = 4
+"""How many worker threads one index's refreshes and reloads use at once."""
+
 _PREPARE_BATCH = 200
 """How many stored messages one write of a first index derives, so each write transaction stays short."""
 
@@ -1021,6 +1024,17 @@ class _SqliteSearchIndex:
         self._ready = False
         self._format_version = f'{_FORMAT_VERSION}-{_keys_fingerprint()}'
         self._run_format = f'{self._format_version}.{_RECORD_VERSION}'
+        self._workers = anyio.CapacityLimiter(_INDEX_WORKERS)
+        """The worker threads this index's SQLite work runs on, apart from the default pool.
+
+        Concurrent searches start their own refreshes and reloads, so their number is bounded here. Restoring
+        externalized media from inside one of them takes a thread from the default pool, which they then never hold.
+        """
+        self._every_run = anyio.Lock()
+        """Held by a refresh of every run, so two of them on one source do not index the whole store twice at once."""
+
+    async def _in_worker(self, func: Callable[..., T], *args: object) -> T:
+        return await anyio.to_thread.run_sync(func, *args, limiter=self._workers)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
@@ -1061,11 +1075,18 @@ class _SqliteSearchIndex:
         Each refresh keeps what it decodes to itself, so refreshes on one source run side by side: a search of one
         conversation is not held up behind a refresh of every run, such as a first index of a large database built in
         the background. Two refreshes that both find a run stale both load it; the second write sees the first and
-        leaves it.
+        leaves it. Refreshes of every run still take turns.
         """
+        if every_run:
+            async with self._every_run:
+                await self._refresh(run_ids, every_run=True)
+        else:
+            await self._refresh(run_ids, every_run=False)
+
+    async def _refresh(self, run_ids: Sequence[str], *, every_run: bool) -> None:
         # Check the format again: a process on another release may have taken the index over since.
         self._ready = False
-        stale = await anyio.to_thread.run_sync(self._sync_stale, list(run_ids))
+        stale = await self._in_worker(self._sync_stale, list(run_ids))
         records = _StoredRecords(self._store)
         # Documents a format change re-rendered in this refresh, so each is rendered once, not once per run holding it.
         rendered = set[tuple[str, str]]()
@@ -1080,15 +1101,14 @@ class _SqliteSearchIndex:
     ) -> None:
         """Re-index one stale run; `rendered` collects what a format change re-rendered, when it applies to the run."""
         try:
-            loaded = await anyio.to_thread.run_sync(
-                self._sync_load, records, run_id, None if rendered is None else set(rendered)
-            )
+            redo = None if rendered is None else set(rendered)
+            loaded = await self._in_worker(self._sync_load, records, run_id, redo)
         except _Undecodable:
             # A stored message whose keys were kept no longer decodes, as the scan logs and skips one.
             _logger.warning('Run %s left stale: a stored message it holds does not decode', run_id, exc_info=True)
             return
         try:
-            written = await anyio.to_thread.run_sync(self._sync_replace, run_id, state, loaded)
+            written = await self._in_worker(self._sync_replace, run_id, state, loaded)
         except _MissingDocument:
             _logger.debug('Run %s left stale: a document it needs was dropped meanwhile', run_id)
             return
@@ -1102,7 +1122,7 @@ class _SqliteSearchIndex:
         """Derive every stored message the index lacks, front to back, a batch per short write transaction."""
         after = ''
         while True:
-            next_after = await anyio.to_thread.run_sync(self._sync_prepare, records, after)
+            next_after = await self._in_worker(self._sync_prepare, records, after)
             if next_after is None:
                 return
             after = next_after
@@ -1247,7 +1267,7 @@ class _SqliteSearchIndex:
 
     async def read(self, query: Callable[[_IndexReader], T]) -> T:
         """Run `query` against the index in one read transaction, on a worker thread."""
-        return await anyio.to_thread.run_sync(self._sync_read, query)
+        return await self._in_worker(self._sync_read, query)
 
     def _sync_read(self, query: Callable[[_IndexReader], T]) -> T:
         with self._connect() as conn, _transaction(conn, 'BEGIN'):
@@ -1257,7 +1277,7 @@ class _SqliteSearchIndex:
         self, run_id: str, spans: Sequence[tuple[int, int]]
     ) -> list[tuple[list[tuple[str, str]], list[ModelMessage]]]:
         """The keys and the decoded messages of each `(start, end)` span of the run's record, on a worker thread."""
-        return await anyio.to_thread.run_sync(self._sync_windows, run_id, list(spans))
+        return await self._in_worker(self._sync_windows, run_id, list(spans))
 
     def _sync_windows(
         self, run_id: str, spans: list[tuple[int, int]]
