@@ -836,7 +836,12 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _BUILDS,
     ),
     **dict.fromkeys(
-        ['pydantic_ai._mcp.map_from_mcp_params', 'pydantic_ai_harness.browser_use._model._map_messages'], _FOREIGN
+        [
+            'pydantic_ai._mcp.map_from_mcp_params',
+            'pydantic_ai.mcp._held_system_prompts',
+            'pydantic_ai_harness.browser_use._model._map_messages',
+        ],
+        _FOREIGN,
     ),
     **dict.fromkeys(
         [
