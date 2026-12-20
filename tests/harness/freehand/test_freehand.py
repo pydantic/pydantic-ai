@@ -173,7 +173,7 @@ class TestFreehandBasics:
         assert (tmp_path / '.pydantic-ai-harness' / '.gitignore').read_text() == '*\n'
 
         transcript_file = _find_transcript(tmp_path)
-        if os.name == 'posix':  # pragma: no cover
+        if os.name == 'posix':  # pragma: no branch
             assert stat.S_IMODE((tmp_path / '.pydantic-ai-harness').stat().st_mode) == 0o700
             assert stat.S_IMODE(transcript_file.parent.stat().st_mode) == 0o700
             assert stat.S_IMODE(transcript_file.stat().st_mode) == 0o600
