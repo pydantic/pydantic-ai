@@ -5577,6 +5577,20 @@ class TestRulesMatchTheFileACallReaches:
         assert isinstance(result.output, str)
         assert result.output.startswith('A permission rule denied this')
 
+    @pytest.mark.parametrize('path', ['../secrets/key', 'secrets/key\x00'])
+    async def test_a_path_outside_the_workspace_or_holding_a_nul_is_matched_as_resolved(
+        self, tmp_path: Path, path: str
+    ) -> None:
+        """A location outside the working directory isn't looked up, and one the host can't look up is kept as is."""
+        project = tmp_path / 'project'
+        project.mkdir()
+        rules = [PermissionRule[None]('deny', tools=['read_file'], args={'path': 'secrets/*'})]
+
+        result = await _agent(project, _calls(('read_file', {'path': path})), 'full', rules=rules).run('go')
+
+        assert isinstance(result.output, str)
+        assert result.output.startswith('A permission rule denied this')
+
     async def test_an_ask_rule_asks_about_a_link_into_its_folder(self, tmp_path: Path) -> None:
         (tmp_path / 'export').mkdir()
         (tmp_path / 'link').symlink_to('export')

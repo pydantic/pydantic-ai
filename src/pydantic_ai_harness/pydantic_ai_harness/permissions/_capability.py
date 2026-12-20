@@ -43,7 +43,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 from pydantic_ai.toolsets import DynamicToolset
-from pydantic_ai.workspaces import WorkspacePaths, WorkspaceRef
+from pydantic_ai.workspaces import WorkspaceError, WorkspacePaths, WorkspaceRef
 from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
@@ -685,18 +685,29 @@ class Permissions(AbstractCapability[AgentDepsT]):
         doesn't get past a rule on the file it reaches. Each location is paired with its absolute form, for an
         absolute glob; for any other glob, one inside the working directory is relative to it, so the rule doesn't
         match the names of the folders the workspace itself is in. Read only when such a rule globs `path`.
+
+        Symlinks are followed only from a location inside the working directory: looking up one outside it, such
+        as a Windows network share, would reach it before `FileSystem` refuses the call.
         """
         path = args.get('path')
+        workspace = ctx.workspace
         if (
             tool_def.tool_kind not in _FILE_SYSTEM_KINDS
             or not isinstance(path, str)
             or not any(rule.verdict != 'allow' and 'path' in rule.args for rule in (*self.managed_rules, *self.rules))
+            or (root := await working_dir(workspace)) is None
         ):
             return {}
-        workspace = ctx.workspace
-        locations = await write_locations(workspace, path)
-        root = await working_dir(workspace)
-        return {'path': [(_from_root(workspace.paths, location, root), location) for location in locations]}
+        paths = workspace.paths
+        written = await workspace.resolve(path, base=root)
+        locations = [written]
+        if _from_root(paths, written, root) != written:
+            try:
+                locations.append(await workspace.realpath(written))
+            # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.
+            except (WorkspaceError, OSError, ValueError):
+                pass
+        return {'path': [(_from_root(paths, location, root), location) for location in locations]}
 
     def _held_by_mode(self, asked: _Asked, person: PermissionMode) -> _Decision:
         """What the person's mode asks; in `'auto'`, `review` decides a tool that is not read-only first."""
