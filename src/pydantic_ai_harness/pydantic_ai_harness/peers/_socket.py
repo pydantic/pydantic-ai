@@ -11,6 +11,7 @@ import socket
 import stat
 import struct
 import sys
+import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -224,7 +225,16 @@ def thread_limiter() -> CapacityLimiter:
         return limiter
 
 
-async def probe_record(transport: _Transport, record_name: str) -> HelloReply | None:
+def stat_socket(transport: _Transport, name: str) -> os.stat_result:
+    """`lstat` of `name` in the group directory, through a descriptor of this call's own."""
+    fd = transport.open_directory_now()
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    finally:
+        os.close(fd)
+
+
+async def probe_record(transport: _Transport, fd: int, record_name: str) -> HelloReply | None:
     """The reply of the live member a record registers, removing a stale record and its socket.
 
     A record is stale when its socket refuses connections or is gone. A record whose socket answers as another
@@ -232,7 +242,6 @@ async def probe_record(transport: _Transport, record_name: str) -> HelloReply | 
     user is skipped and left in place.
     """
     limiter = thread_limiter()
-    fd = transport.fd
     registration = await run_sync(read_registration, fd, record_name, limiter=limiter)
     if registration is None:
         return None
@@ -461,7 +470,7 @@ class _Member:
             return Error(error='unsupported', message='Unsupported request.')
         message = frame.message
         sender = (
-            await probe_record(self.transport, f'{message.sender.id}.json')
+            await probe_record(self.transport, self.transport.fd, f'{message.sender.id}.json')
             if _ID.fullmatch(message.sender.id)
             else None
         )
@@ -495,35 +504,31 @@ class _Member:
 class _Connection(PeerConnection):
     member: _Member
 
-    def check_joined(self) -> None:
-        if self.member.closed:  # The directory descriptor is closed, and its number may now name another file.
-            raise LookupError('This peer left its group.')
-
     async def peers(self) -> Sequence[PeerInfo]:
-        self.check_joined()
         transport = self.member.transport
-        entries = await run_sync(os.listdir, transport.fd, limiter=thread_limiter())
-        replies = await gather(
-            *(
-                probe_record(transport, name)
-                for name in entries
-                if name.endswith('.json')
-                and _ID.fullmatch(name.removesuffix('.json'))
-                and name.removesuffix('.json') != self.member.record.id
+        fd = await transport.open_directory()
+        try:
+            entries = await run_sync(os.listdir, fd, limiter=thread_limiter())
+            replies = await gather(
+                *(
+                    probe_record(transport, fd, name)
+                    for name in entries
+                    if name.endswith('.json')
+                    and _ID.fullmatch(name.removesuffix('.json'))
+                    and name.removesuffix('.json') != self.member.record.id
+                )
             )
-        )
+        finally:
+            os.close(fd)
         return sorted((reply.info for reply in replies if reply is not None), key=lambda info: info.handle)
 
     async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
-        self.check_joined()
         transport = self.member.transport
         if not _ID.fullmatch(recipient):
             raise LookupError(f'No peer {recipient!r}.')
         path = transport.directory / f'{recipient}.sock'
         try:
-            socket_info = await run_sync(
-                partial(os.stat, path.name, dir_fd=transport.fd, follow_symlinks=False), limiter=thread_limiter()
-            )
+            socket_info = await run_sync(stat_socket, transport, path.name, limiter=thread_limiter())
         except OSError:
             socket_info = None
         if (
@@ -568,7 +573,30 @@ class _Transport:
     timeout: float
     max_frame_bytes: int
     fd: int = -1
-    """A descriptor of the group directory, set by `join`: every file operation in it goes through this."""
+    """A descriptor of the group directory, set by `join` and closed when it ends: `join` alone uses it, and
+    every other caller opens its own through `open_directory`."""
+    lock: threading.Lock = field(init=False, default_factory=threading.Lock)
+    left: bool = field(init=False, default=False)
+
+    def open_directory_now(self) -> int:
+        """A descriptor of the group directory of its own, so its read offset is shared with no other call."""
+        with self.lock:
+            if self.left:
+                raise LookupError('This peer left its group.')
+            return os.open('.', _TRAVERSE, dir_fd=self.fd)
+
+    async def open_directory(self) -> int:
+        """`open_directory_now` in a worker thread; the caller closes the descriptor."""
+        fd = -1
+        with CancelScope(shield=True):  # A cancelled wait would drop the descriptor the thread opens.
+            fd = await run_sync(self.open_directory_now, limiter=thread_limiter())
+        return fd
+
+    def close(self) -> None:
+        """End every later `open_directory` and close the group descriptor, with no call between the two."""
+        with self.lock:
+            self.left = True
+            os.close(self.fd)
 
     async def exchange(self, path: Path, frame: Frame) -> Frame:
         """One request and its reply; the connection errors of a missing or unresponsive peer propagate."""
@@ -612,7 +640,7 @@ class _Transport:
                 try:
                     await run_sync(partial(os.link, staged, claim, src_dir_fd=fd, dst_dir_fd=fd))
                 except FileExistsError:
-                    if await probe_record(self, claim) is not None:
+                    if await probe_record(self, fd, claim) is not None:
                         break
                 else:
                     await run_sync(partial(os.replace, staged, f'{record.id}.json', src_dir_fd=fd, dst_dir_fd=fd))
@@ -737,4 +765,4 @@ class LocalSocketPeerNetwork:
                 try:
                     await run_sync(remove_member, directory_fd, record, claim, inode, socket_inode)
                 finally:
-                    os.close(directory_fd)
+                    await run_sync(transport.close)

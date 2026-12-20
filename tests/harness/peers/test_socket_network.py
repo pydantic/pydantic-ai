@@ -15,7 +15,7 @@ import stat
 import sys
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -448,6 +448,38 @@ class TestLocalSocketPeerNetwork:
             await alice.peers()
         with pytest.raises(LookupError, match='left its group'):
             await alice.send(DEAD_ID, 'hi', key='k')
+
+    async def test_parallel_listings_each_return_every_peer(self, group: Path) -> None:
+        network = LocalSocketPeerNetwork(group)
+        async with AsyncExitStack() as stack:
+            alice = await stack.enter_async_context(network.join(handle='alice'))
+            for handle in ('bob', 'carol', 'dave'):
+                await stack.enter_async_context(network.join(handle=handle))
+            listings = await asyncio.gather(*(alice.peers() for _ in range(16)))
+        assert [[peer.handle for peer in listing] for listing in listings] == [['bob', 'carol', 'dave']] * 16
+
+    async def test_a_call_in_flight_when_its_block_ends_touches_no_other_group(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other = group / 'other'
+        reading, proceed = threading.Event(), threading.Event()
+        list_directory = os.listdir
+
+        def held_listing(fd: int) -> list[str]:
+            if not reading.is_set():  # Only the call under test waits; the leave lists the directory too.
+                reading.set()
+                assert proceed.wait(READINESS_WAIT_TIMEOUT)
+            return list_directory(fd)
+
+        async with LocalSocketPeerNetwork(group).join(handle='alice') as alice:
+            monkeypatch.setattr(os, 'listdir', held_listing)
+            call = asyncio.create_task(alice.peers())
+            assert await anyio.to_thread.run_sync(reading.wait, READINESS_WAIT_TIMEOUT)
+        monkeypatch.setattr(os, 'listdir', list_directory)
+        async with LocalSocketPeerNetwork(other).join(handle='carol'):
+            proceed.set()
+            assert await call == []
+            assert [name for name in names(other) if name.endswith('.json')] != []
 
     async def test_a_silent_holder_keeps_its_handle(self, group: Path) -> None:
         network = LocalSocketPeerNetwork(group, timeout=0.05)
