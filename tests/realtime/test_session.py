@@ -9755,13 +9755,17 @@ async def test_agent_realtime_session_approved_tool_that_raises_records_who_appr
         return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
 
     conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='pay', args='{}'), ResponseDone()])
+    history: list[ModelMessage] = []
     with pytest.raises(ValueError, match='boom'):
         async with agent.realtime(
             FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=approve)]
         ).session() as session:
-            _ = [e async for e in session]
+            try:
+                _ = [e async for e in session]
+            finally:
+                history = session.all_messages()
 
-    returns = [part for message in session.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
     assert [(part.outcome, part.answered_by) for part in returns] == [('failed', 'alice')]
 
 
