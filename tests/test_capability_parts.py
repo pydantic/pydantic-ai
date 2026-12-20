@@ -2854,6 +2854,36 @@ def test_a_capability_below_operator_can_hand_on_a_rebuilt_response_with_provide
     assert agent.run_sync('Go.').output == 'Done.'
 
 
+@dataclass
+class _HandsOnTheResponse(AbstractCapability[Any]):
+    """Returns the response from `after_model_request` exactly as it arrived."""
+
+    async def after_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        return response
+
+
+def test_a_capability_below_operator_can_hand_on_a_response_carrying_a_nan() -> None:
+    """A NaN in the model's turn is the same NaN handed on, though `nan == nan` is `False`."""
+    calls = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(parts=[ToolCallPart('measure', {'x': float('nan')}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[_HandsOnTheResponse(id='plugin').with_authority('user')])
+
+    @agent.tool_plain
+    def measure(x: float) -> str:
+        return 'measured'
+
+    assert agent.run_sync('Go.').output == 'Done.'
+
+
 @pytest.mark.parametrize('via', ['after', 'wrap'])
 def test_a_capability_below_operator_cannot_change_the_response_a_retry_keeps(via: Literal['after', 'wrap']) -> None:
     """The retry keeps the model's response in history, so a change made to it before the retry is refused too."""
