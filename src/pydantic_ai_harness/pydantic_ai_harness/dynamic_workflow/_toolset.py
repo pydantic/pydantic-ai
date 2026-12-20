@@ -68,6 +68,7 @@ from pydantic_ai_harness._monty_exec import (
     unbounded_replay_engine,
     worker_failure,
 )
+from pydantic_ai_harness._dynamic_workflow_kinds import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._monty_turns import MontyFailure
 from pydantic_ai_harness._sub_agent_output import (
     ServingModelRecorder,
@@ -1101,7 +1102,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                     name=self.tool_name,
                     description=self._description,
                     parameters_json_schema=_WORKFLOW_ARGS_JSON_SCHEMA,
-                    metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
+                    metadata={'code_arg_name': 'code', 'code_arg_language': 'python', RUN_WORKFLOW_METADATA_KEY: True},
                     sequential=True,
                 ),
                 max_retries=self.max_retries,
