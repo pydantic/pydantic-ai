@@ -7,6 +7,7 @@ import errno
 import hashlib
 import os
 import re
+import stat
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -61,7 +62,7 @@ from pydantic_ai.messages import (
     sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceError
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceError
 from pydantic_ai_harness._workspace import is_inside_dir, metadata_dir, restrict_metadata_dir, stat_or_none
 from pydantic_ai_harness.freehand._instructions import (
     DEFAULT_TRANSCRIPT_SUBDIR,
@@ -652,7 +653,15 @@ async def _ensure_no_symlink_path(
         raise WorkspaceError(f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.')
 
 
-def _open_local_dir_nofollow(anchor: Path, parent_parts: Sequence[str], *, create: bool) -> int:
+def _is_direct_local_workspace(workspace: Workspace) -> bool:
+    """Whether `workspace` talks directly to `LocalWorkspaceBackend` without any wrapper or sandbox layer."""
+    current: WorkspaceBackend = workspace
+    while type(current) is Workspace:
+        current = current._backend  # pyright: ignore[reportPrivateUsage]
+    return isinstance(current, LocalWorkspaceBackend)
+
+
+def _open_local_dir_nofollow(anchor: Path, parent_parts: Sequence[str], *, create: bool, label: str) -> int:
     """Walk `parent_parts` below `anchor` via `dir_fd` and `O_NOFOLLOW`, refusing symlinks at every step."""
     o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
     o_directory = getattr(os, 'O_DIRECTORY', 0)
@@ -663,7 +672,16 @@ def _open_local_dir_nofollow(anchor: Path, parent_parts: Sequence[str], *, creat
             if create:
                 with suppress(FileExistsError):
                     os.mkdir(segment, dir_fd=dir_fd)
-            next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            try:
+                next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR) and stat.S_ISLNK(
+                    os.lstat(segment, dir_fd=dir_fd).st_mode
+                ):
+                    raise WorkspaceError(
+                        f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.'
+                    ) from error
+                raise
             os.close(dir_fd)
             dir_fd = next_fd
     except BaseException:
@@ -675,32 +693,31 @@ def _open_local_dir_nofollow(anchor: Path, parent_parts: Sequence[str], *, creat
 def _write_local_nofollow(anchor: Path, rel_parts: Sequence[str], data: bytes, label: str) -> None:
     """Write `data` below `anchor` via `dir_fd` and `O_NOFOLLOW` so no parent or leaf symlink can be followed."""
     o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    dir_fd = _open_local_dir_nofollow(anchor, rel_parts[:-1], create=True, label=label)
     try:
-        dir_fd = _open_local_dir_nofollow(anchor, rel_parts[:-1], create=True)
-        try:
-            file_fd = os.open(rel_parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | o_nofollow, 0o666, dir_fd=dir_fd)
-            try:
-                with os.fdopen(file_fd, 'wb') as handle:
-                    file_fd = -1
-                    handle.write(data)
-            finally:
-                if file_fd >= 0:  # pragma: no cover
-                    os.close(file_fd)
-        finally:
-            os.close(dir_fd)
+        file_fd = os.open(rel_parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | o_nofollow, 0o666, dir_fd=dir_fd)
     except OSError as error:
-        if error.errno == errno.ELOOP:
+        if error.errno == errno.ELOOP:  # pragma: no branch
             raise WorkspaceError(
                 f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.'
             ) from error
-        raise
+        raise  # pragma: no cover
+    finally:
+        os.close(dir_fd)
+    try:
+        with os.fdopen(file_fd, 'wb') as handle:
+            file_fd = -1
+            handle.write(data)
+    finally:
+        if file_fd >= 0:  # pragma: no cover
+            os.close(file_fd)
 
 
 def _read_local_capped(anchor: Path, rel_parts: Sequence[str], max_bytes: int, label: str) -> _TranscriptReadResult:
     """Read at most `max_bytes` bytes below `anchor` via `dir_fd` and `O_NOFOLLOW` without buffering oversized files."""
     o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
     try:
-        dir_fd = _open_local_dir_nofollow(anchor, rel_parts[:-1], create=False)
+        dir_fd = _open_local_dir_nofollow(anchor, rel_parts[:-1], create=False, label=label)
         try:
             fd = os.open(rel_parts[-1], os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
         finally:
@@ -798,7 +815,7 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         anchor, rel_parts = _split_inside_working_dir(ctx.workspace, workspace_path, working_dir)
         label = configured_path or workspace_path
         raw = _dump_messages(messages)
-        if not ctx.workspace.read_only and isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
+        if _is_direct_local_workspace(ctx.workspace):
             if anchor != working_dir:
                 await ctx.workspace.make_dir(anchor)
             await anyio.to_thread.run_sync(_write_local_nofollow, Path(anchor), rel_parts, raw, label)
@@ -816,7 +833,7 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         max_bytes: int,
     ) -> _TranscriptReadResult:
         """Read `transcript.json` up to `max_bytes` inside a durable unit without buffering oversized files."""
-        if isinstance(ctx.workspace.backend, LocalWorkspaceBackend):
+        if _is_direct_local_workspace(ctx.workspace):
             working_dir = await ctx.workspace.working_dir()
             anchor, rel_parts = _split_inside_working_dir(ctx.workspace, workspace_path, working_dir)
             return await anyio.to_thread.run_sync(

@@ -80,6 +80,7 @@ from pydantic_ai.workspaces import (
     WindowsWorkspaceBackend,
     Workspace,
     WorkspaceError,
+    WrapperWorkspace,
 )
 from pydantic_ai_harness import (
     FallbackCompaction,
@@ -1420,10 +1421,10 @@ class TestFreehandEditableTranscript:
                 run_id='prior-run-id',
             ),
         ]
-        # 1. File does not exist yet on disk.
+        # 1. File (and its parent directory) does not exist yet on disk.
         agent_missing = Agent(
             TestModel(call_tools=[], custom_output_text='ok1'),
-            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='missing.json', meter=False)],
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='missing_dir/missing.json', meter=False)],
         )
         res1 = await agent_missing.run(message_history=history)
         assert res1.output == 'ok1'
@@ -1998,7 +1999,22 @@ class TestFreehandEditableTranscript:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         backend = WindowsWorkspaceBackend(tmp_path) if sys.platform == 'win32' else LocalWorkspaceBackend(tmp_path)
-        wrapped = AuthorityWorkspace(Workspace(backend), authority='user')
+
+        class _RecordingWrapper(WrapperWorkspace):
+            def __init__(self, wrapped: Workspace) -> None:
+                super().__init__(wrapped)
+                self.reads: list[str] = []
+                self.writes: list[str] = []
+
+            async def read_bytes(self, path: str) -> bytes:
+                self.reads.append(path)
+                return await self.wrapped.read_bytes(path)
+
+            async def write_bytes(self, path: str, data: bytes) -> None:
+                self.writes.append(path)
+                await self.wrapped.write_bytes(path, data)
+
+        wrapped = _RecordingWrapper(Workspace(backend))
 
         # 1. Missing file on resume returns cleanly via stat_or_none on a non-LocalWorkspaceBackend wrapper.
         history: list[ModelMessage] = [
@@ -2058,3 +2074,6 @@ class TestFreehandEditableTranscript:
         assert len(notes) == 2
         assert 'Loaded edited transcript' in notes[0]
         assert 'maximum size' in notes[1]
+        # Wrapper-mediated reads and writes are never bypassed by direct local OS I/O.
+        assert wrapped.writes
+        assert wrapped.reads
