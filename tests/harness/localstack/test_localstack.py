@@ -366,6 +366,19 @@ class TestAwsCli:
         monkeypatch.setenv(variable, '/opt/chosen')
         assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == '[stdout]\n/opt/chosen'
 
+    @pytest.mark.parametrize(
+        ('xdg', 'variable'), [('XDG_DATA_HOME', 'MISE_DATA_DIR'), ('XDG_CONFIG_HOME', 'MISE_CONFIG_DIR')]
+    )
+    async def test_mise_follows_the_xdg_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: str, variable: str
+    ) -> None:
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        monkeypatch.setenv(xdg, '/srv/xdg')
+        monkeypatch.delenv(variable, raising=False)
+        stub = _make_stub(tmp_path, f'printf "%s" "${variable}"')
+
+        assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == '[stdout]\n/srv/xdg/mise'
+
     async def test_stdin_is_closed(self, tmp_path: Path) -> None:
         """A command that reads stdin, like `s3 cp - s3://bucket/key`, sees EOF instead of hanging."""
         stub = _make_stub(tmp_path, 'cat')
