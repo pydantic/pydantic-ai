@@ -3,17 +3,19 @@
 Not VCR tests: loading a spec builds capabilities locally, with no model request involved.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Dict, Literal  # noqa: UP035
 
 import pytest
 from pydantic import BaseModel, Field
+from typing_extensions import TypedDict
 
 from pydantic_ai import Agent
 from pydantic_ai._template import validate_from_spec_args
 from pydantic_ai.capabilities import WebFetch
 from pydantic_ai.capabilities.abstract import AbstractCapability
+from pydantic_ai.template import TemplateStr
 
 if TYPE_CHECKING:
     from decimal import Decimal as _OnlyForTypeChecking
@@ -25,6 +27,10 @@ class _Settings(BaseModel):
 
 @dataclass
 class _Options:
+    depth: int
+
+
+class _Limits(TypedDict):
     depth: int
 
 
@@ -75,6 +81,17 @@ class _Structured(AbstractCapability[Any]):
                 'opaque': opaque,
             }
         )
+
+
+@dataclass
+class _DirectlyStructured(AbstractCapability[Any]):
+    """Takes a model, a dataclass and a `TypedDict` directly, not in an optional union."""
+
+    received: dict[str, Any] = field(default_factory=dict[str, Any])
+
+    @classmethod
+    def from_spec(cls, settings: _Settings, options: _Options, limits: _Limits) -> '_DirectlyStructured':
+        return cls(received={'settings': settings, 'options': options, 'limits': limits})
 
 
 @dataclass
@@ -180,6 +197,46 @@ def test_a_structured_value_is_checked_but_passed_on_as_given() -> None:
         _load(_Structured, {'options': {'depth': 'deep'}})
     with pytest.raises(ValueError, match='invalid value for `callback`'):
         _load(_Structured, {'callback': 'not callable'})
+
+
+def test_a_directly_structured_value_is_checked_but_passed_on_as_given() -> None:
+    """A model, dataclass or `TypedDict` hint outside a union is validated too, though such types set their own config."""
+    given = {'settings': {'depth': 1}, 'options': {'depth': 2}, 'limits': {'depth': 3}}
+    assert _load(_DirectlyStructured, given).received == given
+
+    for name in given:
+        with pytest.raises(ValueError, match=f'invalid value for `{name}`'):
+            _load(_DirectlyStructured, {**given, name: {'depth': 'deep'}})
+
+
+def test_templates_compile_in_abstract_containers() -> None:
+    """A `Sequence` or `Mapping` of templates gets its strings compiled, as a `list` or `dict` of them does."""
+
+    @dataclass
+    class Templates(AbstractCapability[Any]):
+        @classmethod
+        def from_spec(
+            cls, lines: Sequence[TemplateStr[Any] | str], named: Mapping[str, TemplateStr[Any] | str]
+        ) -> 'Templates':
+            return cls()  # pragma: no cover
+
+    arguments = {'lines': ['Hi {{name}}'], 'named': {'a': 'Hi {{name}}'}}
+    _, kwargs = validate_from_spec_args(Templates, (), arguments, {})
+    assert isinstance(kwargs['lines'][0], TemplateStr)
+    assert isinstance(kwargs['named']['a'], TemplateStr)
+
+
+def test_keywords_for_a_var_keyword_parameter_are_passed_on() -> None:
+    """A keyword that goes to `**kwargs` isn't checked against a hint, even one that names a `*args` or `return`."""
+
+    @dataclass
+    class Variadic(AbstractCapability[Any]):
+        @classmethod
+        def from_spec(cls, *rest: bool, **metadata: Any) -> 'Variadic':
+            return cls()  # pragma: no cover
+
+    metadata = {'rest': 'text', 'metadata': 'text', 'return': 'text'}
+    assert validate_from_spec_args(Variadic, (), metadata, {}) == ((), metadata)
 
 
 def test_unresolved_hints_pass_arguments_on_as_given() -> None:

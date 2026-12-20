@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import inspect
 import types
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
-from pydantic import ConfigDict, StrictBool, TypeAdapter, ValidationError
+from pydantic import ConfigDict, PydanticUserError, StrictBool, TypeAdapter, ValidationError
 
 from pydantic_ai._spec import _spec_annotation_hints  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.template import TemplateStr
@@ -23,6 +24,9 @@ _CONTAINER_ORIGINS: tuple[Any, ...] = (
     set,
     frozenset,
     dict,
+    Sequence,
+    AbstractSet,
+    Mapping,
 )
 
 
@@ -62,6 +66,8 @@ def validate_from_spec_args(
         # The published schema then lists the capability by name only, and its arguments are passed on as given.
         return args, kwargs
     positional = [p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    # A keyword that names no such parameter goes to a `**kwargs`, which has no per-value hint either.
+    keyword = {p.name for p in parameters if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
 
     # Arguments past the named positional parameters go to a `*args`, which has no per-value hint.
     validated_args = [
@@ -69,7 +75,8 @@ def validate_from_spec_args(
         for param, value in zip(positional, args)
     ]
     validated_kwargs = {
-        name: _validate_argument(name, hints.get(name), value, validation_context) for name, value in kwargs.items()
+        name: _validate_argument(name, hints.get(name) if name in keyword else None, value, validation_context)
+        for name, value in kwargs.items()
     }
     return (*validated_args, *args[len(validated_args) :]), validated_kwargs
 
@@ -79,7 +86,7 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     if hint is None:
         return value
     try:
-        adapter = TypeAdapter[Any](_strict_bools(hint), config=ConfigDict(arbitrary_types_allowed=True))
+        adapter = _adapter(_strict_bools(hint))
     except Exception:
         # A hint Pydantic can't build a validator for, which the published schema can't describe either.
         return value
@@ -88,6 +95,16 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     except ValidationError as e:
         raise ValueError(f'invalid value for `{name}`: {e}') from e
     return validated if _passes_validated(hint) else value
+
+
+def _adapter(hint: Any) -> TypeAdapter[Any]:
+    """A validator for `hint` that allows arbitrary types, unless the type sets its own config, as a model does."""
+    try:
+        return TypeAdapter[Any](hint, config=ConfigDict(arbitrary_types_allowed=True))
+    except PydanticUserError as e:
+        if e.code != 'type-adapter-config-unused':
+            raise
+        return TypeAdapter[Any](hint)
 
 
 def _strict_bools(hint: Any) -> Any:
