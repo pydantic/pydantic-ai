@@ -11,10 +11,11 @@ import pytest
 from pydantic import BaseModel, Field, PydanticUserError
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, Tool
 from pydantic_ai._template import validate_from_spec_args
 from pydantic_ai.capabilities import WebFetch
 from pydantic_ai.capabilities.abstract import AbstractCapability
+from pydantic_ai.exceptions import UserError
 
 if TYPE_CHECKING:
     from decimal import Decimal as _OnlyForTypeChecking
@@ -98,6 +99,26 @@ class _Variadic(AbstractCapability[Any]):
     @classmethod
     def from_spec(cls, flag: bool = False, *rest: bool, **metadata: Any) -> '_Variadic':
         return cls()  # pragma: no cover
+
+
+@dataclass
+class _Checked(AbstractCapability[Any]):
+    @classmethod
+    def from_spec(cls, size: int = 1) -> '_Checked':
+        if not isinstance(size, int):
+            raise UserError('`size` must be a whole number')
+        return cls()  # pragma: no cover
+
+
+@dataclass
+class _Fragile(AbstractCapability[Any]):
+    size: int = 1
+
+    @classmethod
+    def from_spec(cls, size: int = 1) -> '_Fragile':
+        if size < 1:
+            return cls()  # pragma: no cover
+        return cls(size=size)
 
 
 @dataclass
@@ -222,6 +243,29 @@ def test_keywords_for_a_var_keyword_parameter_are_passed_on() -> None:
     # The named parameter is still checked, so the hints did resolve.
     with pytest.raises(ValueError, match='invalid value for `flag`'):
         validate_from_spec_args(_Variadic, (), {'flag': 'false', **metadata}, {})
+
+
+@pytest.mark.parametrize('capability', ['WebFetch', 'WebSearch'])
+def test_a_hint_pydantic_cant_build_as_a_whole_is_checked_by_member(capability: str) -> None:
+    """`local` includes a generic `Tool[AgentDepsT]`, so its other members are validated one by one, `bool` strictly."""
+    for invalid in (0, 1):
+        with pytest.raises(ValueError, match='invalid value for `local`'):
+            Agent.from_spec({'model': 'test', 'capabilities': [{capability: {'local': invalid}}]})
+    Agent.from_spec({'model': 'test', 'capabilities': [{capability: {'local': True}}]})
+
+    tool = Tool(_callback)
+    _, kwargs = validate_from_spec_args(WebFetch, (), {'local': tool}, {})
+    assert kwargs['local'] is tool
+
+
+def test_a_capabilitys_own_argument_error_wins() -> None:
+    """A capability that explains a bad argument itself keeps its message; a crash on the bad value doesn't."""
+    with pytest.raises(ValueError, match='`size` must be a whole number'):
+        _load(_Checked, {'size': 'big'})
+    with pytest.raises(ValueError, match='invalid value for `size`'):
+        _load(_Fragile, {'size': 'big'})
+    with pytest.raises(ValueError, match='invalid value for `size`'):
+        _load(_Fragile, {'size': 1.5})
 
 
 def test_unresolved_hints_pass_arguments_on_as_given() -> None:

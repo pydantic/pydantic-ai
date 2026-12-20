@@ -96,8 +96,29 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
         raise ValueError(f'invalid value for `{name}`: {e}') from e
     except PydanticUserError:
         # Building the validator was deferred, and it can't resolve a type in the hint, such as a generic `Tool[T]`.
-        return value
+        return _validate_by_member(name, hint, value, validation_context)
     return validated if _passes_validated(hint) else value
+
+
+def _validate_by_member(name: str, hint: Any, value: Any, validation_context: dict[str, Any]) -> Any:
+    """`value` checked against each member of a `hint` Pydantic can't build a validator for as a whole.
+
+    A member Pydantic can build a validator for is validated as usual, so a `bool` member stays strict. A member it
+    can't is checked with `isinstance` against its class, and a value is passed on as given when that isn't possible.
+    """
+    members = get_args(hint) if get_origin(hint) in (Union, types.UnionType) else (hint,)
+    for member in members:
+        try:
+            validated = _adapter(_strict_bools(member)).validate_python(value, context=validation_context)
+        except ValidationError:
+            continue
+        except Exception:
+            member_class = get_origin(member) or member
+            if not isinstance(member_class, type) or isinstance(value, member_class):
+                return value
+            continue
+        return validated if _passes_validated(member) else value
+    raise ValueError(f'invalid value for `{name}`: {value!r} matches none of {hint}')
 
 
 def _adapter(hint: Any) -> TypeAdapter[Any]:
