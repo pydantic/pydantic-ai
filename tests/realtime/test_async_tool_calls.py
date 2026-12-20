@@ -401,7 +401,7 @@ def _returns(session: _RealtimeSession) -> list[tuple[object, str]]:
 
 
 async def test_a_message_that_fails_ahead_of_a_tool_result_keeps_the_tool_return() -> None:
-    """The queued message ahead of a result is part of delivering it, so history still records what the tool returned."""
+    """The message queued ahead of a result is part of delivering it, so history keeps what the tool returned."""
     conn = _DropsTheNote()
     session: _RealtimeSession
 
