@@ -9092,9 +9092,8 @@ async def test_session_enqueue_change_while_an_earlier_message_sends_is_respecte
         conn.release.set()
         await asyncio.gather(*session._background_tasks, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
 
-        assert [item for item in conn.sent if isinstance(item, str)] == ['one']
-        # Still queued, for the `when_idle` drain once the reply to 'one' is over.
-        assert session.dequeue(enqueue_ids['three'])
+        # 'two' was dequeued, and 'three' went out later, from the `when_idle` drain its new priority started.
+        assert [item for item in conn.sent if isinstance(item, str)] == ['one', 'three']
 
 
 async def test_session_enqueue_after_close_raises() -> None:
