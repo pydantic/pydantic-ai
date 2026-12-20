@@ -1217,10 +1217,10 @@ without changing anything.
 Whichever Logfire you last chose in either plugin is remembered, in
 `~/.config/pydantic-ai-pax/logfire/destination.json` (or under `$XDG_CONFIG_HOME`),
 so the other starts from it: the picker highlights it. Opening this plugin's menu
-in the terminal before any of its settings were saved also switches it to that
-Logfire, and says so, when it is Logfire US or EU; any other Logfire is only
-highlighted, so a key you already use is never sent to a server you did not pick
-for it. The web UI's panel only highlights it: the plugin switches when you pick it.
+in the terminal, or changing anything in it in the web UI's panel, before any of its
+settings were saved also switches it to that Logfire, and says so, when it is
+Logfire US or EU; any other Logfire is only highlighted, so a key you already use is
+never sent to a server you did not pick for it. Only showing the panel switches nothing.
 
 ### Keys live in `/keys`
 
@@ -2202,7 +2202,8 @@ status, origin, and description, and a switch that turns it on or off as `/plugi
   shows that menu's rows, as the terminal lists them: a switch for a yes/no row, a list for one
   with choices, and a field for the rest. Each change is checked and saved at once, as the
   terminal menu saves it, and the plugin loads again with it; a value the menu rejects shows its
-  reason beside the row and is not saved. A row that opens more, such as picking a `/keys`
+  reason beside the row and is not saved. The menu's `on_open` and `on_close` run around each
+  change and action, even a rejected one, and never when the panel only shows the rows. A row that opens more, such as picking a `/keys`
   entry or signing in, has a **Change…** button: what its action asks (`Dialogs`) opens as
   dialogs in the page, only there, and the terminal is left alone. A secret typed into one goes
   to the plugin alone, never to another browser.
@@ -2985,7 +2986,8 @@ the Grain meetings, transcripts, and notes you can see, with each tool named `gr
 server's name for it. It starts disabled;
 turning it on (Space in `/plugins`, or `/plugins enable grain`) opens its
 settings menu. Until you have closed the menu in the terminal once, changed a
-setting, or chosen the token source, loading it prints a line pointing there.
+setting (in the terminal or the web UI), or chosen the token source, loading it prints
+a line pointing there.
 
 `c` in `/plugins` or `/plugins configure grain` opens the settings
 menu. Space cycles eligible choices, Enter edits a row, `r` resets it to its default,

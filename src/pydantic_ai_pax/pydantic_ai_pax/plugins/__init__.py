@@ -486,6 +486,8 @@ class PluginCatalog(Protocol):
 
         This is what closing the menu after an edit does, so call it once per edit: a value applied
         or reset through the menu's `source`, or one of its `actions` run with your own `Dialogs`.
+        `edit` gets the menu as declared, without running its `on_open` and `on_close`: the terminal and
+        the web UI run them around their edits, so run them around yours.
         Raises `ValueError` when the plugin is not loaded, declares no menu, or its menu is already
         open, in the terminal or for another edit.
         """

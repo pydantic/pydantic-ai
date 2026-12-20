@@ -561,7 +561,8 @@ class WebService:
     async def edit_menu(self, name: str, key: str, value: str | None, *, path: Sequence[str] = ()) -> MenuEdited:
         """Set a row of a plugin's declared menu to `value`, or reset it with `None` or empty text, as its menu does.
 
-        Raises `ValueError` with the row's own message when the menu rejects the value; nothing is saved then.
+        Raises `ValueError` with the row's own message when the menu rejects the value. The row saves nothing
+        then, but the menu's `on_open` and `on_close` still ran around the edit, and may have saved.
         """
         return await self._edit(name, partial(set_row, path=path, key=key, value=value), path)
 

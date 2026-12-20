@@ -174,14 +174,13 @@ class GrainPlugin(Plugin[GrainSettings]):
             source=GrainForm(self.connection),
             actions={TOKEN_ROW: partial(choose_token, connection=self.connection)},
             searchable=False,
+            on_close=self._mark_configured,
         )
 
-    async def _configure(self) -> str:
-        message = await super()._configure()
-        if self.host.console.is_terminal:
-            # Closing the terminal menu counts as configuring it; the web UI's panel has no close to hook.
-            await to_thread.run_sync(self.connection.mark_configured)
-        return message
+    async def _mark_configured(self) -> list[str]:
+        # Closing the menu counts as configuring it, as does an edit in the web UI's panel.
+        await to_thread.run_sync(self.connection.mark_configured)
+        return []
 
     async def on_session_start(self, event: SessionStart) -> None:
         connection = self.connection

@@ -1,13 +1,14 @@
 """Settings menus and forms as the page shows them: a plugin's form, a menu's rows, and an edit through a menu."""
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 
 from anyio import to_thread
 from pydantic.errors import PydanticInvalidForJsonSchema
 
 from pydantic_ai_pax.builtin_plugins.web.protocol import Choice, MenuField, MenuInfo, PluginForm
 from pydantic_ai_pax.plugins import PluginInfo
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu, while_open
 
 
 def plugin_form(info: PluginInfo) -> PluginForm | None:
@@ -64,9 +65,30 @@ def _row(menu: SettingsMenu, key: str) -> FieldRow:
     return row
 
 
+async def _opened(
+    menu: SettingsMenu, path: Sequence[str], edit: Callable[[SettingsMenu], Awaitable[list[str]]]
+) -> list[str]:
+    """`edit` the menu at `path`, opening `menu` and each menu on the way as the terminal does.
+
+    Each runs its `on_open` before the next is built and its `on_close` after, even when `edit` raises.
+    """
+    return await while_open(menu, partial(_open_next, menu, path, edit))
+
+
+async def _open_next(
+    menu: SettingsMenu, path: Sequence[str], edit: Callable[[SettingsMenu], Awaitable[list[str]]]
+) -> list[str]:
+    if not path:
+        return await edit(menu)
+    return await _opened(await to_thread.run_sync(_submenu, menu, path[:1]), path[1:], edit)
+
+
 async def set_row(menu: SettingsMenu, *, path: Sequence[str], key: str, value: str | None) -> list[str]:
     """Set a row as its menu does: empty text resets it, and a value the row rejects raises `ValueError`."""
-    menu = await to_thread.run_sync(_submenu, menu, path)
+    return await _opened(menu, path, partial(_set_row, key=key, value=value))
+
+
+async def _set_row(menu: SettingsMenu, *, key: str, value: str | None) -> list[str]:
     if await to_thread.run_sync(menu.menus.__contains__, key):
         raise LookupError(f'{menu.source.title}: {key!r} opens a menu; it takes no value.')
     row = await to_thread.run_sync(_row, menu, key)
@@ -80,7 +102,10 @@ async def set_row(menu: SettingsMenu, *, path: Sequence[str], key: str, value: s
 
 async def run_action(menu: SettingsMenu, *, path: Sequence[str], key: str, dialogs: Dialogs, owner: str) -> list[str]:
     """Run a row's action, asking through `dialogs`; `owner`, the plugin or `/command`, names the menu in errors."""
-    menu = await to_thread.run_sync(_submenu, menu, path)
+    return await _opened(menu, path, partial(_run_action, key=key, dialogs=dialogs, owner=owner))
+
+
+async def _run_action(menu: SettingsMenu, *, key: str, dialogs: Dialogs, owner: str) -> list[str]:
     action = await to_thread.run_sync(menu.actions.get, key)
     if action is None:
         raise LookupError(f'{owner} has no action {key!r}.')
