@@ -69,7 +69,7 @@ The `kind` attribute says what's inside, and the kind's declared attributes foll
 
 ### The system voice mid-conversation
 
-Your instructions always go in the provider's top-level system prompt. A system-voice message later in the conversation stays where it was added, and how it's sent depends on the model's API, which Pydantic AI picks from the model's [profile][pydantic_ai.profiles.ModelProfile.supports_inline_system_prompts]:
+Your instructions go in the provider's top-level system prompt, apart from a loaded [on-demand capability](capabilities/on-demand.md)'s and [appended instruction changes](agent.md#appending-instruction-changes), which go in the conversation. A system-voice message later in the conversation stays where it was added, and how it's sent depends on the model's API, which Pydantic AI picks from the model's [profile][pydantic_ai.profiles.ModelProfile.supports_inline_system_prompts]:
 
 - **A system message at its position**, where the API accepts one inside the conversation: OpenAI Chat Completions and Responses except on GPT-6.1 Sol (also through `AzureProvider` with OpenAI's models and `BedrockMantleProvider` with GPT-5.x), Anthropic on some models, Groq except gpt-oss, OpenRouter on some routes, Mistral, Cohere and Hugging Face.
 - **A native `system_input` step** on `GoogleInteractionsModel` on the Gemini API, for some Gemini models, when it comes right before the user's message.
@@ -79,7 +79,7 @@ You don't choose among these: you choose the voice, and Pydantic AI renders it p
 
 ## A capability's ceiling
 
-A capability caps the authority of everything it says with its [`authority`][pydantic_ai.capabilities.AbstractCapability] attribute, `'operator'` by default. [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority] returns a copy lowered for one instance, such as an MCP server or a plugin you didn't write. A ceiling only ever lowers: `with_authority('operator')` on a capability whose class sets `'none'` leaves it at `'none'`.
+A capability caps the authority of its instructions and of what it sends mid-conversation with its [`authority`][pydantic_ai.capabilities.AbstractCapability] attribute, `'operator'` by default. The list below says what that covers, and what it doesn't yet. [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority] returns a copy lowered for one instance, such as an MCP server or a plugin you didn't write. A ceiling only ever lowers: `with_authority('operator')` on a capability whose class sets `'none'` leaves it at `'none'`.
 
 Below `'operator'`, the ceiling is designed to cover:
 
@@ -158,5 +158,3 @@ The framing on this page came out of measuring how models treat it. These are th
 - [Prompt caching](capabilities/caching.md), for what invalidates a cached prefix.
 - [Building custom capabilities](capabilities/custom.md#capability-parts), for defining part kinds and setting a capability's authority.
 - [Trust model for client-submitted messages](ui/overview.md#trust-model-for-client-submitted-messages), for the history a frontend sends back.
-
-<!-- TODO: link the capability guideline ("How capabilities put things in front of the model") here once it lands; final path TBD (proposed: capabilities/voice-and-placement.md). -->
