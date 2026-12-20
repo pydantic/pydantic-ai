@@ -390,8 +390,7 @@ def remove_member(directory_fd: int, record: Record, claim: str, inode: int, soc
         unlink_if_unchanged(directory_fd, socket_name, socket_inode)
     else:  # Cancelled between `bind` and its `chmod`: the id is random, so a socket at the path is ours.
         with suppress(FileNotFoundError):
-            if stat.S_ISSOCK(os.stat(socket_name, dir_fd=directory_fd, follow_symlinks=False).st_mode):
-                os.unlink(socket_name, dir_fd=directory_fd)
+            os.unlink(socket_name, dir_fd=directory_fd)
     for leftover in os.listdir(directory_fd):
         if leftover.startswith(f'.{record.id}.') and leftover.endswith('.tmp'):
             with suppress(FileNotFoundError):

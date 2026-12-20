@@ -566,6 +566,24 @@ class TestLocalSocketPeerNetwork:
                 raise AssertionError('joined')  # pragma: no cover
         assert names(victim) == []
 
+    async def test_a_directory_swapped_for_another_users_between_the_check_and_the_open_is_refused(
+        self, group: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        owners = report_owners(monkeypatch)
+        open_file = os.open
+
+        def open_then_swap(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            descriptor = open_file(path, flags, mode, dir_fd=dir_fd)
+            if path == 'above':  # What the entry becomes when another user replaces it after the check.
+                owners.own(os.fstat(descriptor), os.geteuid() + 1)
+            return descriptor
+
+        (group / 'above').mkdir()
+        monkeypatch.setattr(os, 'open', open_then_swap)
+        with pytest.raises(UserError, match='above peer directory'):
+            async with LocalSocketPeerNetwork(group / 'above' / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+
     async def test_a_symlink_with_another_hard_link_is_not_followed(self, group: Path) -> None:
         victim = group / 'victim'
         victim.mkdir(mode=0o700)
