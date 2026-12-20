@@ -13207,9 +13207,9 @@ async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() ->
         transport_errors = (ConnectionResetError,)
 
         async def send_input(self, content: RealtimeInput) -> None:
+            await super().send_input(content)
             if isinstance(content, ToolResult):
                 raise ConnectionResetError('link dropped')
-            await super().send_input(content)
 
     conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
     with pytest.raises(RealtimeError, match='failed while sending'):
@@ -13217,7 +13217,10 @@ async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() ->
             await drain_events(session)
     returns = [part for message in session.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
     assert [(part.content, part.outcome) for part in returns] == [('charged, receipt 123', 'success')]
-    assert not any(isinstance(item, ToolResult) for item in conn.sent)
+    # Only the tool's own result was tried: no failure was sent after it.
+    assert [item for item in conn.sent if isinstance(item, ToolResult)] == [
+        ToolResult(tool_call_id='c1', output='charged, receipt 123')
+    ]
 
 
 # --- context window ----------------------------------------------------------------------------
