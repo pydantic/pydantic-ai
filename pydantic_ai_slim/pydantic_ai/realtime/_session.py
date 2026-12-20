@@ -596,6 +596,8 @@ class _ResultNotSent(Exception):
         self.result_part = result_part
         self.user_content = user_content
         self.user_parts = user_parts
+        # The tool names its reveal recorded before the send failed, as `_reveal_tools` marked them revealed.
+        self.tools_added: list[str] = []
 
 
 def _unsettled_call_return(call: ToolCallPart, error: BaseException) -> ToolReturnPart:
@@ -3102,6 +3104,7 @@ class RealtimeSession:
         a delivery failure: it's raised as it is, and fails the call.
         """
         revealing = False
+        recorded: list[str] = []
         try:
             if not response_usage_follows:
                 # A message the tool enqueued goes out ahead of its result. A response that went on past the call
@@ -3125,6 +3128,9 @@ class RealtimeSession:
         except Exception as e:
             if revealing:
                 raise
+            # The session already counts these as revealed, so history records them, as a standard run continuing it
+            # needs them.
+            unsent.tools_added = recorded
             raise unsent from e
         return recorded
 
@@ -3408,7 +3414,7 @@ class RealtimeSession:
             # The tool returned, but its result didn't go out: history records what it returned, as a standard run
             # does, and the connection is told the call is unanswered. No failure is sent in its place: the tool
             # didn't fail.
-            self._complete_tool_call(call_part, e.result_part, e.user_content, e.user_parts)
+            self._complete_tool_call(call_part, e.result_part, e.user_content, e.user_parts, e.tools_added)
             self._connection._tool_call_unanswered(call_part.tool_call_id)  # pyright: ignore[reportPrivateUsage]
             assert e.__cause__ is not None
             self._park_error(e.__cause__)
