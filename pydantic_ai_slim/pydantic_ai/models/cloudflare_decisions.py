@@ -12,7 +12,13 @@ from ..exceptions import UnexpectedModelBehavior, UserError
 from ..profiles import ModelProfile, ModelProfileSpec
 from ..profiles.cloudflare import cloudflare_decisions_model_profile
 from ..providers import Provider
-from ..providers._cloudflare_http import IMAGE_MEDIA_TYPES, build_request, model_selector, send_request
+from ..providers._cloudflare_http import (
+    IMAGE_MEDIA_TYPES,
+    build_request,
+    model_selector,
+    send_request,
+    validate_extra_body,
+)
 from ..providers.cloudflare import CloudflareProvider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
@@ -147,7 +153,7 @@ class CloudflareDecisionsModel(DecisionModel[httpx2.AsyncClient]):
         image_count = len(request.images)
         if (extra_body := model_settings.get('extra_body')) is not None:
             try:
-                overrides = _extra_body_adapter.validate_python(extra_body)
+                overrides = validate_extra_body(extra_body)
                 body.update(overrides)
                 if 'questions' in overrides:
                     questions = _questions_adapter.validate_python(body['questions'])
@@ -192,5 +198,4 @@ class _CloudflareResponse:
 
 _QUESTION_ID = re.compile(r'[A-Za-z0-9_.-]{1,100}')
 _response_adapter = TypeAdapter(_CloudflareResponse)
-_extra_body_adapter = TypeAdapter(dict[str, object])
 _images_adapter = TypeAdapter(list[str])

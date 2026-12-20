@@ -54,7 +54,13 @@ from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec
 from ..profiles.cloudflare import cloudflare_clairic_model_profile
 from ..providers import Provider
-from ..providers._cloudflare_http import IMAGE_MEDIA_TYPES, build_request, model_selector, send_request
+from ..providers._cloudflare_http import (
+    IMAGE_MEDIA_TYPES,
+    build_request,
+    model_selector,
+    send_request,
+    validate_extra_body,
+)
 from ..providers.cloudflare import CloudflareProvider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
@@ -86,6 +92,9 @@ __all__ = (
 # https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json and the model page
 # https://developers.cloudflare.com/workers-ai/models/clairic/: 16 MiB request body.
 _MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+
+_CLAIRIC_FIELD_KEY = 'x-cloudflare-clairic'
+_CLAIRIC_RESULT_KEY = 'x-cloudflare-clairic-result'
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -125,11 +134,11 @@ class ClairicField:
         self, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
     ) -> JsonSchemaValue:
         json_schema = handler(schema)
-        if 'x-cloudflare-clairic' in json_schema:
+        if _CLAIRIC_FIELD_KEY in json_schema:
             raise UserError('Use one `ClairicField` marker per field.')
         return {
             **json_schema,
-            'x-cloudflare-clairic': _clairic_field_adapter.dump_python(self, mode='json', exclude_none=True),
+            _CLAIRIC_FIELD_KEY: _clairic_field_adapter.dump_python(self, mode='json', exclude_none=True),
         }
 
 
@@ -154,7 +163,7 @@ class ClairicNumberEstimate(BaseModel):
     retained. Use `ClairicField(min=..., max=...)` when requesting an estimate.
     """
 
-    model_config = ConfigDict(extra='allow', json_schema_extra={'x-cloudflare-clairic-result': 'number-estimate'})
+    model_config = ConfigDict(extra='allow', json_schema_extra={_CLAIRIC_RESULT_KEY: 'number-estimate'})
     value: float
     """Native point prediction, preserved independently of the median."""
     mean: float
@@ -176,7 +185,7 @@ class ClairicNumberEstimate(BaseModel):
 class ClairicDateEstimate(BaseModel):
     """Native date distribution. Configure date bounds with `ClairicField`."""
 
-    model_config = ConfigDict(extra='allow', json_schema_extra={'x-cloudflare-clairic-result': 'date-estimate'})
+    model_config = ConfigDict(extra='allow', json_schema_extra={_CLAIRIC_RESULT_KEY: 'date-estimate'})
     value: date
     """Native point prediction, which can differ from `median`."""
     mean: date
@@ -202,7 +211,7 @@ class ClairicForecast(BaseModel):
     complete distribution; forecast steps need no native `type` discriminator.
     """
 
-    model_config = ConfigDict(extra='allow', json_schema_extra={'x-cloudflare-clairic-result': 'forecast'})
+    model_config = ConfigDict(extra='allow', json_schema_extra={_CLAIRIC_RESULT_KEY: 'forecast'})
     value: list[float]
     """Native point predictions, independent of `median`."""
     median: list[float]
@@ -395,15 +404,12 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
                 raise UnexpectedModelBehavior(
                     f'Cloudflare Clairic returned an unexpected type for {wire_name!r}.', response.text
                 )
-            if fields[wire_name].get('type') == 'duration':
-                answer_unit = answer.model_extra.get('unit') if answer.model_extra else None
-                if answer_unit is not None and answer_unit != fields[wire_name].get('unit'):
-                    raise UnexpectedModelBehavior(
-                        f'Cloudflare Clairic returned duration {wire_name!r} in {answer_unit!r}, '
-                        f'not the requested {fields[wire_name].get("unit")!r}.',
-                        response.text,
-                    )
-            values[field_names[wire_name]] = _answer_value(answer)
+            _check_duration_unit(answer, fields[wire_name], wire_name, response.text)
+            values[field_names[wire_name]] = (
+                answer.model_dump(mode='json', exclude_unset=True)
+                if answer.type in ('estimate', 'forecast')
+                else answer.value
+            )
         details = result.model_dump(mode='json', exclude_unset=True)
         details['field_names'] = field_names
         return ModelResponse(
@@ -413,11 +419,34 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
             provider_url=self.base_url,
             provider_response_id=response.headers.get('cf-ai-req-id'),
             provider_details=details,
-            usage=_request_usage(result.usage),
+            usage=RequestUsage(
+                input_tokens=result.usage.input_tokens,
+                output_tokens=result.usage.output_tokens,
+                details={
+                    key: value
+                    for key, value in result.usage.model_dump().items()
+                    if key not in ('input_tokens', 'output_tokens') and isinstance(value, int)
+                },
+            ),
             # `truncated` means a generated answer or list is invalid or incomplete, and the input is never truncated
             # (https://developers.cloudflare.com/workers-ai/models/clairic/schema-output.json). That is not the
             # output-token limit `'length'` means, so the flag stays in `provider_details`.
             finish_reason='stop',
+        )
+
+
+def _check_duration_unit(
+    answer: _ClairicAnswer, spec: dict[str, JsonValue], wire_name: str, response_text: str
+) -> None:
+    """A duration answer must be in the unit the field asked for; Cloudflare echoes it as `unit`."""
+    if spec.get('type') != 'duration':
+        return
+    answer_unit = answer.model_extra.get('unit') if answer.model_extra else None
+    if answer_unit is not None and answer_unit != spec.get('unit'):
+        raise UnexpectedModelBehavior(
+            f'Cloudflare Clairic returned duration {wire_name!r} in {answer_unit!r}, '
+            f'not the requested {spec.get("unit")!r}.',
+            response_text,
         )
 
 
@@ -446,51 +475,28 @@ def _request_body(
     if documents:
         body['documents'] = documents
     if (reference_date := settings.get('cloudflare_clairic_reference_date')) is not None:
-        body['reference_date'] = _reference_date_text(reference_date)
+        reference_date_text: str
+        if isinstance(reference_date, datetime):
+            reference_date_text = reference_date.date().isoformat()
+        elif isinstance(reference_date, date):
+            reference_date_text = reference_date.isoformat()
+        else:
+            try:
+                reference_date_text = _date_adapter.validate_python(reference_date).isoformat()
+            except ValidationError as e:
+                raise UserError(f'`cloudflare_clairic_reference_date` must be an ISO date: {reference_date!r}.') from e
+        body['reference_date'] = reference_date_text
     if (extra_body := settings.get('extra_body')) is not None:
-        body.update(_extra_body_overrides(extra_body))
+        try:
+            overrides = validate_extra_body(extra_body)
+        except ValidationError as e:
+            raise UserError(f'Invalid Cloudflare Clairic `extra_body`: {e}') from e
+        if overrides.keys() & {'model', 'state', 'fields', 'images', 'documents', 'options'}:
+            raise UserError(
+                'Cloudflare Clairic `extra_body` cannot override `model`, `state`, `fields`, `images`, `documents`, or `options`.'
+            )
+        body.update(overrides)
     return body
-
-
-def _reference_date_text(reference_date: date | str) -> str:
-    if isinstance(reference_date, datetime):
-        return reference_date.date().isoformat()
-    if isinstance(reference_date, date):
-        return reference_date.isoformat()
-    try:
-        return _date_adapter.validate_python(reference_date).isoformat()
-    except ValidationError as e:
-        raise UserError(f'`cloudflare_clairic_reference_date` must be an ISO date: {reference_date!r}.') from e
-
-
-def _extra_body_overrides(extra_body: object) -> dict[str, object]:
-    try:
-        overrides = _extra_body_adapter.validate_python(extra_body)
-    except ValidationError as e:
-        raise UserError(f'Invalid Cloudflare Clairic `extra_body`: {e}') from e
-    if overrides.keys() & {'model', 'state', 'fields', 'images', 'documents', 'options'}:
-        raise UserError(
-            'Cloudflare Clairic `extra_body` cannot override `model`, `state`, `fields`, `images`, `documents`, or `options`.'
-        )
-    return overrides
-
-
-def _answer_value(answer: _ClairicAnswer) -> JsonValue:
-    if answer.type in ('estimate', 'forecast'):
-        return answer.model_dump(mode='json', exclude_unset=True)
-    return answer.value
-
-
-def _request_usage(usage: _ClairicUsage) -> RequestUsage:
-    return RequestUsage(
-        input_tokens=usage.input_tokens,
-        output_tokens=usage.output_tokens,
-        details={
-            key: value
-            for key, value in usage.model_dump().items()
-            if key not in ('input_tokens', 'output_tokens') and isinstance(value, int)
-        },
-    )
 
 
 class _ClairicAnswer(BaseModel):
@@ -519,8 +525,6 @@ class _ClairicResponse(BaseModel):
 
 
 _clairic_response_adapter = TypeAdapter(_ClairicResponse)
-
-_extra_body_adapter = TypeAdapter(dict[str, object])
 
 # Per the same schema: at most 32 images and rendered PDF pages combined, and 4 MiB per image or PDF.
 _MAX_MEDIA_BYTES = 4 * 1024 * 1024
@@ -751,9 +755,9 @@ def _unwrap_nullable(schema: dict[str, JsonValue], controls: dict[str, JsonValue
     """The schema of the non-null branch of a nullable union, with the outer keys merged in."""
     variants = schema['anyOf']
     non_null = [variant for variant in variants if variant != {'type': 'null'}] if isinstance(variants, list) else []
-    if len(non_null) != 1 or len(variants) != 2 or not isinstance(non_null[0], dict):  # pyright: ignore[reportArgumentType]
+    if not isinstance(variants, list) or len(non_null) != 1 or len(variants) != 2 or not isinstance(non_null[0], dict):
         raise UserError(f'Cloudflare Clairic supports only nullable unions for field {name!r}.')
-    if controls and 'x-cloudflare-clairic' in non_null[0]:
+    if controls and _CLAIRIC_FIELD_KEY in non_null[0]:
         raise UserError(f'Use one `ClairicField` marker per field: {name!r}.')
     outer = {key: value for key, value in schema.items() if key != 'anyOf'}
     return {**outer, **non_null[0]}
@@ -762,7 +766,7 @@ def _unwrap_nullable(schema: dict[str, JsonValue], controls: dict[str, JsonValue
 def _list_spec(items: dict[str, JsonValue], name: str) -> dict[str, JsonValue]:
     item_spec = _clairic_field(items, name)
     # A nullable item or one carrying a `ClairicField` marker has no list form.
-    plain = 'anyOf' not in items and 'x-cloudflare-clairic' not in items
+    plain = 'anyOf' not in items and _CLAIRIC_FIELD_KEY not in items
     if plain and item_spec == {'type': 'number', 'integer': True}:
         # An integer number list, accepted live on 2026-12-14: the answer was `[3, 5, 8]` for an `integer` list.
         return {'type': 'list', 'items': 'number', 'integer': True}
@@ -799,7 +803,7 @@ def _scalar_spec(schema: dict[str, JsonValue], name: str) -> dict[str, JsonValue
         'items',
         'enum',
         'const',
-        'x-cloudflare-clairic',
+        _CLAIRIC_FIELD_KEY,
     }
     if unsupported:
         raise UserError(f'Unsupported Cloudflare Clairic schema keywords for field {name!r}: {sorted(unsupported)}.')
@@ -927,13 +931,13 @@ def _kind_fits(kind: JsonValue, result_kind: JsonValue) -> TypeGuard[str]:
 
 def _clairic_field(schema: dict[str, JsonValue], name: str) -> dict[str, JsonValue]:
     """Compile native controls without weakening Python output constraints."""
-    controls = schema.get('x-cloudflare-clairic', {})
+    controls = schema.get(_CLAIRIC_FIELD_KEY, {})
     if not isinstance(controls, dict):
         raise UserError(f'Invalid `ClairicField` controls for field {name!r}.')
     if 'anyOf' in schema:
         return _clairic_field(_unwrap_nullable(schema, controls, name), name)
 
-    result_type = schema.get('x-cloudflare-clairic-result')
+    result_type = schema.get(_CLAIRIC_RESULT_KEY)
     if result_type in ('number-estimate', 'date-estimate', 'forecast'):
         spec: dict[str, JsonValue] = {'type': 'forecast' if result_type == 'forecast' else 'estimate'}
     else:

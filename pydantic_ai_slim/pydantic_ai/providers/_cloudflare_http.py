@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import httpx2
+from pydantic import TypeAdapter
 
 from .. import _model_errors
 from .._http import to_httpx2_timeout
@@ -16,6 +17,13 @@ if TYPE_CHECKING:
 
 # The endpoint's `images` entries take PNG, JPEG or WebP data URLs.
 IMAGE_MEDIA_TYPES = ('image/png', 'image/jpeg', 'image/webp')
+
+_extra_body_adapter = TypeAdapter(dict[str, object])
+
+
+def validate_extra_body(extra_body: object) -> dict[str, object]:
+    """The `extra_body` override as a plain dict; validation errors propagate for the caller to wrap."""
+    return _extra_body_adapter.validate_python(extra_body)
 
 
 def model_selector(model_name: str) -> str:
