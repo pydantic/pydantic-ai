@@ -60,6 +60,7 @@ from pydantic_ai_harness import (
     FallbackCompaction,
     FileSystem,
     FirecrawlSearch,
+    Freehand,
     Goal,
     Grain,
     InContextCompaction,
@@ -1209,6 +1210,30 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__shell.call_tool:shell',
             ),
         ),
+    ),
+    '_FreehandToolOutputs': CapabilityCase(
+        Anonymous('Freehand-local spill policy composes with standalone output policies')
+    ),
+    'FreehandGuidance': CapabilityCase(
+        Rejected(
+            'Freehand-local guidance; its `freehand_instructions` id is set per instance, so a second copy raises '
+            'rather than merging'
+        )
+    ),
+    'EditableTranscript': CapabilityCase(
+        Anonymous('Freehand-local workspace transcript sync; each Freehand instance manages its own path')
+    ),
+    'TurnMeter': CapabilityCase(Anonymous('Freehand-local per-turn status meter; a hook that composes')),
+    '_FreehandCaching': CapabilityCase(
+        Anonymous('Freehand-local caching default; it yields to any `cache` already set')
+    ),
+    '_FreehandToolStrict': CapabilityCase(
+        Anonymous('Freehand-local strict default; it only fills a `strict` still unset, so the first wins')
+    ),
+    'Freehand': CapabilityCase(
+        Anonymous('a packaged harness; composing two is composing their members'),
+        build=_workspace(Freehand),
+        calls=CALLS['Freehand'],
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
     'DockerContainer': CapabilityCase(Anonymous(_SANDBOX)),

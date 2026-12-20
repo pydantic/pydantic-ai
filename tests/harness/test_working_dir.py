@@ -18,7 +18,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness import FileSystem, Shell
+from pydantic_ai_harness import FileSystem, Freehand, Shell
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest, SubAgent, SubAgents
 
@@ -29,6 +29,7 @@ CASES: list[tuple[str, CapabilityFactory, str, ToolArgs]] = [
     ('FileSystem', lambda d: FileSystem[object](working_dir=d), 'read_file', {'path': 'a.txt'}),
     ('Shell', lambda d: Shell[object](working_dir=d), 'run_command', {'command': 'cat a.txt'}),
     ('Coder', lambda d: Coder[object](working_dir=d), 'read_file', {'path': 'a.txt'}),
+    ('Freehand', lambda d: Freehand[object](working_dir=d), 'shell', {'command': 'cat a.txt'}),
 ]
 
 

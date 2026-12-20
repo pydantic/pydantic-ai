@@ -75,6 +75,7 @@ if TYPE_CHECKING:
         FileSystem,
     )
     from .firecrawl import FirecrawlSearch
+    from .freehand import FREEHAND_INSTRUCTIONS, Freehand, FreehandMeterPart, FreehandTranscriptNotePart
     from .github import GitHub
     from .goal import Goal, GoalVerifier
     from .google_workspace import GoogleWorkspace
@@ -255,6 +256,10 @@ __all__ = [
     'FILE_SYSTEM_TOOL_NAMES',
     'FileSystem',
     'FirecrawlSearch',
+    'FREEHAND_INSTRUCTIONS',
+    'Freehand',
+    'FreehandMeterPart',
+    'FreehandTranscriptNotePart',
     'GitHub',
     'Goal',
     'GoalVerifier',
@@ -444,6 +449,10 @@ _LAZY_EXPORTS = {
     'FILE_SYSTEM_TOOL_NAMES': 'file_system',
     'FileSystem': 'file_system',
     'FirecrawlSearch': 'firecrawl',
+    'FREEHAND_INSTRUCTIONS': 'freehand',
+    'Freehand': 'freehand',
+    'FreehandMeterPart': 'freehand',
+    'FreehandTranscriptNotePart': 'freehand',
     'GitHub': 'github',
     'Goal': 'goal',
     'GoalVerifier': 'goal',

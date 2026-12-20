@@ -3,6 +3,7 @@
 from pydantic_ai_pax.config import PluginSettings
 
 DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
+    PluginSettings(id='freehand', factory='pydantic_ai_pax.builtin_plugins.freehand', enabled=False),
     PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
     PluginSettings(
         id='coder',

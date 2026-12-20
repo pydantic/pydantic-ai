@@ -1,0 +1,82 @@
+"""Tests for the opt-in built-in `freehand` Pax plugin."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+from rich.console import Console
+
+from pydantic_ai import Agent
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.freehand import Freehand
+from pydantic_ai_pax import DEFAULT_PLUGINS
+from pydantic_ai_pax.builtin_plugins.freehand import FreehandPlugin, FreehandSettings
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins.loader import PluginLoader
+
+
+def test_builtin_declaration_is_opt_in_and_ordered_before_coder() -> None:
+    ids = [plugin.id for plugin in DEFAULT_PLUGINS]
+    assert 'freehand' in ids
+    assert ids.index('freehand') < ids.index('compaction') < ids.index('coder')
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'freehand')
+    assert declaration.enabled is False
+    assert declaration.factory == 'pydantic_ai_pax.builtin_plugins.freehand'
+
+
+def test_settings_validation_and_menu(tmp_path: Path) -> None:
+    host: PluginHost[None] = PluginHost(
+        name='freehand',
+        console=Console(file=io.StringIO()),
+        directory=tmp_path,
+        settings={},
+    )
+    loaded = load_plugin(FreehandPlugin, host)
+    (cap,) = loaded.capabilities
+    assert isinstance(cap, Freehand)
+
+    menu = loaded.plugin.settings_menu()
+    assert [row.key for row in menu.source.rows()] == ['instructions', 'meter', 'default_timeout']
+    assert menu.source.problem(menu.source.rows()[1], 'false') is None
+    assert menu.source.problem(menu.source.rows()[2], '60') is None
+    assert menu.source.problem(menu.source.rows()[2], '0') is not None
+
+    with pytest.raises(ValidationError):
+        FreehandSettings(default_timeout=0)
+
+
+async def test_enabling_freehand_replaces_coder_and_compaction(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    subset = tuple(p for p in DEFAULT_PLUGINS if p.id in ('freehand', 'compaction', 'coder'))
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=subset,
+    )
+
+    await loader.load_all()
+    by_id = {entry.name: entry for entry in loader.entries()}
+    assert by_id['freehand'].status == 'off'
+    assert by_id['coder'].status == 'on'
+    assert by_id['compaction'].status == 'on'
+
+    await loader.enable('freehand')
+    by_id = {entry.name: entry for entry in loader.entries()}
+    assert by_id['freehand'].status == 'on'
+    assert by_id['coder'].status == 'included'
+    assert by_id['coder'].included_in == 'freehand'
+    assert by_id['compaction'].status == 'included'
+    assert by_id['compaction'].included_in == 'freehand'
+
+    await loader.disable('freehand')
+    by_id = {entry.name: entry for entry in loader.entries()}
+    assert by_id['freehand'].status == 'off'
+    assert by_id['coder'].status == 'on'
+    assert by_id['compaction'].status == 'on'
