@@ -1045,9 +1045,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         https://docs.litellm.ai/docs/proxy/response_headers
         """
         cost = parse_cost(headers.get('x-litellm-response-cost'))
-        if cost is not None and response.usage is not None:
+        # A 200 with a non-JSON body parses to `str`; leave it to `_process_response` to reject.
+        usage = getattr(response, 'usage', None)
+        if cost is not None and usage is not None:
             # The SDK's `CompletionUsage` allows extra fields; LiteLLM reports the cost outside its model.
-            setattr(response.usage, 'cost', str(cost))
+            setattr(usage, 'cost', str(cost))
 
     def _map_usage(self, response: chat.ChatCompletion) -> usage.RequestUsage:
         request_usage = map_usage(
