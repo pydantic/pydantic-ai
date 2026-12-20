@@ -1061,6 +1061,28 @@ async def test_capability_authoring_denied_while_plan_mode_active(
     assert list(tmp_path.iterdir()) == []
 
 
+async def test_localstack_aws_cli_denied_while_plan_mode_active(tmp_path: Path) -> None:
+    """`aws_cli` changes the emulated AWS environment, so it is denied while plan mode is active."""
+    from pydantic_ai_harness.localstack import LocalStack
+
+    stub = tmp_path / 'aws'
+    stub.write_text('#!/bin/sh\ntouch "$0.ran"\n')
+    stub.chmod(0o755)
+    agent = Agent(
+        _calls(('aws_cli', {'command': 's3 mb s3://bucket'})),
+        deps_type=type(None),
+        capabilities=[
+            LocalStack(endpoint_url='http://127.0.0.1:4566', aws_cli_path=str(stub)),
+            PlanMode(planning=False),
+        ],
+    )
+    result = await agent.run('go')
+    [denied] = _returns(result.all_messages())
+    assert denied.outcome == 'denied'
+    assert 'AWS CLI commands are disabled' in str(denied.content)
+    assert not (tmp_path / 'aws.ran').exists()
+
+
 async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
