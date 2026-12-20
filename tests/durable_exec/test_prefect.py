@@ -137,7 +137,9 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentInstructionSource,
     Authority,
+    CapabilityPart,
     CapabilitySource,
+    CompactionSurvival,
     DataCapabilityPart,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
@@ -146,6 +148,7 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolResultSource,
     ToolsetInstructionSource,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
     Model,
@@ -3046,6 +3049,29 @@ def test_cache_policy_excludes_a_capability_parts_per_record_fields():
     assert key_for(capability_id='reporter') != key_for(capability_id='budget')
 
 
+def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinned():
+    """A part with no `compaction_survival` keys as before the field existed, so a flow retried across the upgrade hits.
+
+    The digest comes from main after the rendering change in #14477, before `compaction_survival` was added.
+    A set policy stays in the key.
+
+    A unit test, because the claim is what the cache key is made of: a recorded run can't expose a key's digest, so the
+    key is computed directly to pin it across the upgrade.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(part: CapabilityPart) -> str | None:
+        request = ModelRequest(parts=[part], timestamp=datetime(2026, 1, 1, tzinfo=UTC))
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'messages': [request]}, flow_parameters={})
+
+    part = _CachedPagePart(
+        content='Page text.', source=CapabilitySource('reporter', authority='none'), capability_id='reporter'
+    )
+    assert key_for(part) == snapshot('193d7a543120168544c75c9d202d7a08')
+    assert key_for(replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))) != key_for(part)
+
+
 def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():
     """A run's synthetic `capability_id` on a part's source doesn't fork the key, even when the part's own id is set.
 
@@ -3193,7 +3219,9 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
 def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     """An empty `CapabilityLoadDeltaPart.unloaded` stays out of the key, so a flow retried across the upgrade that added it hits.
 
-    The digests were computed before the field existed. An unload stays in the key.
+    The digests were computed before the field existed. An unload stays in the key, and so does the record of the
+    tools it kept, `_prepared_tools`, once set. A unit test, as a recorded run can't show a key matching one computed
+    before a field existed.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
@@ -3206,6 +3234,26 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     assert key_for(load) == snapshot('9ae38b6fa104f2d29261acaeba06bfd4')
     assert key_for(history) == snapshot('7ea0fd75bd622bad710f9378c64e65fe')
     assert key_for(replace(load, unloaded=['refunds'])) != key_for(load)
+    assert key_for(replace(load, unloaded=['refunds'], reloadable=True)) != key_for(replace(load, unloaded=['refunds']))
+    unload = replace(load, unloaded=['refunds'], reloadable=True)
+    assert key_for(replace(unload, _prepared_tools=_PreparedToolsRecord(hash='0'))) != key_for(unload)
+
+
+def test_cache_policy_keys_keep_a_set_tools_removed():
+    """An empty `ToolAvailabilityDeltaPart.tools_removed` stays out of the key, as the fields before it were hashed; a removal stays in.
+
+    The digest was computed before the field existed. A unit test, as a recorded run can't show a key matching one
+    computed before a field existed.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    reveal = ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='load')
+
+    def key_for(value: ToolAvailabilityDeltaPart) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(reveal) == snapshot('0335a3c81148f9cf0142f39b6c2b8b01')
+    assert key_for(replace(reveal, tools_removed=['look'])) != key_for(reveal)
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
@@ -4084,6 +4132,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'capability_active',  # derived from loaded_capability_ids plus the static capability set, which are projected
         '_mcp_tool_defs_cache',  # live per-run memo of MCP tool defs, reconstructed from messages
         '_appended_messages',  # live record of the history, which `messages` already projects
+        '_code_unloaded_cache',  # live memo of what `messages`, which is projected, records of unloads
         '_event_stream_buffer',  # live per-run event buffer drained in flow code, not a task input
         '_pending_immediate_dispatches',  # live stream-deduplication state, not a task input
         '_event_stream_replacements',  # live legacy-replacement state applied at stream position, not a task input

@@ -31,6 +31,7 @@ from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
 from . import _output, exceptions, messages as _messages, result
+from ._cancel import claim_run_work_task
 from ._deferred import GATE_NAMESPACE_KEY, GATE_TOOL_KEY, GATED_INVOCATION_KEY, jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
@@ -607,7 +608,7 @@ def _reject_unloaded_capability_reveals(
 
 
 def _prune_duplicate_tool_reveals(
-    parts_by_index: dict[int, _FunctionCallParts], discovered_tool_names: set[str]
+    parts_by_index: dict[int, _FunctionCallParts], discovered_tool_names: set[str], removed_tool_names: set[str]
 ) -> None:
     """Keep only the first emitted-history reveal of each tool name across a step's tool calls.
 
@@ -617,16 +618,21 @@ def _prune_duplicate_tool_reveals(
     (index) order — the first call to name a tool in history owns its reveal, later duplicates
     are dropped, and already-discovered names from earlier steps are removed the same way.
     `discovered_tool_names` is updated here so the durable set always matches the emitted deltas
-    deterministically. Must run exactly once per executor pass: it is not idempotent (a second
-    pass would see every name as already discovered and drop the deltas it just kept).
+    deterministically. A tool a capability's unload recorded as removed isn't already discovered: a reveal of it, from
+    the capability's reload, is recorded again, and `removed_tool_names` (which this updates) forgets it. Must run
+    exactly once per executor pass: it is not idempotent (a second pass would see every name as already discovered
+    and drop the deltas it just kept).
     """
     for index in sorted(parts_by_index):
         parts = parts_by_index[index]
         for i, part in enumerate(parts):
             if not isinstance(part, _messages.ToolAvailabilityDeltaPart):
                 continue
-            newly_discovered = [name for name in part.tools_added if name not in discovered_tool_names]
+            newly_discovered = [
+                name for name in part.tools_added if name not in discovered_tool_names or name in removed_tool_names
+            ]
             discovered_tool_names.update(newly_discovered)
+            removed_tool_names.difference_update(newly_discovered)
             if not newly_discovered:
                 del parts[i]
             elif newly_discovered != part.tools_added:
@@ -1399,6 +1405,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         *,
         tool_call_result: DeferredToolResult | None,
     ) -> _FunctionCallResult:
+        claim_run_work_task()
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call
@@ -1520,7 +1527,19 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     def _prune_reveals(self, results: _CallResults) -> None:
         """Drop the duplicate reveals in `results`, unless that was already done."""
         if not results.reveals_pruned:
-            _prune_duplicate_tool_reveals(results.function_parts, self.ctx.deps.discovered_tool_names)
+            # Imported here: the toolsets package imports this module's dependencies.
+            from .toolsets._tool_search import removed_tool_names
+
+            revealing = any(
+                isinstance(part, _messages.ToolAvailabilityDeltaPart)
+                for parts in results.function_parts.values()
+                for part in parts
+            )
+            _prune_duplicate_tool_reveals(
+                results.function_parts,
+                self.ctx.deps.discovered_tool_names,
+                removed_tool_names(self.ctx.state.message_history) if revealing else set(),
+            )
             results.reveals_pruned = True
 
     async def _call_tools(
@@ -1574,7 +1593,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 except BaseException as e:
                     # Cancel any still-running sibling tasks so they don't become orphaned asyncio tasks
                     # when cancellation or an exception (e.g. RuntimeError) propagates out of `_settle_call`.
-                    await cancel_and_drain(*tasks_by_index.values(), msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks_by_index.values(),
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_calls(tasks_by_index, tool_calls, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks_by_index.clear()
@@ -2250,7 +2273,11 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                         elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
                             yield event
                 except BaseException as e:
-                    await cancel_and_drain(*tasks, msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks,
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_results(tasks, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks.clear()

@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolsetInstructionSource,
 )
@@ -309,6 +310,21 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
+def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart) -> set[str]:
+    """The fields of a load or reveal left out of its key while empty or unset, so a key stays what it was before they were added."""
+    if isinstance(obj, CapabilityLoadDeltaPart):
+        return {
+            name
+            for name, unset in (
+                ('unloaded', not obj.unloaded),
+                ('reloadable', obj.reloadable is None),
+                ('_prepared_tools', obj._prepared_tools is None),  # pyright: ignore[reportPrivateUsage]
+            )
+            if unset
+        }
+    return set() if obj.tools_removed else {'tools_removed'}
+
+
 def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
     excluded_fields = _CACHE_EXCLUDED_FIELDS & framework_fields
@@ -339,21 +355,32 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # A set stamp stays in the key, since the model task's cached response carries it.
         unset.add('ui_visibility')
-    if isinstance(obj, CapabilityLoadDeltaPart) and not obj.unloaded:
-        unset.add('unloaded')
+    if isinstance(obj, CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart):
+        unset |= _unset_delta_fields(obj)
     if isinstance(obj, WorkspaceCall) and not obj.destination:
         # Only `move` and `copy` set it.
         unset.add('destination')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         unset.add('pricing_provider')
-    if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        unset.add('annotations')
+    if isinstance(obj, ToolDefinition):
+        unset |= _unset_newer_tool_definition_fields(obj)
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
-    if isinstance(obj, ToolDefinition) and obj.description_authority == 'operator':
+    if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
+        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
+        unset.add('compaction_survival')
+    return frozenset(unset)
+
+
+def _unset_newer_tool_definition_fields(tool: ToolDefinition) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a tool definition has."""
+    unset: set[str] = set()
+    if tool.annotations is None:
+        unset.add('annotations')
+    if tool.description_authority == 'operator':
         # A lowered one stays in the key.
         unset.add('description_authority')
-    return frozenset(unset)
+    return unset
 
 
 def _strip_cache_excluded_fields(

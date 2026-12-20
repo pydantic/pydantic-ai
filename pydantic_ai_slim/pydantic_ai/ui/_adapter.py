@@ -29,7 +29,13 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypeVar
 
 from pydantic_ai import CancellationToken, DeferredToolRequests, DeferredToolResults, _instructions
+from pydantic_ai._capability_loads import keep_capability_revocations
 from pydantic_ai._conversation_marks import mark_stored
+from pydantic_ai._deferred_capabilities import (
+    code_unloaded_capability_ids,
+    filter_revoked_loads,
+    without_tool_removals,
+)
 from pydantic_ai._instrumentation import record_exception
 from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -95,7 +101,9 @@ from ._event_stream import (
 from ._messages_builder import MessagesBuilder
 from ._utils import (
     get_ui_message_id,
+    record_tool_ui_visibility,
     set_ui_message_id,
+    tool_ui_visibilities,
     warn_client_held_history_with_hidden_tools,
     without_ui_message_id,
 )
@@ -415,7 +423,11 @@ def is_request_compaction_part(part: CompactionPart) -> bool:
 
 
 def tool_availability_delta_payload(part: ToolAvailabilityDeltaPart) -> dict[str, Any]:
-    """Serialize a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] for a UI data channel."""
+    """Serialize a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] for a UI data channel.
+
+    `tools_removed` stays on the server: it names the tools of a capability the application unloaded, which is
+    server-side policy, and `sanitize_messages` resets it on every part a client sends back anyway.
+    """
     return {'added': part.tools_added, 'tool_call_id': part.tool_call_id}
 
 
@@ -431,6 +443,8 @@ def tool_availability_delta_from_payload(payload: Mapping[str, Any]) -> ToolAvai
     except ValidationError:
         return ToolAvailabilityDeltaPart()
     part.tools_added = [name for name in part.tools_added if _TOOL_NAME_PATTERN.fullmatch(name)]
+    # A removal is the server's record of an unload, which it never sends: one a client sends is ignored.
+    part.tools_removed = []
     if part.tool_call_id is not None and not part.tool_call_id.strip():
         part.tool_call_id = None
     return part
@@ -466,7 +480,8 @@ def capability_load_delta_payload(part: CapabilityLoadDeltaPart) -> dict[str, An
     The part rides through the client like a `ToolAvailabilityDeltaPart`, because it's what keeps a capability
     loaded from code loaded: leaving it out would unload the capability on the request after a round trip. An unload
     rides along too, as `unloaded` when there is one, for the client to show; `sanitize_messages` never takes one back
-    from a client, as unloads are enforced from the history the server holds.
+    from a client, as unloads are enforced from the history the server holds. Whether the model can load it again,
+    `reloadable`, stays on the server: it's the application's policy, and a client couldn't send it back either.
     """
     payload: dict[str, Any] = {'loaded': part.loaded, 'tool_call_id': part.tool_call_id}
     if part.unloaded:
@@ -487,6 +502,7 @@ def capability_load_delta_from_payload(payload: Mapping[str, Any]) -> Capability
             {
                 'loaded': payload.get('loaded'),
                 'unloaded': payload.get('unloaded') or [],
+                # `reloadable` is the server's policy, which it never sends: one a client sends is ignored.
                 'tool_call_id': payload.get('tool_call_id'),
             }
         )
@@ -630,6 +646,27 @@ class _ServerHeldTurn:
     """
 
 
+def _revoked_capability_ids(messages: Sequence[ModelMessage]) -> set[str]:
+    """The capabilities the application unloaded for good in `messages`, which neither the model nor a client can load."""
+    return {id_ for id_, reloadable in code_unloaded_capability_ids(messages).items() if not reloadable}
+
+
+def _drop_revoked_capability_loads(
+    messages: Sequence[ModelMessage], revoked: set[str], trusted_history: Sequence[ModelMessage] = ()
+) -> list[ModelMessage]:
+    """Drop the loads of the `revoked` capabilities from client-supplied messages: `CapabilityLoadDeltaPart`s and `load_capability` exchanges.
+
+    A capability the application unloaded for good can't be loaded again by the model, so a client-supplied record
+    of a load, which would end the unload, mustn't either. The exchanges dropped are those of the calls that name a
+    revoked capability, whether the client supplied the call or `trusted_history` holds it, so a client can't answer a
+    trusted load call with a return of its own. A part left with no loads and no unloads is dropped, and so is a
+    message left with no parts.
+    """
+    if not revoked:
+        return list(messages)
+    return filter_revoked_loads((*trusted_history, *messages), revoked, client_start=len(trusted_history))
+
+
 def _take_new_turn(
     message_history: Sequence[ModelMessage],
     client_messages: Sequence[ModelMessage],
@@ -662,7 +699,13 @@ def _take_new_turn(
     the client doesn't own the history they would cut off. See `_drop_compaction_parts`. Nor are
     `CapabilityLoadDeltaPart`s: the stored history has the loads the server recorded, and a client-supplied one would
     load a capability no part of the run loaded, as a client-made `load_capability` exchange would if it weren't
-    dropped with the response it's in.
+    dropped with the response it's in. A client's return for a stored `load_capability` call naming a capability the
+    application unloaded for good is dropped too, so the call stays pending: see `_drop_revoked_capability_loads`.
+
+    An unload the application made for good (`reloadable=False`) that the cut drops is recorded again at the end of
+    the kept history, after the last load of its capability, as a compaction does: only the application can end it,
+    and a client resubmitting an earlier message mustn't. A reloadable unload the cut drops stays dropped, as it
+    would for an application that runs from an earlier point of the history itself.
 
     `waiting_on` is the stored conversation's deferred tool requests, when a conversation store says what
     each pending call is waiting for: a tool result is then kept only for a call waiting on one, not for a
@@ -672,11 +715,14 @@ def _take_new_turn(
     new_turn = client_messages[last_response + 1 :]
 
     history = list(message_history)
+    # Read from the whole stored history: a resubmission must not end an unload the application made for good.
+    revoked = _revoked_capability_ids(history)
     resubmitted_results: set[str] = set()
     ui_message_id = get_ui_message_id(new_turn[0]) if new_turn else None
     cut_at = _resubmitted_request_index(history, ui_message_id)
     if cut_at is not None:
         history, resubmitted_results = _cut_history(history, cut_at)
+        history = keep_capability_revocations(message_history, history, index=len(history), deferred_ids=None)
     elif regenerate:
         raise UserError(
             f'The message to regenerate ({ui_message_id!r}) is not in the stored conversation. Either the server never '
@@ -685,6 +731,7 @@ def _take_new_turn(
             f'or reload the conversation from the server.'
         )
 
+    new_turn = _drop_revoked_capability_loads(new_turn, revoked, history)
     calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
     pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on)
@@ -752,6 +799,7 @@ def _answering_parts(
     for part in message.parts:
         if isinstance(part, CapabilityLoadDeltaPart):
             continue
+        part = without_tool_removals(part)
         if _is_tool_result_part(part):
             if part.tool_call_id not in answerable:
                 dropped += part.tool_call_id not in quiet_call_ids
@@ -947,6 +995,24 @@ class _DefaultUIVisibility(AbstractCapability[AgentDepsT]):
         if all(new is old for new, old in zip(parts, response.parts)):
             return response
         return replace(response, parts=parts)
+
+
+@dataclass
+class _RecordToolUIVisibility(AbstractCapability[AgentDepsT]):
+    """Records each tool's `ui_visibility` as the run offers it, so the stream knows a `'private'` tool by name.
+
+    A tool availability record can name a tool before any call to it is stamped, as a reveal does.
+    """
+
+    # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
+    _safe_at_runtime: ClassVar[bool] = True
+
+    visibilities: dict[str, ToolUIVisibility]
+
+    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        for tool_def in tool_defs:
+            record_tool_ui_visibility(self.visibilities, tool_def.name, tool_def.ui_visibility)
+        return tool_defs
 
 
 @runtime_checkable
@@ -1229,6 +1295,11 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     those protocols. Persist the ref server-side and pass an authorized `workspace=` instead.
     """
 
+    _tool_ui_visibilities: dict[str, ToolUIVisibility] = field(
+        default_factory=dict[str, ToolUIVisibility], init=False, repr=False
+    )
+    """The `ui_visibility` stamps the run's message history holds for each tool, by name, which the event stream starts from."""
+
     _resubmitted_turn: _ServerHeldTurn | None = field(default=None, init=False, repr=False)
     """The turn the run's result replaces a stored one with, when the client resubmitted a message."""
 
@@ -1500,7 +1571,12 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                 # A client-supplied compaction part would trim the trusted server-side history off the
                 # wire, so only the server's own boundaries are honored. See `_drop_compaction_parts`.
                 frontend_messages = _drop_compaction_parts(frontend_messages)
-                # A client-supplied unload is never taken either: `sanitize_messages` below resets it.
+                # A client-supplied unload is never taken: `sanitize_messages` below resets it. Its loads stay, except
+                # those of a capability the application unloaded for good, which the model can't undo either: a
+                # client can already load a capability it was offered.
+                frontend_messages = _drop_revoked_capability_loads(
+                    frontend_messages, _revoked_capability_ids(message_history), message_history
+                )
         # `sanitize_messages` must be the last step that drops or merges client messages. Its final step
         # strips unresolved tool calls from the end of the history, and a run without a new prompt
         # executes the tool calls of whatever response ends up last. Dropping or merging a message after
@@ -1696,6 +1772,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             on_complete = self._announce_saved_entries(on_complete)
         event_stream = self.build_event_stream()
         event_stream.default_ui_visibility = self.default_ui_visibility
+        # Shared, as the run fills it in from its history once the stream starts: see `_seed_tool_ui_visibilities`.
+        event_stream._tool_ui_visibilities = self._tool_ui_visibilities  # pyright: ignore[reportPrivateUsage]
         # A run with a non-public default warns when it starts. Events this adapter didn't run, such as those of a
         # durable run in another process, are encoded like a stream used on its own: they don't warn.
         event_stream._warns_on_hidden_tools = (  # pyright: ignore[reportPrivateUsage]
@@ -1872,6 +1950,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
         async def stream_events() -> AsyncIterator[NativeEvent]:
             conversation = await self._load_conversation(conversation_id, deferred_tool_results)
+            self._seed_tool_ui_visibilities(conversation, message_history)
             async with self.agent.run_stream_events(
                 output_type=output_type,
                 conversation=conversation,
@@ -1899,16 +1978,26 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
         return stream_events()
 
-    def _ui_visibility_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
-        """The run capability that writes a non-public `default_ui_visibility` onto the tools without a setting.
+    def _seed_tool_ui_visibilities(
+        self, conversation: Conversation | None, message_history: Sequence[ModelMessage] | None
+    ) -> None:
+        """Record the `ui_visibility` stamps in the run's history, so a `'private'` tool an earlier run had stays out of the tool availability records the stream sends."""
+        messages = conversation.messages if conversation is not None else message_history or []
+        for name, visibility in tool_ui_visibilities(messages).items():
+            record_tool_ui_visibility(self._tool_ui_visibilities, name, visibility)
 
-        Warns when the client holds the history.
+    def _ui_visibility_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
+        """The run capabilities that record each tool's `ui_visibility` for the stream, and write a non-public `default_ui_visibility` onto the tools without a setting.
+
+        Warns when the client holds the history and the default isn't `'public'`.
         """
+        recorder = _RecordToolUIVisibility[AgentDepsT](self._tool_ui_visibilities)
         if self.default_ui_visibility == 'public':
-            return []
+            return [recorder]
         if self._client_holds_history:
             warn_client_held_history_with_hidden_tools(stacklevel=4)
-        return [_DefaultUIVisibility(self.default_ui_visibility)]
+        # The default goes on first, so the recorder records it.
+        return [_DefaultUIVisibility(self.default_ui_visibility), recorder]
 
     def _infer_agent_name(self, infer_name: bool, entry_frame: FrameType | None) -> None:
         """Infer the agent's name from the caller of this adapter, given the frame of the method inferring it.

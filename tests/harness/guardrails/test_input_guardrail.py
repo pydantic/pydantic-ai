@@ -279,6 +279,12 @@ class TestInputGuardrail:
             ModelRequest(parts=[ToolReturnPart(tool_name='some_tool', content='result', tool_call_id='tc1')]),
         ]
         agent = Agent(FunctionModel(respond), capabilities=[InputGuardrail(guard=guard)])
+
+        # The history's tool, so the run doesn't record it as withdrawn and tell the model so.
+        @agent.tool_plain
+        def some_tool() -> str:
+            return 'result'  # pragma: no cover
+
         result = await agent.run(None, message_history=history)
 
         assert result.output == 'done'

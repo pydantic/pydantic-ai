@@ -701,6 +701,10 @@ _COMPACTION_REQUEST = (
 _PENDING = "PENDING: rewrites history the model later sees, and isn't a `Transform` yet (#17374)"
 
 TRANSFORM_EXEMPT: dict[str, str] = {
+    'pydantic_ai._capability_loads.keep_surviving_parts': (
+        'PENDING: restores the latest dropped part per key after local or provider compaction. A run-level case '
+        'must compare the original and compacted histories and account for pending tool enqueues (#17374).'
+    ),
     # The messages type adapter's validator: points equal `instructions` at one string, changing no content.
     'pydantic_ai.messages._share_instructions': 'interns equal instructions strings when history is loaded; the content is unchanged',
     **dict.fromkeys(
@@ -767,6 +771,9 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._drop_request_scoped_prompts_no_user_message_clears',
             'pydantic_ai.models._move_request_scoped_prompts_to_tail',
             'pydantic_ai.models._wrap_non_leading_system_prompts',
+            'pydantic_ai.models.Model._wrapped_and_announced',
+            'pydantic_ai.models._with_plain_state_statements',
+            'pydantic_ai.models._without_parts',
             'pydantic_ai.models._replies_noted_later',
             'pydantic_ai.models._replies_since_request',
             'pydantic_ai.models._tool_returns_as_json_strings',
@@ -783,6 +790,8 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models._replace_tool_search_exchanges_with_deltas',
             'pydantic_ai.models._announce_tool_availability_delta_messages',
             'pydantic_ai.models._synthesize_tool_availability_delta_messages',
+            'pydantic_ai.models._announce_tool_removal_messages',
+            'pydantic_ai.models._project_tool_availability_deltas',
             'pydantic_ai.models.anthropic._compaction.without_unanswered_tool_calls',
             'pydantic_ai.models.claude_agent.ClaudeAgentModel.prepare_messages',
             'pydantic_ai.models.decision.DecisionModel.prepare_messages',
@@ -793,8 +802,18 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.realtime._session.RealtimeSession._replayable_messages',
             'pydantic_ai.realtime._utils.wrap_seeded_system_prompts',
             'pydantic_ai.realtime._utils.replay_recorded_system_prompts_in_place',
+            'pydantic_ai._state_parts.project_state',
+            'pydantic_ai._state_parts._revive_unknown_state',
         ],
         _PREPARE,
+    ),
+    'pydantic_ai._state_parts.drop_rewritten_state': (
+        "leaves replaced `on_change='rewrite'` statements out of the history a realtime session is seeded with; its "
+        'output goes to the session and never back into history'
+    ),
+    'pydantic_ai._state_parts.drop_state_a_hook_ended': (
+        "leaves a rewrite key's replaced statements out of copies of the request a `before_model_request` hook built; "
+        'the history stays as it is'
     ),
     **dict.fromkeys(
         [
@@ -816,6 +835,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.ui._adapter.UIAdapter._run_message_history',
             'pydantic_ai.ui._adapter.UIAdapter.messages',
             'pydantic_ai.ui._adapter.UIAdapter._server_held_client_messages',
+            'pydantic_ai.ui._adapter._drop_revoked_capability_loads',
             'pydantic_ai.ui.ag_ui._adapter.AGUIAdapter.messages',
             'pydantic_ai.ui.ag_ui._adapter.AGUIAdapter._server_held_client_messages',
             'pydantic_ai.ui.vercel_ai._adapter.VercelAIAdapter.messages',
@@ -827,6 +847,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai._enqueue._build_enqueue_messages',
             'pydantic_ai._enqueue.stamp_capability_parts',
             'pydantic_ai._enqueue.stamped_messages',
+            'pydantic_ai._run_context.RunContext._without_borrowed_authority',
         ],
         _BUILDS,
     ),
@@ -865,6 +886,12 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai._agent_graph._repair_interrupted_tail',
             'pydantic_ai._capability_loads.keep_capability_loads',
+            'pydantic_ai._capability_loads.keep_capability_revocations',
+            'pydantic_ai._capability_loads.keep_revocations_after_processing',
+            'pydantic_ai._capability_loads._record_revocations',
+            'pydantic_ai._capability_loads._without_records_of',
+            'pydantic_ai._deferred_capabilities.filter_revoked_loads',
+            'pydantic_ai._deferred_capabilities.without_client_loads_of_revoked',
             'pydantic_ai._capability_loads.keep_tool_discoveries',
             'pydantic_ai._capability_loads.keep_loaded_state',
             'pydantic_ai._capability_loads.keep_lowered_instructions',

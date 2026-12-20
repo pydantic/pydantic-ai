@@ -524,6 +524,53 @@ History from a client is another matter: the [UI adapters](ui/overview.md) never
 
 The instructions of a capability below `'operator'` [authority][pydantic_ai.messages.Authority] are [rendered the same way](capabilities/custom.md#lowered-instructions), from an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] whose [`authority`][pydantic_ai.messages.InstructionDeltaPart.authority] field stores that authority. The field is `'operator'` for every other instruction change, which reaches the model in the application's voice, and for one stored before the field existed. Like the other instruction records, `sanitize_messages(strip_system_prompts=True)` strips these parts from a client's history whatever their authority, and the next request states the capability's current instructions again.
 
+### State the model sees {#state}
+
+A [`StatePart`][pydantic_ai.messages.StatePart] is the current value of one piece of state outside the agent, such as the state of a UI or a document your application has open. You state it with a function registered with [`@agent.state`][pydantic_ai.agent.Agent.state], or a capability states it with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], and Pydantic AI keeps the history's record of it: each key is a stream whose latest statement is in effect, a value that didn't change adds nothing, and a change is sent as a JSON Patch or a diff when that's shorter than the full value. See [State the model sees](capabilities/custom.md#state) for how to state it.
+
+```python {title="state_in_history.py"}
+from pydantic_ai import Agent, ModelRequest, RunContext, StatePart
+
+agent = Agent('test', deps_type=str)
+
+
+@agent.state(authority='user')
+def page(ctx: RunContext[str]) -> str:
+    return ctx.deps
+
+
+first = agent.run_sync('Where am I?', deps='cart')
+second = agent.run_sync('And now?', deps='checkout', message_history=first.all_messages())
+statements = [
+    part
+    for message in second.all_messages()
+    if isinstance(message, ModelRequest)
+    for part in message.parts
+    if isinstance(part, StatePart)
+]
+print([(part.key, part.statement_type, part.text) for part in statements])  # (1)!
+#> [('page', 'baseline', 'cart'), ('page', 'baseline', 'checkout')]
+current = StatePart.current(second.all_messages(), 'page')  # (2)!
+assert current is not None
+print(current.text)
+#> checkout
+```
+
+1. A short value is stated again in full when that's shorter than a diff; a longer one is recorded as a `delta`.
+2. The latest statement of the key, whatever form it was recorded in.
+
+_(This example is complete, it can be run "as is")_
+
+Every statement stores the full value, so [`StatePart.current(messages, key)`][pydantic_ai.messages.StatePart.current] reads the latest one without applying anything, and a history processor that drops statements can't corrupt it. A change is stored on the statement with the digest of the statement it's against, and the model is sent it only when that's the statement it has; otherwise it's sent the full value. After a compaction, or a history processor that leaves a key's statement out, every live key is stated again in full; when a history processor or `before_model_request` hook drops the whole request holding a key's latest statement, as a sliding window does, that's on the request being sent.
+
+You can put a full `StatePart` directly in a `ModelRequest` in history. The next update from `get_state()` or `ctx.enqueue()` uses it as a baseline. For a typed history, define a module-level subclass such as `CartPart` and use it for both updates. `CartPart.current(messages, 'cart')` returns `CartPart | None`, so properties you define on the class work on both baselines and deltas. Derive them from `content`, not extra fields. `statement_type` tells you what was recorded: `'baseline'`, `'delta'` or `'withdrawal'`.
+
+For a custom full value, supply text or use `StructuredContent(format=...)`. Override `render_change(self, previous: Self) -> str | None` on the state subclass to describe a change in plain text, such as `quantity: 2 -> 3`. Return `None` to send the full value. Use only the two values, handle redacted content and make the result deterministic: the framework checks the change again before sending it. It chooses the shorter rendering including the note. A process without the subclass cannot verify a custom change and falls back to the full value.
+
+In message telemetry, `capability_kind` identifies the state kind, `capability_id` identifies the producing capability when present (masked as `[REDACTED]` when it's derived from an MCP server's URL, as in the request's tools), and `state_statement` describes the record, not the rendering chosen for a particular window. Disabling content capture omits the value.
+
+State is rendered by its authority like any [capability part](#capability-parts), and is never in the instruction prefix, so changing it doesn't move the cached prefix. A client that holds the history gets the full value on every request, since [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops the parts it sends back: keep the history on the server to send changes.
+
 ### Identifying system prompts
 
 Code that adds a system prompt sometimes needs to find it again: to add a note only once, to count the reminders it has sent, to replace a note it wrote earlier, or to tell its own records apart from prompts that came from somewhere else. Give the [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] a [`metadata`][pydantic_ai.messages.SystemPromptPart.metadata] dictionary and identify it by that, never by its visible text:
@@ -571,7 +618,7 @@ Like other application-only fields, the metadata doesn't survive a round trip th
 
 Model providers reject a request whose message history has broken tool-call/tool-result pairing — a tool call with no result, or a result with no call. A run that is cancelled or crashes partway through can leave the history in exactly this state, and so can a hand-built, truncated, or context-evicted history. You don't need to clean these up yourself: before each model request, Pydantic AI repairs the history it was given so the provider accepts it.
 
-Tool additions are stored as [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] request parts; tool removal is not represented. A tool returning [`ToolReturn(tools=[...])`][pydantic_ai.messages.ToolReturn] authors the part immediately after its [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] in the same request, with the call's `tool_call_id` as a causal link. The executor deduplicates names in first-occurrence order and omits names already revealed. Replaying history keeps each `added` name revealed; tool definitions continue to come from the current run, so unknown or already-visible names have no effect when rendering a request.
+Tool additions are stored as [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] request parts, and so are [removals](tools-advanced.md#mid-run-tool-removals), in its `tools_removed` field. A tool returning [`ToolReturn(tools=[...])`][pydantic_ai.messages.ToolReturn] authors the part immediately after its [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] in the same request, with the call's `tool_call_id` as a causal link. The executor deduplicates names in first-occurrence order and omits names already revealed. Replaying history keeps each `added` name revealed; tool definitions continue to come from the current run, so unknown or already-visible names have no effect when rendering a request.
 
 An [on-demand capability loaded from code](capabilities/on-demand.md#loading-from-code) is recorded the same way, as a [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] on the request it takes effect on, after the return of the tool call that loaded it, if any. The model never sees it.
 
