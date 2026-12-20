@@ -326,6 +326,13 @@ ROLE_SITES: dict[Site, str] = {
         'labels only a capability part with `effective_authority(part) == \'operator\'` as `role="system"` in the '
         'summarizer transcript; below it the transcript uses a `<harness_data>` element'
     ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint', SYSTEM_PART): (
+        "builds a fixed `'probe'` message only to fingerprint how the search index derives its keys; it is never sent"
+    ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#2', SYSTEM_PART): (
+        'builds a fixed probe of a compaction summary only to fingerprint how the search index derives its keys; it '
+        'is never sent'
+    ),
     (HARNESS + 'tool_output_limits/_payload.py', 'measure', SYSTEM_PART): (
         'builds a throwaway request only to estimate tokens of `text`; it is never sent'
     ),
