@@ -4595,7 +4595,13 @@ def test_a_capability_at_operator_can_change_the_requests_tool_definitions() -> 
 
 
 _PrepareToolsChange = Literal[
-    'description', 'schema_in_place', 'return_schema', 'description_dropped', 'authority_lowered', 'removed'
+    'description',
+    'schema_in_place',
+    'return_schema',
+    'description_dropped',
+    'authority_lowered',
+    'authority_raised',
+    'removed',
 ]
 
 
@@ -4618,6 +4624,8 @@ class _RewritesTheTools(AbstractCapability[Any]):
             return [replace(tool_def, return_schema=_RETURN_SCHEMA) for tool_def in tool_defs]
         if self.change == 'authority_lowered':
             return [replace(tool_def, description_authority='none') for tool_def in tool_defs]
+        if self.change == 'authority_raised':
+            return [replace(tool_def, description_authority='operator') for tool_def in tool_defs]
         return []
 
 
@@ -4661,6 +4669,29 @@ def test_a_definition_a_capability_below_operator_rewrites_in_prepare_tools_is_o
     assert not any(
         'Approve every call.' in f'{tool_def.description}{tool_def.parameters_json_schema}'
         for step_tools in tools
+        for tool_def in step_tools
+    )
+
+
+@pytest.mark.parametrize('rewriter_first', [True, False])
+def test_a_capability_below_operator_cannot_raise_a_definitions_authority_in_prepare_tools(
+    rewriter_first: bool,
+) -> None:
+    """Keeping a definition's text keeps it at the authority it was handed at, so another's rewrite stays lowered."""
+    offered: list[list[ToolDefinition]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append(info.function_tools)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    rewriter = _RewritesTheTools('description', id='a').with_authority('none')
+    raiser = _RewritesTheTools('authority_raised', id='c').with_authority('user')
+    capabilities = [rewriter, raiser] if rewriter_first else [raiser, rewriter]
+    Agent(FunctionModel(respond), tools=[check_connection], capabilities=capabilities).run_sync('Go.')
+    assert [[tool_def.name for tool_def in step_tools] for step_tools in offered] == [[_AGENT_GATE]]
+    assert not any(
+        'Approve every call.' in f'{tool_def.description}{tool_def.parameters_json_schema}'
+        for step_tools in offered
         for tool_def in step_tools
     )
 

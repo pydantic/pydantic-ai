@@ -2154,13 +2154,16 @@ async def _prepare_tools_held(
 
     A definition whose text it changed is its own writing, so its `description_authority` is lowered to the
     capability's: the definition gate then offers it as data rather than in the application's voice. Removing a
-    definition, its description or its return schema, or lowering its authority, adds nothing. It's handed copies, so a
-    change it makes in place doesn't reach the definitions a toolset gives again next step.
+    definition, its description or its return schema, or lowering its authority, adds nothing; a definition whose text
+    it keeps comes back at no more than the authority it was handed at. It's handed copies, so a change it makes in
+    place doesn't reach the definitions a toolset gives again next step.
     """
     held = _held_to_ceiling(cap_ctx, 'prepare_tools')
     if held is None or type(capability).prepare_tools is AbstractCapability.prepare_tools:
         return await capability.prepare_tools(cap_ctx, tool_defs)
     texts = {tool_def.name: _tool_text(tool_def) for tool_def in tool_defs}
+    # What each definition was handed at: one it kept can't come back at more, which would undo a lowering upstream.
+    authorities = {tool_def.name: tool_def.description_authority for tool_def in tool_defs}
     handed = [
         replace(
             tool_def,
@@ -2171,9 +2174,19 @@ async def _prepare_tools_held(
     ]
     prepared = await capability.prepare_tools(cap_ctx, handed)
     return [
-        tool_def if _keeps_text(tool_def, texts.get(tool_def.name)) else _rewritten(held, tool_def)
+        _kept(tool_def, authorities[tool_def.name])
+        if _keeps_text(tool_def, texts.get(tool_def.name))
+        else _rewritten(held, tool_def)
         for tool_def in prepared
     ]
+
+
+def _kept(tool_def: ToolDefinition, handed: Authority) -> ToolDefinition:
+    """`tool_def`, whose text a capability below `'operator'` kept, at no more than the authority it was handed at."""
+    authority = _lower_authority(tool_def.description_authority, handed)
+    if authority == tool_def.description_authority:
+        return tool_def
+    return replace(tool_def, description_authority=authority)
 
 
 def _rewritten(held: tuple[str, Authority], tool_def: ToolDefinition) -> ToolDefinition:
