@@ -809,6 +809,28 @@ class TestStoredMessages:
         assert [match.run_id for match in everything] == ['source']
         assert [(match.run_id, match.conversation_id) for match in fork_only] == [('fork', 'fork')]
         assert nothing == []
+        with pytest.raises(TypeError, match='not one id as a string'):
+            await source.search(
+                'heron', conversation_id=None, run_id=None, limit=10, context_lines=0, conversation_ids='fork'
+            )
+
+    async def test_a_fork_renders_again_what_it_shares_with_a_run_of_an_older_format(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        question, answer = _user('the shared HERON question'), _reply('an answer')
+        await _seed_run(store, 'a1', [question, answer], conversation_id='A', minute=1)
+        assert 'HERON' in await _search(_toolset(store, scope='conversation'), 'heron', conversation_id='A')
+        # What an older release that rendered messages differently left behind.
+        await _write(database, "UPDATE conversation_search_documents SET words = 'stale', length = 1")
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'old.1'")
+        await _write(database, "UPDATE conversation_search_meta SET value = 'old' WHERE key = 'format'")
+        await _seed_run(store, 'b1', [question, answer, _user('a follow-up')], conversation_id='B', minute=2)
+
+        # Searching only the fork renders the documents it shares with A again, though A's runs are out of scope.
+        rendered = await _search(_toolset(store, scope='conversation'), 'heron', conversation_id='B')
+
+        assert 'the shared HERON question' in rendered
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words = 'stale'") == [(0,)]
 
     async def test_a_conversation_search_derives_only_its_own_messages(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'

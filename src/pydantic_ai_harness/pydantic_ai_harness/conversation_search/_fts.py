@@ -443,19 +443,24 @@ def _kept_parts(message: ModelMessage, new: list[bool]) -> _Item | None:
     return _edited(replace(message, parts=kept_parts)) if kept_parts else None
 
 
-def _held_elsewhere(conn: sqlite3.Connection, rows: list[tuple[str, str]], run_id: str) -> set[tuple[str, str]]:
-    """The documents among `rows` another run's rows point at, through those rows' own index.
+def _held_elsewhere(
+    conn: sqlite3.Connection, rows: list[tuple[str, str]], run_id: str, format_version: str
+) -> set[tuple[str, str]]:
+    """The documents among `rows` another run indexed in `format_version` points at, through those rows' own index.
 
-    The documents table holds the words, which a scan of it would read.
+    A run of an older format may hold words that format rendered, so its documents are rendered again. The documents
+    table holds the words, which a scan of it would read.
     """
+    prefix = f'{format_version}.'
     return {
         (key, deltas)
         for key, deltas in conn.execute(
             "SELECT json_extract(k.value, '$[0]'), json_extract(k.value, '$[1]') FROM json_each(?) k "
             'WHERE EXISTS (SELECT 1 FROM conversation_search_messages m '
+            'JOIN conversation_search_runs r ON r.run_id = m.run_id '
             "WHERE m.hash = json_extract(k.value, '$[0]') AND m.deltas = json_extract(k.value, '$[1]') "
-            'AND m.run_id != ?)',
-            (json.dumps(list(dict.fromkeys(rows))), run_id),
+            'AND m.run_id != ? AND substr(r.format_version, 1, ?) = ?)',
+            (json.dumps(list(dict.fromkeys(rows))), run_id, len(prefix), prefix),
         )
     }
 
@@ -1096,7 +1101,7 @@ class _SqliteSearchIndex:
             snapshots = records.items(conn, run_id, full=False)
             record = _rebuild(snapshots, records.materializer(conn, full=False))
             rows = [item.keys.row for item in record]
-            held = _held_elsewhere(conn, rows, run_id)
+            held = _held_elsewhere(conn, rows, run_id, self._format_version)
             # A document held elsewhere is not dropped by replacing this run's rows; a format change renders all again.
             words = self._document_words(conn, record, rows, set(self._rendered) if rerender else held)
         records.fresh_words.clear()
@@ -1303,6 +1308,8 @@ class SqliteIndexedHistorySource:
         would be if the matches were filtered afterwards. It is not part of `SearchableHistorySource`, so
         `ConversationSearch` never passes it.
         """
+        if isinstance(conversation_ids, str):
+            raise TypeError('`conversation_ids` takes a collection of conversation ids, not one id as a string.')
         runs = await self._store.list_runs(conversation_id=conversation_id)
         if run_id is not None:
             runs = [run for run in runs if run.run_id == run_id]
