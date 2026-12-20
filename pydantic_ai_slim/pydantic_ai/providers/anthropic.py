@@ -333,8 +333,9 @@ def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name
 
     Mirrors the rewrites of the SDK's `transform_schema()` (`anthropic/lib/_parse/_transform.py`, checked against
     1.15.0 and 2.21.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its
-    siblings, 2.x drops a `type` beside a primitive `enum` or `const`, and unsupported keywords fold into the
-    description. Compare against that file when an SDK bump changes them.
+    siblings, and unsupported keywords fold into the description. The `type` that 2.x drops beside a primitive `enum`
+    or `const` is put back by `_restore_literal_types` before this runs. Compare against that file when an SDK bump
+    changes them.
 
     `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like
     `properties`.
@@ -361,8 +362,6 @@ def _is_unconstraining_keyword(key: str, before: dict[str, JsonValue], after: di
         # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
         # about a `dict` field's own.
         or (key == 'additionalProperties' and before.get('type') == 'object')
-        # From SDK 2.x, `type` beside a primitive `enum` or `const` is dropped: the literals already restrict it.
-        or (key == 'type' and ('enum' in after or 'const' in after))
     )
 
 
@@ -395,6 +394,42 @@ def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyw
     for before_item, after_item in zip(before, after):
         removed |= _removed_keywords(before_item, after_item, keyword)
     return removed
+
+
+def _restore_literal_types(before: JsonValue, after: JsonValue) -> None:
+    """Put back in `after`, in place, the `type` the SDK's `transform_schema()` dropped beside an `enum` or `const`.
+
+    From 2.x, `transform_schema()` drops the `type` of a schema with a primitive `enum` or `const` (`has_literals` in
+    `anthropic/lib/_parse/_transform.py`). The literals don't keep the value's JSON type: given
+    `{'enum': ['1', '2', '3']}`, `claude-haiku-5-5` answers `2`, not `'2'`, which fails validation and costs a retry.
+    With the `type` beside the `enum`, it answers `'2'`. https://github.com/pydantic/pydantic-ai/issues/18884
+
+    The `type` goes back only where 1.x keeps it: 1.x drops it from a schema with an `anyOf`, `oneOf` or `allOf`, which
+    `transform_schema()` writes as an `anyOf` or `allOf`. `after` mirrors `before` as `_removed_keywords`
+    describes, so each schema is compared with its counterpart.
+    """
+    if (
+        isinstance(before, dict)
+        and isinstance(after, dict)
+        and ('enum' in after or 'const' in after)
+        and 'type' in before
+        and not any(key in after for key in ('type', 'anyOf', 'allOf'))
+    ):
+        after['type'] = before['type']
+    for before_child, after_child in _counterparts(before, after):
+        _restore_literal_types(before_child, after_child)
+
+
+def _counterparts(before: JsonValue, after: JsonValue) -> Iterator[tuple[JsonValue, JsonValue]]:
+    """Each value inside `before` with the one at the same place in `after`, which `transform_schema()` made of it."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key, value in before.items():
+            # The SDK rewrites `oneOf` as `anyOf` with the same members, unless the schema has an `anyOf` already.
+            after_key = 'anyOf' if key == 'oneOf' and 'anyOf' not in before else key
+            if after_key in after:
+                yield value, after[after_key]
+    elif isinstance(before, list) and isinstance(after, list):
+        yield from zip(before, after)
 
 
 @dataclass(init=False)
@@ -443,6 +478,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             from anthropic import transform_schema
 
             transformed_schema = transform_schema(schema)
+            _restore_literal_types(schema, transformed_schema)
             self._lost_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
             return transformed_schema
         else:
