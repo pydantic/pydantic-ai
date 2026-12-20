@@ -15,7 +15,7 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import MCP
-from pydantic_ai.exceptions import ModelRetry, UserError
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -269,6 +269,9 @@ async def test_reads_a_fastmcp_server_does_not_send(
 
 
 DATED_SKILL_MD = SKILL_MD.replace('description:', 'updated: 2026-01-15\ndescription:')
+YAML_11_SKILL_MD = SKILL_MD.replace(
+    'description:', 'retries: 3\nmetadata:\n  internal: yes\n  build: 0755\n  runtime: 1:30\ndescription:'
+)
 
 
 @pytest.mark.parametrize(
@@ -286,16 +289,30 @@ DATED_SKILL_MD = SKILL_MD.replace('description:', 'updated: 2026-01-15\ndescript
             DATED_SKILL_MD,
             id='date-as-string',
         ),
+        pytest.param(
+            YAML_11_SKILL_MD,
+            {
+                'name': 'pdf-processing',
+                'description': 'Fill in PDF forms.',
+                'retries': 3,
+                'metadata': {'internal': 'yes', 'build': '0755', 'runtime': '1:30'},
+            },
+            YAML_11_SKILL_MD,
+            id='yaml-1.2-scalars',
+        ),
     ],
 )
 async def test_skill_md_from_other_servers(
     server: FastMCP,
     monkeypatch: pytest.MonkeyPatch,
     skill_md: str,
-    frontmatter: dict[str, str] | None,
+    frontmatter: dict[str, Any] | None,
     expected: str,
 ):
-    """Frontmatter that isn't valid YAML is refused, and an unquoted date matches the string the entry renders it as.
+    """Frontmatter that isn't valid YAML is refused, and scalars match the entry as a YAML 1.2 parser renders them.
+
+    An unquoted date stays a string, and `yes`, `0755` and `1:30`, which YAML 1.1 reads as a boolean and numbers,
+    stay strings too, while `3` is still a number.
 
     A unit-level patch: a FastMCP server refuses to list either file, so only other servers send one.
     """
@@ -325,8 +342,8 @@ async def test_skill_md_from_other_servers(
     assert tool_results(result.all_messages()) == [expected]
 
 
-async def test_durable_unit_without_history_can_only_load_skill_md(server: FastMCP):
-    """A durable unit's context, like a Temporal activity's, carries no history, so other files get a retry, not a crash."""
+async def test_durable_unit_without_history_reads_against_current_entry(server: FastMCP):
+    """A durable unit's context, like a Temporal activity's, carries no history, so files are read against the server's entry."""
     from pydantic_ai.durable_exec import DurableRunContext
 
     toolset = MCPToolset(server, include_skills=True)
@@ -338,10 +355,10 @@ async def test_durable_unit_without_history_can_only_load_skill_md(server: FastM
         tool = (await toolset.get_tools(ctx))['load_mcp_skill']
         loaded = await toolset.call_tool('load_mcp_skill', {'skill': 'pdf-processing'}, unit_ctx, tool)
         assert loaded.return_value == SKILL_MD
-        with pytest.raises(ModelRetry, match=r"Only a skill's `SKILL\.md` can be loaded in this run\."):
-            await toolset.call_tool(
-                'load_mcp_skill', {'skill': 'pdf-processing', 'path': 'references/FORMS.md'}, unit_ctx, tool
-            )
+        forms = await toolset.call_tool(
+            'load_mcp_skill', {'skill': 'pdf-processing', 'path': 'references/FORMS.md'}, unit_ctx, tool
+        )
+        assert forms == FORMS_MD
 
 
 @pytest.mark.parametrize('cache_tools,requests', [(True, 1), (False, 5)])

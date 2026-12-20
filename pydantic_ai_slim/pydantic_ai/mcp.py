@@ -953,7 +953,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
     Off by default. Servers publish skills through the MCP [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview),
     which needs FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and the
-    `mcp-skills` optional group. See [Server skills](../mcp/client.md#server-skills).
+    `mcp-skills` optional group. Skill calls don't go through `process_tool_call`. See
+    [Server skills](../mcp/client.md#server-skills).
     """
 
     include_return_schema: bool | None
@@ -1171,7 +1172,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # Assigned before the client is built: `_build_client` reads it to declare the Skills extension.
         self.include_skills = include_skills
         if include_skills:
-            _skills_client_extensions()
+            _skills_client_extensions()  # Raises the `ImportError` naming the `mcp-skills` group now, not at connect.
         # FastMCP 4 folds registered client extensions into a session when it connects. Import the
         # optional task package here, rather than at module import time, so only an MCPToolset opts
         # the process into that extension and a pre-built but not-yet-entered Client still sees it.

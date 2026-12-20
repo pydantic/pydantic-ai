@@ -38,6 +38,12 @@ SKILL_TOOL_METADATA_KEY = 'pydantic_ai_mcp_skills'
 """Marks the `load_mcp_skill` tool definition, and holds the loaded skill's entry on its `SKILL.md` result."""
 
 _FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)', re.DOTALL)
+# YAML 1.2's booleans and integers. PyYAML follows YAML 1.1, which also reads `yes`, `off`, `0755` and `1:30` as a
+# boolean or a number, so a server whose parser follows YAML 1.2 would render them as other values than PyYAML's.
+_YAML_12_SCALARS = {
+    'tag:yaml.org,2002:bool': re.compile(r'^(?:true|True|TRUE|false|False|FALSE)$'),
+    'tag:yaml.org,2002:int': re.compile(r'^[-+]?(?:0|[1-9][0-9]*)$'),
+}
 
 
 def skills_client_extensions() -> list[SkillsClientExtension]:
@@ -167,18 +173,23 @@ async def _load_skill_file(
 async def _entry(
     client: Client[Any], skills: Callable[[], Awaitable[list[Skill]]], ctx: RunContext[Any], key: str, path: str
 ) -> Skill:
-    """The entry to read `path` against: the server's current one for `SKILL.md`, else the one loaded earlier."""
+    """The entry to read `path` against: the server's current one for `SKILL.md`, else the one loaded earlier.
+
+    A durable unit, like a Temporal activity, carries no message history, so there every file is read against the
+    server's current entry: still checked against its digest, but not against the `SKILL.md` the model read.
+    """
     held = None
     if path != 'SKILL.md':
         try:
             held = _held_entry(ctx, key)
-        except exceptions.UserError:  # A durable unit, like a Temporal activity, may carry no message history.
-            raise exceptions.ModelRetry("Only a skill's `SKILL.md` can be loaded in this run.") from None
-        if held is None:
-            raise exceptions.ModelRetry(
-                f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md', "
-                'and read its other files once that result is back.'
-            )
+        except exceptions.UserError:
+            pass  # No message history to find it in: read against the current entry.
+        else:
+            if held is None:
+                raise exceptions.ModelRetry(
+                    f"Load the skill first, with `skill` '{key}' and `path` 'SKILL.md', "
+                    'and read its other files once that result is back.'
+                )
     # The list the model was shown names the skill. A held entry must name one of them too, since history from a
     # client can carry an entry it made up.
     listed = next((skill for skill in await skills() if skill_key(skill.uri) == key), None)
@@ -257,7 +268,7 @@ def _kept_entry(part: messages.ToolReturnPart) -> Skill | None:
 
 @cache
 def _frontmatter_loader() -> type[yaml.SafeLoader]:
-    """PyYAML's safe loader, but leaving dates as the strings they're written as.
+    """PyYAML's safe loader, reading booleans and integers as YAML 1.2 does and leaving dates as strings.
 
     An entry's frontmatter is the YAML rendered as JSON, which has no dates, so a server sends `2026-01-15` as a string.
     """
@@ -265,7 +276,11 @@ def _frontmatter_loader() -> type[yaml.SafeLoader]:
 
     class Loader(yaml.SafeLoader):
         yaml_implicit_resolvers = {
-            first: [(tag, regexp) for tag, regexp in resolvers if tag != 'tag:yaml.org,2002:timestamp']
+            first: [
+                (tag, _YAML_12_SCALARS.get(tag, regexp))
+                for tag, regexp in resolvers
+                if tag != 'tag:yaml.org,2002:timestamp'
+            ]
             for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
         }
 
