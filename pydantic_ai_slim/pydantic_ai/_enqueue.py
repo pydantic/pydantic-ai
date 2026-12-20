@@ -1390,6 +1390,9 @@ def _same_scalar(a: object, b: object) -> bool:
     """Whether `a` equals `b`, a boolean being only itself: `1 == True` in Python, but a tool that tells `true` from `1`."""
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
+    if isinstance(a, float) and isinstance(b, float) and a != a and b != b:
+        # A NaN handed on unchanged is the same NaN, though `nan == nan` is `False`.
+        return True
     return a == b
 
 
@@ -1426,6 +1429,9 @@ def _fingerprint_scalar(item: object) -> object:
         hash(item)
     except TypeError:
         return type(item)
+    if isinstance(item, float) and item != item:
+        # Every NaN shares a bucket, as `says_the_same` has it, though no two NaNs are equal.
+        return (float, 'nan')
     return (bool, item) if isinstance(item, bool) else item
 
 
