@@ -43,7 +43,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 from pydantic_ai.toolsets import DynamicToolset
-from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai.workspaces import WorkspacePaths, WorkspaceRef
 from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
@@ -562,12 +562,25 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return decision
 
     async def _remembered(self, ctx: RunContext[AgentDepsT], tool_name: str, asked: _Asked) -> bool:
+        # Read the workspace only when an approval of this tool in this conversation could hold.
+        if not self._may_remember(ctx, tool_name):
+            return False
         subject, workspace = await _remembered_as(ctx, asked)
         if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
             remembered = _Remembered(conversation_id=ctx.conversation_id, subject=subject, workspace=workspace)
             return _remembered_in(ctx.messages, remembered, tool_name)
         return RememberedApproval(ctx.conversation_id, tool_name, subject, workspace) in self.remembered
+
+    def _may_remember(self, ctx: RunContext[AgentDepsT], tool_name: str) -> bool:
+        """Whether an approval of `tool_name` is remembered in this conversation, on any subject."""
+        conversation_id = ctx.conversation_id
+        if ctx.durability.active:
+            found = (_remembered_by(part, tool_name) for message in ctx.messages for part in message.parts)
+            return any(entry is not None and entry.conversation_id == conversation_id for entry in found)
+        return any(
+            entry.conversation_id == conversation_id and entry.tool_name == tool_name for entry in self.remembered
+        )
 
     async def after_tool_execute(
         self,
@@ -666,7 +679,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Where a `FileSystem` tool's `path` leads, for an `'ask'` or `'deny'` rule on it to match too.
 
         Resolved against the working directory and with symlinks followed, so a relative path, `..` or a link
-        doesn't get past a rule on the file it reaches. Read only when such a rule globs `path`.
+        doesn't get past a rule on the file it reaches. A location inside the working directory is relative to it,
+        so a rule doesn't match the names of the folders the workspace itself is in. Read only when such a rule
+        globs `path`.
         """
         path = args.get('path')
         if (
@@ -675,7 +690,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
             or not any(rule.verdict != 'allow' and 'path' in rule.args for rule in (*self.managed_rules, *self.rules))
         ):
             return {}
-        return {'path': await write_locations(ctx.workspace, path)}
+        workspace = ctx.workspace
+        locations = await write_locations(workspace, path)
+        root = await working_dir(workspace)
+        return {'path': [_from_root(workspace.paths, location, root) for location in locations]}
 
     def _held_by_mode(self, asked: _Asked, person: PermissionMode) -> _Decision:
         """What the person's mode asks; in `'auto'`, `review` decides a tool that is not read-only first."""
@@ -1061,13 +1079,19 @@ def _nests_tool_return(result: object) -> bool:
 async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[str, WorkspaceRef | None]:
     """The subject and workspace an approval of `asked` is remembered by: a write by the file it reaches."""
     workspace = ctx.workspace
+    subject = asked.subject
     if asked.action == 'write':
-        subject = (await write_locations(workspace, asked.subject))[-1]
-    else:
-        subject = asked.subject
-        # A workspace has its ref once it exists: name the one this call runs in, not none.
+        subject = (await write_locations(workspace, subject))[-1]
+    elif asked.action == 'command':
+        # A workspace has its ref once it exists: name the one the command runs in, not none.
         await working_dir(workspace)
     return subject, workspace.ref
+
+
+def _from_root(paths: WorkspacePaths, location: str, root: str | None) -> str:
+    """`location` relative to the working directory `root` when inside it, else as it is."""
+    inside = root is not None and (location == root or location.startswith(paths.join(root, '')))
+    return paths.relpath(location, root) if inside and root is not None else location
 
 
 def _remembered_in(messages: Sequence[ModelMessage], remembered: _Remembered, tool_name: str) -> bool:

@@ -96,8 +96,9 @@ class PermissionRule(Generic[AgentDepsT]):
     ignoring case, and also match the end of a longer path, so `'secrets/*'` covers `/project/SECRETS/key`.
 
     On a `FileSystem` tool's `path`, an `'ask'` or `'deny'` rule also matches the file the call reaches: the path
-    resolved against the working directory, and where it leads with symlinks followed. So `'export/*'` also covers
-    `../project/export/a.txt` and a link into `export/`. An `'allow'` rule matches only the path as given, so
+    resolved against the working directory, and where it leads with symlinks followed, each relative to the working
+    directory when inside it. So `'export/*'` also covers a link into `export/`, but not every file of a workspace
+    that is itself inside an `export` folder. An `'allow'` rule matches only the path as given, so
     resolving never widens what it allows.
     """
 

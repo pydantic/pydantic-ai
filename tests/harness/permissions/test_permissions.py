@@ -5542,16 +5542,29 @@ class TestRulesMatchTheFileACallReaches:
         assert result.output.startswith('A permission rule denied this')
         assert (tmp_path / 'export' / 'a.txt').read_text() == 'secret'
 
-    async def test_a_path_relative_to_another_working_directory_is_denied(self, tmp_path: Path) -> None:
-        """`report.txt` from inside `export/` is `export/report.txt`, which an `'export/*'` deny covers."""
-        export = tmp_path / 'export'
-        export.mkdir()
+    async def test_the_folders_the_workspace_is_in_do_not_match(self, tmp_path: Path) -> None:
+        """The file a call reaches inside the workspace is matched relative to it, not by the folders above it."""
+        project = tmp_path / 'export' / 'project'
+        project.mkdir(parents=True)
         rules = [PermissionRule[None]('deny', tools=['write_file'], args={'path': 'export/*'})]
-        agent = _agent(export, _calls(('write_file', {'path': 'report.txt', 'content': 'x'})), 'full', rules=rules)
+        agent = _agent(project, _calls(('write_file', {'path': 'report.txt', 'content': 'x'})), 'full', rules=rules)
 
         await agent.run('go')
 
-        assert not (export / 'report.txt').exists()
+        assert (project / 'report.txt').read_text() == 'x'
+
+    async def test_a_link_out_of_the_workspace_is_matched_by_its_target(self, tmp_path: Path) -> None:
+        project = tmp_path / 'project'
+        project.mkdir()
+        (tmp_path / 'secrets').mkdir()
+        (project / 'link').symlink_to(tmp_path / 'secrets')
+        rules = [PermissionRule[None]('deny', tools=['read_file'], args={'path': 'secrets/*'})]
+        (tmp_path / 'secrets' / 'key').write_text('hunter2')
+
+        result = await _agent(project, _calls(('read_file', {'path': 'link/key'})), 'full', rules=rules).run('go')
+
+        assert isinstance(result.output, str)
+        assert result.output.startswith('A permission rule denied this')
 
     async def test_an_ask_rule_asks_about_a_link_into_its_folder(self, tmp_path: Path) -> None:
         (tmp_path / 'export').mkdir()
