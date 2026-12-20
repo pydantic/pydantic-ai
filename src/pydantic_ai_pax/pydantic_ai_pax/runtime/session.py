@@ -3186,8 +3186,10 @@ class Session(Generic[DepsT, OutputT]):
                     return result
                 except get_cancelled_exc_class() as cancelled:
                     # Core captures partial responses and tool results during cleanup.
-                    # If cancellation precedes graph startup, retain at least the prompt.
-                    await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted])
+                    # If cancellation precedes graph startup (or only captured prior history),
+                    # retain at least the submitted prompt.
+                    saved = messages if len(messages) > len(previous) else [*previous, *submitted]
+                    await self._save_cancelled_turn(cancelled, saved)
                     raise
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id)
