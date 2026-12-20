@@ -4758,8 +4758,8 @@ class CompactionPart:
     didn't write it, so every provider model sends its `content` as data from the summarization
     model, not in the user's voice: in a `<pyai:conversation_summary>` frame on the user channel,
     followed by a note in the application's voice saying the earlier conversation was compacted and
-    the summary stands in for it. A `FunctionModel` receives the part itself, a `DecisionModel`
-    passes it on as a summary entry, and realtime sessions send it as user text.
+    the summary stands in for it. Realtime sessions seed it the same way. A `FunctionModel`
+    receives the part itself, and a `DecisionModel` passes it on as a summary entry.
     """
 
     content: str | None = None
