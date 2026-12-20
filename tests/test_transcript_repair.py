@@ -2260,18 +2260,21 @@ def _calls_once(tool_name: str) -> FunctionModel:
 
 async def test_a_history_a_tool_rewrote_otherwise_is_not_marked():
     """Only requests appended after the response are marked: not with a response appended too, or the response gone."""
-    after_a_response = ModelRequest(parts=[UserPromptPart('APPENDED')])
     agent = Agent(_calls_once('appends_a_response'))
 
     @agent.tool
     def appends_a_response(ctx: RunContext[object]) -> str:
-        ctx.messages.extend([after_a_response, ModelResponse(parts=[TextPart('Noted.')])])
+        ctx.messages.extend(
+            [ModelRequest(parts=[UserPromptPart('APPENDED')]), ModelResponse(parts=[TextPart('Noted.')])]
+        )
         return 'ok'
 
-    assert (await agent.run('hi')).output == 'done'
-    assert after_a_response.metadata is None
+    result = await agent.run('hi')
+    assert result.output == 'done'
+    assert not any(
+        isinstance(message, ModelRequest) and message.metadata == PAUSE_RECORD for message in result.all_messages()
+    )
 
-    after_a_copy = ModelRequest(parts=[UserPromptPart('APPENDED')])
     agent = Agent(_calls_once('replaces_the_response'))
 
     @agent.tool
@@ -2279,8 +2282,11 @@ async def test_a_history_a_tool_rewrote_otherwise_is_not_marked():
         response = ctx.messages[-1]
         assert isinstance(response, ModelResponse)
         ctx.messages[-1] = replace(response, parts=list(response.parts))
-        ctx.messages.append(after_a_copy)
+        ctx.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
         return 'ok'
 
-    assert (await agent.run('hi')).output == 'done'
-    assert after_a_copy.metadata is None
+    result = await agent.run('hi')
+    assert result.output == 'done'
+    assert not any(
+        isinstance(message, ModelRequest) and message.metadata == PAUSE_RECORD for message in result.all_messages()
+    )
