@@ -1192,7 +1192,7 @@ class TestServer:
             b'not json\n',
             b'{"op":"nope"}\n',
             b'{"op":"hello","protocol":2}\n',
-            b'x' * 70_000 + b'\n',
+            b'x' * 102_402 + b'\n',  # One byte past the default frame limit's read window.
         ],
     )
     async def test_a_bad_frame_gets_no_reply(self, network: LocalSocketPeerNetwork, group: Path, line: bytes) -> None:
