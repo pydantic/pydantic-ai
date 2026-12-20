@@ -879,12 +879,20 @@ class TestInputGuardrailRedaction:
         ]
         assert [part.content for part in stored if isinstance(part, ParentMessagePart)] == ['the task', '[redacted]']
 
-    async def test_an_unknown_part_of_the_delegated_message_kind_that_isnt_text_is_refused(self):
-        """A part stored under the delegating agent's kind with content that isn't text wasn't stored from one."""
+    @pytest.mark.parametrize(
+        ('content', 'data'),
+        [pytest.param(['the task'], None, id='not-text'), pytest.param('the task', {'x': 1}, id='typed-fields')],
+    )
+    async def test_an_unknown_part_of_the_delegated_message_kind_that_wasnt_stored_from_one_is_refused(
+        self, content: str | list[str], data: dict[str, int] | None
+    ):
+        """A part stored under the delegating agent's kind with content that isn't text, or typed fields, isn't one."""
         _, model = _recording_model()
         agent = Agent(model, capabilities=[InputGuardrail(guard=lambda _: GuardrailResult.allow())])
         task = ParentMessagePart(content='the task', source=ModelSource('agent that delegated your task to you'))
-        part = UnknownCapabilityPart(content=['the task'], source=task.source, kind=task.kind, rendering=task.rendering)
+        part = UnknownCapabilityPart(
+            content=content, data=data, source=task.source, kind=task.kind, rendering=task.rendering
+        )
 
         with pytest.raises(UserError, match=r"can't screen the 'subagents\.parent_message' part"):
             await agent.run(None, message_history=[ModelRequest(parts=[part])])
