@@ -1387,6 +1387,28 @@ class TestDeltaSnapshots:
         assert 'a PELICAN draft' in rendered
         assert 'a HERON sighting' in rendered
 
+    async def test_tiny_cache_limits_match_the_scan(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With every cache limit crossed while loading, parts, layouts and keys let go are decoded again."""
+        database = tmp_path / 'sessions.db'
+        memory = InMemoryStepStore()
+        sqlite = SqliteStepStore(database=database)
+        # A request that collects a part per event, stored again with each new part.
+        events = [UserPromptPart(content=f'the KOALA event {index}') for index in range(6)]
+        for store in (memory, sqlite):
+            await _seed(store)
+            await _seed_deltas(store)
+            snapshots = [[ModelRequest(parts=events[:count])] for count in range(1, len(events) + 1)]
+            await _seed_run(store, 'events', *snapshots, conversation_id='c4', minute=8)
+        _layout_deltas(database)
+        for name, limit in (('_MAX_PARTS_BYTES', 400), ('_MAX_LAYOUTS', 3), ('_MAX_REMEMBERED_KEYS', 5)):
+            monkeypatch.setattr(f'pydantic_ai_harness.conversation_search._fts.{name}', limit)
+
+        for query in (*_QUERIES, *_DELTA_QUERIES, 'koala event'):
+            expected = await _search(_toolset(memory, context_lines=1), query)
+            actual = await _search(_toolset(sqlite, context_lines=1), query)
+            assert _excerpts(actual) == _excerpts(expected), query
+        assert 'the KOALA event 5' in await _search(_toolset(sqlite, context_lines=0), 'koala')
+
     async def test_a_delta_whose_base_is_gone_is_skipped(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

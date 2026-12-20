@@ -641,8 +641,7 @@ class _StoredRecords:
 
     def _remember(self, sha256: str, keys: _Keys) -> _Keys:
         size = 1 + len(keys.parts)
-        # A production cache limit.
-        if self._remembered + size > _MAX_REMEMBERED_KEYS:  # pragma: no cover
+        if self._remembered + size > _MAX_REMEMBERED_KEYS:
             self._keys.clear()
             self._remembered = 0
         self._keys[sha256] = keys
@@ -796,8 +795,7 @@ class _StoredRecords:
         self._layouts[sha256] = (shell, keys)
         self._layout_parts += len(keys)
         while self._layout_parts > _MAX_LAYOUTS:
-            # A production cache limit.
-            self._layout_parts -= len(self._layouts.popitem(last=False)[1][1])  # pragma: no cover
+            self._layout_parts -= len(self._layouts.popitem(last=False)[1][1])
 
     def _drop_layout(self, sha256: str) -> None:
         if (layout := self._layouts.pop(sha256, None)) is not None:
@@ -859,8 +857,7 @@ class _StoredRecords:
             self._parts[key] = entry
             self._parts_size += entry.size
         while self._parts_size > _MAX_PARTS_BYTES:
-            # A production cache limit.
-            self._parts_size -= self._parts.popitem(last=False)[1].size  # pragma: no cover
+            self._parts_size -= self._parts.popitem(last=False)[1].size
         return entry
 
     @staticmethod
