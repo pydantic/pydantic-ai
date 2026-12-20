@@ -160,16 +160,26 @@ PLUGIN_KEY_PREFIX = 'plugin-key-'
 
 def profile_accounts() -> list[str]:
     """Saved `PROVIDER@PROFILE` accounts, read from file names alone; nothing is decrypted."""
-    paths = credentials_path(account='').parent.glob('credentials-*@*')
-    names = {path.stem.removeprefix('credentials-') for path in paths if path.suffix in ('.enc', '.json')}
-    return sorted(name.replace(_SLASH, '/') for name in names)
+    return _accounts('*@*')
 
 
 def plugin_key_accounts() -> list[str]:
     """Saved third-party `KeySlot` accounts, read from file names alone; nothing is decrypted."""
-    paths = credentials_path(account='').parent.glob(f'credentials-{PLUGIN_KEY_PREFIX}*')
+    return _accounts(f'{PLUGIN_KEY_PREFIX}*')
+
+
+def _accounts(pattern: str) -> list[str]:
+    paths = credentials_path(account='').parent.glob(f'credentials-{pattern}')
     names = {path.stem.removeprefix('credentials-') for path in paths if path.suffix in ('.enc', '.json')}
-    return sorted(names)
+    return sorted(name.replace(_SLASH, '/') for name in names)
+
+
+def storage_summary(*, account: str) -> str:
+    """Where `account`'s credentials were just saved, as a sentence. Blocking."""
+    # A keyring save removes the file, so its presence means the fallback was used.
+    if (path := credentials_path(account=account)).exists():
+        return f'No OS keyring is available; credentials are saved in plaintext at {path}.'
+    return 'Credentials saved in the OS credential store.'
 
 
 def write_private(*, path: Path, value: str, replace: bool = True) -> None:

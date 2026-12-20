@@ -9,9 +9,11 @@ from pydantic import SecretStr
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_pax.config.api_keys import load_keys, save_key
 from pydantic_ai_pax.models import connections, openrouter
 from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
+from tests.pax.dialog_script import Answer, Back, Confirm, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
 
@@ -43,25 +45,28 @@ def test_url_and_credentials() -> None:
     assert openrouter.model('openrouter:my/model').model_name == 'my/model'
 
 
-@pytest.mark.parametrize('outcome', ['ok', 'cancel', 'eof', 'args', 'empty'])
+def test_authentication_menu_surfaces_keys(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    keys = iter(['down', 'enter'])
+    monkeypatch.setattr(openrouter, 'menu_key', lambda: next(keys))
+    result = openrouter.authentication_menu().run()
+    assert result.item is not None and result.item.value == 'key'
+    assert result.item.label == 'Use or enter API key'
+    rendered = capsys.readouterr().out
+    assert 'Use or enter API key' in rendered
+    assert '/keys' in rendered
+
+
+@pytest.mark.parametrize('outcome', ['ok', 'cancel', 'back', 'args', 'empty'])
 async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     context, _ = make_context(tmp_path)
-    values = iter(['' if outcome == 'empty' else 'secret'])
-
-    class Prompt:
-        async def prompt_async(self, label: str, *, is_password: bool = False) -> str:
-            if outcome == 'eof':
-                raise EOFError
-            if 'API key' in label:  # pragma: no branch
-                assert is_password
-            return next(values)
+    answers: dict[str, list[Answer]] = {'back': [Back()], 'args': [], 'empty': [Type(text='  ')]}
+    dialogs = script_command_dialogs(monkeypatch, answers.get(outcome, [Type(text='secret')]))
 
     async def discovery(connection: openrouter.Connection) -> list[str]:
         return ['my/model']
 
     keys = iter(['down', 'enter'])
     monkeypatch.setattr(openrouter, 'menu_key', lambda: next(keys))
-    monkeypatch.setattr(openrouter, 'PromptSession', Prompt)
     monkeypatch.setattr(openrouter, 'discover', discovery)
 
     def choose(names: list[str], *, label: str) -> str | None:
@@ -72,13 +77,45 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
         with pytest.raises(ValueError, match='Usage'):
             await openrouter.connect(context, ['secret'], console=QUIET)
     elif outcome == 'empty':
-        with pytest.raises(ValueError, match='required'):
+        with pytest.raises(ValueError, match='An OpenRouter API key is required'):
             await openrouter.connect(context, [], console=QUIET)
     else:
         result = await openrouter.connect(context, [], console=QUIET)
         assert result == ('Saved model. Applied.' if outcome == 'ok' else 'Connection cancelled.')
+        assert [asked.secret for asked in dialogs.asked] == [True]
         if outcome == 'ok':
             assert context.settings.model == 'openrouter:my/model'
+            assert openrouter.model('openrouter:my/model').client.api_key == 'secret'
+
+
+@pytest.mark.parametrize('existing', [None, 'old-key'])
+async def test_a_typed_key_is_not_saved_when_no_model_is_chosen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: str | None
+) -> None:
+    """Not a VCR test: discovery is stubbed; the claim is that `/keys` is unchanged when the model choice is cancelled."""
+    context, _ = make_context(tmp_path)
+    if existing is None:
+        answers: list[Answer] = [Type(text='typo-key')]
+    else:
+        save_key(name='OPENROUTER', value=existing)
+        answers = [Pick(value='enter'), Type(text='typo-key'), Confirm(yes=True)]
+    script_command_dialogs(monkeypatch, answers)
+    keys = iter(['down', 'enter'])
+    monkeypatch.setattr(openrouter, 'menu_key', lambda: next(keys))
+
+    async def discovery(connection: openrouter.Connection) -> list[str]:
+        return ['my/model']
+
+    monkeypatch.setattr(openrouter, 'discover', discovery)
+
+    def no_choice(names: list[str], *, label: str) -> str | None:
+        return None
+
+    monkeypatch.setattr(connections, 'choose_discovered_model', no_choice)
+    assert await openrouter.connect(context, [], console=QUIET) == 'Connection cancelled.'
+    assert {name: key.get_secret_value() for name, key in load_keys().items()} == (
+        {} if existing is None else {'OPENROUTER': existing}
+    )
 
 
 @pytest.mark.parametrize('action', ['browse', 'configure', None])

@@ -56,6 +56,7 @@ from pydantic_ai.tools import (
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
 from pydantic_ai.toolsets._deferred_wrapper import DeferredWrapperToolset, WrappedToolsMarker
+from pydantic_ai.toolsets._definition_authority import lower_definitions
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
@@ -677,23 +678,18 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 continue
             member_index = member_counts.get(id(owner), 0)
             member_counts[id(owner)] = member_index + 1
-            if isinstance(toolset, AbstractToolset):
-                # Pyright can't narrow Callable type aliases out of unions after isinstance check
-                toolsets.append(
-                    CapabilityOwnedToolset(
-                        wrapped=toolset,  # pyright: ignore[reportUnknownArgumentType]
-                        capability=owner,
-                        member_index=member_index,
-                    )
+            if not isinstance(toolset, AbstractToolset):
+                toolset = DynamicToolset[AgentDepsT](toolset_func=toolset)
+            # The capability's tool definitions carry no more authority than the capability: below `'operator'`, core
+            # offers them through a gate tool and states their catalog as data. Read from the member itself, which
+            # `with_authority` may have lowered below its group.
+            toolsets.append(
+                CapabilityOwnedToolset(
+                    wrapped=lower_definitions(toolset, capability._effective_authority),  # pyright: ignore[reportUnknownArgumentType]
+                    capability=owner,
+                    member_index=member_index,
                 )
-            else:
-                toolsets.append(
-                    CapabilityOwnedToolset(
-                        wrapped=DynamicToolset[AgentDepsT](toolset_func=toolset),
-                        capability=owner,
-                        member_index=member_index,
-                    )
-                )
+            )
         return CombinedToolset(toolsets) if toolsets else None
 
     def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:
