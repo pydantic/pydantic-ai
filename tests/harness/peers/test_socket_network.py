@@ -441,6 +441,14 @@ class TestLocalSocketPeerNetwork:
         assert json.loads(replies[0])['delivery']['reason'] == 'not a recipient'
         assert await inbox.pending() == []
 
+    async def test_a_connection_refuses_use_after_its_block_ended(self, group: Path) -> None:
+        async with LocalSocketPeerNetwork(group).join(handle='alice') as alice:
+            pass
+        with pytest.raises(LookupError, match='left its group'):
+            await alice.peers()
+        with pytest.raises(LookupError, match='left its group'):
+            await alice.send(DEAD_ID, 'hi', key='k')
+
     async def test_a_silent_holder_keeps_its_handle(self, group: Path) -> None:
         network = LocalSocketPeerNetwork(group, timeout=0.05)
         claim = group / f'{hashlib.sha256(b"alice").hexdigest()[:32]}.claim'

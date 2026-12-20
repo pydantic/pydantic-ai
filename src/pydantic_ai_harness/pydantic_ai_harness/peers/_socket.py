@@ -495,7 +495,12 @@ class _Member:
 class _Connection(PeerConnection):
     member: _Member
 
+    def check_joined(self) -> None:
+        if self.member.closed:  # The directory descriptor is closed, and its number may now name another file.
+            raise LookupError('This peer left its group.')
+
     async def peers(self) -> Sequence[PeerInfo]:
+        self.check_joined()
         transport = self.member.transport
         entries = await run_sync(os.listdir, transport.fd, limiter=thread_limiter())
         replies = await gather(
@@ -510,6 +515,7 @@ class _Connection(PeerConnection):
         return sorted((reply.info for reply in replies if reply is not None), key=lambda info: info.handle)
 
     async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
+        self.check_joined()
         transport = self.member.transport
         if not _ID.fullmatch(recipient):
             raise LookupError(f'No peer {recipient!r}.')
