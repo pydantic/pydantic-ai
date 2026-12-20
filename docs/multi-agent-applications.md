@@ -524,12 +524,12 @@ class RefundPlan(BaseModel):
 
 def decide(findings: Findings, order: Order) -> RefundPlan | None:  # (4)!
     remaining = order.total - order.refunded
+    if findings.problem == 'other' or remaining <= 0:
+        return None
     if findings.problem == 'damaged':
         amount = remaining
-    elif findings.problem == 'late':
-        amount = min(remaining, order.total * Decimal('0.1'))
     else:
-        return None
+        amount = min(remaining, order.total * Decimal('0.1'))
     return RefundPlan(
         order_id=order.order_id, amount=amount, order_version=order.version
     )
@@ -576,7 +576,7 @@ async def main():
 3. An [output validator](output.md#output-validator-functions) checks every id the model returns against the data, so a made-up order id is sent back to the model as a retry instead of reaching your code.
 4. The decision is plain code: the refund policy is a business rule, not something the model should make up. The plan records the order version it was based on.
 5. The write happens in one place, under a lock, and only if the order still has the version the plan was based on. If a person reviews the plan before it is applied, this is what stops an approved plan from overwriting a change made while it was waiting. On `StalePlanError`, decide again from the current order rather than retrying the old plan.
-6. The idempotency key comes from the input (here, the email's message id), not from the model, so handling the same email twice applies its refund once: `apply` returns whether it wrote, and `handle_email` returns the plan only when it did. In a real database, write the refund and the key in one transaction, with a unique constraint on the key, so a crash can't record one without the other. For side effects made by tools during a run, Pydantic AI Harness's [`StepPersistence`](harness/step-persistence.md#failure-recovery) keeps a ledger of which tool calls started and completed, so after a crash you can tell which may have run.
+6. The idempotency key comes from the input (here, the email's message id), not from the model, so handling the same email twice applies its refund once: `apply` returns whether it wrote, and `handle_email` returns the plan only when it did. In a real database, apply the plan in one transaction that checks the order's version (for example `UPDATE ... WHERE version = :order_version`) and writes the refund and the key, with a unique constraint on the key, so concurrent workers can't both apply against the same version and a crash can't record one without the other. For side effects made by tools during a run, Pydantic AI Harness's [`StepPersistence`](harness/step-persistence.md#failure-recovery) keeps a ledger of which tool calls started and completed, so after a crash you can tell which may have run.
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
@@ -715,7 +715,7 @@ async def main():
 2. A typed `list[str]` doesn't make the ids belong to this case. The output validator sends any id that isn't one of the case's charges back to the delegate as a retry, so the eligibility check and your code later act on the same validated set.
 3. The delegate's validated output is stored as-is, so nothing downstream has to parse it back out of text.
 4. A later result invalidates what was derived from the earlier one: if the model finds the disputed charges again, the eligibility check has to run again on the new set.
-5. The parent model sees the state through tool results like this summary, which is enough to decide what to do next. Rendering the case file into [instructions](agent.md#instructions) instead would change them on every step and invalidate the [prompt cache](capabilities/caching.md#what-invalidates-a-cache).
+5. The parent model sees the state through tool results like this summary, which is enough to decide what to do next. If the model needs the full state on every step, render it in [instructions with `on_change='append'`](agent.md#appending-instruction-changes), so each change is appended to the history instead of rewriting the instructions and invalidating the [prompt cache](capabilities/caching.md#what-invalidates-a-cache).
 6. The second delegate gets its input from the typed state the first one produced, not from the parent model restating it. The tool is [`sequential`](tools-advanced.md#parallel-tool-calls-concurrency), so if the model calls both tools in one response, a `find_disputed_charges` call can't replace the disputed charges while their eligibility is being checked.
 7. Your code acts on the typed state, not on the reply the parent model wrote to the customer. This combines with [extract, decide, write](#extract-decide-write): the delegates extract, and your code decides and writes.
 
