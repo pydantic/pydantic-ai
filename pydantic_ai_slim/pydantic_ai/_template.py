@@ -138,12 +138,13 @@ def _members(hint: Any) -> list[Any]:
 
 def _is_structured(hint: Any) -> bool:
     """Whether `hint` is a container, or a type whose value a spec gives as data: a model, dataclass or `TypedDict`."""
-    target = get_origin(hint) or hint
+    target: Any = get_origin(hint) or hint
     if target in _CONTAINER_ORIGINS:
         return True
-    return isinstance(target, type) and (
-        issubclass(target, BaseModel) or dataclasses.is_dataclass(target) or is_typeddict(target)
-    )
+    if not isinstance(target, type):
+        return False
+    cls: type[Any] = target
+    return issubclass(cls, BaseModel) or dataclasses.is_dataclass(cls) or is_typeddict(cls)
 
 
 def _adapter(hint: Any) -> TypeAdapter[Any]:
