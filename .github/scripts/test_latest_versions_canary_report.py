@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.parse
 from collections.abc import Mapping
@@ -924,9 +926,6 @@ def test_canary_pr_trigger_guards_concurrency_and_preserves_self_test():
 def test_canary_pr_authorize_requires_write_user_and_fails_closed(
     tmp_path: Path, sender_type: str, permission: str, api_fails: bool, allowed: bool
 ):
-    import os
-    import subprocess
-
     pr = _Workflow.model_validate(yaml.load(CANARY_PR.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
     script = pr.jobs['authorize'].steps[0].run
     bin_dir = tmp_path / 'bin'
@@ -934,6 +933,11 @@ def test_canary_pr_authorize_requires_write_user_and_fails_closed(
     gh = bin_dir / 'gh'
     gh.write_text(
         '#!/usr/bin/env bash\n'
+        'if [[ "${1:-}" != "api" || "${2:-}" != "repos/${REPO}/collaborators/${SENDER}/permission" '
+        '|| "${3:-}" != "--jq" || "${4:-}" != ".permission" ]]; then\n'
+        '  echo "unexpected gh args: $*" >&2\n'
+        '  exit 2\n'
+        'fi\n'
         'if [[ "${FAKE_API_FAILS}" == "1" ]]; then exit 1; fi\n'
         'printf "%s\\n" "${FAKE_PERMISSION}"\n',
         encoding='utf-8',
