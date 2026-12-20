@@ -144,19 +144,6 @@ _LOCAL_DRIVE = re.compile(r'(\\\\[?.]\\)?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGN
 """A drive on this machine: a letter or volume, maybe with the extended-length prefix, or none (a relative path)."""
 
 
-def _is_dir_or_ancestor(target: Path, directory: Path) -> bool:
-    """Whether `target` is `directory` or one of its parents, compared by file identity rather than by path.
-
-    On a case-insensitive filesystem `Path.resolve` keeps the spelling it is given, so `<base>/WS` names a directory
-    at `<base>/ws` without resolving to it.
-    """
-    try:
-        target_stat = target.stat()
-    except FileNotFoundError:
-        return False
-    return any(os.path.samestat(target_stat, candidate.stat()) for candidate in (directory, *directory.parents))
-
-
 def host_realpath(path: str | PathLike[str]) -> str:
     """`os.path.realpath`, except that on Windows a symlink from a local drive to a network share stops at its target.
 
@@ -389,9 +376,14 @@ class HostWorkspaceBackend(
         def remove() -> None:
             target = self._path(path)
             root = self._ensure_alive()
-            # Never allow a recursive delete to take the workspace itself or its parents.
-            if not target.is_symlink() and _is_dir_or_ancestor(target, root):
-                raise ValueError('cannot remove the workspace root or its ancestor')
+            # Never allow a recursive delete to take the workspace itself or its parents. Compared by file identity:
+            # on a case-insensitive filesystem `Path.resolve` keeps the spelling it is given, so `<base>/WS` names a
+            # root at `<base>/ws` without resolving to it. A missing target falls through to `unlink`'s error.
+            if not target.is_symlink():
+                with suppress(FileNotFoundError):
+                    target_stat = target.stat()
+                    if any(os.path.samestat(target_stat, candidate.stat()) for candidate in (root, *root.parents)):
+                        raise ValueError('cannot remove the workspace root or its ancestor')
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target)
             else:
