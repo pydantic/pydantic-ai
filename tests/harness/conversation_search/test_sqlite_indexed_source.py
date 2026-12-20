@@ -814,6 +814,10 @@ class TestStoredMessages:
             await source.search(
                 'heron', conversation_id=None, run_id=None, limit=10, context_lines=0, conversation_ids='fork'
             )
+        with pytest.raises(UserError, match='either `conversation_id` or `conversation_ids`'):
+            await source.search(
+                'heron', conversation_id='fork', run_id=None, limit=10, context_lines=0, conversation_ids=['fork']
+            )
 
     async def test_a_fork_renders_again_what_it_shares_with_a_run_of_an_older_format(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
