@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -18,9 +19,17 @@ from logfire.testing import CaptureLogfire
 from opentelemetry.sdk.trace import ReadableSpan
 
 from pydantic_ai import Agent, ModelHTTPError, ModelMessagesTypeAdapter, RunContext, RunUsage
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation, LocalWorkspace, WindowsWorkspace
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionThreshold,
+    Instrumentation,
+    LocalWorkspace,
+    ValidatedToolArgs,
+    WindowsWorkspace,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     DocumentUrl,
     ModelMessage,
     ModelRequest,
@@ -37,8 +46,15 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
-from pydantic_ai_harness import FREEHAND_INSTRUCTIONS, Freehand, FreehandMeterPart, FreehandTranscriptNotePart
+from pydantic_ai_harness import (
+    FallbackCompaction,
+    Freehand,
+    FreehandMeterPart,
+    FreehandTranscriptNotePart,
+    SummarizingCompaction,
+)
 from pydantic_ai_harness.freehand import DEFAULT_MAX_OUTPUT_CHARS
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
@@ -168,7 +184,7 @@ class TestFreehandBasics:
         assert '.pydantic-ai-harness/freehand/conv-basic/transcript.json' in seen_instructions[0]
         assert 'Prefer pytest.' in seen_instructions[0]
         assert 'status meter' in seen_instructions[0]
-        assert 'Tool: `shell`.' in FREEHAND_INSTRUCTIONS
+        assert 'Tool: `shell`.' in seen_instructions[0]
         assert DEFAULT_MAX_OUTPUT_CHARS == 40_000
         assert (tmp_path / '.pydantic-ai-harness' / '.gitignore').read_text() == '*\n'
 
@@ -884,6 +900,109 @@ class TestFreehandEditableTranscript:
         tool_ret = returned[2].parts[0]
         assert isinstance(tool_ret, ToolReturnPart)
         assert tool_ret.metadata == {'secret': 'tool-meta-secret'}
+
+    @pytest.mark.moves_cache_prefix(
+        reason='Freehand composes with compaction and keeps both compaction and current-turn messages on edit.'
+    )
+    async def test_compaction_followed_by_transcript_edit_keeps_compaction_and_current_turn(
+        self, tmp_path: Path
+    ) -> None:
+        transcript_rel = 'compacted.json'
+        observed_requests: list[list[ModelMessage]] = []
+        disk_before_edit: list[list[ModelMessage]] = []
+        step = 0
+
+        @dataclass
+        class _EditOnThirdShell(AbstractCapability[object]):
+            calls: int = 0
+
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: Any,
+            ) -> Any:
+                self.calls += 1
+                if self.calls == 3:
+                    # Runs after `after_model_request` synced the compacted history to disk.
+                    raw = (tmp_path / transcript_rel).read_bytes()
+                    loaded = ModelMessagesTypeAdapter.validate_json(raw)
+                    disk_before_edit.append(loaded)
+                    data = json.loads(raw.decode('utf-8'))
+                    # Edit the compacted transcript (appending a concise user note while preserving the compaction).
+                    data[0]['parts'].append({'part_kind': 'user-prompt', 'content': 'EDITED_AFTER_COMPACTION'})
+                    (tmp_path / transcript_rel).write_text(json.dumps(data), encoding='utf-8')
+                return result
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            observed_requests.append(list(messages))
+            if step == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('shell', {'command': 'echo step1'})],
+                    usage=RequestUsage(input_tokens=5_000, output_tokens=50),
+                )
+            if step == 2:
+                return ModelResponse(
+                    parts=[ToolCallPart('shell', {'command': 'echo step2'})],
+                    usage=RequestUsage(input_tokens=10_000, output_tokens=50),
+                )
+            if step == 3:
+                return ModelResponse(
+                    parts=[ToolCallPart('shell', {'command': 'echo step3'})],
+                    usage=RequestUsage(input_tokens=1_000, output_tokens=50),
+                )
+            return ModelResponse(parts=[TextPart('done after compaction and edit')])
+
+        summarizer = TestModel(call_tools=[], custom_output_text='COMPACTED_SUMMARY')
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path=transcript_rel, meter=False),
+                CompactionThreshold(tokens=8_000),
+                FallbackCompaction([SummarizingCompaction(summarizer, keep_messages=1)]),
+                _EditOnThirdShell(),
+            ],
+        )
+        result = await agent.run('start long task')
+        assert result.output == 'done after compaction and edit'
+
+        # Before step 3's shell edited `transcript.json`, `after_model_request` had already synced the compacted file.
+        assert len(disk_before_edit) == 1
+        assert len(disk_before_edit[0]) < 5
+        assert isinstance(disk_before_edit[0][0], ModelRequest)
+        compaction_on_disk = [p for p in disk_before_edit[0][0].parts if isinstance(p, CompactionPart)]
+        assert len(compaction_on_disk) == 1
+        assert compaction_on_disk[0].content == 'COMPACTED_SUMMARY'
+
+        # Step 4 sees the compacted summary, the model's post-compaction edit, AND step 3's shell call and result.
+        req4 = observed_requests[3]
+        assert isinstance(req4[0], ModelRequest)
+        compaction_parts = [p for p in req4[0].parts if isinstance(p, CompactionPart)]
+        assert len(compaction_parts) == 1
+        assert compaction_parts[0].content == 'COMPACTED_SUMMARY'
+        user_texts = [str(p.content) for p in req4[0].parts if isinstance(p, UserPromptPart)]
+        assert 'EDITED_AFTER_COMPACTION' in user_texts
+        step3_calls = [
+            call.args_as_dict().get('command')
+            for msg in req4
+            if isinstance(msg, ModelResponse)
+            for call in msg.tool_calls
+        ]
+        assert 'echo step3' in step3_calls
+        step3_returns = [
+            str(part.content)
+            for msg in req4
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert 'step3' in '\n'.join(step3_returns)
 
     async def test_non_400_error_propagates_without_revert(self, tmp_path: Path) -> None:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

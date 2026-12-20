@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import ValidationError
 
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs, durable_operation
 from pydantic_ai.exceptions import ModelHTTPError, RetryModelRequest
 from pydantic_ai.messages import (
     BaseToolReturnPart,
@@ -30,7 +30,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
     sanitize_messages,
 )
-from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._workspace import metadata_dir, restrict_metadata_dir
 from pydantic_ai_harness.freehand._instructions import (
@@ -64,8 +64,10 @@ class _TranscriptState:
 
     workspace_path: str | None = None
     saved_sha: str | None = None
+    synced_sha: str | None = None
     saved_len: int = 0
     saved_bytes: int = 0
+    turn_tool_call_ids: tuple[str, ...] | None = None
     last_good: list[ModelMessage] | None = None
     edit_pending: bool = False
     reverted_error: str | None = None
@@ -163,6 +165,34 @@ def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
         else:
             projected.append(replace(message, metadata=None))
     return ModelMessagesTypeAdapter.dump_json(projected, indent=2) + b'\n'
+
+
+def _find_response_index(
+    messages: Sequence[ModelMessage],
+    turn_tool_call_ids: tuple[str, ...] | None,
+) -> int | None:
+    """Locate the current turn's `ModelResponse` by its tool-call IDs, surviving prior history rewrites."""
+    if turn_tool_call_ids is not None:  # pragma: no branch
+        for index in range(len(messages) - 1, -1, -1):  # pragma: no branch
+            message = messages[index]
+            if (
+                isinstance(message, ModelResponse)
+                and tuple(call.tool_call_id for call in message.tool_calls) == turn_tool_call_ids
+            ):
+                return index
+    return None  # pragma: no cover
+
+
+def _extract_tail(
+    messages: Sequence[ModelMessage],
+    turn_tool_call_ids: tuple[str, ...] | None,
+    saved_len: int,
+) -> list[ModelMessage]:
+    """Extract the current-turn messages after the last persisted prefix, surviving history rewrites."""
+    anchor = _find_response_index(messages, turn_tool_call_ids)
+    if anchor is not None:  # pragma: no branch
+        return _strip_request_scoped_parts(messages[anchor:])
+    return _strip_request_scoped_parts(messages[saved_len:])  # pragma: no cover
 
 
 def _tool_return_ids(request: ModelRequest) -> set[str]:
@@ -304,10 +334,12 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         state: _TranscriptState,
         messages: Sequence[ModelMessage],
     ) -> None:
-        written = await self._write_transcript_op(ctx, list(messages), self.transcript_path, ctx.conversation_id)
+        cleaned = _strip_request_scoped_parts(messages)
+        written = await self._write_transcript_op(ctx, cleaned, self.transcript_path, ctx.conversation_id)
         state.workspace_path = written.workspace_path
         state.saved_sha = written.sha256
-        state.saved_len = len(messages)
+        state.synced_sha = _sha256(_dump_messages(cleaned))
+        state.saved_len = len(cleaned)
         state.saved_bytes = written.size_bytes
 
     def _reject_edit(
@@ -339,7 +371,7 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         disk_sha: str,
     ) -> list[ModelMessage]:
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-        tail = _strip_request_scoped_parts(messages[state.saved_len :])
+        tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len)
         try:
             edited = ModelMessagesTypeAdapter.validate_json(raw)
         except ValidationError as error:
@@ -480,9 +512,29 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        """Confirm an edited transcript once accepted, and persist final responses without tool calls."""
+        """Confirm an edited transcript once accepted, record the turn anchor, and persist final responses."""
         state = self._state(ctx)
         state.edit_pending = False
-        if not response.tool_calls:
+        if response.tool_calls:
+            state.turn_tool_call_ids = tuple(call.tool_call_id for call in response.tool_calls)
+        else:
+            state.turn_tool_call_ids = None
             await self._persist_transcript(ctx, state, [*ctx.messages, response])
         return response
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        """Sync `transcript.json` before tools run if compaction or a later `process_history` hook rewrote history."""
+        state = self._state(ctx)
+        anchor = _find_response_index(ctx.messages, state.turn_tool_call_ids)
+        if anchor is not None:  # pragma: no branch
+            prefix = ctx.messages[:anchor]
+            if _sha256(_dump_messages(prefix)) != state.synced_sha:
+                await self._persist_transcript(ctx, state, prefix)
+        return args

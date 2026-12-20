@@ -23,7 +23,7 @@ TRANSCRIPT_FILENAME = 'transcript.json'
 
 _UNSAFE_SEGMENT = re.compile(r'[^A-Za-z0-9._-]+')
 
-FREEHAND_INSTRUCTIONS = """\
+_FREEHAND_INSTRUCTIONS = """\
 You are a coding agent. You run inside a minimal framework: one loop sends this conversation to you, executes the \
 tool you call, and appends its results. Nothing else is decided for you. How you approach the task, what commands \
 you run, and how you manage your context are all yours to decide. Your goal is to complete the task accurately and \
@@ -82,7 +82,7 @@ def resolve_transcript_path(transcript_path: str | None, conversation_id: str | 
 
 def freehand_instructions(*, transcript_path: str, meter: bool = True, extra: str | None = None) -> str:
     """Format the minimal `Freehand` runtime prompt with the resolved transcript path and optional extra text."""
-    text = FREEHAND_INSTRUCTIONS.format(
+    text = _FREEHAND_INSTRUCTIONS.format(
         transcript_path=transcript_path,
         meter_sentence=_METER_SENTENCE if meter else '',
     )
