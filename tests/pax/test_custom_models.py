@@ -150,6 +150,11 @@ async def test_second_process_fails_closed_on_a_renamed_away_id(tmp_path: Path) 
     reused = await resolver.resolve('openai:old')
     assert not isinstance(reused, str) and reused.model_name == 'old'
     assert reused.base_url is not None and reused.base_url.rstrip('/') == 'https://other.example/v1'
+    # A pooled name is checked as written, before expansion rewrites it to a pinned account name.
+    other_store.add_model(name='deepseek@*:deepseek-chat', settings={'base_url': 'https://example.com/v1'})
+    other_store.rename_model(old='deepseek@*:deepseek-chat', new='deepseek@*:deepseek-reasoner')
+    with pytest.raises(UserError, match=r'was renamed to `deepseek@\*:deepseek-reasoner`'):
+        await resolver.expand('deepseek@*:deepseek-chat')
 
 
 def test_rename_keeps_another_sessions_unrelated_change_saved_during_the_move(

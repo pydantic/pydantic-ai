@@ -206,6 +206,8 @@ class ModelResolver:
             if await self._saved(name, 'api_key') is not None:
                 raise no_api_key(name)
             return [member for model in self._chain(chain) for member in await self._expand(model, probed)]
+        if (renamed := await self._renamed(name)) is not None:
+            raise UserError(f'`{name}` was renamed to `{renamed}`; select it with /model.')
         ref = _parse(name)
         if ref.profile == ALL and await self._saved(name, 'api_key') is not None:
             raise no_api_key(name)  # Each pooled account keeps its own key.
