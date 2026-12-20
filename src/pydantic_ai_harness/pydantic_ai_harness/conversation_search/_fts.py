@@ -275,11 +275,12 @@ _SCHEMA_OBJECTS = (
     'conversation_search_stored_delete',
 )
 
-_MAX_REMEMBERED_KEYS = 2_000_000
+_MAX_REMEMBERED_KEYS = 200_000
 """How many keys of stored messages one source keeps in memory before starting over.
 
 Each message counts once, plus once per part hash: a request that collects a part per event holds thousands of
-them, at roughly 80 bytes each, so counting messages alone would not bound the memory.
+them, at roughly 80 bytes each, so counting messages alone would not bound the memory. Starting over is cheap, since
+`conversation_search_stored` keeps every key and reading one back is an indexed lookup.
 """
 
 _MAX_PARTS_BYTES = 16_000_000
