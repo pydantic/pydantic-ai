@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import io
+import sys
 from pathlib import Path
+from typing import cast
 
 import pytest
 from pydantic import ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace, WindowsWorkspace
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.freehand import Freehand
+from pydantic_ai_harness.freehand import Freehand, FreehandMeterPart
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.freehand import FreehandPlugin, FreehandSettings
 from pydantic_ai_pax.commands import Commands
@@ -81,3 +87,38 @@ async def test_enabling_freehand_replaces_coder_and_compaction(tmp_path: Path) -
     assert by_id['freehand'].status == 'off'
     assert by_id['coder'].status == 'on'
     assert by_id['compaction'].status == 'on'
+
+
+async def test_non_default_settings_configure_freehand(tmp_path: Path) -> None:
+    host: PluginHost[object] = PluginHost(
+        name='freehand',
+        console=Console(file=io.StringIO()),
+        directory=lambda: tmp_path,
+        settings={'instructions': 'Be brief.', 'meter': False, 'default_timeout': 5},
+    )
+    loaded = load_plugin(FreehandPlugin[object], host)
+    (cap,) = loaded.capabilities
+    assert isinstance(cap, Freehand)
+    (shell,) = [member for member in cast(Freehand[object], cap).capabilities if isinstance(member, Shell)]
+    assert shell.default_timeout == 5
+
+    observed_instructions: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        observed_instructions.append(info.instructions or '')
+        return ModelResponse(parts=[TextPart('ok')])
+
+    workspace: LocalWorkspace[object] = (
+        WindowsWorkspace[object](tmp_path) if sys.platform == 'win32' else LocalWorkspace[object](tmp_path)
+    )
+    agent = Agent(FunctionModel(respond), capabilities=[workspace, *loaded.capabilities])
+    result = await agent.run('hello')
+    assert result.output == 'ok'
+    assert 'Be brief.' in observed_instructions[0]
+    assert [
+        part
+        for msg in result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, FreehandMeterPart)
+    ] == []

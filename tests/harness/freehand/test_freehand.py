@@ -1420,7 +1420,7 @@ class TestFreehandEditableTranscript:
         assert res1.output == 'ok1'
 
         # 2. File already matches the pre-tool prefix (no edit made during the tool call).
-        prefix_bytes = ModelMessagesTypeAdapter.dump_json(history[:1], indent=2) + b'\n'
+        prefix_bytes = b'[\n' + ModelMessagesTypeAdapter.dump_json(history[:1])[1:-1] + b'\n]\n'
         (tmp_path / 'unchanged.json').write_bytes(prefix_bytes)
         agent_unchanged = Agent(
             TestModel(call_tools=[], custom_output_text='ok2'),
@@ -1431,7 +1431,7 @@ class TestFreehandEditableTranscript:
         assert _note_texts(res2.all_messages()) == []
 
         # 3. File already matches the full history (idempotent retry after persist).
-        full_bytes = ModelMessagesTypeAdapter.dump_json(history, indent=2) + b'\n'
+        full_bytes = ModelMessagesTypeAdapter.dump_json(history) + b'\n'
         (tmp_path / 'already_full.json').write_bytes(full_bytes)
         agent_full = Agent(
             TestModel(call_tools=[], custom_output_text='ok3'),
@@ -1452,6 +1452,19 @@ class TestFreehandEditableTranscript:
         notes4 = _note_texts(res4.all_messages())
         assert len(notes4) == 1
         assert 'could not be loaded' in notes4[0]
+
+        # 5. File holds deeply nested JSON after a tool turn -> rejected before JSON validation.
+        deep_payload = '{"content":' + '[' * 70 + '1' + ']' * 70 + '}'
+        (tmp_path / 'deep_resume.json').write_text(f'[{deep_payload}]', encoding='utf-8')
+        agent_deep = Agent(
+            TestModel(call_tools=[], custom_output_text='ok5'),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='deep_resume.json', meter=False)],
+        )
+        res5 = await agent_deep.run(message_history=history)
+        assert res5.output == 'ok5'
+        notes5 = _note_texts(res5.all_messages())
+        assert len(notes5) == 1
+        assert 'maximum depth' in notes5[0]
 
     @pytest.mark.moves_cache_prefix(reason='Freehand does not revert an edited transcript on non-400/422 errors.')
     async def test_non_400_error_propagates_without_revert(self, tmp_path: Path, capfire: CaptureLogfire) -> None:
@@ -1792,3 +1805,62 @@ class TestFreehandEditableTranscript:
         assert isinstance(edited_return, ToolReturnPart)
         assert edited_return.content == 'TRIMMED_SHELL_OUTPUT'
         assert edited_return.metadata is None
+
+    async def test_edited_transcript_rejects_oversized_and_deeply_nested_payloads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pydantic_ai_harness.freehand import _transcript
+
+        monkeypatch.setattr(_transcript, '_MAX_EDITED_TRANSCRIPT_BYTES', 512)
+
+        step1 = 0
+
+        def respond_oversized(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step1
+            step1 += 1
+            if step1 == 1:
+                path = tmp_path / 'oversized.json'
+                data = json.loads(path.read_text(encoding='utf-8'))
+                data[0]['parts'][0]['content'] = 'x' * 2048
+                path.write_text(json.dumps(data), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo big'})])
+            return ModelResponse(parts=[TextPart('kept')])
+
+        agent_big = Agent(
+            FunctionModel(respond_oversized),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='oversized.json', meter=False)],
+        )
+        res_big = await agent_big.run('small prompt')
+        assert res_big.output == 'kept'
+        notes_big = _note_texts(res_big.all_messages())
+        assert len(notes_big) == 1
+        assert 'maximum size' in notes_big[0]
+
+        step2 = 0
+
+        def respond_deep(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step2
+            step2 += 1
+            if step2 == 1:
+                path = tmp_path / 'deep.json'
+                nested: object = 1
+                for _ in range(70):
+                    nested = [nested]
+                data = json.loads(path.read_text(encoding='utf-8'))
+                data[0]['parts'].append(
+                    {'part_kind': 'tool-return', 'tool_name': 'x', 'tool_call_id': 'c', 'content': nested}
+                )
+                path.write_text(json.dumps(data), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo deep'})])
+            return ModelResponse(parts=[TextPart('kept')])
+
+        monkeypatch.setattr(_transcript, '_MAX_EDITED_TRANSCRIPT_BYTES', 16 * 1024 * 1024)
+        agent_deep = Agent(
+            FunctionModel(respond_deep),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='deep.json', meter=False)],
+        )
+        res_deep = await agent_deep.run('normal prompt')
+        assert res_deep.output == 'kept'
+        notes_deep = _note_texts(res_deep.all_messages())
+        assert len(notes_deep) == 1
+        assert 'maximum depth' in notes_deep[0]

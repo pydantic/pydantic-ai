@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
@@ -70,8 +71,12 @@ if TYPE_CHECKING:
 
 _WORKSPACE_TRANSCRIPT_AUTHOR: Final = 'workspace transcript file'
 _KEY_EPOCH: Final = datetime(2000, 1, 1, tzinfo=UTC)
+_MESSAGE_ADAPTER: Final[TypeAdapter[ModelMessage]] = TypeAdapter(ModelMessage)
 _REQUEST_PART_ADAPTER: Final[TypeAdapter[ModelRequestPart]] = TypeAdapter(ModelRequestPart)
 _RESPONSE_PART_ADAPTER: Final[TypeAdapter[ModelResponsePart]] = TypeAdapter(ModelResponsePart)
+_JSON_BRACKET_RE: Final = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"|([\[\]{}])')
+_MAX_EDITED_TRANSCRIPT_BYTES: Final = 16 * 1024 * 1024
+_MAX_EDITED_JSON_DEPTH: Final = 64
 _TRUSTED_ONLY_REQUEST_PART_TYPES = (
     CapabilityPart,
     CompactionPart,
@@ -462,6 +467,32 @@ def _strip_response_part_metadata(part: ModelResponsePart) -> ModelResponsePart:
     return part
 
 
+def _exceeds_json_depth(raw: bytes, max_depth: int) -> bool:
+    """Return `True` if JSON array/object nesting in `raw` exceeds `max_depth`."""
+    depth = 0
+    for match in _JSON_BRACKET_RE.finditer(raw):
+        bracket = match.group(1)
+        if bracket is None:
+            continue
+        if bracket in (b'[', b'{'):
+            depth += 1
+            if depth > max_depth:
+                return True
+        else:
+            depth -= 1
+    return False
+
+
+def _check_raw_edit_bounds(raw: bytes, saved_bytes: int) -> str | None:
+    """Reject oversized or deeply nested edited transcripts before JSON parsing and serialization."""
+    max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, saved_bytes)
+    if len(raw) > max_bytes:
+        return f'edited transcript exceeds maximum size ({len(raw)} > {max_bytes} bytes)'
+    if _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
+        return f'edited transcript JSON nesting exceeds maximum depth ({_MAX_EDITED_JSON_DEPTH})'
+    return None
+
+
 def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
     projected: list[ModelMessage] = []
     for message in _strip_request_scoped_parts(messages):
@@ -473,7 +504,9 @@ def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
             projected.append(
                 replace(message, parts=[_strip_response_part_metadata(part) for part in message.parts], metadata=None)
             )
-    return ModelMessagesTypeAdapter.dump_json(projected, indent=2) + b'\n'
+    if not projected:  # pragma: no cover
+        return b'[]\n'
+    return b'[\n' + b',\n'.join(_MESSAGE_ADAPTER.dump_json(message) for message in projected) + b'\n]\n'
 
 
 def _find_response_index(
@@ -720,6 +753,8 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         anchor: int | None = None,
     ) -> list[ModelMessage]:
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
+        if (problem := _check_raw_edit_bounds(raw, state.saved_bytes)) is not None:
+            return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
         trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
         try:
             edited = ModelMessagesTypeAdapter.validate_json(raw)
@@ -788,18 +823,19 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         prefix_bytes = _dump_messages(prefix)
         if disk_sha == _sha256(prefix_bytes):
             return None
-        anchor_response = messages[anchor]
-        assert isinstance(anchor_response, ModelResponse)
-        anchor_call_ids = tuple(call.tool_call_id for call in anchor_response.tool_calls)
-        try:
-            on_disk = ModelMessagesTypeAdapter.validate_json(raw)
-        except ValidationError:
-            on_disk = None
-        if on_disk is not None and _find_response_index(on_disk, anchor_call_ids) is not None:
-            return None
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
+        if _check_raw_edit_bounds(raw, state.saved_bytes) is None:
+            anchor_response = messages[anchor]
+            assert isinstance(anchor_response, ModelResponse)
+            anchor_call_ids = tuple(call.tool_call_id for call in anchor_response.tool_calls)
+            try:
+                on_disk = ModelMessagesTypeAdapter.validate_json(raw)
+            except ValidationError:
+                on_disk = None
+            if on_disk is not None and _find_response_index(on_disk, anchor_call_ids) is not None:
+                return None
         return await self._adopt_edit(ctx, state, messages, raw, disk_sha, anchor=anchor)
 
     async def process_history(
