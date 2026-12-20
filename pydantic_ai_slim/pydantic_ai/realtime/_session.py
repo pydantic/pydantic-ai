@@ -3069,6 +3069,7 @@ class RealtimeSession:
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
             return result_part, user_content, user_parts, []
+        revealing = False
         try:
             if not response_usage_follows:
                 # A message the tool enqueued goes out ahead of its result. A response that went on past the call
@@ -3085,9 +3086,14 @@ class RealtimeSession:
             # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't
             # call yet.
             async with self._reveal_lock:
+                revealing = True
                 recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
+                revealing = False
                 await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
         except Exception as e:
+            if revealing:
+                # A reveal the session refuses, such as a load that would give tools a gate tool, fails the call.
+                raise
             # The tool settled; only its delivery failed. History records what it returned, not a failure.
             raise _ResultNotSent(result_part, user_content, user_parts) from e
         return result_part, user_content, user_parts, recorded
