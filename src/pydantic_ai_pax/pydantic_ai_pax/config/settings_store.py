@@ -40,8 +40,6 @@ _LOGFIRE_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.logf
 _LOGFIRE_SERVICE_NAME = 'logfire-service-name'
 """The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
 _PLAYWRIGHT_BROWSER_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.browser(?::\w+)?')
-_DROP_CONFLICTING_PLAYWRIGHT_BROWSER = 'drop-conflicting-playwright-browser'
-"""The `applied_migrations` row recording that a retired Playwright `browser` row was dropped when `cdp_browser` existed."""
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
 MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
@@ -91,9 +89,24 @@ def canonical_plugin_id(plugin_id: str) -> str:
     return _PLUGIN_NAMES.get(plugin_id, plugin_id)
 
 
+def _is_retired_playwright_browser(factory: object) -> bool:
+    return isinstance(factory, str) and _PLAYWRIGHT_BROWSER_FACTORY.fullmatch(factory) is not None
+
+
 def canonical_plugin_declarations(plugins: Iterable[PluginSettings]) -> dict[str, PluginSettings]:
-    """Keep declaration order, preferring an explicit current name over its old alias."""
+    """Keep declaration order, preferring an explicit current name over its old alias.
+
+    When both `cdp_browser` and a retired Playwright `browser` declaration exist, `cdp_browser` wins: both
+    built-ins existed side by side before `cdp_browser` became `browser`, and an older build can still write a
+    Playwright `browser` row beside `cdp_browser`.
+    """
     declarations = {plugin.id: plugin for plugin in plugins}
+    if (
+        'cdp_browser' in declarations
+        and (browser := declarations.get('browser')) is not None
+        and _is_retired_playwright_browser(browser.factory)
+    ):
+        del declarations['browser']
     renamed: dict[str, PluginSettings] = {}
     for plugin in declarations.values():
         current = canonical_plugin_id(plugin.id)
@@ -217,7 +230,11 @@ class SettingsStore:
             # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
             connection.execute('CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)')
             connection.execute('BEGIN IMMEDIATE')
-            _run_migrations(connection)
+            if not connection.execute(
+                'SELECT 1 FROM applied_migrations WHERE name = ?', (_LOGFIRE_SERVICE_NAME,)
+            ).fetchone():
+                _migrate_logfire_service_name(connection)
+                connection.execute('INSERT INTO applied_migrations VALUES (?)', (_LOGFIRE_SERVICE_NAME,))
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -661,11 +678,23 @@ class SettingsStore:
 
 
 def _declared_plugin_id(connection: sqlite3.Connection, plugin_id: str) -> str:
-    """The row `plugins()` reads for a plugin: its current ID over the legacy alias new rows are stored under."""
+    """The row `plugins()` reads for a plugin: its current ID over the legacy alias new rows are stored under.
+
+    Matches `canonical_plugin_declarations`: when both `cdp_browser` and a retired Playwright `browser` row exist,
+    `cdp_browser` is the active row.
+    """
     current_id = canonical_plugin_id(plugin_id)
     stored_id = _stored_plugin_id(current_id)
-    row = connection.execute('SELECT 1 FROM plugins WHERE id = ?', (current_id,)).fetchone()
-    return current_id if row is not None else stored_id
+    row = connection.execute('SELECT declaration FROM plugins WHERE id = ?', (current_id,)).fetchone()
+    if row is None:
+        return stored_id
+    if (
+        current_id == 'browser'
+        and _is_retired_playwright_browser(_saved_declaration(row[0]).get('factory'))
+        and connection.execute('SELECT 1 FROM plugins WHERE id = ?', (stored_id,)).fetchone() is not None
+    ):
+        return stored_id
+    return current_id
 
 
 def _model_in_use(connection: sqlite3.Connection, name: str) -> bool:
@@ -673,35 +702,6 @@ def _model_in_use(connection: sqlite3.Connection, name: str) -> bool:
     placeholders = ', '.join('?' * len(MODEL_PREFERENCES))
     rows = connection.execute(f'SELECT value_json FROM settings WHERE key IN ({placeholders})', MODEL_PREFERENCES)
     return any(_JSON.validate_json(row[0]) == name for row in rows)
-
-
-def _run_migrations(connection: sqlite3.Connection) -> None:
-    """Apply pending one-time data migrations inside the caller's transaction."""
-    for name, migrate in (
-        (_LOGFIRE_SERVICE_NAME, _migrate_logfire_service_name),
-        (_DROP_CONFLICTING_PLAYWRIGHT_BROWSER, _drop_conflicting_playwright_browser),
-    ):
-        if not connection.execute('SELECT 1 FROM applied_migrations WHERE name = ?', (name,)).fetchone():
-            migrate(connection)
-            connection.execute('INSERT INTO applied_migrations VALUES (?)', (name,))
-
-
-def _drop_conflicting_playwright_browser(connection: sqlite3.Connection) -> None:
-    """Drop a retired Playwright `browser` row when a `cdp_browser` row is also present.
-
-    Both plugins existed side by side before `cdp_browser` became `browser`; without this, `browser` would shadow
-    `cdp_browser` under `_PLUGIN_NAMES`. Custom plugins declared under `browser` (such as
-    `pydantic_ai_harness.playwright:PlaywrightBrowser`) are untouched.
-    """
-    if connection.execute('SELECT 1 FROM plugins WHERE id = ?', ('cdp_browser',)).fetchone() is None:
-        return
-    row = connection.execute('SELECT declaration FROM plugins WHERE id = ?', ('browser',)).fetchone()
-    if row is None:
-        return
-    factory = _saved_declaration(row[0]).get('factory')
-    if isinstance(factory, str) and _PLAYWRIGHT_BROWSER_FACTORY.fullmatch(factory):
-        connection.execute('DELETE FROM plugins WHERE id = ?', ('browser',))
-        connection.execute('DELETE FROM plugin_requirements WHERE id = ?', ('browser',))
 
 
 def _migrate_logfire_service_name(connection: sqlite3.Connection) -> None:

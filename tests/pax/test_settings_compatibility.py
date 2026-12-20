@@ -389,14 +389,14 @@ def test_the_old_logfire_service_name_default_is_migrated_once(tmp_path: Path, s
     assert observability.id == 'observability'
     assert observability.settings == {'service_name': expected, 'include_content': True}
     assert tracing.settings['service_name'] == 'pydantic-clai2', 'only the Logfire plugin is migrated'
-    assert applied_migrations(path) == ['logfire-service-name', 'drop-conflicting-playwright-browser']
+    assert applied_migrations(path) == ['logfire-service-name']
 
     # An older Pax saves the old default again; the migration has run, so it stays.
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute('UPDATE plugins SET declaration = ? WHERE id = ?', (logfire_declaration(saved), 'logfire'))
     SettingsStore(path)
     assert stored_declarations(path)['logfire'] == {'service_name': saved, 'include_content': True}
-    assert applied_migrations(path) == ['logfire-service-name', 'drop-conflicting-playwright-browser']
+    assert applied_migrations(path) == ['logfire-service-name']
 
 
 def test_a_failed_logfire_service_name_migration_changes_nothing_and_runs_again(tmp_path: Path) -> None:
@@ -417,13 +417,13 @@ def test_a_failed_logfire_service_name_migration_changes_nothing_and_runs_again(
         connection.execute('DROP TRIGGER refuse_update')
     SettingsStore(path)
     assert stored_declarations(path)['logfire'] == {'service_name': 'pydantic-ai-pax', 'include_content': True}
-    assert applied_migrations(path) == ['logfire-service-name', 'drop-conflicting-playwright-browser']
+    assert applied_migrations(path) == ['logfire-service-name']
 
 
 def test_a_store_without_logfire_settings_records_the_migration(tmp_path: Path) -> None:
     path = tmp_path / 'config.db'
     SettingsStore(path)
-    assert applied_migrations(path) == ['logfire-service-name', 'drop-conflicting-playwright-browser']
+    assert applied_migrations(path) == ['logfire-service-name']
     assert stored_declarations(path) == {}
 
 
@@ -1145,7 +1145,7 @@ def test_saved_cdp_browser_and_playwright_browser_follow_the_browser_name(tmp_pa
 def test_cdp_browser_wins_over_retired_playwright_browser_but_not_custom_browser(tmp_path: Path) -> None:
     """When both `cdp_browser` and retired Playwright `browser` rows exist, `cdp_browser` wins; a custom `browser` stays.
 
-    Not a VCR test: local SQLite migration makes no model request.
+    Not a VCR test: local SQLite conflict resolution makes no model request.
     """
     legacy_cdp = (
         '{"id":"cdp_browser","factory":"pydantic_clai2.builtin_plugins.cdp_browser","enabled":true,'
@@ -1156,44 +1156,47 @@ def test_cdp_browser_wins_over_retired_playwright_browser_but_not_custom_browser
         '"settings":{"headless":true,"chromium_sandbox":true}}'
     )
     both_path = tmp_path / 'both.db'
+    store = SettingsStore(both_path)
+    # Even when an older build writes a retired Playwright `browser` row AFTER the store was initialized, `cdp_browser` wins.
     with closing(sqlite3.connect(both_path)) as connection, connection:
-        connection.execute('PRAGMA user_version = 1')
-        connection.execute('CREATE TABLE plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
-        connection.execute('CREATE TABLE plugin_requirements (id TEXT PRIMARY KEY, requirements_json TEXT NOT NULL)')
         connection.executemany(
             'INSERT INTO plugins VALUES (?, ?)',
             [('cdp_browser', legacy_cdp), ('browser', legacy_pw)],
         )
-        connection.execute('INSERT INTO plugin_requirements VALUES (?, ?)', ('browser', '{"headless":"browser.v1"}'))
+        connection.executemany(
+            'INSERT INTO plugin_requirements VALUES (?, ?)',
+            [('cdp_browser', '{"chrome_path":["cdp.v1"]}'), ('browser', '{"headless":["browser.v1"]}')],
+        )
 
-    store = SettingsStore(both_path)
     [saved] = store.plugins()
     assert saved.id == 'browser' and saved.enabled is True
     assert saved.factory == 'pydantic_ai_pax.builtin_plugins.cdp_browser'
     assert saved.settings == {'headless': False, 'chrome_path': '/opt/chrome', 'chrome_sandbox': False}
-    with closing(sqlite3.connect(both_path)) as connection:
-        assert connection.execute('SELECT id FROM plugins').fetchall() == [('cdp_browser',)]
-        assert connection.execute('SELECT id FROM plugin_requirements').fetchall() == []
-    # Saving back updates `cdp_browser` without losing its settings.
+    assert store.plugin_requirements('browser') == {'chrome_path': ['cdp.v1']}
+    # Saving back preserves `cdp_browser`'s settings & requirements and clears the stale retired `browser` row.
     store.save_plugin(saved.model_copy(update={'enabled': False}))
     [resaved] = store.plugins()
     assert resaved.settings == {'headless': False, 'chrome_path': '/opt/chrome', 'chrome_sandbox': False}
+    assert store.plugin_requirements('browser') == {'chrome_path': ['cdp.v1']}
+    with closing(sqlite3.connect(both_path)) as connection:
+        assert connection.execute('SELECT id FROM plugins').fetchall() == [('cdp_browser',)]
+        assert connection.execute('SELECT id FROM plugin_requirements').fetchall() == [('cdp_browser',)]
 
-    # A custom plugin declared under `browser` (not the retired built-in) is untouched and still takes precedence.
+    # A custom plugin declared under `browser` (not the retired built-in) still takes precedence over `cdp_browser`.
     custom_browser = (
         '{"id":"browser","factory":"pydantic_ai_harness.playwright:PlaywrightBrowser","enabled":true,"settings":{}}'
     )
     custom_path = tmp_path / 'custom.db'
+    custom_store = SettingsStore(custom_path)
     with closing(sqlite3.connect(custom_path)) as connection, connection:
-        connection.execute('PRAGMA user_version = 1')
-        connection.execute('CREATE TABLE plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
         connection.executemany(
             'INSERT INTO plugins VALUES (?, ?)',
             [('cdp_browser', legacy_cdp), ('browser', custom_browser)],
         )
-    custom_store = SettingsStore(custom_path)
+        connection.execute('INSERT INTO plugin_requirements VALUES (?, ?)', ('browser', '{"custom":["custom.v1"]}'))
     [kept] = custom_store.plugins()
     assert kept.id == 'browser' and kept.factory == 'pydantic_ai_harness.playwright:PlaywrightBrowser'
+    assert custom_store.plugin_requirements('browser') == {'custom': ['custom.v1']}
 
 
 def test_database_without_requirement_tags_loads_unchanged(tmp_path: Path) -> None:
