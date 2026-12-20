@@ -2869,7 +2869,8 @@ Oldest.\
     async def test_incremental_sends_a_legacy_summary_past_the_standing_prompt_only_as_the_anchor(self):
         """A legacy summary after the standing prompt is the anchor the new one extends, so the transcript leaves it out.
 
-        Showing it as a `system` element too would send the summarizer its text twice.
+        Showing it as a `system` element too would send the summarizer its text twice. Not a VCR test: it pins the
+        exact transcript built for the summarizer, which a recorded provider response wouldn't protect.
         """
         model, prompts = _prompt_recorder('Extended summary.')
         comp = SummarizingCompaction(model=model, keep_messages=1, incremental=True)
@@ -7716,7 +7717,8 @@ class TestHarnessData:
         """`render_history_as_data` shows an instruction part whose source is the user at the user's authority, whole.
 
         A capability added it rather than the user typing it, so the summary request keeps the instruction about
-        `role="data"` elements, as it did when the part was a `<harness_data>` element.
+        `role="data"` elements, as it did when the part was a `<harness_data>` element. Not a VCR test: it pins the
+        exact instruction text built for the summarizer, which a recorded provider response wouldn't protect.
         """
         part = _InstructionNotePart(content='x' * 40, source=UserSource())
         prompt = await _summarizer_prompt([ModelRequest(parts=[part])], tool_return_max_chars=10)
