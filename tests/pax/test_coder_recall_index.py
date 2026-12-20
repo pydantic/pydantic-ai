@@ -25,12 +25,14 @@ from pydantic_ai_pax.builtin_plugins import coder_recall
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
 from pydantic_ai_pax.builtin_plugins.coder_recall import IndexedHistorySource, conversation_source, search_index
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionEnd, SessionStart, Transcript
 from pydantic_ai_pax.runtime import search_index as search_index_module
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.search_index import SearchIndex, open_search_index
-from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
+from pydantic_ai_pax.runtime.session import SessionStepStore, step_store
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_coder_recall import (
     _coder_host,  # pyright: ignore[reportPrivateUsage]
@@ -417,7 +419,21 @@ async def test_each_process_holds_the_index_its_sessions_share(tmp_path: Path) -
         assert first.search_index is not None and second.search_index is not None
         assert first.search_index is not second.search_index
         assert first.search_index.database == first.conversations.database
-        session = Session(
-            Agent(TestModel()), deps=None, conversations=first.conversations, search_index=first.search_index
+        # A shell the process runs, and a `/fork` of it, carry the process's index.
+        shell = create_shell(
+            Agent(TestModel()),
+            deps=None,
+            plugins=(),
+            usage_limits=None,
+            console=Console(file=io.StringIO()),
+            settings=None,
+            store=None,
+            builtin_plugins=[],
+            project=ProjectSettings(),
+            headless=True,
+            workspace=tmp_path,
+            process=first,
         )
-        assert search_index(session.step_store) is first.search_index
+        assert search_index(shell.session.step_store) is first.search_index
+        fork = await shell.fork_session(None, [])
+        assert search_index(fork.step_store) is first.search_index
