@@ -1627,7 +1627,7 @@ counts as an edit and a check, and the instruction the model gets.
 (`search_conversation_history`) beside `Coder` in interactive sessions with persistence configured,
 covering this conversation (including messages dropped by compaction) and every earlier unarchived
 saved session, whatever its repository, through harness `SqliteIndexedHistorySource`'s FTS5 index in
-`sessions.db` (`coder_recall.SearchIndex`). The index is built in the background from session start,
+`sessions.db` (`PaxProcess.search_index`). The index is built in the background from session start,
 by one Pax process at a time (`sessions.db.search-index.lock`), committing as it goes, so a build cut
 short resumes; until this process's build finishes, search scans this conversation and the sessions in
 the same repository and its verified worktrees (or the exact directory outside Git) as before.

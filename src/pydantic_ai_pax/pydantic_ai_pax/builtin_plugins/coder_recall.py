@@ -5,19 +5,13 @@ Every saved session through the step store's search index, and this repository's
 
 from __future__ import annotations
 
-import asyncio
-import logging
-import sys
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import anyio
 from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability, Capability
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai_harness._history_bm25 import Bm25Params
 from pydantic_ai_harness.conversation_search import (
@@ -27,7 +21,6 @@ from pydantic_ai_harness.conversation_search import (
     HistorySource,
     SnapshotHistorySource,
     SnapshotStore,
-    SqliteIndexedHistorySource,
 )
 from pydantic_ai_harness.conversation_search._source import (
     delta_keys,
@@ -42,10 +35,11 @@ from pydantic_ai_harness.conversation_search._toolset import (
     newest_sections,
     rank_windows,
 )
-from pydantic_ai_harness.step_persistence import RunRecord, SqliteStepStore
+from pydantic_ai_harness.step_persistence import RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.plugins import DepsT, PluginHost, SessionCatalog
 from pydantic_ai_pax.runtime.imported_sessions import held_with
+from pydantic_ai_pax.runtime.search_index import SearchIndex
 from pydantic_ai_pax.runtime.session import SessionStepStore
 from pydantic_ai_pax.runtime.workspace_trust import RepositoryGitDirs, TrustScope, repository_git_dirs, trust_scope
 
@@ -65,14 +59,6 @@ _ConvCacheKey = tuple[int, datetime, str, str | None]
 _StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage]]
 _SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage]]
 _StepRunSpec = tuple[bool, _ConvCacheKey | None]
-
-_INDEX_RETRY_SECONDS = 60.0
-"""How long a process waits before building the search index again after a failure, or while another builds it."""
-
-_WARMUP_QUERY = 'index'
-"""Any word: a search with `limit=0` only brings the index up to date."""
-
-_logger = logging.getLogger(__name__)
 
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
@@ -360,98 +346,9 @@ def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list
     return sum(len(entry[1]) for entry in cache.values()) + len(messages) <= _CACHE_MAX_MESSAGES
 
 
-class SearchIndex:
-    """The FTS5 search index in a `sessions.db`, which one background task per process brings up to date.
-
-    Building it reads every stored message once, which takes minutes on a large database, so searches scan their
-    fallback until it is `ready`. The index commits each run as it goes, so a build that is cut short resumes, and a
-    lock file beside the database lets one Pax process build it while the others wait for it. Every session in the
-    process shares the build, so it runs until the last session that started it stops it.
-    """
-
-    def __init__(self, database: Path) -> None:
-        self.database = database
-        # A plain store on the same file: `SqliteIndexedHistorySource` takes no subclass, and `SessionStepStore`
-        # only changes how writes fail, not what a run's history holds.
-        self.source = SqliteIndexedHistorySource(SqliteStepStore(database=database))
-        self.ready = False
-        self._task: asyncio.Task[None] | None = None
-        # Keyed by `id`, holding the owner so its id is not reused while it is here.
-        self._owners: dict[int, object] = {}
-
-    def start(self, owner: object) -> None:
-        """Start bringing the index up to date in the background for `owner`, unless it is or that already runs."""
-        self._owners[id(owner)] = owner
-        if self.ready or (self._task is not None and not self._task.done()):
-            return
-        self._task = asyncio.get_running_loop().create_task(self._build(), name='pax-search-index')
-
-    async def wait(self) -> None:
-        """Wait for the build `start` began, if any, to finish."""
-        if self._task is not None:
-            await asyncio.shield(self._task)
-
-    async def stop(self, owner: object) -> None:
-        """Let `owner` go, cancelling a build in progress once no owner is left; what it committed stays."""
-        if self._owners.pop(id(owner), None) is None or self._owners:
-            return
-        task, self._task = self._task, None
-        if task is not None:
-            task.cancel()
-            await asyncio.wait((task,))
-
-    async def _build(self) -> None:
-        while True:
-            try:
-                with _build_lock(self.database) as held:
-                    if held:
-                        await self.source.search(
-                            _WARMUP_QUERY, conversation_id=None, run_id=None, limit=0, context_lines=0
-                        )
-                        self.ready = True
-                        return
-            except Exception:
-                _logger.warning('Building the conversation search index failed; retrying later', exc_info=True)
-            await anyio.sleep(_INDEX_RETRY_SECONDS)
-
-
-_INDEXES: dict[Path, SearchIndex] = {}
-"""One index per database in this process, shared by every plugin and conversation that searches it."""
-
-
 def search_index(store: object) -> SearchIndex | None:
-    """The search index of Pax's `sessions.db` step store, or `None` for any other store or a SQLite without FTS5."""
-    if not isinstance(store, SessionStepStore) or store.search_database is None:
-        return None
-    database = store.search_database.resolve()
-    if (index := _INDEXES.get(database)) is None:
-        try:
-            index = SearchIndex(database)
-        except UserError:
-            # This Python's SQLite lacks FTS5, so recall keeps scanning the repository's sessions.
-            return None
-        _INDEXES[database] = index
-    return index
-
-
-@contextmanager
-def _build_lock(database: Path) -> Generator[bool]:
-    """Hold the lock file beside `database` without waiting, yielding whether this process got it."""
-    if sys.platform == 'win32':  # pragma: no cover -- `fcntl` is POSIX only; Windows builds without the lock.
-        yield True
-        return
-    import fcntl
-
-    with database.with_name(f'{database.name}.search-index.lock').open('a') as file:
-        try:
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(file, fcntl.LOCK_UN)
+    """The process's search index that Pax's `sessions.db` step store carries, or `None` for any other store."""
+    return store.search_index if isinstance(store, SessionStepStore) else None
 
 
 class IndexedHistorySource:

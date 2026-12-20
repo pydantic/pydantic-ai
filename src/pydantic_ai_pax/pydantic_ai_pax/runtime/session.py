@@ -124,6 +124,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.runtime.search_index import SearchIndex
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -273,8 +274,8 @@ class SessionStepStore(SqliteStepStore):
     and dropped rather than failing the tool call or the turn. Resume then uses an earlier checkpoint.
     """
 
-    search_database: Path | None = None
-    """The `sessions.db` that conversation search indexes, through a plain `SqliteStepStore`; set by `step_store`."""
+    search_index: SearchIndex | None = None
+    """The process's search index over this `sessions.db`, which conversation search uses; set by `step_store`."""
 
     async def register_run(self, record: RunRecord) -> None:
         await _unless_locked('run', super().register_run(record))
@@ -301,10 +302,13 @@ async def _unless_locked(
         logging.getLogger(__name__).info('Skipped saving a %s: %s', kind, exc)
 
 
-def step_store(conversations: SqliteSessionStore) -> SessionStepStore:
-    """Where runs over `conversations`, delegated tasks' included, capture their steps."""
+def step_store(conversations: SqliteSessionStore, *, search_index: SearchIndex | None = None) -> SessionStepStore:
+    """Where runs over `conversations`, delegated tasks' included, capture their steps.
+
+    `search_index` is the process's index over the same database (`PaxProcess.search_index`), if it has one.
+    """
     store = SessionStepStore(database=conversations.database, max_snapshots_per_run=8)
-    store.search_database = conversations.database
+    store.search_index = search_index
     return store
 
 
@@ -1480,6 +1484,7 @@ class Session(Generic[DepsT, OutputT]):
         workspace: Path | None = None,
         on_stream_event: Callable[[AgentStreamEvent], Awaitable[None]] | None = None,
         summary: ConversationSummary | None = None,
+        search_index: SearchIndex | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
@@ -1516,7 +1521,9 @@ class Session(Generic[DepsT, OutputT]):
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
         self._published = (self.conversation_id, self.title)
-        self.step_store: StepStore | None = step_store(conversations) if conversations else None
+        self.step_store: StepStore | None = (
+            step_store(conversations, search_index=search_index) if conversations else None
+        )
         self.auxiliary_store: AuxiliaryUsageStore | None = (
             AuxiliaryUsageStore(database=conversations.database) if conversations else None
         )

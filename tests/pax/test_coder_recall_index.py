@@ -21,13 +21,12 @@ from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins import coder_recall
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
-from pydantic_ai_pax.builtin_plugins.coder_recall import (
-    IndexedHistorySource,
-    SearchIndex,
-    conversation_source,
-    search_index,
-)
+from pydantic_ai_pax.builtin_plugins.coder_recall import IndexedHistorySource, conversation_source, search_index
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import SessionEnd, SessionStart
+from pydantic_ai_pax.runtime import search_index as search_index_module
+from pydantic_ai_pax.runtime.process import PaxProcess
+from pydantic_ai_pax.runtime.search_index import SearchIndex, open_search_index
 from pydantic_ai_pax.runtime.session import SessionStepStore, step_store
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_coder_recall import (
@@ -41,6 +40,11 @@ from tests.pax.test_coder_recall import (
 
 _OWNER = object()
 """The session a test starts and stops a `SearchIndex` for."""
+
+
+def _indexed_steps(store: SqliteSessionStore) -> SessionStepStore:
+    """The step store a session of a `PaxProcess` over `store` gets, carrying the process's search index."""
+    return step_store(store, search_index=open_search_index(store.database))
 
 
 async def _built(index: SearchIndex) -> None:
@@ -67,7 +71,7 @@ async def _save(
 
 async def test_recall_reaches_every_saved_session_once_the_index_is_built(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    steps = step_store(store)
+    steps = _indexed_steps(store)
     catalog = _StoreCatalog(store)
     repo, other = _init_repo(tmp_path / 'repo'), _init_repo(tmp_path / 'other')
     await _save(store, steps, 'here', repo)
@@ -110,14 +114,14 @@ async def test_the_index_is_left_to_the_process_holding_its_lock(
 ) -> None:
     import fcntl
 
-    monkeypatch.setattr(coder_recall, '_INDEX_RETRY_SECONDS', 0)
+    monkeypatch.setattr(search_index_module, '_INDEX_RETRY_SECONDS', 0)
     database = tmp_path / 'sessions.db'
     store = SqliteSessionStore(database=database)
     steps = step_store(store)
     await _save(store, steps, 'here', tmp_path)
     index = SearchIndex(database)
     turned_away = anyio.Event()
-    build_lock = coder_recall._build_lock  # pyright: ignore[reportPrivateUsage]
+    build_lock = search_index_module._build_lock  # pyright: ignore[reportPrivateUsage]
 
     @contextmanager
     def watched(database: Path) -> Generator[bool]:
@@ -126,7 +130,7 @@ async def test_the_index_is_left_to_the_process_holding_its_lock(
                 turned_away.set()
             yield held
 
-    monkeypatch.setattr(coder_recall, '_build_lock', watched)
+    monkeypatch.setattr(search_index_module, '_build_lock', watched)
 
     with (tmp_path / 'sessions.db.search-index.lock').open('a') as other_process:
         fcntl.flock(other_process, fcntl.LOCK_EX)
@@ -142,7 +146,7 @@ async def test_the_index_is_left_to_the_process_holding_its_lock(
 
 
 async def test_a_failed_build_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(coder_recall, '_INDEX_RETRY_SECONDS', 0.01)
+    monkeypatch.setattr(search_index_module, '_INDEX_RETRY_SECONDS', 0.01)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     await _save(store, steps, 'here', tmp_path)
@@ -212,7 +216,7 @@ async def test_a_cancelled_build_resumes_when_started_again(tmp_path: Path, monk
 
 async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    steps = step_store(store)
+    steps = _indexed_steps(store)
     host = _coder_host(workspace=tmp_path, conversation_id='current', steps=steps, sessions=_StoreCatalog(store))
     plugin = CoderPlugin[None].from_host(host)
     index = search_index(steps)
@@ -226,7 +230,7 @@ async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> 
 
     # With `session_recall` off, a session on an indexable store starts no build.
     off_store = SqliteSessionStore(database=tmp_path / 'off-sessions.db')
-    off_steps = step_store(off_store)
+    off_steps = _indexed_steps(off_store)
     off_index = search_index(off_steps)
     assert off_index is not None
     off = _coder_host(
@@ -247,7 +251,7 @@ async def test_ending_one_session_leaves_the_build_to_the_others(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    steps = step_store(store)
+    steps = _indexed_steps(store)
     await _save(store, steps, 'here', tmp_path)
     first, second = (
         CoderPlugin[None].from_host(
@@ -309,7 +313,7 @@ async def test_the_last_owner_ending_cancels_the_build(tmp_path: Path, monkeypat
 async def test_an_allowed_fork_keeps_the_history_it_shares_with_an_archived_source(tmp_path: Path) -> None:
     """The index leaves out the archived source before it dedups inherited history, so the fork's copy is found."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    steps = step_store(store)
+    steps = _indexed_steps(store)
     shared = _exchange('the shared heron question', 'an answer')
     forked = [*shared, *_exchange('a follow-up', 'done')]
     started = datetime.now(UTC)
@@ -340,7 +344,7 @@ async def test_an_allowed_fork_keeps_the_history_it_shares_with_an_archived_sour
 async def test_recall_scans_when_sqlite_lacks_fts5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._FTS5_AVAILABLE', False)
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    steps = step_store(store)
+    steps = _indexed_steps(store)
     repo = _init_repo(tmp_path / 'repo')
     await _save(store, steps, 'here', repo)
     assert search_index(steps) is None
@@ -356,7 +360,7 @@ async def test_recall_scans_when_sqlite_lacks_fts5(tmp_path: Path, monkeypatch: 
 
 async def test_conversation_scope_uses_the_index_once_built(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
-    steps = step_store(store)
+    steps = _indexed_steps(store)
     await _save(store, steps, 'here', tmp_path)
     await _save(store, steps, 'there', tmp_path)
     memory = InMemoryStepStore()
@@ -376,3 +380,14 @@ async def test_conversation_scope_uses_the_index_once_built(tmp_path: Path) -> N
         assert (
             await source.search('garnet', conversation_id='here', run_id='run-there', limit=10, context_lines=0) == []
         )
+
+
+async def test_each_process_holds_the_index_its_sessions_share(tmp_path: Path) -> None:
+    """The index lives on `PaxProcess`, not the module: another process over the same database builds its own."""
+    settings = SettingsStore(tmp_path / 'config.db')
+    async with PaxProcess[None].open(settings) as first, PaxProcess[None].open(settings) as second:
+        assert first.search_index is not None and second.search_index is not None
+        assert first.search_index is not second.search_index
+        assert first.search_index.database == first.conversations.database
+        steps = step_store(first.conversations, search_index=first.search_index)
+        assert search_index(steps) is first.search_index
