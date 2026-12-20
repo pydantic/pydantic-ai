@@ -392,6 +392,14 @@ class OpenAIModelProfile(ModelProfile, total=False):
     [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider] enables it because Workers AI ends a
     stream with the totals of the per-chunk counts before them. A stream that stops early reports only its last count."""
 
+    openai_chat_reports_cost: bool
+    """Whether Chat Completions responses report the request's cost. Default: `False`.
+
+    `LiteLLMProvider` sets it: non-streaming responses carry the cost in the `x-litellm-response-cost` header, and
+    streaming responses carry it as `usage.cost` in the final chunk (with LiteLLM's `include_cost_in_streaming_usage`
+    setting on).
+    """
+
     openai_chat_completion_tokens_omit_reasoning: bool
     """Whether Chat Completions `usage` leaves reasoning tokens out of `completion_tokens` and counts them only in `total_tokens`. Default: `False`.
 

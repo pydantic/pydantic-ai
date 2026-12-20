@@ -40,6 +40,7 @@ from pydantic import JsonValue, ValidationError
 
 from ... import _utils, usage
 from ..._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, TEXT_DOCUMENT_MEDIA_TYPES
+from ..._gateway_cost import parse_cost
 from ..._http import to_httpx2_timeout
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -639,7 +640,53 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 # `max_tokens` (e.g. OpenRouter), so the profile decides which field the `max_tokens` setting maps to.
                 max_tokens = model_settings.get('max_tokens', OMIT)
                 supports_max_completion_tokens = profile.get('openai_chat_supports_max_completion_tokens', True)
-                return await with_max_retries(self.client, model_settings).chat.completions.create(
+                client = with_max_retries(self.client, model_settings)
+                if not stream and profile.get('openai_chat_reports_cost', False):
+                    raw_response = await client.chat.completions.with_raw_response.create(
+                        model=self.model_name,
+                        messages=openai_messages,
+                        parallel_tool_calls=model_settings.get('parallel_tool_calls', OMIT) if tools else OMIT,
+                        tools=tools or OMIT,
+                        tool_choice=tool_choice or OMIT,
+                        stream=stream,
+                        stream_options=self._get_stream_options(model_settings) if stream else OMIT,
+                        stop=model_settings.get('stop_sequences', OMIT),
+                        max_completion_tokens=max_tokens if supports_max_completion_tokens else OMIT,
+                        max_tokens=OMIT if supports_max_completion_tokens else max_tokens,
+                        timeout=to_httpx2_timeout(model_settings.get('timeout', NOT_GIVEN)),
+                        response_format=response_format or OMIT,
+                        seed=model_settings.get('seed', OMIT),
+                        reasoning_effort=self._translate_thinking(model_settings, model_request_parameters),
+                        user=model_settings.get('openai_user', OMIT),
+                        safety_identifier=model_settings.get('openai_safety_identifier', OMIT),
+                        web_search_options=web_search_options or OMIT,
+                        # The SDK types `ultrafast` as Responses-only; rejecting it is left to the API.
+                        service_tier=cast(Any, resolve_openai_service_tier(model_settings)),
+                        prediction=model_settings.get('openai_prediction', OMIT),
+                        temperature=model_settings.get('temperature', OMIT),
+                        top_p=model_settings.get('top_p', OMIT),
+                        presence_penalty=model_settings.get('presence_penalty', OMIT),
+                        frequency_penalty=model_settings.get('frequency_penalty', OMIT),
+                        logit_bias=model_settings.get('logit_bias', OMIT),
+                        logprobs=model_settings.get('openai_logprobs', OMIT),
+                        top_logprobs=model_settings.get('openai_top_logprobs', OMIT),
+                        store=model_settings.get('openai_store', OMIT),
+                        moderation=model_settings.get('openai_moderation', OMIT),
+                        verbosity=model_settings.get('openai_text_verbosity', OMIT),
+                        prompt_cache_key=model_settings.get('openai_prompt_cache_key', OMIT),
+                        prompt_cache_retention=model_settings.get('openai_prompt_cache_retention', OMIT),
+                        # Passed through as given: Chat Completions rejects a `'12h'` TTL with a 400, and the unified
+                        # `cache` setting never sends one here (see `_instance_profile_defaults`).
+                        prompt_cache_options=cast(
+                            'ChatPromptCacheOptions | Omit', model_settings.get('openai_prompt_cache_options', OMIT)
+                        ),
+                        extra_headers=extra_headers,
+                        extra_body=_chat_extra_body(self.profile, model_settings, model_request_parameters.thinking),
+                    )
+                    response = raw_response.parse()
+                    self._set_reported_cost(response, raw_response.headers)
+                    return response
+                return await client.chat.completions.create(
                     model=self.model_name,
                     messages=openai_messages,
                     parallel_tool_calls=model_settings.get('parallel_tool_calls', OMIT) if tools else OMIT,
@@ -991,8 +1038,25 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         """
         return OpenAIStreamedResponse
 
+    @staticmethod
+    def _set_reported_cost(response: chat.ChatCompletion, headers: Mapping[str, str]) -> None:
+        """Set the cost LiteLLM reports in the `x-litellm-response-cost` header.
+
+        https://docs.litellm.ai/docs/proxy/response_headers
+        """
+        cost = parse_cost(headers.get('x-litellm-response-cost'))
+        if cost is not None and response.usage is not None:
+            # The SDK's `CompletionUsage` allows extra fields; LiteLLM reports the cost outside its model.
+            setattr(response.usage, 'cost', str(cost))
+
     def _map_usage(self, response: chat.ChatCompletion) -> usage.RequestUsage:
-        request_usage = map_usage(response, self._provider.name, self._provider.base_url, self.model_name)
+        request_usage = map_usage(
+            response,
+            self._provider.name,
+            self._provider.base_url,
+            self.model_name,
+            reports_cost=self.profile.get('openai_chat_reports_cost', False),
+        )
         if self.profile.get('openai_chat_completion_tokens_omit_reasoning', False):
             add_reasoning_tokens_omitted_from_completion_tokens(request_usage, response.usage)
         return request_usage

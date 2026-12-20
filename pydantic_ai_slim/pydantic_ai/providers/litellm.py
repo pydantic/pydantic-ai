@@ -6,9 +6,11 @@ from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
 from pydantic_ai._utils import secret_value
+from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._family import ModelProfileFunc
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
 from pydantic_ai.profiles.google import google_model_profile
+from pydantic_ai.profiles.openai import OpenAIModelProfile
 
 try:
     from openai import AsyncOpenAI
@@ -63,8 +65,15 @@ class LiteLLMProvider(_OpenAISDKProvider):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
-        return _vendor_prefixed_model_profile(
-            model_name, overrides={**_OPENAI_COMPATIBLE_VENDOR_PROFILES, **_LITELLM_VENDOR_PROFILES}
+        # LiteLLM reports the request cost in the `x-litellm-response-cost` header of non-streaming Chat Completions
+        # responses (https://docs.litellm.ai/docs/proxy/response_headers), and as `usage.cost` in the final streaming
+        # chunk when its `include_cost_in_streaming_usage` setting is on
+        # (https://docs.litellm.ai/docs/completion/usage).
+        return merge_profile(
+            _vendor_prefixed_model_profile(
+                model_name, overrides={**_OPENAI_COMPATIBLE_VENDOR_PROFILES, **_LITELLM_VENDOR_PROFILES}
+            ),
+            OpenAIModelProfile(openai_chat_reports_cost=True),
         )
 
     @overload

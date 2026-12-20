@@ -12,6 +12,7 @@ from openai.types.responses.response import InputTransformation
 from openai.types.responses.response_status import ResponseStatus
 
 from ... import usage
+from ..._gateway_cost import parse_cost
 from ..._instrumentation import add_input_transformations_event
 from ..._utils import is_str_dict as _is_str_dict
 from ...messages import STANDING_PROMPT_PLANTED_KEY, CompactionPart, FinishReason, ModelResponseState
@@ -165,10 +166,12 @@ def map_usage(
     model: str,
     *,
     bills_web_searches: bool = True,
+    reports_cost: bool = False,
 ) -> usage.RequestUsage:
     """Map a response's usage.
 
     `bills_web_searches=False` is for an endpoint that bills none of the native web searches in its response.
+    `reports_cost=True` lifts the response's flat `usage.cost` (e.g. LiteLLM's) into `RequestUsage.cost`.
     """
     response_usage = response.usage
     web_search_requests = billed_web_searches(response) if bills_web_searches else 0
@@ -179,7 +182,7 @@ def map_usage(
     details = {
         k: v
         for k, v in usage_data.items()
-        if k not in {'prompt_tokens', 'completion_tokens', 'input_tokens', 'output_tokens', 'total_tokens'}
+        if k not in {'prompt_tokens', 'completion_tokens', 'input_tokens', 'output_tokens', 'total_tokens', 'cost'}
         if isinstance(v, int) and not isinstance(v, bool)
     }
     response_data = dict(model=model, usage=usage_data)
@@ -202,6 +205,8 @@ def map_usage(
         api_flavor=api_flavor,
         details=details,
     )
+    if reports_cost:
+        _lift_reported_cost(request_usage, response_usage)
     # genai-prices prices `web_searches` straight off the usage object (its OpenAI extractors have no mapping
     # for it since the count never appears in the wire `usage`), so lift the count found above.
     # It isn't a declared field, so it's set the way `RequestUsage.__init__` sets extra units.
@@ -216,6 +221,12 @@ def map_usage(
         if isinstance(cache_write_tokens, int):
             request_usage.cache_write_tokens = cache_write_tokens
     return request_usage
+
+
+def _lift_reported_cost(request_usage: usage.RequestUsage, response_usage: object) -> None:
+    """Use the provider's flat `usage.cost` when it parses, as LiteLLM reports it in its final streaming chunk."""
+    if (cost := parse_cost(getattr(response_usage, 'cost', None))) is not None:
+        request_usage.cost = cost
 
 
 def add_reasoning_tokens_omitted_from_completion_tokens(

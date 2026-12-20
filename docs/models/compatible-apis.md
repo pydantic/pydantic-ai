@@ -168,6 +168,10 @@ print(result.output)
     [Models that accept only one leading system message](#models-that-accept-only-one-leading-system-message)
     for details.
 
+### Request cost
+
+LiteLLM reports what each request cost: non-streaming responses carry it in the `x-litellm-response-cost` header, and streaming responses carry it as `usage.cost` in the final chunk when LiteLLM's `include_cost_in_streaming_usage` setting is on. [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost] (summed into [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost]) uses that cost instead of the [genai-prices](https://github.com/pydantic/genai-prices) estimate when LiteLLM reports one, and falls back to the estimate otherwise.
+
 ## Nebius AI Studio
 
 Go to [Nebius AI Studio](https://studio.nebius.com/) and create an API key.

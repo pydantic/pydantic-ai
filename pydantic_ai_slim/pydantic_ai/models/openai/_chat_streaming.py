@@ -449,7 +449,13 @@ class OpenAIStreamedResponse(StreamedResponse):
         return None
 
     def _map_usage(self, response: ChatCompletionChunk) -> usage.RequestUsage:
-        request_usage = map_usage(response, self._provider_name, self._provider_url, self.model_name)
+        request_usage = map_usage(
+            response,
+            self._provider_name,
+            self._provider_url,
+            self.model_name,
+            reports_cost=self._model_profile.get('openai_chat_reports_cost', False),
+        )
         if self._model_profile.get('openai_chat_completion_tokens_omit_reasoning', False):
             add_reasoning_tokens_omitted_from_completion_tokens(request_usage, response.usage)
         return request_usage
