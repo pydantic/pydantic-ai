@@ -322,9 +322,7 @@ class TestAwsCli:
         assert not credentials_file.parent.exists()
         assert not home.exists()
 
-    async def test_cli_home_is_the_per_command_directory(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_cli_home_is_the_per_command_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """The CLI must not read the user's `~/.aws/cli/alias`, whose `!` aliases run a shell command."""
         home = tmp_path / 'home'
         monkeypatch.setenv('HOME', str(home))
