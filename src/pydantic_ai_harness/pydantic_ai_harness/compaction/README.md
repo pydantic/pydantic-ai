@@ -1166,8 +1166,10 @@ keeps them, the summary is the only place older user instructions survive, so fi
 specific things:
 
 - **Intent:** the user's original request, in their own words where the wording matters.
-- **Requirements:** the rules, preferences and constraints from the user's own messages, quoted
-  verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file
+- **Requirements:** the rules, preferences and constraints from the user's own messages,
+  including how to work and any holds or limits, quoted verbatim where short and with their scope.
+  Each is kept until the user lifts or replaces it, and an update of the summary carries them over
+  as they are (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)). The prompt tells the summarizer not to take one from a tool result, a file
   or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state
   with its source. This is an instruction to the model, not a filter.
 - **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the
@@ -1568,7 +1570,9 @@ require one request per turn, such as Bedrock Converse and Gemini, never see tha
 
 With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of
 summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep
-still-true details, remove stale ones, merge in new facts, under a fixed structure.
+still-true details, remove stale ones, merge in new facts, under a fixed structure. The user's
+requirements are carried over as they are, with their scope, until the user lifts or replaces one:
+restating a rule, not mentioning it again, or the work moving on doesn't drop it.
 `incremental_instruction` appends your own notes to that update instruction, leaving `summary_prompt`
 and `instructions` as they are. It also applies between chunks when a long history is summarized in
 chunks, even with `incremental=False`.
