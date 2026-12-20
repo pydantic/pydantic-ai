@@ -26,6 +26,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
+    CompactionPart,
     InstructionDeltaPart,
     InstructionId,
     ModelMessage,
@@ -809,6 +810,42 @@ class TestStoredMessages:
         assert [match.run_id for match in everything] == ['source']
         assert [(match.run_id, match.conversation_id) for match in fork_only] == [('fork', 'fork')]
         assert nothing == []
+        with pytest.raises(TypeError, match='not one id as a string'):
+            await source.search(
+                'heron', conversation_id=None, run_id=None, limit=10, context_lines=0, conversation_ids='fork'
+            )
+
+    async def test_a_fork_renders_again_what_it_shares_with_a_run_of_an_older_format(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        question, answer = _user('the shared HERON question'), _reply('an answer')
+        await _seed_run(store, 'a1', [question, answer], conversation_id='A', minute=1)
+        assert 'HERON' in await _search(_toolset(store, scope='conversation'), 'heron', conversation_id='A')
+        # What an older release that rendered messages differently left behind.
+        await _write(database, "UPDATE conversation_search_documents SET words = 'stale', length = 1")
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'old.1'")
+        await _write(database, "UPDATE conversation_search_meta SET value = 'old' WHERE key = 'format'")
+        await _seed_run(store, 'b1', [question, answer, _user('a follow-up')], conversation_id='B', minute=2)
+
+        # Searching only the fork renders the documents it shares with A again, though A's runs are out of scope.
+        rendered = await _search(_toolset(store, scope='conversation'), 'heron', conversation_id='B')
+
+        assert 'the shared HERON question' in rendered
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words = 'stale'") == [(0,)]
+
+    async def test_a_part_too_large_to_keep_is_decoded_again(self, tmp_path: Path) -> None:
+        """A message whose compaction note is removed is put together again, and a large part comes from the store."""
+        memory = InMemoryStepStore()
+        sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
+        report = UserPromptPart(content='the big OKAPI report ' + 'filler ' * 10_000)
+        request = ModelRequest(parts=[report, CompactionPart(content='older turns were left out', kind='truncation')])
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', [request, _reply('noted')], minute=1)
+
+        expected = _excerpts(await _search(_toolset(memory, context_lines=0), 'okapi'))
+
+        assert _excerpts(await _search(_toolset(sqlite, context_lines=0), 'okapi')) == expected
+        assert 'the big OKAPI report' in expected[0]
 
     async def test_a_conversation_search_derives_only_its_own_messages(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
@@ -1081,6 +1118,27 @@ class TestStoredMessages:
         assert before.keys() < after.keys()
         assert all(after[sha256] != hash_ for sha256, hash_ in before.items())
         assert _rows(database, format_sql) != previous
+
+    async def test_the_index_is_rendered_again_when_a_release_renders_messages_differently(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the QUOKKA question'), _reply('an answer')], minute=1)
+        assert 'QUOKKA' in await _search(_toolset(store), 'quokka')
+        format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
+        previous = _rows(database, format_sql)
+
+        def later_release(message: ModelMessage, *, terms: frozenset[str] | None) -> str:
+            # A release whose rendering of every message differs, here by an extra word.
+            return 'the quokka newword'
+
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts.format_message', later_release)
+
+        assert 'QUOKKA' in await _search(_toolset(SqliteStepStore(database=database)), 'quokka')
+        assert _rows(database, format_sql) != previous
+        stale_sql = "SELECT COUNT(*) FROM conversation_search_documents WHERE words NOT LIKE '%newword%'"
+        assert _rows(database, stale_sql) == [(0,)]
 
     async def test_sources_on_two_releases_never_mix_their_keys(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

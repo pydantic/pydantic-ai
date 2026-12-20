@@ -282,14 +282,27 @@ Each message counts once, plus once per part hash: a request that collects a par
 them, at roughly 80 bytes each, so counting messages alone would not bound the memory.
 """
 
-_MAX_PARTS = 20_000
-"""How many decoded parts one source keeps, with their hashes and words, for the next version of their message."""
+_MAX_PARTS_BYTES = 16_000_000
+"""How much stored JSON the decoded parts one source keeps, for the next version of their message, add up to.
+
+The decoded parts and their words take a few times that. The cache pays off for requests that collect many small
+parts, so it is weighed in bytes, not parts.
+"""
+
+_MAX_CACHED_PART_BYTES = 65_536
+"""The largest stored JSON of a part kept decoded; a larger one, such as restored media, is decoded each time."""
 
 _PART_KEY_CHARS = 16
 """Hex characters of each part hash the index keeps: 64 bits, so two distinct parts share one only by chance."""
 
-_MAX_LAYOUTS = 20_000
-"""How many decoded messages one source can put together again from its kept parts, without reading them."""
+_MAX_LAYOUTS = 500_000
+"""How many part keys the layouts one source keeps hold in total, to put decoded messages together again.
+
+Counted in parts, not messages: a request that collects a part per event holds thousands of them.
+"""
+
+_PartKey = tuple[str, bytes]
+"""A decoded part's cache key: its message's kind and a digest of the part's stored JSON, not the JSON itself."""
 
 _PREPARE_BATCH = 200
 """How many stored messages one write of a first index derives, so each write transaction stays short."""
@@ -325,7 +338,7 @@ class _Keys:
     """What the record rebuild and the index need of one message, derived once per stored message."""
 
     hash: str
-    """Its `message_hash`."""
+    """A key equal for two messages exactly when their `message_hash` is, but not that value itself; see `_keys`."""
     parts: tuple[str, ...]
     """Its `part_hashes`."""
     deltas: tuple[str, ...]
@@ -374,6 +387,8 @@ class _Part:
     """A decoded part, with its `part_hashes` entry (of a request's part) and words once computed."""
 
     part: ModelRequestPart | ModelResponsePart
+    size: int
+    """The length of the part's stored JSON, which `_MAX_PARTS_BYTES` weighs it by."""
     hash: str | None = None
     words: list[str] | None = None
 
@@ -437,19 +452,24 @@ def _kept_parts(message: ModelMessage, new: list[bool]) -> _Item | None:
     return _edited(replace(message, parts=kept_parts)) if kept_parts else None
 
 
-def _held_elsewhere(conn: sqlite3.Connection, rows: list[tuple[str, str]], run_id: str) -> set[tuple[str, str]]:
-    """The documents among `rows` another run's rows point at, through those rows' own index.
+def _held_elsewhere(
+    conn: sqlite3.Connection, rows: list[tuple[str, str]], run_id: str, format_version: str
+) -> set[tuple[str, str]]:
+    """The documents among `rows` another run indexed in `format_version` points at, through those rows' own index.
 
-    The documents table holds the words, which a scan of it would read.
+    A run of an older format may hold words that format rendered, so its documents are rendered again. The documents
+    table holds the words, which a scan of it would read.
     """
+    prefix = f'{format_version}.'
     return {
         (key, deltas)
         for key, deltas in conn.execute(
             "SELECT json_extract(k.value, '$[0]'), json_extract(k.value, '$[1]') FROM json_each(?) k "
             'WHERE EXISTS (SELECT 1 FROM conversation_search_messages m '
+            'JOIN conversation_search_runs r ON r.run_id = m.run_id '
             "WHERE m.hash = json_extract(k.value, '$[0]') AND m.deltas = json_extract(k.value, '$[1]') "
-            'AND m.run_id != ?)',
-            (json.dumps(list(dict.fromkeys(rows))), run_id),
+            'AND m.run_id != ? AND substr(r.format_version, 1, ?) = ?)',
+            (json.dumps(list(dict.fromkeys(rows))), run_id, len(prefix), prefix),
         )
     }
 
@@ -518,10 +538,14 @@ class _StoredRecords:
         """The words of the messages the current load decoded, so a new document is not decoded twice."""
         self.fresh_keys: dict[str, _Keys] = {}
         """The keys of the messages the latest decode found, which its caller takes out as it reads them."""
-        self._parts: OrderedDict[tuple[str, str], _Part] = OrderedDict()
-        self._assembled: dict[int, tuple[_Keys, list[str], ModelMessage, list[tuple[str, str]]]] = {}
-        self._layouts: OrderedDict[str, tuple[ModelMessage, list[tuple[str, str]]]] = OrderedDict()
+        self._parts: OrderedDict[_PartKey, _Part] = OrderedDict()
+        self._parts_size = 0
+        """The summed `size` of `_parts`, as `_MAX_PARTS_BYTES` counts it."""
+        self._assembled: dict[int, tuple[_Keys, list[str], ModelMessage, list[_PartKey]]] = {}
+        self._layouts: OrderedDict[str, tuple[ModelMessage, list[_PartKey]]] = OrderedDict()
         """Each recently decoded message without its parts, and its parts' keys, to put it together again."""
+        self._layout_parts = 0
+        """How many part keys `_layouts` holds, as `_MAX_LAYOUTS` counts them."""
 
     def forget(self) -> None:
         """Drop what is kept in memory between loads; `conversation_search_stored` keeps the keys."""
@@ -533,7 +557,9 @@ class _StoredRecords:
         self.fresh_words.clear()
         self.fresh_keys.clear()
         self._parts.clear()
+        self._parts_size = 0
         self._layouts.clear()
+        self._layout_parts = 0
 
     def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool) -> list[list[_Item]]:
         """The run's `complete` snapshots as items, oldest first, skipping a snapshot that does not decode.
@@ -578,7 +604,7 @@ class _StoredRecords:
             if not full:
                 # Not stored once, so its words are only kept for this load.
                 self._record(sha256, message)
-                self._layouts.pop(sha256, None)
+                self._drop_layout(sha256)
             keys = self._keys.get(sha256) or self._remember(sha256, self.fresh_keys.pop(sha256, None) or _keys(message))
             items.append(_Item(keys=keys, sha256=None if full else sha256, message=message))
         self._assembled.clear()
@@ -660,6 +686,7 @@ class _StoredRecords:
             prepared.append((sha256, self.fresh_keys.pop(sha256), self.fresh_words.pop(sha256)))
         self._assembled.clear()
         self._layouts.clear()
+        self._layout_parts = 0
         return prepared, (rows[-1][0] if len(rows) == limit else None)
 
     def messages(self, conn: sqlite3.Connection, shas: Sequence[str], *, full: bool = False) -> dict[str, ModelMessage]:
@@ -736,18 +763,24 @@ class _StoredRecords:
     def _record(self, sha256: str, message: ModelMessage) -> None:
         """Keep the keys and words `_assemble` found for `message`, stored as `sha256`."""
         self.fresh_keys[sha256], self.fresh_words[sha256], shell, keys = self._assembled.pop(id(message))
+        self._drop_layout(sha256)
         self._layouts[sha256] = (shell, keys)
-        while len(self._layouts) > _MAX_LAYOUTS:
+        self._layout_parts += len(keys)
+        while self._layout_parts > _MAX_LAYOUTS:
             # A production cache limit.
-            self._layouts.popitem(last=False)  # pragma: no cover
+            self._layout_parts -= len(self._layouts.popitem(last=False)[1][1])  # pragma: no cover
+
+    def _drop_layout(self, sha256: str) -> None:
+        if (layout := self._layouts.pop(sha256, None)) is not None:
+            self._layout_parts -= len(layout[1])
 
     def _reassembled(self, sha256: str) -> ModelMessage | None:
         """A recently decoded message put together from its kept parts, or `None` when some were let go."""
         if (layout := self._layouts.get(sha256)) is None:
             return None
         shell, keys = layout
-        # Only after more than `_MAX_PARTS` parts were decoded since; the caller then decodes the message again.
-        if any(key not in self._parts for key in keys):  # pragma: no cover
+        # Only for a part too large to keep, or one let go since; the caller then decodes the message again.
+        if any(key not in self._parts for key in keys):
             return None
         return replace(shell, parts=[self._parts[key].part for key in keys])
 
@@ -763,25 +796,40 @@ class _StoredRecords:
         assert is_object_list(parts), 'not a stored message'
         kind = str(value.get('kind'))
         # In stored order: parts that differ only in key order serialize, and so hash, differently.
-        keys = [(kind, json.dumps(part, separators=(',', ':'))) for part in parts]
-        missing = [index for index, key in enumerate(keys) if key not in self._parts]
+        texts = [json.dumps(part, separators=(',', ':')) for part in parts]
+        keys: list[_PartKey] = [(kind, hashlib.blake2b(text.encode(), digest_size=16).digest()) for text in texts]
+        # Taken before decoding the rest, which can let kept parts go.
+        entries: dict[int, _Part] = {index: self._parts[key] for index, key in enumerate(keys) if key in self._parts}
+        missing = [index for index in range(len(keys)) if index not in entries]
         (shell,) = ModelMessagesTypeAdapter.validate_python([{**value, 'parts': [parts[i] for i in missing]}])
         for index, part in zip(missing, shell.parts):
-            self._parts[keys[index]] = _Part(part=part)
-        message = replace(shell, parts=[self._parts[key].part for key in keys])
+            entries[index] = self._keep(keys[index], _Part(part=part, size=len(texts[index])))
+        ordered = [entries[index] for index in range(len(keys))]
+        message = replace(shell, parts=[entry.part for entry in ordered])
         hashes: list[str] = []
         words: list[str] = []
-        for index, key in enumerate(keys):
-            self._parts.move_to_end(key)
-            part_hash, part_words = self._part_keys(self._parts[key], message, index)
+        for index, (key, entry) in enumerate(zip(keys, ordered)):
+            if key in self._parts:
+                self._parts.move_to_end(key)
+            part_hash, part_words = self._part_keys(entry, message, index)
             words.extend(part_words)
             if part_hash is not None:
                 hashes.append(part_hash)
-        while len(self._parts) > _MAX_PARTS:
-            # A production cache limit.
-            self._parts.popitem(last=False)  # pragma: no cover
         self._assembled[id(message)] = (_keys(message, hashes or None), words, replace(shell, parts=[]), keys)
         return message
+
+    def _keep(self, key: _PartKey, entry: _Part) -> _Part:
+        """Keep a newly decoded part for the next version of its message, unless it is too large; return it.
+
+        A large part, such as restored media or a long tool return, is decoded each time instead.
+        """
+        if entry.size <= _MAX_CACHED_PART_BYTES:
+            self._parts[key] = entry
+            self._parts_size += entry.size
+        while self._parts_size > _MAX_PARTS_BYTES:
+            # A production cache limit.
+            self._parts_size -= self._parts.popitem(last=False)[1].size  # pragma: no cover
+        return entry
 
     @staticmethod
     def _part_keys(cached: _Part, message: ModelMessage, index: int) -> tuple[str | None, list[str]]:
@@ -1077,7 +1125,7 @@ class _SqliteSearchIndex:
             snapshots = records.items(conn, run_id, full=False)
             record = _rebuild(snapshots, records.materializer(conn, full=False))
             rows = [item.keys.row for item in record]
-            held = _held_elsewhere(conn, rows, run_id)
+            held = _held_elsewhere(conn, rows, run_id, self._format_version)
             # A document held elsewhere is not dropped by replacing this run's rows; a format change renders all again.
             words = self._document_words(conn, record, rows, set(self._rendered) if rerender else held)
         records.fresh_words.clear()
@@ -1283,6 +1331,8 @@ class SqliteIndexedHistorySource:
         would be if the matches were filtered afterwards. It is not part of `SearchableHistorySource`, so
         `ConversationSearch` never passes it.
         """
+        if isinstance(conversation_ids, str):
+            raise TypeError('`conversation_ids` takes a collection of conversation ids, not one id as a string.')
         runs = await self._store.list_runs(conversation_id=conversation_id)
         if run_id is not None:
             runs = [run for run in runs if run.run_id == run_id]
