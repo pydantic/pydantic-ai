@@ -394,7 +394,9 @@ async def test_instruction_function_failing_ahead_of_a_tool_result_keeps_the_too
         failing = True
         return 'done'
 
-    connection = BlockingRealtimeConnection([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}')])
+    connection = BlockingRealtimeConnection(
+        [ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()]
+    )
     history: list[ModelMessage] = []
     with pytest.raises(RuntimeError, match='lookup failed'):
         async with agent.realtime(FakeRealtimeModel(connection)).session() as session:
