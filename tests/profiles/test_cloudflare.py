@@ -101,6 +101,7 @@ def test_clairic_profile(model_name: str):
     assert profile.get('supports_document_input') is True
     assert profile.get('supported_document_media_types') == {'application/pdf'}
     assert profile.get('supported_image_media_types') == {'image/png', 'image/jpeg', 'image/webp'}
+    assert profile.get('supports_inline_system_prompts') is True
     assert infer_model_profile(f'cloudflare-clairic:{model_name}') == profile
     provider = CloudflareProvider(api_key='test-token', account_id='test-account')
     model_profile = CloudflareClairicModel(model_name, provider=provider).profile

@@ -64,6 +64,7 @@ from . import (
     ModelRequestParameters,
     StreamedResponse,
     _download_item,  # pyright: ignore[reportPrivateUsage]
+    _DownloadBudgetExceededError,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
@@ -394,6 +395,14 @@ class CloudflareClairicModel(Model[httpx2.AsyncClient]):
                 raise UnexpectedModelBehavior(
                     f'Cloudflare Clairic returned an unexpected type for {wire_name!r}.', response.text
                 )
+            if fields[wire_name].get('type') == 'duration':
+                answer_unit = answer.model_extra.get('unit') if answer.model_extra else None
+                if answer_unit is not None and answer_unit != fields[wire_name].get('unit'):
+                    raise UnexpectedModelBehavior(
+                        f'Cloudflare Clairic returned duration {wire_name!r} in {answer_unit!r}, '
+                        f'not the requested {fields[wire_name].get("unit")!r}.',
+                        response.text,
+                    )
             values[field_names[wire_name]] = _answer_value(answer)
         details = result.model_dump(mode='json', exclude_unset=True)
         details['field_names'] = field_names
@@ -448,7 +457,10 @@ def _reference_date_text(reference_date: date | str) -> str:
         return reference_date.date().isoformat()
     if isinstance(reference_date, date):
         return reference_date.isoformat()
-    return reference_date
+    try:
+        return _date_adapter.validate_python(reference_date).isoformat()
+    except ValidationError as e:
+        raise UserError(f'`cloudflare_clairic_reference_date` must be an ISO date: {reference_date!r}.') from e
 
 
 def _extra_body_overrides(extra_body: object) -> dict[str, object]:
@@ -548,6 +560,8 @@ async def _clairic_media(
             raise ModelRequestRejectedError(
                 model_name, _media_limit_message(per_body=body_cap < _MAX_MEDIA_BYTES)
             ) from e
+        except _DownloadBudgetExceededError as e:
+            raise ModelRequestRejectedError(model_name, _media_limit_message(per_body=True)) from e
         media = BinaryContent(data=downloaded['data'], media_type=downloaded['data_type'])
     if media.media_type not in (*IMAGE_MEDIA_TYPES, _PDF_MEDIA_TYPE):
         raise UserError('Cloudflare Clairic supports only PNG, JPEG, and WebP images and PDF documents.')

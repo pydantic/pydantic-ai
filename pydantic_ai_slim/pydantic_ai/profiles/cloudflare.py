@@ -78,5 +78,6 @@ def cloudflare_clairic_model_profile(model_name: str) -> ModelProfile:
         supported_document_media_types=frozenset({'application/pdf'}),
         supports_audio_file_input=False,
         supports_video_input=False,
+        supports_inline_system_prompts=True,
         default_structured_output_mode='native',
     )

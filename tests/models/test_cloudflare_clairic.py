@@ -380,6 +380,23 @@ async def test_url_media_over_the_per_file_limit_is_a_rejected_request(monkeypat
     assert captured.requests == []
 
 
+async def test_url_media_over_the_remaining_download_budget_is_a_rejected_request(monkeypatch: pytest.MonkeyPatch):
+    """A shared budget with less left than the per-file cap: the budget refusal is the adapter's rejected request."""
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 4)
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=b'12345', headers={'content-type': 'image/png'}, request=request),
+    )
+    captured = mock_model({})
+    with pytest.raises(ModelRequestRejectedError, match='together must not exceed'):
+        await captured.model.request(
+            [ModelRequest(parts=[UserPromptPart([ImageUrl('https://93.184.215.14/large.png')])])],
+            None,
+            params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+        )
+    assert captured.requests == []
+
+
 async def test_encoded_media_total_over_the_request_body_is_rejected(monkeypatch: pytest.MonkeyPatch):
     """Files that each fit the cap, but together encode past the body limit, are rejected before the next is encoded."""
     monkeypatch.setattr('pydantic_ai.models.cloudflare_clairic._MAX_MEDIA_BYTES', 4)
@@ -1102,6 +1119,15 @@ async def test_numeric_duration_preserves_units(unit: str):
     assert specs['elapsed']['decimals'] == 2 and specs['whole']['integer'] is True
 
 
+async def test_duration_answer_in_another_unit_is_refused():
+    class Duration(BaseModel):
+        elapsed: Annotated[float, ClairicField(kind='duration', unit='months')]
+
+    captured = mock_model({'elapsed': {'type': 'duration', 'value': 3, 'unit': 'days'}})
+    with pytest.raises(UnexpectedModelBehavior, match='not the requested'):
+        await Agent(captured.model, output_type=Duration).run('How long?')
+
+
 @pytest.mark.parametrize(
     ('kind', 'controls'),
     [
@@ -1281,6 +1307,17 @@ async def test_request_settings_override_model_defaults(reference_date: date | s
     body = json.loads(captured.requests[0].content)
     assert body['reference_date'] == '2026-10-19'
     assert body['options'] == {'include_quantiles': False, 'return_state_text': False}
+
+
+async def test_invalid_reference_date_string_is_refused_before_http():
+    captured = mock_model({})
+    with pytest.raises(UserError, match='must be an ISO date'):
+        await captured.model.request(
+            [ModelRequest.user_text_prompt('state')],
+            {'cloudflare_clairic_reference_date': 'not-a-date'},
+            params({'type': 'object', 'properties': {'x': {'type': 'string'}}}),
+        )
+    assert captured.requests == []
 
 
 @pytest.mark.parametrize('extension', [None, 'wrong', []])

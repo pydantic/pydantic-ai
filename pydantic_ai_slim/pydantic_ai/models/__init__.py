@@ -269,6 +269,10 @@ _MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES = 500 * 1024 * 1024
 """Maximum total size of the [`FileUrl`][pydantic_ai.messages.FileUrl] downloads made for one model request."""
 
 
+class _DownloadBudgetExceededError(ValueError):
+    """A download did not fit in what is left of the request's download total."""
+
+
 @dataclass
 class _DownloadBudget:
     """The bytes left for the file URLs downloaded within one total: one model request's, or a shared one."""
@@ -4824,7 +4828,7 @@ async def _download_within_request_budget(url: str, *, allow_local: bool, max_by
         except _DownloadTooLargeError as e:
             if reserved == file_limit:
                 raise
-            raise ValueError(
+            raise _DownloadBudgetExceededError(
                 f'File URL downloads for one model request exceed the total of {_MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES} bytes; '
                 'pass large files as `BinaryContent` instead.'
             ) from e
