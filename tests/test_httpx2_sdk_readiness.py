@@ -192,13 +192,12 @@ from pydantic_ai.models.google_interactions import GoogleInteractionsModel
 from pydantic_ai.providers.google import GoogleProvider
 
 timeouts = []
+completed = {'status': 'completed', 'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': 'hi'}]}]}
 
 
 def handle(request):
     timeouts.append(request.extensions['timeout'])
-    return httpx2.Response(
-        200, json={'status': 'completed', 'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': 'hi'}]}]}
-    )
+    return httpx2.Response(200, json=completed)
 
 
 async def request_interaction():

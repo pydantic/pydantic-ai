@@ -98,7 +98,8 @@ from ._replay import replay_step, step_index
 from ._response import JSON_OBJECT, media_kind, process_response, replay_steps
 from ._streaming import GoogleInteractionsStreamedResponse
 
-# A deprecated legacy `httpx.AsyncClient` raises its own status error, which google-genai wraps in an `APIConnectionError`.
+# A deprecated legacy `httpx.AsyncClient` raises its own status error, which google-genai wraps in an
+# `APIConnectionError`.
 # TODO(v3): drop this, along with legacy `httpx.AsyncClient` support.
 if TYPE_CHECKING:
     from httpx import HTTPStatusError as _LegacyHTTPStatusError
