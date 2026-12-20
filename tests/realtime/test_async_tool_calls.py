@@ -35,8 +35,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model
-from pydantic_ai.realtime import RealtimeError
-from pydantic_ai.realtime import RealtimeSession as _RealtimeSession
+from pydantic_ai.realtime import RealtimeError, RealtimeSession as _RealtimeSession
 from pydantic_ai.realtime.codec import (
     InputTranscript,
     OutputTranscript,
