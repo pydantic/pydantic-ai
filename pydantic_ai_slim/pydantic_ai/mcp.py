@@ -2383,27 +2383,7 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         # making requests on the session, or the one that opened it (see `_sampling_run_context`), as it runs in
         # the calling run on every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's
         # own limiter, whose slot that run holds.
-        run_context = get_current_run_context()
-        current_toolset = toolset_ref()
-        if run_context is None and current_toolset is not None:
-            run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-            # Outside any run there's no capability to hold the server's system prompt to, so a server that a
-            # capability below `'operator'` connects to isn't served at all. FastMCP sends the error to the server.
-            if run_context is None and (authority := current_toolset._lowest_owner_authority) is not None:  # pyright: ignore[reportPrivateUsage]
-                raise exceptions.UserError(
-                    f'{current_toolset.label} refused a sampling request from its server: it arrived outside any '
-                    f'agent run, and a capability with {authority!r} authority connects to the server, so its system '
-                    "prompt can't be held to that authority. Serve sampling inside an agent run: call the server's "
-                    "tools from a run, and don't open its connection outside one, as `async with agent:` does."
-                )
-        pai_messages = _mcp.map_from_mcp_params(params)
-        # The server wrote the system prompt, so it gets no more authority than the capability that connects to it.
-        if (
-            run_context is not None
-            and current_toolset is not None
-            and (owner := current_toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
-        ):
-            pai_messages = _held_system_prompts(pai_messages, *owner)
+        run_context, pai_messages = _sampling_request(toolset_ref(), params)
         # The server picks how many requests to make and their `max_tokens`, so each one is checked against the run's
         # limits and counted in its usage, like the run's own model requests.
         with _reserved_sampling_request(run_context) as reservation:
@@ -2422,6 +2402,38 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         )
 
     return handler
+
+
+def _sampling_request(
+    toolset: MCPToolset[Any] | None, params: mcp_types.CreateMessageRequestParams
+) -> tuple[RunContext[object] | None, list[messages.ModelMessage]]:
+    """The run a sampling request from `toolset`'s server is served in, and the messages to send the sampling model.
+
+    A kept-alive stdio connection task calls the handler without a run, so the model request runs in the run making
+    requests on the session, or the one that opened it (see `_sampling_run_context`), as it runs in the calling run on
+    every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's own limiter, whose slot that run
+    holds. The server wrote the system prompt, so it gets no more authority than the capability that connects to it.
+    """
+    run_context = get_current_run_context()
+    if run_context is None and toolset is not None:
+        run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
+        # Outside any run there's no capability to hold the server's system prompt to, so a server that a capability
+        # below `'operator'` connects to isn't served at all. FastMCP sends the error to the server.
+        if run_context is None and (authority := toolset._lowest_owner_authority) is not None:  # pyright: ignore[reportPrivateUsage]
+            raise exceptions.UserError(
+                f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, and a '
+                f'capability with {authority!r} authority connects to the server, so its system prompt can\'t be held '
+                "to that authority. Serve sampling inside an agent run: call the server's tools from a run, and don't "
+                'open its connection outside one, as `async with agent:` does.'
+            )
+    pai_messages = _mcp.map_from_mcp_params(params)
+    if (
+        run_context is not None
+        and toolset is not None
+        and (owner := toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
+    ):
+        pai_messages = _held_system_prompts(pai_messages, *owner)
+    return run_context, pai_messages
 
 
 def _held_system_prompts(
