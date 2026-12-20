@@ -966,6 +966,42 @@ class TestCapabilityStore:
         assert store.list_all() == [good]
         assert [capability.get_instructions() for capability in store.load_active()] == ['V1']
 
+    def test_failed_manifest_save_keeps_a_linked_previous_source_a_link(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Restoring a `<name>.py` that links elsewhere puts the link back, not a copy of its target in the directory.
+        directory = tmp_path / 'authored'
+        store = CapabilityStore(directory)
+        store.write('marker', _marker_code('Foo', 'V1'))
+        target = tmp_path / 'vendor.py'
+        (directory / 'marker.py').rename(target)
+        (directory / 'marker.py').symlink_to(target)
+        real_replace = os.replace
+
+        def _boom(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if Path(dst).name == 'manifest.json':
+                raise OSError('replace failed')
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, 'replace', _boom)
+        with pytest.raises(OSError, match='replace failed'):
+            store.write('marker', _marker_code('Bar', 'V2'))
+        assert (directory / 'marker.py').is_symlink()
+        assert (directory / 'marker.py').resolve() == target.resolve()
+        assert 'V1' in target.read_text(encoding='utf-8')
+
+    def test_write_replaces_a_linked_source_without_changing_its_target(self, tmp_path: Path) -> None:
+        directory = tmp_path / 'authored'
+        store = CapabilityStore(directory)
+        store.write('marker', _marker_code('Foo', 'V1'))
+        target = tmp_path / 'vendor.py'
+        (directory / 'marker.py').rename(target)
+        (directory / 'marker.py').symlink_to(target)
+        store.write('marker', _marker_code('Bar', 'V2'))
+        assert not (directory / 'marker.py').is_symlink()
+        assert 'V2' in (directory / 'marker.py').read_text(encoding='utf-8')
+        assert 'V1' in target.read_text(encoding='utf-8')
+
     def test_load_active_skips_entry_that_failed_validation(self, tmp_path: Path) -> None:
         # A getter with a wrong return type fails at authoring and must not be loaded into the next run.
         store = CapabilityStore(tmp_path)

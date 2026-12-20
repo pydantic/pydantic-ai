@@ -169,7 +169,9 @@ class CapabilityStore:
                 backup = staging / '.previous'
                 replaced = live.exists()
                 if replaced:
-                    shutil.copy2(live, backup)
+                    # A link is backed up as the link, so restoring it can't turn whatever it points at into a file
+                    # in `directory`, where `load_active` would no longer see where it came from.
+                    shutil.copy2(live, backup, follow_symlinks=False)
                 os.replace(candidate, live)
                 try:
                     self._save_manifest(manifest)

@@ -11,6 +11,7 @@ import posixpath
 import re
 import shutil
 import stat
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -1207,6 +1208,26 @@ async def test_another_spelling_of_a_lower_path_is_lowered_too(authority_root: P
         )
         == 'none'
     )
+
+
+@posix_only
+async def test_another_unicode_normalization_of_a_lower_path_is_lowered_too(authority_root: Path) -> None:
+    root = authority_root
+    nfc, nfd = unicodedata.normalize('NFC', 'données'), unicodedata.normalize('NFD', 'données')
+    assert nfc != nfd
+    # On a filesystem that ignores normalization (macOS by default) these are one directory; on this one they're
+    # siblings, which only get lowered.
+    ws = _authority_workspace(root, authority={nfc: 'none'})
+    assert await ws.authority_of(f'{nfd}/AGENTS.md') == 'none'
+    assert await ws.authority_of(str(root / nfd / 'authored')) == 'none'
+    assert await ws.authority_of(f'{nfd.upper()}/AGENTS.md') == 'none'
+    assert await ws.authority_of(f'{nfc}/AGENTS.md') == 'none'
+    assert await ws.authority_of('AGENTS.md') == 'operator'
+    assert await _authority_workspace(root, authority={nfd: 'none'}).authority_of(f'{nfc}/AGENTS.md') == 'none'
+    # Normalizing never raises: an NFD spelling of an NFC `'operator'` key stays at the default.
+    lowered = _authority_workspace(root, {'.': 'none', nfc: 'operator'})
+    assert await lowered.authority_of(f'{nfd}/AGENTS.md') == 'none'
+    assert await lowered.authority_of(f'{nfc}/AGENTS.md') == 'operator'
 
 
 @posix_only
