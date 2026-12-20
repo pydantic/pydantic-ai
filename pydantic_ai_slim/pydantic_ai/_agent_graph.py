@@ -2498,19 +2498,20 @@ def mark_deferred_pause(request: _messages.ModelRequest) -> None:
 
 
 def _mark_appended_during_tool_calls(
-    history: Sequence[_messages.ModelMessage], response: _messages.ModelResponse
+    history: Sequence[_messages.ModelMessage], response: _messages.ModelResponse, before: set[int]
 ) -> None:
     """Mark the requests appended to the history while `response`'s tool calls ran as written at a pause.
 
     A tool or tool hook can append to `ctx.messages`, which puts a request between the response and the request that
     will hold its calls' results. Marked, a run restarted from a history that ends there runs the calls, as this run
     did, and a run resuming a deferred pause pauses again, rather than closing the calls out as a new message would.
-    A history a hook rewrote some other way, such as by appending a response, is left as it is.
+    Only messages not in the history before the calls ran (`before`, their ids) are marked, so a caller's own messages
+    are left unchanged. A history a hook rewrote some other way, such as by appending a response, is left as it is.
     """
     index = next((i for i in range(len(history) - 1, -1, -1) if history[i] is response), None)
     if index is None:
         return
-    appended = history[index + 1 :]
+    appended = [message for message in history[index + 1 :] if id(message) not in before]
     requests = [
         message for message in appended if isinstance(message, _messages.ModelRequest) and message.state == 'complete'
     ]
@@ -7640,6 +7641,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
 
         output_parts: list[_messages.ModelRequestPart] = []
         output_final_result: deque[result.FinalResult[NodeRunEndT]] = deque(maxlen=1)
+        # What the history held before the calls ran: only what's appended while they run is marked below.
+        history_before = {id(message) for message in ctx.state.message_history}
 
         try:
             # When `final_result` is set (schema-validated text or image output already won under
@@ -7684,7 +7687,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
             raise
 
-        _mark_appended_during_tool_calls(ctx.state.message_history, self.model_response)
+        _mark_appended_during_tool_calls(ctx.state.message_history, self.model_response, history_before)
         if output_final_result:
             final_result = output_final_result[0]
             self._next_node = self._handle_final_result(ctx, final_result, output_parts)

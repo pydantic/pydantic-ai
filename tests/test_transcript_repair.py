@@ -2101,7 +2101,6 @@ async def test_history_processor_output_repaired():
     )
 
 
-
 @dataclass
 class _AppendsBeforeTool(AbstractCapability[Any]):
     """Appends a user request to the run's history, `ctx.messages`, before the first call of `tool_name` runs (#18841)."""
