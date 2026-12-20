@@ -88,8 +88,8 @@ Commands run as an argument vector (no shell), so shell operators and
 redirection in the command string have no effect. Each command runs with stdin
 closed and with its own empty AWS config and credentials files in place of
 `~/.aws/config` and `~/.aws/credentials`, so `aws configure` reads and writes
-those throwaway files and its settings last for that one command. That
-directory is also the command's home directory, so the CLI doesn't load the
+those throwaway files and its settings last for that one command. Those
+files sit in a temporary directory that is also the command's home directory, so the CLI doesn't load the
 user's `~/.aws/cli/alias`, whose `!` aliases run a shell command, and a `~` in a
 file argument such as `fileb://~/data.bin` names that directory, not the user's
 home. Output is
