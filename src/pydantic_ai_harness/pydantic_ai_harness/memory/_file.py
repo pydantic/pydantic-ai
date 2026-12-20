@@ -186,6 +186,9 @@ class FileMemoryStore:
     def _confined(real_root: str, real_target: str, path: str) -> str:
         if not real_target.startswith(real_root.rstrip('/') + '/'):
             raise MemoryPathEscapeError(f'memory path {path!r} resolves outside the store directory')
+        # A symlink inside the store could lead into another namespace's files, which listings don't follow either.
+        if real_target != posixpath.join(real_root, path):
+            raise MemoryPathEscapeError(f'memory path {path!r} goes through a symlink in the store directory')
         return real_target
 
     @staticmethod
