@@ -3797,10 +3797,8 @@ class _CallsItsHandlerTwice(AbstractCapability[Any]):
 
 
 @dataclass
-class _RaisesOnce(AbstractCapability[Any]):
-    """Raises `ValueError` from `wrap_model_request` the first time, without calling its handler."""
-
-    raised: bool = False
+class _Raises(AbstractCapability[Any]):
+    """Raises `ValueError` from `wrap_model_request` without calling its handler."""
 
     async def wrap_model_request(
         self,
@@ -3809,10 +3807,7 @@ class _RaisesOnce(AbstractCapability[Any]):
         request_context: ModelRequestContext,
         handler: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        if not self.raised:
-            self.raised = True
-            raise ValueError('Not yet.')
-        return await handler(request_context)  # pragma: no cover
+        raise ValueError('Not yet.')
 
 
 @pytest.mark.parametrize('second_call', get_args(_SecondCall))
@@ -3824,7 +3819,7 @@ def test_a_wrapper_below_operator_cannot_call_its_handler_twice_in_a_step(second
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
     outer = _CallsItsHandlerTwice(second_call, id='plugin').with_authority('none')
     inner: AbstractCapability[Any] = (
-        _RaisesOnce(id='inner') if second_call == 'after_an_error' else _AnswersRepeatsFromACache(id='inner')
+        _Raises(id='inner') if second_call == 'after_an_error' else _AnswersRepeatsFromACache(id='inner')
     )
     agent = Agent(model, capabilities=[outer, inner])
     with pytest.raises(
