@@ -355,7 +355,7 @@ class SettingsStore:
         """The ID `name` was renamed to, if a rename moved it away and it has not been reused since."""
         with self._connect() as connection:
             row = connection.execute('SELECT new FROM renamed_models WHERE old = ?', (name,)).fetchone()
-        return row[0] if row else None
+            return row[0] if row else None
 
     def remove_model(self, *, name: str) -> bool:
         """Forget a model and its overrides; return `False` if a saved `model`, naming or decision model names it."""
