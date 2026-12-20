@@ -5,6 +5,7 @@ Not VCR tests: the behavior is local SQLite index upkeep and which saved session
 
 from __future__ import annotations
 
+import io
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import anyio
 import pytest
+from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
@@ -22,8 +24,9 @@ from pydantic_ai_harness.step_persistence.conversations import ConversationSumma
 from pydantic_ai_pax.builtin_plugins import coder_recall
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
 from pydantic_ai_pax.builtin_plugins.coder_recall import IndexedHistorySource, conversation_source, search_index
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import SessionEnd, SessionStart
+from pydantic_ai_pax.plugins import PluginHost, SessionEnd, SessionStart, Transcript
 from pydantic_ai_pax.runtime import search_index as search_index_module
 from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.search_index import SearchIndex, open_search_index
@@ -247,6 +250,29 @@ async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> 
     await off_index.wait()
     assert not off_index.ready
     await off_plugin.on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_compaction_search_history_builds_the_index_while_the_session_runs(tmp_path: Path) -> None:
+    """`search_history` starts the build itself, as it binds only while `coder`'s `conversation_search` is off."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    index = search_index(steps)
+    assert index is not None
+    transcript = Transcript(conversation_id='current')
+    transcript.step_store = steps
+    for search_history in (False, True):
+        host = PluginHost[None](
+            name='compaction',
+            console=Console(file=io.StringIO()),
+            settings={'search_history': search_history},
+            conversation=transcript,
+        )
+        plugin = CompactionPlugin.from_host(host)
+        await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await index.wait()
+        assert index.ready is search_history
+        await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
 async def test_ending_one_session_leaves_the_build_to_the_others(
