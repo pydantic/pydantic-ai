@@ -1640,8 +1640,9 @@ Sessions with no step records (imports that were never continued) are only reach
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
 saving `conversation_search=true` in `/plugins configure coder` opts in to searching across all models:
-in any repository once the index is built, and in this repository until then, and `conversation_search=false` omits the tool and its instructions. The setting is
-tagged `coder-session-recall`, so older builds ignore a saved setting without deleting it.
+in any repository once the index is built, and in this repository until then.
+`conversation_search=false` omits the tool and its instructions. The setting is tagged
+`coder-session-recall`, so older builds ignore a saved setting without deleting it.
 `open_stock_agent` has no session catalog or step store and leaves the tool out.
 
 `cache_notices=true` (the default) adds harness `WarnOnCacheBusts(warn=False)` beside `Coder` and
