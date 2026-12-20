@@ -2,8 +2,11 @@
 
 import io
 import os
+import sqlite3
 import stat
 import sys
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID
 
@@ -27,6 +30,7 @@ from pydantic_ai_pax.config.credential_store import (
     load_credentials,
     save_credentials,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.conftest import stored_accounts
 
 Vault = dict[tuple[str, str], str]
@@ -567,6 +571,65 @@ def test_locked_keyring_is_not_a_fallback(fallback: Path, monkeypatch: pytest.Mo
     assert not fallback.exists()
     with pytest.raises(KeyringLocked):
         load_credentials(fallback=fallback)
+
+
+def test_mixed_mode_saves_of_one_login_keep_one_copy(
+    vault: Vault, fallback: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A locked session's save makes an unlocked one's wait, so neither deletes the copy the other writes."""
+    save_credentials(fallback=fallback, value='old')
+    new_session()
+    get, write, connect = keyring.get_password, credential_store.write_private, sqlite3.connect
+    locked = threading.current_thread()
+    locking = threading.Event()
+    saving: list[Future[None]] = []
+
+    def locked_get(service: str, account: str) -> str | None:
+        if threading.current_thread() is locked:
+            raise NoKeyringError(NO_BACKEND)
+        return get(service, account)
+
+    def signal_connect(path: Path, *, timeout: float) -> sqlite3.Connection:
+        locking.set()
+        return connect(path, timeout=timeout)
+
+    def write_then_race(*, path: Path, value: str, replace: bool = True) -> None:
+        """Between the locked save's write and its delete, the unlocked session saves too."""
+        write(path=path, value=value, replace=replace)
+        if threading.current_thread() is locked:
+            monkeypatch.setattr(sqlite3, 'connect', signal_connect)
+            saving.append(pool.submit(save_credentials, fallback=fallback, value='unlocked'))
+            saving[0].add_done_callback(lambda _: locking.set())  # Not waiting fails at once, not at the timeout.
+            assert locking.wait(timeout=READINESS_WAIT_TIMEOUT)
+            assert not saving[0].done()
+
+    monkeypatch.setattr(keyring, 'get_password', locked_get)
+    monkeypatch.setattr(credential_store, 'write_private', write_then_race)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        save_credentials(fallback=fallback, value='locked')
+        saving[0].result(timeout=READINESS_WAIT_TIMEOUT)
+    assert list(fallback.parent.glob('credentials.*')) == [fallback.with_suffix('.enc')]
+    monkeypatch.setattr(keyring, 'get_password', get)
+    assert load_credentials(fallback=fallback) == 'unlocked'
+
+
+def test_a_plaintext_login_saved_during_a_migration_wins(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch, fallback: Path
+) -> None:
+    """A locked session saves a new login after this one read the older entry; the older entry is dropped, not moved."""
+    vault[LEGACY] = 'older'
+    get = keyring.get_password
+
+    def read_then_save(service: str, account: str) -> str | None:
+        value = get(service, account)
+        monkeypatch.setattr(keyring, 'get_password', get)
+        credential_store.write_private(path=fallback, value='newer')
+        return value
+
+    monkeypatch.setattr(keyring, 'get_password', read_then_save)
+    assert load_credentials(fallback=fallback) == 'newer'
+    assert LEGACY not in vault
+    assert load_credentials(fallback=fallback) == 'newer'
 
 
 def test_keyring_save_removes_plaintext_copy(vault: Vault, fallback: Path) -> None:
