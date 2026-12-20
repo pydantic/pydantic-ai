@@ -1427,7 +1427,7 @@ def _fingerprint(item: object) -> object:
 
 
 def _fingerprint_scalar(item: object) -> object:
-    """`_fingerprint` of a value with no parts: itself, a boolean only itself and all NaNs one key, as `says_the_same`."""
+    """`_fingerprint` of a value with no parts: itself, with a boolean only itself and all NaNs one, as `says_the_same`."""
     try:
         hash(item)
     except TypeError:
