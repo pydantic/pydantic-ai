@@ -707,6 +707,7 @@ async def test_remove_refuses_the_root_by_identity_when_resolve_keeps_the_spelli
         return self.absolute()
 
     monkeypatch.setattr(Path, 'resolve', keep_spelling)
+    assert (other_spelling / 'ws').resolve() == other_spelling / 'ws'
     for path in (other_spelling / 'ws', other_spelling / 'ws' / '..'):
         with pytest.raises(ValueError, match='workspace root'):
             await backend.remove(str(path))
