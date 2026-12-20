@@ -1498,17 +1498,20 @@ def _make_model_request_wrap(
             response = await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=handler)
         except SkipModelRequest as e:
             if handler.handed_on(e):
+                handler.hold_added(request_context)
                 raise
             raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
         except ModelRetry as e:
+            # The retry keeps the request's messages in history, with what the capability added to them.
+            handler.hold_added(request_context)
             if not handler.handed_on(e):
                 # The retry keeps the handler's response in history, so it can't have changed it either.
                 _check_handler_responses_unchanged(held, handler.returned)
-                handler.hold_unsent(request_context)
                 hold_feedback(e, held)
             raise
         if not any(response is returned for returned, _ in handler.returned):
             raise _writes_model_turn(held, "return a response from `wrap_model_request` other than its handler's")
+        handler.hold_added(request_context)
         _check_handler_responses_unchanged(held, handler.returned)
         return response
 
@@ -1519,7 +1522,9 @@ class _HeldHandler:
     """The handler a capability below `'operator'` gets in `wrap_model_request`, recording what it hands back.
 
     What the handler returned or raised is the model's or an inner capability's, not the capability's own, and what
-    the capability added to the request before calling it is held as `before_model_request`'s additions are.
+    the capability added to the request before calling it, or after it returned, is held as `before_model_request`'s
+    additions are: the request's messages are the run's history objects, so an edit after the request was sent is
+    still stored.
     """
 
     def __init__(
@@ -1530,6 +1535,10 @@ class _HeldHandler:
     ) -> None:
         self._held = held
         self._inner = inner
+        self._received = request_context
+        # The request context last handed to the handler, whose messages the run keeps.
+        self._sent: ModelRequestContext | None = None
+        # What the messages said before the capability ran, then after the handler last returned or raised.
         self._snapshot = snapshot_messages(request_context.messages)
         self._instructions = _InstructionsSaid.of(request_context)
         # Each response with a copy of it, so a change made to it in place isn't taken for the handler's.
@@ -1540,19 +1549,36 @@ class _HeldHandler:
     async def __call__(self, request_context: ModelRequestContext) -> ModelResponse:
         hold_added_messages(request_context.messages, self._snapshot, *self._held)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
+        self._sent = request_context
         try:
             response = await self._inner(request_context)
         except BaseException as e:
             self._raised.append((e, _what_it_says(e, copy=True)))
             raise
+        finally:
+            # What the model, or an inner capability, did to the messages isn't this capability's.
+            self._snapshot = snapshot_messages(self._messages(request_context))
         self.returned.append((response, copy_said(response)))
         return response
 
-    def hold_unsent(self, request_context: ModelRequestContext) -> None:
-        """Hold what the capability added to the request before raising without calling the handler, which the retry keeps."""
-        if not self.returned and not self._raised:
+    def _messages(self, sent: ModelRequestContext) -> list[ModelMessage]:
+        """The messages of the request context the capability received and of the one it handed on, each once."""
+        messages = self._received.messages
+        if sent.messages is messages:
+            return messages
+        received = {id(message) for message in messages}
+        return [*messages, *(message for message in sent.messages if id(message) not in received)]
+
+    def hold_added(self, request_context: ModelRequestContext) -> None:
+        """Hold what the capability added to the request since the handler last returned, or since it got the request.
+
+        Without a call to the handler, which a retry it raises skips, the request's instructions are checked too.
+        """
+        if self._sent is None:
             hold_added_messages(request_context.messages, self._snapshot, *self._held)
             _check_instructions_unchanged(self._held, self._instructions, request_context)
+        else:
+            hold_added_messages(self._messages(self._sent), self._snapshot, *self._held)
 
     def handed_on(self, error: BaseException) -> bool:
         """Whether `error` is one the handler raised, unchanged."""
@@ -2104,22 +2130,30 @@ async def _after_model_request_held(
 ) -> ModelResponse:
     """`capability`'s `after_model_request`, held to its authority when that's below `'operator'`.
 
-    It can't replace the response, change its parts in place or skip with a response of its own, and its `ModelRetry`
-    feedback is its own text.
+    It can't replace the response, change its parts in place or skip with a response of its own, its `ModelRetry`
+    feedback is its own text, and what it adds to the request's messages, the run's history objects, is held as if it
+    had enqueued it.
     """
     held = _held_to_ceiling(cap_ctx, 'after_model_request')
     if held is None or type(capability).after_model_request is AbstractCapability.after_model_request:
         return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     said = copy_said(response)
+    snapshot = snapshot_messages(request_context.messages)
     try:
         returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
+    except RetryModelRequest:
+        # The next attempt starts from the request's messages as the hook left them.
+        hold_added_messages(request_context.messages, snapshot, *held)
+        raise
     except ModelRetry as e:
-        # The retry keeps the response in history, so it can't have changed it either.
+        # The retry keeps the request and the response in history, so it can't have changed either.
+        hold_added_messages(request_context.messages, snapshot, *held)
         _check_handler_responses_unchanged(held, [(response, said)], 'in `after_model_request`')
         hold_feedback(e, held)
         raise
+    hold_added_messages(request_context.messages, snapshot, *held)
     # A durable hook's return comes back through its engine as a new object, so what the model reads is compared.
     if returned is not response and not says_the_same(returned, said):
         raise _writes_model_turn(held, 'return a different response from `after_model_request`')

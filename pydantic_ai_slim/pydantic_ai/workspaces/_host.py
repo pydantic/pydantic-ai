@@ -14,6 +14,7 @@ from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from importlib.metadata import version
+from os import PathLike, fspath
 from pathlib import Path
 from typing import ClassVar, NoReturn, cast
 
@@ -39,7 +40,7 @@ from .protocol import (
     validate_timeout,
 )
 
-__all__ = ('HostWorkspaceBackend',)
+__all__ = ('HostWorkspaceBackend', 'host_realpath')
 
 _MAX_CAPTURE_BYTES = 10 * 1024 * 1024
 """Ceiling on the combined stdout and stderr a single command may produce."""
@@ -156,12 +157,15 @@ def _is_dir_or_ancestor(target: Path, directory: Path) -> bool:
     return any(os.path.samestat(target_stat, candidate.stat()) for candidate in (directory, *directory.parents))
 
 
-def _realpath(path: str) -> str:
-    """`os.path.realpath`, except that on Windows a symlink to a network share is not followed past its target.
+def host_realpath(path: str | PathLike[str]) -> str:
+    """`os.path.realpath`, except that on Windows a symlink from a local drive to a network share stops at its target.
 
-    Following it would make Windows connect to the share, which can send the user's credentials to its host.
+    Following such a link would make Windows connect to the share, which can send the user's credentials to its host.
+    The result is then the share path joined with the rest of `path`, unresolved, so that part may still hold links.
+    Raises `OSError` past 40 links on the way, where `os.path.realpath` would not. Elsewhere it is `os.path.realpath`.
     """
-    return (os.name == 'nt' and _share_target(path)) or os.path.realpath(path)
+    raw = fspath(path)
+    return (os.name == 'nt' and _share_target(raw)) or os.path.realpath(raw)
 
 
 def _share_target(path: str) -> str | None:
@@ -169,7 +173,7 @@ def _share_target(path: str) -> str | None:
 
     `None` when none does, or when `path` is on a share already, which resolving it connects to anyway.
     """
-    drive, rest = ntpath.splitdrive(ntpath.normpath(path))
+    drive, rest = ntpath.splitdrive(os.path.abspath(path))
     if not _LOCAL_DRIVE.fullmatch(drive):
         return None
     # Components still to walk, last first, so each step pops in constant time.
@@ -271,7 +275,7 @@ class HostWorkspaceBackend(
         path so aliases share a lock; an entry lives only while someone holds or waits on it.
         Several files are locked in order of their keys, so two calls on the same files can't deadlock.
         """
-        keys = sorted({await run_in_executor(_realpath, path) for path in paths})
+        keys = sorted({await run_in_executor(host_realpath, path) for path in paths})
         entries = [self._file_locks.setdefault(key, _FileLock()) for key in keys]
         for entry in entries:
             entry.users += 1
@@ -447,7 +451,7 @@ class HostWorkspaceBackend(
     async def realpath(self, path: str) -> str:
         def resolve() -> str:
             self._ensure_alive()
-            return _realpath(str(self._path(path)))
+            return host_realpath(str(self._path(path)))
 
         return await run_in_executor(resolve)
 

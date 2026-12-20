@@ -77,7 +77,13 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    WindowsWorkspaceBackend,
+    WorkspaceBackend,
+    WorkspaceRef,
+    host_realpath,
+)
 from pydantic_ai.workspaces._authority_paths import authority_layer
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
@@ -1091,14 +1097,17 @@ def global_files_authority(
 
 
 def _readings(path: Path) -> list[Path]:
-    """`path` in every way it can be read: as written, with `..` collapsed, and where its links lead."""
-    # The workspace collapses `..` before following links, while `resolve` follows them first: keep both readings.
+    """`path` in every way it can be read: as written, with `..` collapsed, and where its links lead.
+
+    A Windows link to a network share is not followed past its target, as in `_resolved`.
+    """
+    # The workspace collapses `..` before following links, while resolving follows them first: keep both readings.
     normalized = Path(os.path.normpath(path))
     readings = [path, normalized]
     for reading in (path, normalized):
-        # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
-        with suppress(OSError, RuntimeError):
-            readings.append(reading.resolve())
+        # A path that cannot be resolved, as past too many links, counts as written.
+        with suppress(OSError):
+            readings.append(Path(host_realpath(reading)))
     return readings
 
 
@@ -1151,10 +1160,10 @@ def _submodule_paths(working_dir: Path) -> list[str]:
 
 
 def _resolved(path: Path) -> Path | None:
-    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
+    """`path` resolved without following Windows symlinks to network shares; `None` when it cannot be."""
     resolved = None
-    with suppress(OSError, RuntimeError):
-        resolved = path.resolve()
+    with suppress(OSError):
+        resolved = Path(host_realpath(path))
     return resolved
 
 
