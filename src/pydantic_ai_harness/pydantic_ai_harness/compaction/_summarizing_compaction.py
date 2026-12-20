@@ -252,6 +252,79 @@ def _writes_text(model: AbstractModel) -> bool:
     return not isinstance(model, Model) or model.profile.get('supports_text_output', True)
 
 
+_REQUIREMENTS_HEADING_RE = re.compile(r'^##\s+Requirements\s*$', re.IGNORECASE | re.MULTILINE)
+_NEXT_HEADING_RE = re.compile(r'^##\s+', re.MULTILINE)
+
+
+def _extract_requirements_section(summary: str) -> tuple[int, int, list[str]] | None:
+    """Return `(content_start, section_end, bullets)` for `## Requirements`, or `None` if absent."""
+    heading = _REQUIREMENTS_HEADING_RE.search(summary)
+    if heading is None:
+        return None
+    content_start = heading.end()
+    next_heading = _NEXT_HEADING_RE.search(summary, content_start)
+    section_end = next_heading.start() if next_heading is not None else len(summary)
+    section_text = summary[content_start:section_end]
+    bullets = [line.strip() for line in section_text.splitlines() if re.match(r'^[-*]\s+', line.strip())]
+    return content_start, section_end, bullets
+
+
+def _normalize_requirement(bullet: str) -> str:
+    text = re.sub(r'^[-*]\s+', '', bullet.strip())
+    return re.sub(r'\s+', ' ', text).lower()
+
+
+def _user_text_after_summary(messages: Sequence[ModelMessage]) -> str:
+    """Collect plain user prompt text from messages after the latest summary part."""
+    start = 0
+    for idx, message in enumerate(messages):
+        if isinstance(message, ModelRequest) and any(is_summary_part(part) for part in message.parts):
+            start = idx + 1
+    chunks: list[str] = []
+    for message in messages[start:]:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, UserPromptPart) and not is_summary_part(part):
+                text = user_prompt_text(part)
+                if text:
+                    chunks.append(text.lower())
+    return '\n'.join(chunks)
+
+
+def _preserve_requirements(previous_summary: str, new_summary: str, messages: Sequence[ModelMessage]) -> str:
+    """Carry over any `## Requirements` bullets dropped during an incremental summary update."""
+    old_section = _extract_requirements_section(previous_summary)
+    if old_section is None or not old_section[2]:
+        return new_summary
+
+    new_section = _extract_requirements_section(new_summary)
+    new_normalized = {_normalize_requirement(b) for b in new_section[2]} if new_section is not None else set()
+    later_user_text = _user_text_after_summary(messages)
+
+    missing: list[str] = []
+    for bullet in old_section[2]:
+        norm = _normalize_requirement(bullet)
+        if not norm or norm in new_normalized:
+            continue
+        if norm in later_user_text:
+            continue
+        missing.append(bullet)
+
+    if not missing:
+        return new_summary
+
+    appended = '\n'.join(missing)
+    if new_section is not None:
+        _, section_end, _ = new_section
+        before = new_summary[:section_end].rstrip()
+        after = new_summary[section_end:]
+        sep = '\n\n' if after else ''
+        return f'{before}\n{appended}{sep}{after}'
+
+    return f'{new_summary.rstrip()}\n\n## Requirements\n{appended}\n'
+
+
 def _non_empty_summary(text: str) -> str:
     """The summary without surrounding whitespace, retried when nothing is left.
 
@@ -908,6 +981,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         # A durable engine replays the time with the text, so the summary's metadata, which later requests
         # and tools are keyed on, is the same on a retry. A result recorded before the time was kept is a `str`.
         summary, created_at = (written, None) if isinstance(written, str) else (written.text, written.created_at)
+        if previous_summary is not None:
+            summary = _preserve_requirements(previous_summary, summary, to_summarize)
         summary = bridge_summary(self, summary, messages, ctx)
 
         # The summary is model-written text standing in for the turns it replaced, so it is a `CompactionPart` in a
