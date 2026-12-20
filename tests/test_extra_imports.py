@@ -10,6 +10,8 @@ distributions' metadata, so each CI leg checks the SDK versions it installs: the
 It checks module-level imports outside `if TYPE_CHECKING:` and outside a `try` that carries on when the import fails.
 A module passes when an extra that requires one of the packages it imports installs all of them. A module that imports
 a package this environment doesn't install is left to an environment that does.
+
+Not a VCR test: it reads the modules' source and the installed distributions' metadata, and sends no request.
 """
 
 from __future__ import annotations
