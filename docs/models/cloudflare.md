@@ -287,8 +287,8 @@ as ordinary values; use the distribution result types for estimates and forecast
 | Control | Applies to | Meaning |
 | --- | --- | --- |
 | `kind='duration'` | Numeric durations | Distinguish a numeric duration from a number; other native kinds follow the Python type. |
-| `unit` | Numbers, durations, number lists, numeric estimates, forecasts | Unit label. Duration units: seconds, minutes, hours, days, weeks, months, years. |
-| `integer` | Scalar numbers, numeric durations | Integer precision; inferred for `int`. |
+| `unit` | Numbers, durations, lists, estimates, forecasts | Unit label. Duration units: seconds, minutes, hours, days, weeks, months, years. |
+| `integer` | Scalar numbers, numeric durations, number lists | Integer precision; inferred for `int`. |
 | `decimals` | Numbers, durations, number lists | Zero to six decimal places. Integer precision permits zero decimal places. |
 | `min`, `max` | Estimates, forecasts | Required bounds, with `min < max`. Date estimates take Python `date` bounds. |
 | `step` | Estimates, forecasts | Positive grid spacing; dates also accept `'month'` or `'year'`. Numeric date spacing is in days. |

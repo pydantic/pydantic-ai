@@ -831,12 +831,12 @@ def _allowed_controls(kind: str, spec: dict[str, JsonValue], result_type: JsonVa
     """The `ClairicField` controls that Cloudflare accepts on a field of this native kind."""
     allowed = {'kind'}
     number_list = kind == 'list' and spec['items'] == 'number'
-    if kind in ('number', 'duration', 'forecast') or result_type == 'number-estimate' or number_list:
+    # The input schema documents `unit` for number, compute, duration, list, estimate and forecast fields, and
+    # `integer` for number, compute, duration and number lists: every list kind and both estimate result types count.
+    if kind in ('number', 'duration', 'forecast', 'estimate', 'list'):
         allowed.add('unit')
-    if kind in ('number', 'duration'):
+    if kind in ('number', 'duration') or number_list:
         allowed.update(('integer', 'decimals'))
-    if number_list:
-        allowed.add('decimals')
     # Cloudflare rejects `null_threshold` on text and number fields ("unknown options"), checked live on 2026-12-11
     # and as its input schema documents: https://developers.cloudflare.com/workers-ai/models/clairic/schema-input.json
     if kind in ('date', 'time', 'datetime', 'duration'):

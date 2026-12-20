@@ -1216,7 +1216,6 @@ async def test_native_field_controls(kind: str, controls: dict[str, JsonValue]):
         ({'type': 'number'}, {'unit': 1}, '`ClairicField.unit` must be a string'),
         ({'type': 'number'}, {'kind': 'duration', 'unit': 'fortnights'}, 'Invalid duration unit'),
         ({'type': 'string', 'format': 'duration'}, {'unit': 'months'}, 'Use seconds for `timedelta` field'),
-        ({'type': 'array', 'items': {'type': 'number'}}, {'integer': True}, 'Incompatible `ClairicField` controls'),
         ({'type': 'array', 'items': {'type': 'string'}}, {'decimals': 2}, 'Incompatible `ClairicField` controls'),
         (
             {'type': 'array', 'items': {'type': 'number'}},
@@ -1391,6 +1390,36 @@ def live_model(
         http_client=http_client,
     )
     return CloudflareClairicModel(model_name, provider=provider)
+
+
+@pytest.mark.vcr()
+async def test_live_unit_on_text_list():
+    class Output(BaseModel):
+        tags: Annotated[list[str], ClairicField(unit='USD')]
+
+    result = await Agent(live_model(), output_type=Output).run('Tags: red, blue.')
+    assert result.output.tags == ['red', 'blue']
+
+
+@pytest.mark.vcr()
+async def test_live_unit_on_date_estimate():
+    class Output(BaseModel):
+        when: Annotated[
+            ClairicDateEstimate,
+            ClairicField(min=date(2026, 1, 1), max=date(2027, 1, 1), step='month', unit='USD'),
+        ]
+
+    result = await Agent(live_model(), output_type=Output).run('Payment dates range over early 2026.')
+    assert result.output.when.value == date(2026, 5, 1)
+
+
+@pytest.mark.vcr()
+async def test_live_integer_on_float_list():
+    class Output(BaseModel):
+        amounts: Annotated[list[float], ClairicField(integer=True)]
+
+    result = await Agent(live_model(), output_type=Output).run('Amounts: 3, 5.')
+    assert result.output.amounts == [3, 5]
 
 
 @pytest.mark.vcr()

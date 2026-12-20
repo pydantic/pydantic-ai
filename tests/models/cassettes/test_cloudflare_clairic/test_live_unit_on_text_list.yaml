@@ -1,0 +1,87 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "217"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clairic
+        state: "Tags: red, blue."
+        fields:
+          tags:
+            type: list
+            items: text
+            unit: USD
+            nullable: false
+            instructions: "Field: tags"
+        options:
+          return_state_text: true
+          include_quantiles: false
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clairic-27b
+          answers:
+            tags:
+              type: list
+              value:
+              - red
+              - blue
+              confidences:
+              - 0.99925558655306
+              - 0.9998808003400506
+              confidence: 0.9991263516894188
+              valid: true
+              complete: true
+              p_null: 0.000031201873248761586
+              p_null_method: first_item_null_probability
+              p_nulls:
+              - 0.000031201873248761586
+              - 0.00003535625324942473
+              log_probability: -0.0008740301636862569
+              confidence_method: ar_sequence_probability
+              spans:
+              - - 6
+                - 9
+              - - 11
+                - 15
+          truncated: false
+          usage:
+            state_tokens: 6
+            image_tokens: 0
+            schema_tokens: 521
+            input_tokens: 563
+            output_tokens: 18
+            passes: 4
+          state_text: "Tags: red, blue."
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-20T01:05:14.605225+00:00

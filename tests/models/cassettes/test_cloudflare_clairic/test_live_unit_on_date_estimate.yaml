@@ -1,0 +1,76 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "351"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clairic
+        state: Payment dates range over early 2026.
+        fields:
+          when:
+            type: estimate
+            max: 2027-01-01
+            min: 2026-01-01
+            step: month
+            unit: USD
+            nullable: false
+            instructions: |-
+              Field: when
+
+              Native date distribution. Configure date bounds with `ClairicField`.
+        options:
+          return_state_text: true
+          include_quantiles: false
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clairic-27b
+          answers:
+            when:
+              type: estimate
+              value: 2026-05-01
+              mean: 2026-05-01
+              median: 2026-04-01
+              p10: 2026-02-01
+              p90: 2026-08-01
+          truncated: false
+          usage:
+            state_tokens: 11
+            image_tokens: 0
+            schema_tokens: 255
+            input_tokens: 266
+            output_tokens: 0
+            passes: 1
+          state_text: Payment dates range over early 2026.
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-20T01:06:35.464611+00:00
