@@ -2503,8 +2503,9 @@ def _mark_appended_during_tool_calls(
     """Mark the requests appended to the history while `response`'s tool calls ran as written at a pause.
 
     A tool or tool hook can append to `ctx.messages`, which puts a request between the response and the request that
-    will hold its calls' results. Marked, a run restarted from a history that ends there runs the calls, as this run
-    did, and a run resuming a deferred pause pauses again, rather than closing the calls out as a new message would.
+    will hold its calls' results. Marked, a run restarted from a history that ends there runs the calls (and their
+    hooks, so a hook that appended does so again), and a run resuming a deferred pause pauses again, rather than
+    closing the calls out as a new message would.
     Only messages not in the history before the calls ran (`before`, their ids) are marked, so a caller's own messages
     are left unchanged. A history a hook rewrote some other way, such as by appending a response, is left as it is.
     """

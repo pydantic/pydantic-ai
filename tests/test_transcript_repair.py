@@ -2120,7 +2120,8 @@ async def test_restarting_from_history_stored_after_a_tool_hook_appended_runs_th
     """A request appended to `ctx.messages` while the tools ran doesn't close their calls out on a restart (#18841).
 
     Stored at the node boundary after the tools ran, before their results were, the history ends on the appended
-    request. Restarted from it, the run runs the calls again and sends what the original run sent next.
+    request. Restarted from it, the run runs the calls again: without the hook it sends what the original run sent
+    next, and with it the hook appends once more.
     """
     received: list[list[ModelMessage]] = []
     tool_runs = 0
@@ -2165,6 +2166,16 @@ async def test_restarting_from_history_stored_after_a_tool_hook_appended_runs_th
         for message in received[0]
         for part in message.parts
     )
+
+    # Restarted by the same agent, the call's hook runs again with it and appends a second time.
+    received.clear()
+    restarted = await make_agent(_AppendsBeforeTool()).run(message_history=stored)
+
+    assert restarted.output == 'done'
+    assert tool_runs == 3
+    sent = _sent(received[0])
+    assert sorted(sent) == sorted([*_sent(original_second_call), ('UserPromptPart', 'APPENDED')])
+    assert sent.count(('UserPromptPart', 'APPENDED')) == 2
 
 
 async def test_resuming_a_deferred_pause_after_a_tool_hook_appended_pauses_again():
