@@ -315,6 +315,29 @@ async def test_caller_built_legacy_client_keeps_its_own_timeouts(allow_model_req
     assert timeouts == [{'connect': 5, 'read': 600, 'write': 600, 'pool': 600}]
 
 
+async def test_caller_built_legacy_client_status_error(allow_model_requests: None):
+    """A status error a legacy HTTPX client raises, as a retrying transport does, raises its status's error category.
+
+    google-genai wraps it in an `APIConnectionError`, as it does HTTPX2's. Not recorded: an API answers with a
+    response, and only a transport raises the status error.
+    """
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        response = httpx.Response(429, json={'error': {'message': 'slow down'}}, request=request)
+        raise httpx.HTTPStatusError('Client error 429', request=request, response=response)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    client = Client(api_key='test-key', http_options=HttpOptions(httpx_async_client=http_client))
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(client=client))
+
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await model_request(model, [ModelRequest.user_text_prompt('hello')])
+
+    error = exc_info.value
+    assert isinstance(error, ModelHTTPError)
+    assert (error.status_code, error.body) == (429, {'error': {'message': 'slow down'}})
+
+
 def test_google_genai_3_leaves_the_timeout_to_the_sdk(monkeypatch: pytest.MonkeyPatch):
     """On google-genai 3.x, which sends HTTPX2's own `USE_CLIENT_DEFAULT`, the model adds no timeout for a caller's `Client`.
 

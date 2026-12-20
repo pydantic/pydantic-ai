@@ -199,6 +199,13 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
 
 
+_NESTED_AUTHORITY_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_nested_file_authority'
+"""The DBOS patch step that gates `RepoContext`'s nested-file authority, which a durable run records."""
+
+_NESTED_AUTHORITY_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_nested_file_authority'
+"""The step AWS Lambda, Absurd and pgtask record the same patch as."""
+
+
 COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
 """The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
 SKILLS_NAME_CLASH_STEP = 'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash'
@@ -1151,10 +1158,17 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
             streams=True,
-            # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls.
+            # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls,
+            # and `RepoContext` asks its own after the first three workspace calls.
             # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
             # the launcher, which would record a timing-dependent number of steps (#18452).
-            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', SKILLS_NAME_CLASH_STEP, *_workspace_steps(55)),
+            dbos=(
+                'DBOS.patch-pydantic_ai_harness.coder.bundled_skills',
+                SKILLS_NAME_CLASH_STEP,
+                *_workspace_steps(3),
+                _NESTED_AUTHORITY_PATCH_STEP,
+                *_workspace_steps(52),
+            ),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
                 *('capability__workspace__call',) * 30,
@@ -1175,7 +1189,9 @@ CASES: dict[str, CapabilityCase] = {
             aws_lambda=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
-                *('capability__workspace.call',) * 9,
+                *('capability__workspace.call',) * 3,
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 6,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1187,7 +1203,9 @@ CASES: dict[str, CapabilityCase] = {
             absurd=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
-                *('capability__workspace.call',) * 9,
+                *('capability__workspace.call',) * 3,
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 6,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1199,7 +1217,9 @@ CASES: dict[str, CapabilityCase] = {
             pgtask=(
                 'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
                 LAMBDA_SKILLS_NAME_CLASH_STEP,
-                *('capability__workspace.call',) * 9,
+                *('capability__workspace.call',) * 3,
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 6,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
                 'function_toolset__file_system.call_tool:edit_file',
@@ -1463,34 +1483,42 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per workspace root'),
         build=_repo_context,
         calls=CALLS['RepoContext'],
-        # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files.
+        # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The
+        # nested file costs a `realpath` of itself, the authority of the file it resolves to, and a `stat` of
+        # `src/.git` to tell a submodule or clone apart.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(27),
+            dbos=('capability__workspace.call', _NESTED_AUTHORITY_PATCH_STEP, *_workspace_steps(29)),
             temporal=(
                 *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
-                *('capability__workspace__call',) * 7,
+                *('capability__workspace__call',) * 10,
             ),
             prefect=(
                 *('Capability: workspace.call',) * 16,
                 'Call Tool: read_file',
-                *('Capability: workspace.call',) * 7,
+                *('Capability: workspace.call',) * 10,
             ),
             aws_lambda=(
-                *('capability__workspace.call',) * 16,
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 15,
                 'function_toolset__file_system.call_tool:read_file',
-                *('capability__workspace.call',) * 7,
+                *('capability__workspace.call',) * 10,
             ),
             absurd=(
-                *('capability__workspace.call',) * 16,
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 15,
                 'function_toolset__file_system.call_tool:read_file',
-                *('capability__workspace.call',) * 7,
+                *('capability__workspace.call',) * 10,
             ),
             pgtask=(
-                *('capability__workspace.call',) * 16,
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 15,
                 'function_toolset__file_system.call_tool:read_file',
-                *('capability__workspace.call',) * 7,
+                *('capability__workspace.call',) * 10,
             ),
         ),
     ),

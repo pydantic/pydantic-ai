@@ -93,7 +93,6 @@ from ..messages import (
 )
 from ..models import (
     ModelRequestParameters,
-    _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
     _download_item,  # pyright: ignore[reportPrivateUsage]
     _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
 )
@@ -721,6 +720,7 @@ async def _seed_request_parts(
                 | ModelSettingsDeltaPart()
                 # Rendered into the parts below by `wrap_seeded_system_prompts` before seeding.
                 | CapabilityPart()
+                | CompactionPart()
             ):
                 # System prompts are seeded through session instructions, and tool-availability news
                 # from a prior standard run is stale here: the session advertises its own tools.
@@ -733,9 +733,6 @@ async def _seed_request_parts(
                         await seed_user_content(part=part, provider_name=provider_name, supports_images=supports_images)
                     )
                 )
-            case CompactionPart():
-                if part.content:
-                    parts.append(genai_types.Part(text=_conversation_summary_text(part.content)))
             case SpeechPart():
                 parts.extend(_seed_speech_parts(part, provider_name=provider_name, supports_audio=supports_audio))
             case ToolReturnPart():
