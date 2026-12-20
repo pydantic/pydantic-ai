@@ -9750,7 +9750,7 @@ async def test_agent_realtime_session_approved_tool_that_raises_records_who_appr
     def pay() -> str:
         raise ValueError('boom')
 
-    def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
         ids = [call.tool_call_id for call in requests.approvals]
         return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
 
