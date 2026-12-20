@@ -367,6 +367,28 @@ async def test_duplicate_model_refuses_taken_names_and_creates_nothing(
     assert 'chain:team' not in context.store.models()
 
 
+async def test_duplicate_model_name_taken_at_save_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+
+    def taken(*, name: str, settings: dict[str, JsonValue] | None = None) -> None:
+        raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
+
+    monkeypatch.setattr(context.store, 'add_model', taken)
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
+        choices=[],
+        texts=[typed('openai:copy')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'already has a saved entry or settings. Nothing was changed.' in result
+    assert 'openai:copy' not in context.store.models()
+    assert context.store.model_settings('openai:source') == {'max_tokens': 64}
+
+
 @pytest.mark.parametrize('answer', [TextInputResult(cancelled=True), typed('')])
 async def test_duplicate_model_cancel_creates_nothing(tmp_path: Path, answer: TextInputResult) -> None:
     context, _ = make_context(tmp_path)
