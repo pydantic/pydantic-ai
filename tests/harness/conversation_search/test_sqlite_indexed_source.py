@@ -833,6 +833,18 @@ class TestStoredMessages:
         assert 'the shared HERON question' in rendered
         assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words = 'stale'") == [(0,)]
 
+    async def test_a_message_holding_the_same_part_twice_is_found_as_the_scan_finds_it(self, tmp_path: Path) -> None:
+        memory = InMemoryStepStore()
+        sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
+        part = UserPromptPart(content='the repeated EMU note')
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', [ModelRequest(parts=[part, part]), _reply('noted')], minute=1)
+
+        expected = _excerpts(await _search(_toolset(memory, context_lines=0), 'emu'))
+
+        assert _excerpts(await _search(_toolset(sqlite, context_lines=0), 'emu')) == expected
+        assert expected
+
     async def test_a_part_too_large_to_keep_is_decoded_again(self, tmp_path: Path) -> None:
         """A message whose compaction note is removed is put together again, and a large part comes from the store."""
         memory = InMemoryStepStore()
@@ -1170,6 +1182,32 @@ class TestStoredMessages:
         assert _rows(database, format_sql) == previous
         after = {row[0]: row[1] for row in _rows(database, 'SELECT sha256, hash FROM conversation_search_stored')}
         assert {sha256: after.get(sha256) for sha256 in before} == before
+
+    async def test_a_run_loaded_while_another_release_takes_the_index_over_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the first NUMBAT note')], minute=1)
+        assert 'NUMBAT' in await _search(_toolset(store), 'numbat')
+        format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
+        ours = _rows(database, format_sql)
+        await _seed_run(store, 'r2', [_user('the second NUMBAT note')], minute=2)
+
+        async def take_over() -> None:
+            # What a process on a release that serializes messages differently does when it finds this format.
+            await _write(database, 'DELETE FROM conversation_search_stored')
+            await _write(database, "UPDATE conversation_search_meta SET value = 'other' WHERE key = 'format'")
+
+        _interleave(monkeypatch, 'BEGIN IMMEDIATE', take_over)
+        source = _toolset(store)
+        await _search(source, 'numbat')
+
+        # The run loaded under the other release's keys is left stale, not recorded under this format.
+        assert _rows(database, "SELECT run_id FROM conversation_search_runs WHERE run_id = 'r2'") == []
+        # The next search takes the index back and records it.
+        assert 'the second NUMBAT note' in await _search(source, 'numbat')
+        assert _rows(database, format_sql) == ours
 
     async def test_parts_that_differ_only_in_key_order_are_told_apart(self, tmp_path: Path) -> None:
         """Reordered tool-call arguments hash differently, as in the scan, so neither copy hides the other."""
