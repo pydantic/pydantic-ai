@@ -584,6 +584,15 @@ class TestLocalSocketPeerNetwork:
             async with LocalSocketPeerNetwork(group / 'above' / 'peers').join(handle='alice'):
                 raise AssertionError('joined')  # pragma: no cover
 
+    async def test_a_link_to_a_wider_directory_is_not_the_group_directory(self, group: Path) -> None:
+        wide = group / 'wide'
+        wide.mkdir(mode=0o755)
+        (wide / 'peers').symlink_to('.')
+        with pytest.raises(UserError, match='0700'):
+            async with LocalSocketPeerNetwork(wide / 'peers').join(handle='alice'):
+                raise AssertionError('joined')  # pragma: no cover
+        assert names(wide) == ['peers']
+
     async def test_a_symlink_with_another_hard_link_is_not_followed(self, group: Path) -> None:
         victim = group / 'victim'
         victim.mkdir(mode=0o700)

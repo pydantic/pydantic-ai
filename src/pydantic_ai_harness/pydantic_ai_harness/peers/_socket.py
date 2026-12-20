@@ -347,7 +347,7 @@ def open_group_directory(directory: Path) -> int:
     name is created with mode 0700 and read again. A symlink is followed by the walk, never by the kernel, and only
     when you or root own it and nothing else links to it. Every directory passed through must be owned by you or
     root and closed to others, apart from a root-owned sticky one, so none can be swapped once it is accepted. The
-    group directory must be yours and mode 0700; its mode is never changed.
+    group directory, whatever name or link reached it, must be yours and mode 0700; its mode is never changed.
     """
     names = list(reversed(directory.parts[1:]))
     if not names:
@@ -364,6 +364,10 @@ def open_group_directory(directory: Path) -> int:
                 raise UserError(
                     f'Peer directory {directory} passes through too many symlinks, or entries that keep changing.'
                 )
+        final = os.open('.', _TRAVERSE, dir_fd=fd)
+        os.close(fd)
+        fd = final
+        check_directory(os.fstat(fd), directory.name, directory, group=True)
     except OSError as error:
         os.close(fd)
         raise UserError(f'Peer directory {directory} cannot be checked: {error.strerror}.') from error
