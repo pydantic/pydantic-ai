@@ -288,8 +288,14 @@ _MAX_PARTS = 20_000
 _PART_KEY_CHARS = 16
 """Hex characters of each part hash the index keeps: 64 bits, so two distinct parts share one only by chance."""
 
-_MAX_LAYOUTS = 20_000
-"""How many decoded messages one source can put together again from its kept parts, without reading them."""
+_MAX_LAYOUTS = 500_000
+"""How many part keys the layouts one source keeps hold in total, to put decoded messages together again.
+
+Counted in parts, not messages: a request that collects a part per event holds thousands of them.
+"""
+
+_PartKey = tuple[str, bytes]
+"""A decoded part's cache key: its message's kind and a digest of the part's stored JSON, not the JSON itself."""
 
 _PREPARE_BATCH = 200
 """How many stored messages one write of a first index derives, so each write transaction stays short."""
@@ -325,7 +331,7 @@ class _Keys:
     """What the record rebuild and the index need of one message, derived once per stored message."""
 
     hash: str
-    """Its `message_hash`."""
+    """A key equal for two messages exactly when their `message_hash` is, but not that value itself; see `_keys`."""
     parts: tuple[str, ...]
     """Its `part_hashes`."""
     deltas: tuple[str, ...]
@@ -518,10 +524,12 @@ class _StoredRecords:
         """The words of the messages the current load decoded, so a new document is not decoded twice."""
         self.fresh_keys: dict[str, _Keys] = {}
         """The keys of the messages the latest decode found, which its caller takes out as it reads them."""
-        self._parts: OrderedDict[tuple[str, str], _Part] = OrderedDict()
-        self._assembled: dict[int, tuple[_Keys, list[str], ModelMessage, list[tuple[str, str]]]] = {}
-        self._layouts: OrderedDict[str, tuple[ModelMessage, list[tuple[str, str]]]] = OrderedDict()
+        self._parts: OrderedDict[_PartKey, _Part] = OrderedDict()
+        self._assembled: dict[int, tuple[_Keys, list[str], ModelMessage, list[_PartKey]]] = {}
+        self._layouts: OrderedDict[str, tuple[ModelMessage, list[_PartKey]]] = OrderedDict()
         """Each recently decoded message without its parts, and its parts' keys, to put it together again."""
+        self._layout_parts = 0
+        """How many part keys `_layouts` holds, as `_MAX_LAYOUTS` counts them."""
 
     def forget(self) -> None:
         """Drop what is kept in memory between loads; `conversation_search_stored` keeps the keys."""
@@ -534,6 +542,7 @@ class _StoredRecords:
         self.fresh_keys.clear()
         self._parts.clear()
         self._layouts.clear()
+        self._layout_parts = 0
 
     def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool) -> list[list[_Item]]:
         """The run's `complete` snapshots as items, oldest first, skipping a snapshot that does not decode.
@@ -578,7 +587,7 @@ class _StoredRecords:
             if not full:
                 # Not stored once, so its words are only kept for this load.
                 self._record(sha256, message)
-                self._layouts.pop(sha256, None)
+                self._drop_layout(sha256)
             keys = self._keys.get(sha256) or self._remember(sha256, self.fresh_keys.pop(sha256, None) or _keys(message))
             items.append(_Item(keys=keys, sha256=None if full else sha256, message=message))
         self._assembled.clear()
@@ -660,6 +669,7 @@ class _StoredRecords:
             prepared.append((sha256, self.fresh_keys.pop(sha256), self.fresh_words.pop(sha256)))
         self._assembled.clear()
         self._layouts.clear()
+        self._layout_parts = 0
         return prepared, (rows[-1][0] if len(rows) == limit else None)
 
     def messages(self, conn: sqlite3.Connection, shas: Sequence[str], *, full: bool = False) -> dict[str, ModelMessage]:
@@ -736,10 +746,16 @@ class _StoredRecords:
     def _record(self, sha256: str, message: ModelMessage) -> None:
         """Keep the keys and words `_assemble` found for `message`, stored as `sha256`."""
         self.fresh_keys[sha256], self.fresh_words[sha256], shell, keys = self._assembled.pop(id(message))
+        self._drop_layout(sha256)
         self._layouts[sha256] = (shell, keys)
-        while len(self._layouts) > _MAX_LAYOUTS:
+        self._layout_parts += len(keys)
+        while self._layout_parts > _MAX_LAYOUTS:
             # A production cache limit.
-            self._layouts.popitem(last=False)  # pragma: no cover
+            self._layout_parts -= len(self._layouts.popitem(last=False)[1][1])  # pragma: no cover
+
+    def _drop_layout(self, sha256: str) -> None:
+        if (layout := self._layouts.pop(sha256, None)) is not None:
+            self._layout_parts -= len(layout[1])
 
     def _reassembled(self, sha256: str) -> ModelMessage | None:
         """A recently decoded message put together from its kept parts, or `None` when some were let go."""
@@ -763,7 +779,10 @@ class _StoredRecords:
         assert is_object_list(parts), 'not a stored message'
         kind = str(value.get('kind'))
         # In stored order: parts that differ only in key order serialize, and so hash, differently.
-        keys = [(kind, json.dumps(part, separators=(',', ':'))) for part in parts]
+        keys: list[_PartKey] = [
+            (kind, hashlib.blake2b(json.dumps(part, separators=(',', ':')).encode(), digest_size=16).digest())
+            for part in parts
+        ]
         missing = [index for index, key in enumerate(keys) if key not in self._parts]
         (shell,) = ModelMessagesTypeAdapter.validate_python([{**value, 'parts': [parts[i] for i in missing]}])
         for index, part in zip(missing, shell.parts):
