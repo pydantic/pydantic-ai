@@ -2093,7 +2093,7 @@ class _RunHistory:
         self.snapshot = snapshot_messages(self.history)
 
     @contextmanager
-    def handing_on(self) -> Iterator[None]:
+    def handing_on(self) -> Generator[None]:
         """Around a wrap hook's handler: hold what the hook added before calling it, and not what the handler added."""
         self.hold_added()
         try:
@@ -2105,7 +2105,7 @@ class _RunHistory:
 @contextmanager
 def _run_hook_held(
     hook: _RunHook, capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT]
-) -> Iterator[_RunHistory | None]:
+) -> Generator[_RunHistory | None]:
     """Around `capability`'s run or node `hook`: hold what it adds to the run's history when it's below `'operator'`.
 
     `ctx.messages` is the history list itself, so what the hook appends there is stored with the run and sent from then
