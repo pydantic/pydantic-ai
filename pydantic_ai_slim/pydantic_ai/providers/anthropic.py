@@ -6,7 +6,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TypeAlias, overload
+from typing import ClassVar, TypeAlias, overload
 
 from pydantic import JsonValue, SecretStr
 
@@ -333,9 +333,8 @@ def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name
 
     Mirrors the rewrites of the SDK's `transform_schema()` (`anthropic/lib/_parse/_transform.py`, checked against
     1.15.0 and 2.21.0): `oneOf` becomes `anyOf`, an object's `additionalProperties` becomes `false`, a `$ref` drops its
-    siblings, and unsupported keywords fold into the description. The `type` that 2.x drops beside a primitive `enum`
-    or `const` is put back by `_restore_literal_types` before this runs. Compare against that file when an SDK bump
-    changes them.
+    siblings, 2.x drops a `type` beside a primitive `enum` or `const`, and unsupported keywords fold into the
+    description. Compare against that file when an SDK bump changes them.
 
     `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like
     `properties`.
@@ -362,6 +361,10 @@ def _is_unconstraining_keyword(key: str, before: dict[str, JsonValue], after: di
         # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
         # about a `dict` field's own.
         or (key == 'additionalProperties' and before.get('type') == 'object')
+        # A `type` dropped beside a primitive `enum` or `const`: 1.x drops it beside an `anyOf` or `allOf`, and 2.x
+        # everywhere. `AnthropicJsonSchemaTransformer` puts the second back where it is known to matter, and warning
+        # about either on every request would leave nothing for the user to change.
+        or (key == 'type' and ('enum' in after or 'const' in after))
     )
 
 
@@ -403,6 +406,7 @@ def _restore_literal_types(before: JsonValue, after: JsonValue, *, name_map: boo
     `anthropic/lib/_parse/_transform.py`). The literals don't keep the value's JSON type: given
     `{'enum': ['1', '2', '3']}`, `claude-haiku-5-5` answers `2`, not `'2'`, which fails validation and costs a retry.
     With the `type` beside the `enum`, it answers `'2'`. https://github.com/pydantic/pydantic-ai/issues/18884
+    That is verified on the Claude API only, so only `_ClaudeAPIJsonSchemaTransformer` restores the `type`.
 
     The `type` goes back only where 1.x keeps it: 1.x drops it from a schema with an `anyOf`, `oneOf` or `allOf`, which
     `transform_schema()` writes as an `anyOf` or `allOf`. `after` mirrors `before` as `_removed_keywords`
@@ -467,6 +471,9 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Removes title and $schema fields
     """
 
+    _restores_literal_types: ClassVar[bool] = False
+    """Whether to put back the `type` that SDK 2.x drops beside an `enum` or `const`, with `_restore_literal_types`."""
+
     _lost_keywords: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
     """The schema keywords whose information `transform_schema()` removed in the last `strict=True` walk, sorted."""
 
@@ -485,7 +492,8 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             from anthropic import transform_schema
 
             transformed_schema = transform_schema(schema)
-            _restore_literal_types(schema, transformed_schema)
+            if self._restores_literal_types:
+                _restore_literal_types(schema, transformed_schema)
             self._lost_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
             return transformed_schema
         else:
@@ -517,15 +525,18 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
 
 
 class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyright: ignore[reportUnusedClass]
-    """Moves a root draft-07 `definitions` under `$defs` in strict schemas, for plain `AsyncAnthropic` clients.
+    """Fixes two of the SDK's rewrites of strict schemas, for plain `AsyncAnthropic` clients.
 
     Anthropic's SDK `transform_schema()` keeps only `$defs`, so with `strict=True`, once a `$ref` outside `definitions`
     points into one of its entries, every entry is moved under `$defs` first. If the moved schema fails, the schema is
-    transformed as written.
+    transformed as written. From 2.x, `transform_schema()` also drops the `type` beside a primitive `enum` or `const`,
+    and `_restore_literal_types` puts it back.
 
-    The move is verified on the Claude API only, so `AnthropicModel` gives it to plain `AsyncAnthropic` clients alone,
-    proxies and the Pydantic AI Gateway included.
+    Both are verified on the Claude API only, so `AnthropicModel` gives this transformer to plain `AsyncAnthropic`
+    clients alone, proxies and the Pydantic AI Gateway included.
     """
+
+    _restores_literal_types = True
 
     def walk(self) -> JsonSchema:
         # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put

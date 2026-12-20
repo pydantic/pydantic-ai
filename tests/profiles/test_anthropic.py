@@ -18,9 +18,11 @@ from __future__ import annotations as _annotations
 
 import warnings
 from enum import Enum, IntEnum
+from importlib.metadata import version
 from typing import Annotated, Any, Literal
 
 import pytest
+from packaging.version import Version
 from pydantic import BaseModel, Field
 
 from pydantic_ai import BoolCriteria, Choices, UseEnumMemberDocstrings
@@ -172,8 +174,9 @@ class Weight(UseEnumMemberDocstrings, Enum):
 
 
 def _enum_schema(type_: str, value: str | int | float, *, description: str | None = None) -> dict[str, Any]:
-    """Expected literal constraint: the `type` SDK 2.x drops beside an `enum` is put back."""
-    schema: dict[str, Any] = {'type': type_, 'enum': [value]}
+    """Expected literal constraint from `AnthropicJsonSchemaTransformer`: SDK 2.7.0 drops the `type` beside an enum."""
+    schema: dict[str, Any] = {'type': type_} if Version(version('anthropic')) < Version('2.7.0') else {}
+    schema['enum'] = [value]
     if description is not None:
         schema['description'] = description
     return schema
@@ -301,14 +304,15 @@ def test_strict_true_string_enum_keeps_type():
     """With strict=True, an `enum` of strings keeps its `type`, so the model answers a string.
 
     From SDK 2.x, `transform_schema()` drops the `type` beside an `enum`, and given `{'enum': ['1', '2', '3']}`
-    `claude-haiku-5-5` answers `2`, which fails validation. Unit (not VCR): the SDK version decides the schema, and
-    the locked SDK keeps the `type`, so this fails only where the canary runs a 2.x SDK.
+    `claude-haiku-5-5` answers `2`, which fails validation. The `type` is put back for the Claude API, where that was
+    verified. Unit (not VCR): the SDK version decides the schema, and the locked SDK keeps the `type`, so this fails
+    only where the canary runs a 2.x SDK.
     """
 
     class Clearance(BaseModel):
         device_class: Literal['1', '2', '3'] | None
 
-    transformer = AnthropicJsonSchemaTransformer(Clearance.model_json_schema(), strict=True)
+    transformer = _ClaudeAPIJsonSchemaTransformer(Clearance.model_json_schema(), strict=True)
 
     assert transformer.walk() == snapshot(
         {
@@ -438,7 +442,7 @@ def test_strict_true_draft07_definitions():
     """
     transformed = _ClaudeAPIJsonSchemaTransformer(_tree_schema('definitions'), strict=True).walk()
 
-    assert transformed == AnthropicJsonSchemaTransformer(_tree_schema('$defs'), strict=True).walk()
+    assert transformed == _ClaudeAPIJsonSchemaTransformer(_tree_schema('$defs'), strict=True).walk()
     assert transformed == snapshot(
         {
             '$defs': {
@@ -451,7 +455,7 @@ def test_strict_true_draft07_definitions():
                     'additionalProperties': False,
                     'required': ['name', 'children'],
                 },
-                'Kind': Is(_enum_schema('string', 'tree')),
+                'Kind': {'type': 'string', 'enum': ['tree']},
             },
             'type': 'object',
             'properties': {'root': {'$ref': '#/$defs/Node'}, 'kind': {'$ref': '#/$defs/Kind'}},
