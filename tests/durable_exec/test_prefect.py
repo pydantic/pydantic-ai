@@ -3413,6 +3413,53 @@ def test_cache_policy_keys_keep_an_application_conversation_subclass_id():
     assert key_for('conv-a') != key_for('conv-b')
 
 
+def test_cache_policy_keys_keep_a_conversation_id_but_not_its_messages_per_run_fields():
+    """A `Conversation` keeps its `conversation_id` in the key, while its messages still leave out their per-run fields.
+
+    A tool may load a conversation's data by its id, so two conversations whose other inputs match must not share a
+    key, whether the conversation is a task input or the run's `deps`. A unit test, since a recorded run can't show
+    which fields a key was computed from.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def conversation(conversation_id: str, *, message_ids: str, timestamp: datetime) -> Conversation:
+        return Conversation(
+            messages=[
+                ModelRequest(
+                    parts=[UserPromptPart(content='What is 2+2?', timestamp=timestamp)],
+                    timestamp=timestamp,
+                    run_id=message_ids,
+                    conversation_id=message_ids,
+                ),
+                ModelResponse(
+                    parts=[TextPart(content='4')],
+                    usage=RequestUsage(input_tokens=10, output_tokens=10),
+                    model_name='test-model',
+                    timestamp=timestamp,
+                    run_id=message_ids,
+                    conversation_id=message_ids,
+                ),
+            ],
+            conversation_id=conversation_id,
+        )
+
+    def key_for(value: Conversation, *, as_deps: bool = False) -> str | None:
+        inputs = {'ctx': RunContext(deps=value, model=TestModel(), usage=RunUsage())} if as_deps else {'value': value}
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs=inputs, flow_parameters={})
+
+    first = datetime(2032, 1, 2, tzinfo=UTC)
+    second = datetime(2032, 1, 3, tzinfo=UTC)
+    base = conversation('conv-a', message_ids='a', timestamp=first)
+    for as_deps in (False, True):
+        assert key_for(conversation('conv-b', message_ids='a', timestamp=first), as_deps=as_deps) != key_for(
+            base, as_deps=as_deps
+        )
+        assert key_for(conversation('conv-a', message_ids='b', timestamp=second), as_deps=as_deps) == key_for(
+            base, as_deps=as_deps
+        )
+
+
 def test_cache_policy_keys_combine_the_framework_field_and_authority_rules():
     """The two rules that leave fields out of keys compose: neither shadows the other.
 
