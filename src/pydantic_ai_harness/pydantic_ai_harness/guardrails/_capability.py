@@ -69,6 +69,7 @@ from pydantic_ai.messages import (
     StructuredContent,
     TextContent,
     TextPart,
+    UnknownCapabilityPart,
     UserContent,
     UserPromptPart,
     _is_lowered_system_prompt,  # pyright: ignore[reportPrivateUsage]
@@ -256,6 +257,69 @@ def _parent_message_type() -> type[ParentMessagePart]:
     from pydantic_ai_harness.sub_agents._parent_message import ParentMessagePart
 
     return ParentMessagePart
+
+
+_PARENT_MESSAGE_KIND = 'subagents.parent_message'
+"""The kind `ParentMessagePart` is stored under, which a history loaded before `sub_agents` is imported keeps."""
+
+
+def _revive_parent_messages(ctx: RunContext[Any], messages: list[ModelMessage]) -> None:
+    """Make each delegating agent's message that loaded as an unknown part a `ParentMessagePart` again.
+
+    A history saved with one and loaded before `pydantic_ai_harness.sub_agents` was imported holds it as an
+    `UnknownCapabilityPart` of its kind, which the guard's checks for a delegated message don't match, while the model
+    is still sent its text. Rebuilt from its stored fields, it's the part it was saved as, in the run's history, its
+    record of it, and `messages`, the request being prepared. A request holding one is replaced rather than changed,
+    since the caller's `message_history` may hold it.
+    """
+    revived: dict[int, ModelMessage] = {}
+    history = ctx.messages
+    for index, message in enumerate(history):
+        if (new := _with_parent_messages_revived(message)) is not message:
+            revived[id(message)] = new
+            history[index] = new
+            ctx._appended_messages.replace(message, new)  # pyright: ignore[reportPrivateUsage]
+    for index, message in enumerate(messages):
+        if (new := revived.get(id(message)) or _with_parent_messages_revived(message)) is not message:
+            messages[index] = new
+
+
+def _with_parent_messages_revived(message: ModelMessage) -> ModelMessage:
+    """`message` with its unknown parts of the `ParentMessagePart` kind revived, or itself if it holds none."""
+    if not isinstance(message, ModelRequest) or not any(_is_unloaded_parent_message(p) for p in message.parts):
+        return message
+    return replace(
+        message,
+        parts=[_revived_parent_message(part) if _is_unloaded_parent_message(part) else part for part in message.parts],
+    )
+
+
+def _is_unloaded_parent_message(part: ModelRequestPart) -> TypeGuard[UnknownCapabilityPart]:
+    return isinstance(part, UnknownCapabilityPart) and part.kind == _PARENT_MESSAGE_KIND
+
+
+def _revived_parent_message(part: UnknownCapabilityPart) -> ParentMessagePart:
+    """`part` as the `ParentMessagePart` it was stored from, or a `UserError` if it can't be one.
+
+    A delegating agent's message is text and has no typed fields of its own, so a part of the kind with anything else
+    wasn't stored from one: refused, as the guard couldn't say what of it reaches the model.
+    """
+    if not isinstance(part.content, str) or part.data:
+        raise UserError(
+            f"An InputGuardrail can't screen the {_PARENT_MESSAGE_KIND!r} part in this history: it isn't a delegating "
+            "agent's message as `pydantic_ai_harness.sub_agents` stores one, so its text can't be read to screen it."
+        )
+    return _parent_message_type()(
+        content=part.content,
+        source=part.source,
+        scope=part.scope,
+        capability_id=part.capability_id,
+        metadata=part.metadata,
+        timestamp=part.timestamp,
+        record_id=part.record_id,
+        rendering=part.rendering,
+        compaction_survival=part.compaction_survival,
+    )
 
 
 def _latest_prompt_parts(messages: Sequence[ModelMessage], *, skip_harness_data: bool) -> list[_PromptPart]:
@@ -900,8 +964,10 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         """Screen what enters this request at `'user'` authority, once the messages queued for the run are in it.
 
-        What this request's own hooks queued joins it first, so it's screened before the model reads it.
+        What this request's own hooks queued joins it first, so it's screened before the model reads it. A delegating
+        agent's message in a history loaded before `sub_agents` was imported is screened as one too.
         """
+        _revive_parent_messages(ctx, request_context.messages)
         request_context = deliver_before_screening(ctx, request_context)
         await self._screen_entering_parts(ctx, request_context)
         return request_context
