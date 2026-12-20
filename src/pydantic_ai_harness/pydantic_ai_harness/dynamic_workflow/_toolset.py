@@ -54,7 +54,7 @@ except ImportError as _import_error:  # pragma: no cover
         'Install it with: uv add "pydantic-ai-harness[dynamic-workflow]"'
     ) from _import_error
 
-from pydantic_ai_harness._dynamic_workflow_kinds import RUN_WORKFLOW_METADATA_KEY
+from pydantic_ai_harness._dynamic_workflow_markers import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._monty_exec import (
     DispatchFn,
     MontyExecutor,

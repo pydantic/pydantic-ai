@@ -45,7 +45,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ObjectJsonSchema
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
-from pydantic_ai_harness._dynamic_workflow_kinds import RUN_WORKFLOW_METADATA_KEY
+from pydantic_ai_harness._dynamic_workflow_markers import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE, DenyUnanswered

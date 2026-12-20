@@ -33,7 +33,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai_harness._capability_tree import capabilities_of_type
-from pydantic_ai_harness._dynamic_workflow_kinds import RUN_WORKFLOW_METADATA_KEY
+from pydantic_ai_harness._dynamic_workflow_markers import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._plan_mode_kinds import (
     EXIT_PLAN_MODE_KIND,
