@@ -140,6 +140,7 @@ from pydantic_graph import End
 
 from ._inline_snapshot import snapshot
 from .conftest import legacy_retry_prompt_part, try_import
+from .gated_calls import gate_tool, gated_call
 
 with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -5040,7 +5041,8 @@ def test_a_tools_user_content_is_held_to_its_capabilitys_ceiling(ceiling: Litera
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='c1')])
+            # Lowered, the capability's tools are called through its gate tool.
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('Done.')])
 
     agent = Agent(FunctionModel(respond), capabilities=[_ToolWithUserContent(id='plugin').with_authority(ceiling)])
@@ -5089,7 +5091,8 @@ def test_a_prepare_hook_that_rebuilds_tool_defs_keeps_the_tools_capability(
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='c1')])
+            # Lowered, the capability's tools are called through its gate tool.
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('Done.')])
 
     def run(capabilities: list[AbstractCapability[Any]]) -> list[ModelMessage]:
@@ -5425,9 +5428,13 @@ class _LoginCapability(AbstractCapability[Any]):
 
     authority: str = 'https://login.example.com/common'  # pyright: ignore[reportIncompatibleVariableOverride]
     parts: list[Any] = field(default_factory=list[Any])
+    tools: list[Callable[[], str]] = field(default_factory=list[Callable[[], str]])
 
     async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
         return replace(self)
+
+    def get_toolset(self) -> AbstractToolset[Any] | None:
+        return FunctionToolset[Any](self.tools) if self.tools else None
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
@@ -5448,6 +5455,38 @@ def test_an_unrelated_authority_field_gives_a_capability_part_no_authority() -> 
     assert _sources_by_capability([_LoginCapability(parts=[nudge()], id='login')]) == {
         'login': CapabilitySource('login', authority='none')
     }
+
+
+def sign_in() -> str:
+    """Sign the user in."""
+    return 'Signed in.'
+
+
+def test_an_unrelated_authority_field_gates_a_capabilitys_tools() -> None:
+    """A value that isn't an authority gives the capability's tool definitions none either, so its tools are gated.
+
+    Nothing calls `with_authority()`: the login URL alone puts `sign_in` behind the capability's gate tool.
+    """
+    offered: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append([tool.name for tool in info.function_tools])
+        if len(messages) == 1:
+            return ModelResponse(parts=[gated_call('login', 'sign_in', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[_LoginCapability(tools=[sign_in], id='login')])
+    history = agent.run_sync('Sign me in.').all_messages()
+
+    assert offered == [[gate_tool('login')], [gate_tool('login')]]
+    returns = [
+        (part.tool_name, part.content)
+        for message in history
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returns == [(gate_tool('login'), 'Signed in.')]
 
 
 @dataclass
