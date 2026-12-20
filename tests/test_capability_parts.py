@@ -4077,7 +4077,7 @@ class _ReordersInstructions(AbstractCapability[Any]):
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         parts = request_context.model_request_parameters.instruction_parts or []
-        self.received = [part.content for part in parts]
+        self.received += [part.content for part in parts]
         request_context.model_request_parameters = replace(
             request_context.model_request_parameters, instruction_parts=parts[::-1]
         )
