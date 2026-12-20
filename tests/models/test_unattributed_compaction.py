@@ -1063,25 +1063,45 @@ def test_stripping_compaction_parts_covers_the_request_side():
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_openai_realtime_seeds_the_summary_with_its_note():
-    """A realtime session seeds the summary as a standard request sends it: framed, with the note behind it."""
+    """A realtime session seeds the summary as a standard request sends it: framed, with the note behind it.
+
+    An empty summary goes out as an empty frame with its note, as on a standard request.
+    """
     items = await seed_openai_realtime_items(
-        [ModelRequest(parts=[CompactionPart(content=SUMMARY)])], profile={}, provider_name='openai'
+        [ModelRequest(parts=[CompactionPart(content=SUMMARY), CompactionPart(content='')])],
+        profile={},
+        provider_name='openai',
     )
 
-    assert [[content['text'] for content in item['content']] for item in items] == [
-        framed(SUMMARY),
-        [f'<system>{NOTE}</system>'],
+    def user_message(*texts: str) -> dict[str, Any]:
+        return {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text} for text in texts]}
+
+    note = user_message(f'<system>{NOTE}</system>')
+    assert items == [
+        user_message(*framed(SUMMARY)),
+        note,
+        user_message('<pyai:conversation_summary>', '</pyai:conversation_summary>'),
+        note,
     ]
 
 
 @pytest.mark.skipif(not google_available(), reason='google-genai not installed')
 async def test_google_realtime_seeds_the_summary_with_its_note():
-    """A realtime session seeds the summary as a standard request sends it: framed, with the note behind it."""
+    """A realtime session seeds the summary as a standard request sends it: framed, with the note behind it.
+
+    An empty summary goes out as an empty frame with its note, as on a standard request.
+    """
     turns = await _seed_google_realtime_turns(
-        [ModelRequest(parts=[CompactionPart(content=SUMMARY)])], profile={}, provider_name='google', function_parts=True
+        [ModelRequest(parts=[CompactionPart(content=SUMMARY), CompactionPart(content='')])],
+        profile={},
+        provider_name='google',
+        function_parts=True,
     )
 
-    assert [part.text for turn in turns for part in turn.parts or ()] == [*framed(SUMMARY), f'<system>{NOTE}</system>']
+    note = f'<system>{NOTE}</system>'
+    assert [(turn.role, [part.text for part in turn.parts or ()]) for turn in turns] == [
+        ('user', [*framed(SUMMARY), note, '<pyai:conversation_summary>', '</pyai:conversation_summary>', note])
+    ]
 
 
 @dataclass(init=False)
