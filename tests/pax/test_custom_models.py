@@ -39,9 +39,7 @@ from pydantic_ai_pax.ui.menus.model_identity import (
 )
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, add_model
 from pydantic_ai_pax.ui.menus.model_picker import (
-    DuplicateModel,
     EditModel,
-    ModelPickerAction,
     build_model_picker,
     model_command,
 )
@@ -530,20 +528,6 @@ def test_picker_keys_on_an_ordinary_model(tmp_path: Path, monkeypatch: pytest.Mo
     result = build_model_picker(context).run()
     assert result.item is not None
     assert result.item.value == EditModel(name='openai:deployment', label_only=shortcut == 'ctrl-r')
-
-
-def test_picker_duplicate_key_only_acts_on_ordinary_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    context, _ = make_context(tmp_path)
-    context.set_setting(['model', 'openai:deployment'])
-    context.store.save_chain(name='best', models=['openai:deployment'])
-    for focus in ('openai:deployment', 'chain:best', ModelPickerAction.ADD, ModelPickerAction.NEW_CHAIN):
-        pressed = iter(['ctrl-y', 'escape'])
-        monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
-        result = build_model_picker(context, focus=focus).run()
-        if focus == 'openai:deployment':
-            assert result.item is not None and result.item.value == DuplicateModel(name='openai:deployment')
-        else:
-            assert result.cancelled
 
 
 async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(

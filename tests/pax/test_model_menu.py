@@ -754,6 +754,20 @@ async def test_duplicate_model_cancel_creates_nothing(tmp_path: Path, answer: Te
     assert context.store.model_settings('openai:source') == {'max_tokens': 64}
 
 
+def test_picker_duplicate_key_only_acts_on_ordinary_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:deployment'])
+    context.store.save_chain(name='best', models=['openai:deployment'])
+    for focus in ('openai:deployment', 'chain:best', ModelPickerAction.ADD, ModelPickerAction.NEW_CHAIN):
+        pressed = iter(['ctrl-y', 'escape'])
+        monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
+        result = build_model_picker(context, focus=focus).run()
+        if focus == 'openai:deployment':
+            assert result.item is not None and result.item.value == DuplicateModel(name='openai:deployment')
+        else:
+            assert result.cancelled
+
+
 @pytest.mark.parametrize('confirmation', [MenuResult(cancelled=True), MenuResult(), pick(False)])
 async def test_cancel_deleting_model(tmp_path: Path, confirmation: MenuResult) -> None:
     context, applied = make_context(tmp_path)
