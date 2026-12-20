@@ -59,6 +59,7 @@ class DroppingTransport(FastMCPTransport):
                 tg.start_soon(self._close_on, dropped, tg.cancel_scope)
                 async with super().connect_session(**session_kwargs) as session:
                     yield session
+                tg.cancel_scope.cancel()
         finally:
             ended.set()
 
