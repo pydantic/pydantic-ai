@@ -4088,7 +4088,9 @@ def test_a_capability_below_operator_can_reorder_the_request_instructions() -> N
     """Unchanged instruction parts in another order are compared each with every part, and add nothing."""
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
     capability = _ReordersInstructions(id='plugin')
-    agent = Agent(model, instructions=['Be careful.', 'Be brief.'], capabilities=[capability.with_authority('none')])
+    # Plain strings are joined into one part; an `InstructionPart` stays a part of its own.
+    instructions = [InstructionPart('Be careful.'), InstructionPart('Be brief.')]
+    agent = Agent(model, instructions=instructions, capabilities=[capability.with_authority('none')])
     assert agent.run_sync('Run the tests.').output == 'Done.'
     assert sorted(capability.received) == ['Be brief.', 'Be careful.']
 
