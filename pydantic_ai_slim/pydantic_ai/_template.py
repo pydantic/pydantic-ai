@@ -8,7 +8,17 @@ import types
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, PydanticUserError, StrictBool, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    PydanticUserError,
+    Strict,
+    StrictBool,
+    StrictFloat,
+    TypeAdapter,
+    ValidationError,
+)
 from typing_extensions import is_typeddict
 
 from pydantic_ai._spec import _spec_annotation_hints  # pyright: ignore[reportPrivateUsage]
@@ -16,6 +26,13 @@ from pydantic_ai.template import TemplateStr
 
 _VALIDATED_LEAVES: tuple[type, ...] = (bool, int, float, str, type(None))
 """The types whose validated value is passed on, alone or in containers. Any other value passes through as given."""
+
+def _integral_float_to_int(value: Any) -> Any:
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+_SpecInt = Annotated[int, BeforeValidator(_integral_float_to_int), Strict()]
+"""A strict `int` that still takes an integral `float`, as JSON Schema's `integer` does."""
 
 _CONTAINER_ORIGINS: tuple[Any, ...] = (
     Union,
@@ -43,9 +60,9 @@ def validate_from_spec_args(
     A spec's arguments arrive typed `Any`, so until a capability's `from_spec` or `__init__` checked them itself, a
     value of the wrong type got through: a quoted `'false'` reached a `bool` parameter as a truthy string (#17839).
     Each argument is validated with Pydantic against the hint the published schema uses, from the `from_spec` the
-    class defines or else its `__init__`. Validation is lax except for `bool`, which is strict, so `'false'` and `1`
-    are refused while `3.0` still loads as the `int` `3`. Strings are compiled into `TemplateStr` where the hint allows
-    one, using the deps_type/deps_schema from `validation_context`.
+    class defines or else its `__init__`. `bool`, `int` and `float` are strict, as the schema is, so `'false'` or `1`
+    for a `bool` and `'3'` or `True` for an `int` are refused, while `3.0` still loads as the `int` `3`. Strings are
+    compiled into `TemplateStr` where the hint allows one, using the deps_type/deps_schema from `validation_context`.
 
     Only a value whose hint is made of scalars, `TemplateStr`, `Literal`s and containers of those is replaced by its
     validated form. Any other value, such as one for a `BaseModel` or dataclass parameter, is passed on as given, since
@@ -92,7 +109,7 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     if hint is None:
         return value
     try:
-        adapter = _adapter(_strict_bools(hint))
+        adapter = _adapter(_strict_scalars(hint))
     except Exception:
         # A hint Pydantic can't build a validator for, which the published schema can't describe either.
         return value
@@ -157,20 +174,26 @@ def _adapter(hint: Any) -> TypeAdapter[Any]:
         return TypeAdapter[Any](hint)
 
 
-def _strict_bools(hint: Any) -> Any:
-    """`hint` with every `bool` in it made strict, so a spec's `'false'` or `1` is refused rather than coerced.
+def _strict_scalars(hint: Any) -> Any:
+    """`hint` with every `bool`, `int` and `float` in it made strict, so a spec's `'false'`, `1` or `'3'` is refused.
 
-    Pydantic has no setting that makes a single type strict, so the `Strict` marker goes on each `bool` in the hint.
+    The published schema refuses those too. An integral `float` such as `3.0` still loads as the `int` `3`, and an
+    `int` as a `float`, as JSON Schema allows. Pydantic has no setting that makes a single type strict, so each of
+    these types in the hint is replaced with a strict variant.
     """
     if hint is bool:
         return StrictBool
+    if hint is int:
+        return _SpecInt
+    if hint is float:
+        return StrictFloat
     origin = get_origin(hint)
     if origin is None or origin is Literal:
         return hint
     arguments = get_args(hint)
     if origin is Annotated:
-        return Annotated[(_strict_bools(arguments[0]), *hint.__metadata__)]
-    strict_arguments = tuple(_strict_bools(argument) for argument in arguments)
+        return Annotated[(_strict_scalars(arguments[0]), *hint.__metadata__)]
+    strict_arguments = tuple(_strict_scalars(argument) for argument in arguments)
     if strict_arguments == arguments:
         return hint
     if origin in (Union, types.UnionType):

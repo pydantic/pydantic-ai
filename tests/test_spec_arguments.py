@@ -1,6 +1,8 @@
 """Tests that an agent spec's capability arguments are validated against the parameters its published schema describes.
 
-Not VCR tests: loading a spec builds capabilities locally, with no model request involved.
+Not VCR tests: loading a spec builds capabilities locally, with no model request involved. They go through
+`Agent.from_spec`, the path users take; `tests/test_template.py` tests the validation helper directly, and
+`tests/test_capability_spec.py` the built-in capabilities' own spec loading.
 """
 
 from collections.abc import Callable
@@ -11,8 +13,7 @@ import pytest
 from pydantic import BaseModel, Field, PydanticUserError
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, Tool
-from pydantic_ai._template import validate_from_spec_args
+from pydantic_ai import Agent
 from pydantic_ai.capabilities import Thinking, WebFetch
 from pydantic_ai.capabilities.abstract import AbstractCapability
 
@@ -95,9 +96,11 @@ class _DirectlyStructured(AbstractCapability[Any]):
 
 @dataclass
 class _Variadic(AbstractCapability[Any]):
+    received: dict[str, Any] = field(default_factory=dict[str, Any])
+
     @classmethod
     def from_spec(cls, flag: bool = False, *rest: bool, **metadata: Any) -> '_Variadic':
-        return cls()  # pragma: no cover
+        return cls(received={'flag': flag, 'rest': rest, 'metadata': metadata})
 
 
 @dataclass
@@ -138,8 +141,8 @@ def test_a_bool_is_strict(arguments: Any, parameter: str) -> None:
         _load(_Flags, arguments)
 
 
-def test_valid_values_load_and_numbers_are_lax() -> None:
-    """Booleans load as given, and a number of another numeric type is converted, as JSON Schema allows."""
+def test_valid_values_load_and_whole_numbers_convert() -> None:
+    """Booleans load as given, an `int` loads into a `float` and a whole `float` into an `int`, as JSON Schema allows."""
     capability = _load(
         _Flags,
         {
@@ -231,18 +234,33 @@ def test_a_mismatch_in_a_container_is_left_to_the_capability() -> None:
 def test_keywords_for_a_var_keyword_parameter_are_passed_on() -> None:
     """A keyword that goes to `**kwargs` isn't checked against a hint, even one that names a `*args` or `return`."""
     metadata = {'rest': 'text', 'metadata': 'text', 'return': 'text'}
-    assert validate_from_spec_args(_Variadic, (), metadata, {}) == ((), metadata)
+    assert _load(_Variadic, metadata).received == {'flag': False, 'rest': (), 'metadata': metadata}
     # The named parameter is still checked, so the hints did resolve.
     with pytest.raises(ValueError, match='invalid value for `flag`'):
-        validate_from_spec_args(_Variadic, (), {'flag': 'false', **metadata}, {})
+        _load(_Variadic, {'flag': 'false', **metadata})
+    with pytest.raises(ValueError, match='invalid value for `flag`'):
+        _load(_Variadic, 'false')
 
 
 def test_a_hint_pydantic_cant_build_is_passed_on_as_given() -> None:
     """`local` includes a generic `Tool[AgentDepsT]`, which Pydantic can't build a validator for once it's needed."""
-    tool = Tool(_callback)
-    for value in (True, 'markdownify', tool, 1):
-        _, kwargs = validate_from_spec_args(WebFetch, (), {'local': value}, {})
-        assert kwargs['local'] is value
+    for capability, local in (('WebFetch', True), ('WebSearch', 'duckduckgo')):
+        agent = Agent.from_spec({'model': 'test', 'capabilities': [{capability: {'local': local}}]})
+        [loaded] = [c for c in agent.root_capability.capabilities if type(c).__name__ == capability]
+        assert loaded.get_toolset() is not None
+
+
+def test_numbers_are_strict_but_an_integral_float_loads_as_an_int() -> None:
+    """A numeric string or a boolean is refused for a number, as the schema does, but `3.0` loads as the `int` `3`."""
+    for arguments, parameter in (
+        ({'count': '3'}, 'count'),
+        ({'count': True}, 'count'),
+        ({'count': 1.5}, 'count'),
+        ({'ratio': '1.5'}, 'ratio'),
+        ({'ratio': False}, 'ratio'),
+    ):
+        with pytest.raises(ValueError, match=f'invalid value for `{parameter}`'):
+            _load(_Flags, arguments)
 
 
 def test_literal_choices_alone_are_left_to_the_capability() -> None:
@@ -259,13 +277,3 @@ def test_literal_choices_alone_are_left_to_the_capability() -> None:
 def test_unresolved_hints_pass_arguments_on_as_given() -> None:
     """When the hints don't resolve, the schema lists the capability by name only, so nothing is validated."""
     assert _load(_Unresolved, {'value': 'false'}).received == 'false'
-
-
-def test_positional_arguments_past_the_named_parameters_are_passed_on() -> None:
-    """Values for a `*args` have no per-value hint, so they're passed on as given."""
-    args, kwargs = validate_from_spec_args(_Variadic, (True, 'false', 2), {}, {})
-    assert args == (True, 'false', 2)
-    assert kwargs == {}
-    # The named parameter is still checked, so the hints did resolve.
-    with pytest.raises(ValueError, match='invalid value for `flag`'):
-        validate_from_spec_args(_Variadic, ('false',), {}, {})
