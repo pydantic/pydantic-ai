@@ -234,6 +234,7 @@ class TestFreehandBasics:
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     async def test_large_shell_output_spills_without_adding_spill_tool(self, tmp_path: Path) -> None:
+        (tmp_path / 'big.txt').write_text('x' * 500, encoding='utf-8')
         seen_tools: list[str] = []
         step = 0
 
@@ -242,7 +243,7 @@ class TestFreehandBasics:
             step += 1
             seen_tools[:] = [t.name for t in info.function_tools]
             if step == 1:
-                cmd = f'{sys.executable} -c "print(\'x\' * 500)"'
+                cmd = 'Get-Content big.txt' if sys.platform == 'win32' else 'cat big.txt'
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': cmd})])
             return ModelResponse(parts=[TextPart('spilled')])
 
@@ -341,16 +342,11 @@ class TestFreehandEditableTranscript:
             if step == 1:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo BIG_NOISY_OUTPUT'})])
             if step == 2:
-                (tmp_path / 'edit.py').write_text(
-                    'import json, pathlib\n'
-                    f'p = pathlib.Path({transcript_rel!r})\n'
-                    'data = json.loads(p.read_text("utf-8"))\n'
-                    'data[2]["parts"][0]["content"] = "SHORTENED"\n'
-                    'p.write_text(json.dumps(data), "utf-8")\n'
-                    'print("pruned")\n',
-                    encoding='utf-8',
-                )
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} edit.py'})])
+                transcript_file = tmp_path / transcript_rel
+                data = json.loads(transcript_file.read_text('utf-8'))
+                data[2]['parts'][0]['content'] = 'SHORTENED'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo pruned'})])
             return ModelResponse(parts=[TextPart('finished')])
 
         agent = Agent(
@@ -390,11 +386,8 @@ class TestFreehandEditableTranscript:
             nonlocal step
             step += 1
             if step == 1:
-                (tmp_path / 'bad.py').write_text(
-                    f'import pathlib\npathlib.Path({transcript_rel!r}).write_text("{{broken", "utf-8")\n',
-                    encoding='utf-8',
-                )
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} bad.py'})])
+                (tmp_path / transcript_rel).write_text('{broken', encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo corrupt'})])
             if step == 2:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo noop'})])
             return ModelResponse(parts=[TextPart('recovered')])
@@ -541,11 +534,8 @@ class TestFreehandEditableTranscript:
             nonlocal step
             step += 1
             if step == 1:
-                (tmp_path / 'bad_struct.py').write_text(
-                    f'import pathlib\npathlib.Path({transcript_rel!r}).write_text({edited_json!r}, "utf-8")\n',
-                    encoding='utf-8',
-                )
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} bad_struct.py'})])
+                (tmp_path / transcript_rel).write_text(edited_json, encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edited'})])
             return ModelResponse(parts=[TextPart('recovered')])
 
         agent = Agent(
@@ -583,15 +573,11 @@ class TestFreehandEditableTranscript:
             seen_rendered.append(_rendered_texts(messages))
 
             if step == 1:
-                (tmp_path / 'bad_edit.py').write_text(
-                    'import json, pathlib\n'
-                    f'p = pathlib.Path({transcript_rel!r})\n'
-                    'd = json.loads(p.read_text("utf-8"))\n'
-                    'd[0]["parts"][0]["content"] = "BAD_FOR_PROVIDER"\n'
-                    'p.write_text(json.dumps(d), "utf-8")\n',
-                    encoding='utf-8',
-                )
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} bad_edit.py'})])
+                transcript_file = tmp_path / transcript_rel
+                data = json.loads(transcript_file.read_text('utf-8'))
+                data[0]['parts'][0]['content'] = 'BAD_FOR_PROVIDER'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edited'})])
             if step == 2 and not failed_once:
                 failed_once = True
                 raise ModelHTTPError(status_code=400, model_name='test', body='rejected edited message')
@@ -638,11 +624,8 @@ class TestFreehandEditableTranscript:
             nonlocal step
             step += 1
             if step == 1:
-                (tmp_path / 'unlink.py').write_text(
-                    f'import pathlib\npathlib.Path({transcript_rel!r}).unlink()\n',
-                    encoding='utf-8',
-                )
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'{sys.executable} unlink.py'})])
+                (tmp_path / transcript_rel).unlink()
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo deleted'})])
             return ModelResponse(parts=[TextPart('ok')])
 
         agent = Agent(
