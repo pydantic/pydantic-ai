@@ -432,7 +432,7 @@ class FileMemoryStore:
             try:
                 target = self._confined(root, await workspace.realpath(self._target(root, path)), path)
             except ValueError:
-                # A listed file that links outside the store directory is not read.
+                # A listed file reached through a symlink is not read.
                 continue
             content = await self._content(workspace, target)
             if content is None:
