@@ -9073,11 +9073,11 @@ async def test_session_enqueue_change_while_an_earlier_message_sends_is_respecte
             self.senders: dict[str, object] = {}
 
         async def send_input(self, content: RealtimeInput) -> None:
-            if isinstance(content, str):
-                self.senders[content] = asyncio.current_task()
-                if not self.sending.is_set():
-                    self.sending.set()
-                    await self.release.wait()
+            # Only the queued texts are sent here, each by the drain that took it.
+            self.senders[str(content)] = asyncio.current_task()
+            if not self.sending.is_set():
+                self.sending.set()
+                await self.release.wait()
             await super().send_input(content)
 
     conn = _HoldsFirstSend()
