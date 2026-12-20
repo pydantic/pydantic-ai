@@ -167,7 +167,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `PYTHON_DOTENV_DISABLED` | `1` turns off `.env` loading; see [Environment variables](#environment-variables) |
 | `XDG_CONFIG_HOME` | Moves Pax's folder to `$XDG_CONFIG_HOME/pydantic-ai-pax/` (default `~/.config/pydantic-ai-pax/`); an empty or relative value is ignored; a `.env` cannot set it |
 | `XDG_STATE_HOME` | When absolute, moves Pax's state, such as workspaces, to `$XDG_STATE_HOME/pydantic-ai-pax/` (default `~/.local/state/pydantic-ai-pax/`); a `.env` cannot set it |
-| `CHROME_PATH` | The Chrome or Chromium binary the `cdp_browser` plugin launches when its `chrome_path` setting is blank; a `.env` cannot set it |
+| `CHROME_PATH` | The Chrome or Chromium binary the `browser` plugin launches when its `chrome_path` setting is blank; a `.env` cannot set it |
 | `LOGFIRE_BASE_URL` | The Logfire endpoint the `observability` plugin sends to when no destination is saved; a `.env` cannot set it |
 | `PAX_KUBERNETES_WARM_POOL`, `PAX_KUBERNETES_NAMESPACE` | The warm pool and namespace of the `kubernetes` sandbox, when not saved in `/keys`; see [Sandboxes](#sandboxes-workspace) (fall back to `CLAI_KUBERNETES_*`) |
 | `VISUAL`, `EDITOR` | The editor `/system-prompt` and other text fields open. On Windows only `/mcp` **JSON Configuration** reads them. Write the value as in a POSIX shell, except that a backslash in a path is kept (`C:\Tools\ed.exe --wait`). Quote a path with spaces. A UNC path (`\\server\share\ed.exe`) works only in single quotes |
@@ -1340,15 +1340,15 @@ if you depend on a gateway, also set the provider's environment variable or don'
 downgrade.
 
 Set `api_key` to the name of a `/keys` entry for a model to use that key instead of
-the provider's environment variable. Only the name is saved; the key stays in `/keys`
+the provider's environment variable or saved connection token. Only the name is saved; the key stays in `/keys`
 and is read each time the model is built, so deleting the key in `/keys` fails the
 turn until you pick another, and `/keys` refuses to rename it. The row
-shows when the environment variable, such as `OPENAI_API_KEY`, already supplies a key.
+shows when the environment variable, such as `OPENAI_API_KEY`, or a saved connection already supplies a key.
 The plain model's `api_key` also applies to its `@default` account, which uses the
-environment's key; a profile such as `openai@work` keeps its own sign-in unless its
+environment's key or default connection; a profile such as `openai@work` keeps its own sign-in unless its
 own model sets `api_key`. When `accounts.pool` runs a plain model on every signed-in
 account, each keeps its own key, so its `api_key` reaches only the `@default` account,
-if that is one of them. OpenRouter, compatible servers, GitHub Copilot, Codex, chains, `@*` pools,
+if that is one of them. GitHub Copilot, Codex, chains, `@*` pools,
 and plugin models take their keys elsewhere and have no API Key row. Pax versions
 before this setting ignore it and use the environment's key, sending it to any saved
 `base_url`, so don't downgrade while a model relies on both.
@@ -1659,7 +1659,7 @@ An `openai-compatible` model gets Pydantic AI's [OpenAI-compatible model profile
 
 ### openrouter connection
 
-Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
+Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Use or enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
 
 Manual entry still accepts a key from https://openrouter.ai/keys in a masked prompt. After either method, select a model from the live catalog. Pax validates the key with `/api/v1/key` before fetching `/api/v1/models`. Cancelling before model selection leaves the saved connection unchanged.
 
@@ -1717,7 +1717,7 @@ the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for th
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, a compatible server's token prompt and OpenRouter's **Enter API key** flow
+When saved keys exist, a compatible server's token prompt and OpenRouter's **Use or enter API key** flow
 show a searchable list of names. Choose one, enter a different key privately, or
 choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
@@ -1734,10 +1734,17 @@ cannot be renamed. A cross-process lock
 serializes key changes and connection saves so concurrent Pax sessions do not
 overwrite each other's key edits. The lock file contains no credentials.
 
-Existing connections with inline credentials, manually entered connection keys,
-and browser logins remain unchanged. To switch an existing connection to a
-reference, reconfigure it through `/model add` and select a saved key. Changes do not
-alter an already running request or revoke credentials at the provider.
+A key typed in `/model add` or `/login` is saved in `/keys` too, under the
+connection's name (`OPENROUTER`, `OPENAI_COMPATIBLE`, `OPENAI_WORK` for
+`openai@work`), after asking before it replaces a key of that name; the connection
+keeps a reference to it. Signing out of the connection leaves that key in `/keys`,
+as other connections may use it; delete it with `/keys` when nothing needs it.
+If a key of that name exists and you would rather not replace it, cancel and pick
+or add a different key in `/keys` first. Existing connections with inline
+credentials and browser logins remain unchanged. To switch an existing connection
+to a reference, reconfigure it through `/model add` and select a saved key.
+Changes do not alter an already running request or revoke credentials at the
+provider.
 
 ### Usage and cost
 
@@ -2153,7 +2160,13 @@ the first press clears input and the second exits. Ctrl+D on an empty input and
 `/exit` also quit after earlier queued messages finish.
 The interrupted prompt and captured partial responses and tool results stay in
 conversation history, so you can follow up with a clarification. No interrupted
-run is automatically retried. Unanswered tool calls in retained failed or
+run is automatically retried. A tool call that was still running when the turn
+failed or was cancelled has no result, so Pax gives it one saying its outcome is
+unknown, that it was not run again, and to check its effects before calling it
+again, and names it in the output: `Outcome unknown, not run again: TOOL.` Where
+the session's step store recorded the call's tool effect as completed or failed,
+the result says that instead. No such call is run again, by the next prompt or by
+a turn that starts without one. Other unanswered tool calls in retained failed or
 interrupted turns are closed out by core on the next prompt, without replaying
 those tools. External application cancellation still propagates, and completed
 tool side effects cannot be undone.
@@ -3060,7 +3073,7 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands and tools annotated as not read-only, plus the built-in `cdp_browser` and `browser` plugins holding their browser
+the coding tools' file writes and commands and tools annotated as not read-only, plus the built-in `browser` plugin holding its browser
 calls for approval outside `full` mode and while plan mode is on; other tools, such as an MCP server's tools with no `read_only` annotation and the `web_search` plugin's, run as before. In
 `auto`, the session reuses a harness [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md) for each review question.
 It uses the provider's small model when available, otherwise the session's model. It sees each command no rule decides, as the call the
@@ -4224,6 +4237,10 @@ Resuming a busy session does not wait for it or take it over. Pax copies its
 newest saved state, including the latest step checkpoint, into a new saved
 session titled with `(fork)`, and continues that copy. The original keeps
 running in its own process and may still change files; no tools are replayed.
+Resuming a session whose turn was cut off, as when Pax was killed, closes the
+tool calls that turn may have left running the same way an interrupted turn does:
+each gets a result from its recorded tool effect, or one saying its outcome is
+unknown, and the resume notice names the unknown ones.
 Resuming it again, from any Pax, continues the newest unarchived copy made this
 way that no other Pax runs, rather than copying it again. A fork you made yourself,
 with **Fork** or `/fork`, is never continued in its place.
@@ -4939,17 +4956,6 @@ Keenable's API. Every model gets these tools, including one with its own native
 search, since Pax turns on no provider search. See
 [PLUGINS.md](../PLUGINS.md#web_search-keyless-web-search-through-keenable).
 
-`/plugins enable browser` gives the agent high-level Playwright tools (`navigate`,
-`snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium,
-as an alternative to `cdp_browser`'s raw DevTools Protocol tool on your installed
-Chrome. It needs the `playwright` extra (`uv tool install 'pydantic-ai-pax[playwright]'`)
-and Playwright's Chromium; enabling without the extra prints the install command, and a
-missing Chromium is reported when the model loads the capability. It holds calls for
-approval outside `full` mode and in plan mode, refuses private and loopback addresses
-by default, and accepts `allowed_domains`, `headless`, `chromium_sandbox`, and
-`block_private_addresses` settings. See
-[PLUGINS.md](../PLUGINS.md#browser-a-headless-chromium-the-model-drives).
-
 `/plugins enable macroscope` gives the agent harness `Macroscope` (`run_macroscope_review`)
 on demand and adds `/review [base or focus]`, which asks the model to run a local Macroscope
 code review on the current branch and fix the confirmed findings (the review tool is held for
@@ -4989,20 +4995,23 @@ The coding tools,
 default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
-`cdp_browser` plugin is off by default, so the agent never drives a browser
-you didn't turn on; `/plugins enable cdp_browser` adds it with deferred loading:
+`browser` plugin (formerly `cdp_browser`) is off by default, so the agent never drives a browser
+you didn't turn on; `/plugins enable browser` adds it with deferred loading:
 it exposes harness [`CDPBrowser`](../../../docs/harness/cdp-browser.md)
-(`browser_cdp`) only when the model loads `cdp_browser`, starts no browser until
+(`browser_cdp`) only when the model loads `browser`, starts no browser until
 it is used, keeps that one browser for every prompt of the session, delegated
 and background tasks included, which share its tab one command at a time (closing it
 when the session ends or the plugin unloads), requires a local Chrome or Chromium binary (returning an error on
-load if unavailable), and can be configured with `/plugins configure cdp_browser`.
+load if unavailable), and can be configured with `/plugins configure browser`.
 It can upload files (`DOM.setFileInputFiles`, the file chooser, drag and drop) by absolute
 path: a file inside the workspace goes through, and one outside it asks first in every
 permission mode, since a page can send an uploaded file to any site it may reach. In a
 `/workspace` sandbox conversation every upload asks first, since Chrome reads this machine's
 files, not the sandbox's.
-Settings saved for it before it was opt-in keep it on; `/plugins disable cdp_browser`
+Settings saved for `cdp_browser` carry over automatically; legacy Playwright `browser`
+declarations keep their settings (`chromium_sandbox` migrates to `chrome_sandbox`) but start
+disabled so you opt in explicitly with `/plugins enable browser` given `CDPBrowser`'s
+session-long browser state and workspace uploads in `full` mode. `/plugins disable browser`
 turns it off. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
@@ -5071,7 +5080,7 @@ memory, one set per live session, so it offers `run` and `conversation` windows 
 task is charged to the budget of the prompt that started it; see
 [`spend_limits`](../PLUGINS.md#spend_limits-a-budget-per-run-or-conversation).
 Hosted integrations such as `github`, `slack`, `linear`, `logfire_mcp`, and
-`web_search`, and the `cdp_browser`, `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
+`web_search`, and the `browser`, `macroscope`, and `pydantic_ai_docs` plugins, load on demand: the model
 sees one catalog line for each enabled one and loads its tools with `load_capability`
 when a task needs them; see [the built-in plugins](../PLUGINS.md#the-built-in-plugins).
 
@@ -5806,7 +5815,9 @@ turn). Native `agent.run` drives the loop through tools to completion. Successfu
 `result.all_messages()`; cancelled turns retain the prompt and messages captured by Pydantic AI,
 including interrupted responses and tool results. A failed turn is retained the same way once the
 model has answered, so the next prompt does not re-run tools that already finished; one that
-fails before that leaves the previous history intact. Drop a retained turn that keeps failing with
+fails before that leaves the previous history intact. A tool call a failed or cancelled turn left
+running gets a result saying its outcome is unknown and never runs again; `session.unknown_outcome_calls`
+names those tools until the next prompt. Drop a retained turn that keeps failing with
 `session.replace_messages(...)`.
 External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.

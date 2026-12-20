@@ -136,6 +136,7 @@ from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Wo
 
 from ._inline_snapshot import snapshot
 from .conftest import legacy_retry_prompt_part, try_import
+from .gated_calls import gate_tool, gated_call
 
 with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -4547,7 +4548,8 @@ def test_a_tools_user_content_is_held_to_its_capabilitys_ceiling(ceiling: Litera
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='c1')])
+            # Lowered, the capability's tools are called through its gate tool.
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('Done.')])
 
     agent = Agent(FunctionModel(respond), capabilities=[_ToolWithUserContent(id='plugin').with_authority(ceiling)])
@@ -4596,7 +4598,8 @@ def test_a_prepare_hook_that_rebuilds_tool_defs_keeps_the_tools_capability(
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='c1')])
+            # Lowered, the capability's tools are called through its gate tool.
+            return ModelResponse(parts=[gated_call('plugin', 'fetch', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('Done.')])
 
     def run(capabilities: list[AbstractCapability[Any]]) -> list[ModelMessage]:
@@ -4932,9 +4935,13 @@ class _LoginCapability(AbstractCapability[Any]):
 
     authority: str = 'https://login.example.com/common'  # pyright: ignore[reportIncompatibleVariableOverride]
     parts: list[Any] = field(default_factory=list[Any])
+    tools: list[Callable[[], str]] = field(default_factory=list[Callable[[], str]])
 
     async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
         return replace(self)
+
+    def get_toolset(self) -> AbstractToolset[Any] | None:
+        return FunctionToolset[Any](self.tools) if self.tools else None
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
@@ -4955,6 +4962,38 @@ def test_an_unrelated_authority_field_gives_a_capability_part_no_authority() -> 
     assert _sources_by_capability([_LoginCapability(parts=[nudge()], id='login')]) == {
         'login': CapabilitySource('login', authority='none')
     }
+
+
+def sign_in() -> str:
+    """Sign the user in."""
+    return 'Signed in.'
+
+
+def test_an_unrelated_authority_field_gates_a_capabilitys_tools() -> None:
+    """A value that isn't an authority gives the capability's tool definitions none either, so its tools are gated.
+
+    Nothing calls `with_authority()`: the login URL alone puts `sign_in` behind the capability's gate tool.
+    """
+    offered: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append([tool.name for tool in info.function_tools])
+        if len(messages) == 1:
+            return ModelResponse(parts=[gated_call('login', 'sign_in', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[_LoginCapability(tools=[sign_in], id='login')])
+    history = agent.run_sync('Sign me in.').all_messages()
+
+    assert offered == [[gate_tool('login')], [gate_tool('login')]]
+    returns = [
+        (part.tool_name, part.content)
+        for message in history
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert returns == [(gate_tool('login'), 'Signed in.')]
 
 
 @dataclass
@@ -5087,12 +5126,12 @@ _CAPABILITY_PARTS_DROPPED = (
 )
 
 
-@pytest.mark.parametrize('strip_system_prompts', [True, False])
-def test_sanitize_drops_capability_parts(strip_system_prompts: bool) -> None:
-    """Whatever the setting: a capability part never comes from a client, even when the client owns the system prompt."""
+@pytest.mark.parametrize('max_authority', ['operator', 'user'])
+def test_sanitize_drops_capability_parts(max_authority: Literal['operator', 'user']) -> None:
+    """Whatever the ceiling: a capability part never comes from a client, even when it's the highest authority."""
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hi'), nudge()])]
     with pytest.warns(UserWarning) as caught:
-        sanitized = sanitize_messages(messages, strip_system_prompts=strip_system_prompts)
+        sanitized = sanitize_messages(messages, max_authority=max_authority)
     assert [str(warning.message) for warning in caught if warning.category is UserWarning] == [
         _CAPABILITY_PARTS_DROPPED
     ]
@@ -5101,13 +5140,13 @@ def test_sanitize_drops_capability_parts(strip_system_prompts: bool) -> None:
     ]
 
 
-def test_sanitize_warns_about_system_prompts_and_capability_parts_separately() -> None:
+def test_sanitize_warns_about_lowered_system_prompts_and_capability_parts_separately() -> None:
     messages: list[ModelMessage] = [ModelRequest(parts=[SystemPromptPart('Be brief.'), nudge(), UserPromptPart('Hi')])]
     with pytest.warns(UserWarning) as caught:
         sanitize_messages(messages)
     assert [str(warning.message).split(':')[0] for warning in caught if warning.category is UserWarning] == [
         'Capability parts were dropped from the client-submitted messages',
-        'Parts carrying the system voice were stripped from the client-submitted messages',
+        "System prompts in the client-submitted messages were lowered to 'user' authority",
     ]
 
 

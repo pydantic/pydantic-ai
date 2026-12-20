@@ -2462,7 +2462,7 @@ async def test_prefix_tools_inherits_wrapped_metadata_for_registration():
 
 
 async def test_prefix_tools_can_override_metadata():
-    """A wrapper with explicit metadata becomes its own registered capability."""
+    """A wrapper with explicit metadata becomes its own registered capability, still deferred like what it wraps."""
     wrapped = Toolset(FunctionToolset(), id='leaf-tools', description='Leaf tool bundle.', defer_loading=True)
     cap = PrefixTools(
         wrapped=wrapped,
@@ -2479,8 +2479,9 @@ async def test_prefix_tools_can_override_metadata():
     assert cap.id == 'prefixed-leaf-tools'
     assert cap.description == 'Prefixed leaf tools.'
     assert capability_map == {'prefixed-leaf-tools': cap}
-    assert 'prefixed-leaf-tools' in available_ids
-    assert cap.defer_loading is False
+    # `defer_loading=False` doesn't reveal the wrapped capability's tools before it's loaded.
+    assert 'prefixed-leaf-tools' not in available_ids
+    assert cap.defer_loading is True
     assert visited == [cap]
 
 
@@ -2505,15 +2506,48 @@ async def test_prefix_tools_registration_inherits_or_overrides_wrapper_metadata(
     assert prefixed.defer_loading is True
     assert prefixed.get_description() == 'GitHub MCP server.'
 
-    # An explicit id makes the wrapper its own capability: it no longer inherits the wrapped
-    # capability's id or deferral, though it still falls back to its description.
+    # An explicit id makes the wrapper its own capability under that id, but it carries the wrapped
+    # capability's deferral over, so the wrapped tools still wait for a load. It still falls back to
+    # the wrapped capability's description.
     explicit_id = PrefixTools(github, prefix='github', id='github_prefixed')
     registered, available_ids = await _registered_capability_context(explicit_id)
 
     assert registered['github_prefixed'] is explicit_id
-    assert 'github_prefixed' in available_ids
-    assert explicit_id.defer_loading is False
+    assert 'github_prefixed' not in available_ids
+    assert explicit_id.defer_loading is True
     assert explicit_id.get_description() == 'GitHub MCP server.'
+
+
+@pytest.mark.parametrize('group', [False, True], ids=['capability', 'group'])
+async def test_wrapper_with_its_own_id_over_a_deferred_capability_stays_deferred(group: bool) -> None:
+    """A wrapper given its own `id` over a deferred capability or group loads under that `id`, not before.
+
+    It used to be always on, so the wrapped capability's tools reached the first request without a
+    `load_capability` call (#16731).
+    """
+
+    def lookup_refund_policy(order_id: str) -> str:
+        return f'{order_id}: refund allowed'  # pragma: no cover
+
+    refunds = Capability[object](id='refunds', tools=[lookup_refund_policy], defer_loading=not group)
+    wrapped = (
+        CombinedCapability[object]([refunds], id='refunds-group', description='Refunds.', defer_loading=True)
+        if group
+        else refunds
+    )
+    cap = PrefixTools(wrapped, prefix='refunds', id='prefixed-refunds')
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(sorted(tool.name for tool in info.function_tools))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'prefixed-refunds'})])
+        return make_text_response('done')
+
+    await Agent(FunctionModel(model_fn), capabilities=[cap]).run('Can I get a refund?')
+
+    assert cap.defer_loading is True
+    assert seen == [['load_capability'], ['load_capability', 'refunds_lookup_refund_policy']]
 
 
 async def test_wrapper_over_deferred_capability_preserves_deferral_end_to_end() -> None:
