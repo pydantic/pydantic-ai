@@ -49,13 +49,28 @@ _OPERATOR_SKILL_KEEPS_ITS_NAME = (
 _DEFINITION_FROM_WORKSPACE = (
     "UNVERIFIED: reads a disk sub-agent definition's level from the `WorkspaceSource` it just built with "
     "`WorkspaceSource.from_workspace`: `'none'` skips the file, below `'operator'` keeps it out of the instructions "
-    'as framed data; nothing is raised'
+    "as framed data, and at `'user'` a file over the size limit is skipped; nothing is raised"
 )
 
 DECISION_SITES: dict[Site, str] = {
     (CORE + 'capability.py', 'Capability._collect_state', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'capability.py', 'Capability._state_authority', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'wrapper.py', 'WrapperCapability._collect_state', AUTHORITY_READ): _STATE_CEILING,
+    (HARNESS + 'announce_working_directory/_capability.py', 'AnnounceWorkingDirectory.for_run', AUTHORITY_READ): (
+        _BUILDS_A_WORKSPACE
+    ),
+    (
+        HARNESS + 'announce_working_directory/_capability.py',
+        'AnnounceWorkingDirectory._working_directory',
+        AUTHORITY_READ,
+    ): (
+        "leaves the workspace-reported path out of the instructions when the run's workspace, selected after `for_run`, "
+        "is below `'operator'`; it can only remove text, never raise what a part may do"
+    ),
+    (HARNESS + 'announce_working_directory/_capability.py', 'LoadedWorkingDirectory.__call__', AUTHORITY_READ): (
+        "leaves the workspace-reported path out of a deferred `FileSystem` or `Shell`'s loaded instructions below "
+        "`'operator'`; it can only remove text, never raise what a part may do"
+    ),
     (HARNESS + 'coder/_capability.py', '_CoderGuidance.for_run', AUTHORITY_READ): (
         "reads the run workspace's level and its configured `path_authority` zones to choose which instruction-file "
         "note `Coder` appends; the note only says files may be kept out of the instructions, so it can't raise what "
@@ -98,6 +113,7 @@ DECISION_SITES: dict[Site, str] = {
     (HARNESS + 'skills/_loader.py', 'settle_name_clash#2', AUTHORITY_READ): _OPERATOR_SKILL_KEEPS_ITS_NAME,
     (HARNESS + 'sub_agents/_disk.py', '_read_definition_file', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
     (HARNESS + 'sub_agents/_disk.py', '_read_definition_file#2', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
+    (HARNESS + 'sub_agents/_disk.py', '_read_definition_file#3', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
     (HARNESS + 'sub_agents/_toolset.py', '_with_parent_authority', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
     (PAX_CAPABILITIES + 'coder_skill_commands.py', 'SkillCommands._source', AUTHORITY_READ): (
         "UNVERIFIED: loads a skill as the user's own only when the `WorkspaceSource` it just built for the skill's "
