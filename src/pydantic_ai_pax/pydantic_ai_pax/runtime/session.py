@@ -1510,9 +1510,13 @@ def close_stopped_tool_calls(
 def unknown_outcome_notice(tool_names: Sequence[str]) -> str:
     """Tell the user which tool calls a stopped turn left with an unknown outcome, and that none runs again.
 
-    The model named the tools, so their control characters are made inert before the notice reaches a terminal.
+    A tool with several such calls is named once, with their count. The model named the tools, so their control
+    characters are made inert before the notice reaches a terminal.
     """
-    names = ', '.join(terminal_text(name, keep='') for name in tool_names)
+    names = ', '.join(
+        terminal_text(name, keep='') + (f' ({count} calls)' if count > 1 else '')
+        for name, count in Counter(tool_names).items()
+    )
     return f'Outcome unknown, not run again: {names}. Check their effects before continuing.'
 
 

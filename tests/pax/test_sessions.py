@@ -267,9 +267,9 @@ async def test_a_crashed_turn_resumes_with_its_recorded_tool_effects_and_never_r
         assert second.step_store is not None
         monkeypatch.setattr(second.step_store, 'get_tool_effect', locked)
     notice = await second.resume(head.id)
-    unknown = ['tool', 'tool'] if readable else ['tool'] * 4
+    count = 2 if readable else 4
     assert notice.endswith(
-        f'Outcome unknown, not run again: {", ".join(unknown)}. Check their effects before continuing.'
+        f'Outcome unknown, not run again: tool ({count} calls). Check their effects before continuing.'
     )
 
     # A wake-up turn with no prompt continues from the closed calls instead of running them.
