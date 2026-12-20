@@ -238,6 +238,8 @@ class ModelResolver:
 
     async def _one_account(self, name: str) -> Model | str:
         """Build a model on the one account it names, the default one when it names none or `@default`."""
+        if (renamed := await self._renamed(name)) is not None:
+            raise UserError(f'`{name}` was renamed to `{renamed}`; select it with /model.')
         ref = _parse(name)
         built = await self._built(name)
         endpoint = {'base_url': built['base_url']} if 'base_url' in built else {}
@@ -274,6 +276,19 @@ class ModelResolver:
 
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
         return name
+
+    async def _renamed(self, name: str) -> str | None:
+        """The ID `name` was renamed to, when it has a rename record and no saved entry or settings."""
+        store = self.store
+        if store is None:
+            return None
+
+        def check() -> str | None:
+            if (new := store.renamed_to(name)) is None or name in store.models() or store.model_settings(name):
+                return None
+            return new
+
+        return await to_thread.run_sync(check, abandon_on_cancel=True)
 
     async def _built(self, name: str) -> dict[str, str]:
         """The `base_url` and `api_key` saved for building `name`, when set."""

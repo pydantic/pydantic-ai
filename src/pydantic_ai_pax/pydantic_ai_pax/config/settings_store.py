@@ -201,6 +201,9 @@ class SettingsStore:
             connection.execute(
                 'CREATE TABLE IF NOT EXISTS model_chains (name TEXT PRIMARY KEY, models_json TEXT NOT NULL)'
             )
+            # Renamed-away model IDs, so a stale holder in another process fails closed instead of
+            # falling back to the provider's default endpoint. Older builds never read this table.
+            connection.execute('CREATE TABLE IF NOT EXISTS renamed_models (old TEXT PRIMARY KEY, new TEXT NOT NULL)')
             # Accounts hold no secrets: their order, label, and the plugin sign-in that owns them. The
             # default account's profile is ''.
             connection.execute(
@@ -322,6 +325,13 @@ class SettingsStore:
                 if settings:
                     connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
+            connection.execute('DELETE FROM renamed_models WHERE old = ?', (name,))
+
+    def renamed_to(self, name: str) -> str | None:
+        """The ID `name` was renamed to, if a rename moved it away and it has not been reused since."""
+        with self._connect() as connection:
+            row = connection.execute('SELECT new FROM renamed_models WHERE old = ?', (name,)).fetchone()
+        return row[0] if row else None
 
     def remove_model(self, *, name: str) -> bool:
         """Forget a model and its overrides; return `False` if a saved `model`, naming or decision model names it."""
@@ -369,6 +379,11 @@ class SettingsStore:
             if settings:
                 connection.execute('INSERT INTO model_settings VALUES (?, ?)', (new, setting_json(settings)))
             _rename_stored_model_references(connection, old=old, new=new)
+            connection.execute(
+                'INSERT INTO renamed_models VALUES (?, ?) ON CONFLICT(old) DO UPDATE SET new = excluded.new',
+                (old, new),
+            )
+            connection.execute('DELETE FROM renamed_models WHERE old = ?', (new,))
             for model, before in dependents.items():
                 if _model_connection_settings(connection, model, _stored_model_settings(connection, model)) != before:
                     raise ValueError(

@@ -288,10 +288,25 @@ class CommandContext:
                 project_plugin_pins=project_plugin_pins,
                 before_commit=check_activity,
             )
-            for context, changed, settings in updates:
-                for key in changed:
-                    context._apply(key, settings)
+            self._apply_renamed_all(contexts, old=old, new=new)
         return ''
+
+    def _apply_renamed_all(self, contexts: list['CommandContext'], *, old: str, new: str) -> None:
+        """Apply a completed rename to every live context, recomputed under each context's own lock."""
+        for context in contexts:
+            if context is self:
+                context._apply_renamed(old=old, new=new)
+            else:
+                # Recompute under that context's lock, so an unrelated change it saved while the
+                # transaction ran is kept instead of overwritten by the earlier snapshot.
+                with context.edits:
+                    context._apply_renamed(old=old, new=new)
+
+    def _apply_renamed(self, *, old: str, new: str) -> None:
+        """Apply a completed rename to this context's current settings, renamed keys only."""
+        changed, settings, _pins = _renamed_model_settings(self, old=old, new=new)
+        for key in changed:
+            self._apply(key, settings)
 
     def models(self) -> list[str]:
         """The saved `/model` list, then the `chains` setting's chains it does not hold."""

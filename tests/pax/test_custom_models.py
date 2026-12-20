@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import sqlite3
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from pydantic import JsonValue
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PluginSettings, Settings, api_keys
@@ -125,6 +127,62 @@ def test_editor_checks_model_before_saving(tmp_path: Path, monkeypatch: pytest.M
     assert context.store.model_settings('openai:old') == {'thinking': 'high'}
     assert 'openai:old' in context.store.models()
     assert 'openai:new' not in context.store.models()
+
+
+@pytest.mark.usefixtures('model_keys')
+async def test_second_process_fails_closed_on_a_renamed_away_id(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.store.save_model_settings('openai:old', {'base_url': 'https://example.com/v1', 'api_key': 'WORK_KEY'})
+    context.rename_model('openai:old', 'openai:new')
+    # A second store and resolver on the same database, as another Pax process would open.
+    other_store = SettingsStore(context.store.path)
+    assert other_store.renamed_to('openai:old') == 'openai:new'
+    resolver = ModelResolver(console=QUIET, store=other_store)
+    with pytest.raises(UserError, match=r'`openai:old` was renamed to `openai:new`'):
+        await resolver.resolve('openai:old')
+    moved = await resolver.resolve('openai:new')
+    assert not isinstance(moved, str) and moved.model_name == 'new'
+    assert moved.base_url is not None and moved.base_url.rstrip('/') == 'https://example.com/v1'
+    # Reusing the old name clears the record and builds with its own saved settings again.
+    other_store.add_model(name='openai:old', settings={'base_url': 'https://other.example/v1'})
+    assert other_store.renamed_to('openai:old') is None
+    reused = await resolver.resolve('openai:old')
+    assert not isinstance(reused, str) and reused.model_name == 'old'
+    assert reused.base_url is not None and reused.base_url.rstrip('/') == 'https://other.example/v1'
+
+
+def test_rename_keeps_another_sessions_unrelated_change_saved_during_the_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    context.set_setting(['sessions.naming_model', 'openai:other'])
+    other = CommandContext(settings=context.settings, store=context.store, apply_setting=lambda key, settings: None)
+    context.model_contexts = lambda: [other]
+    store_rename = context.store.rename_model
+
+    def rename_during_move(
+        *,
+        old: str,
+        new: str,
+        live_models: Iterable[str] = (),
+        project_plugin_pins: Iterable[tuple[str, str]] = (),
+        before_commit: Callable[[], None] = lambda: None,
+    ) -> None:
+        store_rename(
+            old=old,
+            new=new,
+            live_models=live_models,
+            project_plugin_pins=project_plugin_pins,
+            before_commit=before_commit,
+        )
+        other.set_setting(['sessions.naming_model', 'openai:backup'])
+
+    monkeypatch.setattr(context.store, 'rename_model', rename_during_move)
+    context.rename_model('openai:old', 'openai:new')
+    assert other.settings.model == 'openai:new'
+    assert other.settings.session_namer_model == 'openai:backup'
 
 
 def test_edit_label_and_provider_id_preserves_preferences_and_references(tmp_path: Path) -> None:

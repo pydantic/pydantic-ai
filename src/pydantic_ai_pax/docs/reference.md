@@ -1105,7 +1105,8 @@ and requests keep using that ID. Clear or reset the label to show the ID alone.
 The terminal's `/model settings` also has **Provider model ID**. Changing it keeps the provider and
 account, moves all saved settings (including inherited endpoint and API-key references), and updates
 saved defaults, decision and naming models, and fallback-chain references. Other live sessions in
-the same process follow the changed ID. A conflicting saved entry or settings row is rejected
+the same process follow the changed ID. Another Pax process still holding the old ID fails closed
+with a renamed-to message instead of falling back to the provider's default endpoint. A conflicting saved entry or settings row is rejected
 without overwriting it. An edit that would introduce an inherited endpoint or API key where none was
 saved is refused; set explicit connection settings first. An edit that changes another saved or live
 model's inherited connection settings is also refused; give that dependent model explicit endpoint
