@@ -494,9 +494,11 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   `PinnedPart` (a data capability part with a `ToolResultSource` or `ModelSource`) that reaches the model
   as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
   user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
-  these. `Memory`'s `MemorySnapshotPart` counts as
-  pinned too: harness strategies keep it, and core adds the latest one back after any other compaction,
-  provider-native included.
+  these. `is_pinned` also recognizes any capability part whose kind declares `compaction_survival`
+  (such as `Memory`'s `MemorySnapshotPart`): the harness strategies keep the latest part of each key,
+  chosen by core's rule, and core adds it back after any other compaction, provider-native included. A
+  `MemorySnapshotPart` stored by an earlier release, without that policy, is still kept by the harness
+  strategies (the latest one of its scope); core doesn't add it back.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.
