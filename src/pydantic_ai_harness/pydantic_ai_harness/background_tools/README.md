@@ -221,8 +221,9 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   `ToolReturn.content` (adjacent text joined on separate lines) in
   a `<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame (adding `outcome="failed"` on handled
-  failures), with a note that the tool wrote it, so the model can tell it apart from user or
-  application text. Text imitating the frame's own tag or an application frame such as `<system>` is
+  failures and `outcome="denied"` when a hook refuses a call with `ToolDenied`), with a note that the
+  tool wrote it, so the model can tell it apart from user or application text. Text imitating the frame's
+  own tag or an application frame such as `<system>` is
   left in place with the same authorship note, so it cannot close the frame or spoof the
   application.
   `ToolReturn.metadata` is kept in the follow-up part's `metadata`, which isn't sent to the model.
@@ -230,8 +231,10 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
   the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
   those hooks, are delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward
   `retries` on delivery, and a result resets the count (the started message does neither, so
-  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions end the run with the original
-  exception, as for a sequential tool; raising `CancelledError` ends it as `RunCancelled`, like
+  `ctx.retry` and `ctx.last_attempt` match sequential tools). A `SkipToolExecution` raised by a hook is
+  delivered as the call's result, counts as a successful call, and resets the retry count. Other tool
+  exceptions end the run with the original exception, as for a sequential tool; raising `CancelledError`
+  ends it as `RunCancelled`, like
   `ctx.cancel()`; exhausted retries end it with `UnexpectedModelBehavior`. Either way, the run ends at its next step after
   any in-flight model request finishes. A tool can call `ctx.cancel()` to stop the run and its
   other background tasks.
@@ -308,17 +311,18 @@ parented to the originating run's span even after that run's span has ended.
 | --- | --- |
 | `gen_ai.tool.name` | The tool's name. |
 | `gen_ai.tool.call.id` | The call's ID, the same as on the `execute_tool` span and the result's `tool_call_id`. |
-| `pydantic_ai.background_tools.outcome` | How the call ended: `success`, `retried`, `failed`, `interrupted` or `error`. |
+| `pydantic_ai.background_tools.outcome` | How the call ended: `success`, `retried`, `failed`, `denied`, `interrupted` or `error`. |
 
 `retried` is a `ModelRetry` or a validation error: the call asked for a retry, which reaches the model
 as a failed result and counts toward the tool's `max_retries`, unless that budget is spent and the run
 ends. `failed` is a `ToolFailed`, or an `ApprovalRequired` or `CallDeferred`, which can't defer a call
-that is already running. `interrupted` means the task was cancelled before the tool finished, usually
+that is already running. `denied` is a hook skipping the call with `ToolDenied`, so the denial text is
+delivered as the call's result. `interrupted` means the task was cancelled before the tool finished, usually
 because the run stopped it. A tool that raises `CancelledError` itself is also recorded as
 `interrupted`, though it ends the run. `error` is any other exception, which ends the run.
 
-`retried`, `failed` and `error` set the span's status to error; `interrupted` leaves it unset, since the
-run stopped the tool rather than the tool failing. A `BaseException` that isn't an `Exception` also
+`retried`, `failed` and `error` set the span's status to error; `denied` and `interrupted` leave it unset.
+For `interrupted` the run stopped the tool rather than the tool failing. A `BaseException` that isn't an `Exception` also
 leaves it unset, and only `pydantic_ai.background_tools.outcome` says the call failed. An `Exception`'s
 message is recorded only when the run includes content in traces, since it can quote the tool's
 arguments or results. The span has no retry attempt attributes, which a foreground call's span

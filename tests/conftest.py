@@ -59,6 +59,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     SystemPromptPart,
@@ -67,7 +68,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
     VideoUrl,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -142,6 +145,7 @@ __all__ = (
     'remove_schema_descriptions',
     'message',
     'message_part',
+    'lowered_system_prompt',
 )
 
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
@@ -616,7 +620,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
     ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
-    ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
+    *((func, 'pydantic_monty/_binary.py', 'find_monty_binary') for func in ('os.stat', 'os.access')),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it
     # there, so starting and stopping the portal and each call through it wait on the portal thread.
     (
@@ -2283,6 +2287,13 @@ def message_part(
     part = msg.parts[part_index]
     assert isinstance(part, part_type)
     return part
+
+
+def lowered_system_prompt(text: str) -> _CapabilityInstructionPart:
+    """What `sanitize_messages` makes of a client's system prompt at its default ceiling: the text as framed user-level data."""
+    return _CapabilityInstructionPart(
+        content=OperatorText(text), source=UserSource(), timestamp=IsDatetime(), record_id=IsStr()
+    )
 
 
 def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:

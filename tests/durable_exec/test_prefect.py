@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Any, ClassVar, Literal, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -71,6 +71,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._instrumentation import include_content_ctx
 from pydantic_ai._run_context import AnchoredEvidence, get_current_run_context, set_permission_layers
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -79,6 +80,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     BatchModelRequests,
     Capability,
+    CapabilityState,
     CompactionRequest,
     CompactionResult,
     DynamicCapability,
@@ -146,6 +148,7 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolResultSource,
     ToolsetInstructionSource,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
     Model,
@@ -800,6 +803,113 @@ async def test_prefect_durability_submit_output_needs_the_tool_in_flow_code(wher
     else:
         with pytest.raises(UserError, match='cannot be called from a tool that runs as a durable step or task'):
             await run_durable_agent()
+
+
+class _CopyCalls(AbstractCapability[None]):
+    """A tool counts its calls in `tool_access='copy'` state, from inside its task."""
+
+    counts: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
+
+
+async def test_prefect_durability_copy_capability_state_survives_cached_tool_tasks() -> None:
+    """Each tool task gets the value the flow holds, and its change comes back in its result, cached ones included.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    counter = _CopyCalls()
+    tool_runs: list[int] = []
+
+    async def count_call(ctx: RunContext[None]) -> int:
+        counts = counter.counts(ctx)
+        counts.append('call')
+        tool_runs.append(len(counts))
+        return len(counts)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if len(returns) < 2:
+            return ModelResponse(parts=[ToolCallPart('count_call', {}, tool_call_id=f'call-{len(returns)}')])
+        return ModelResponse(parts=[TextPart(f'counted {returns[-1].content}')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='prefect_durability_copy_state',
+        deps_type=type(None),
+        tools=[count_call],
+        # Cached by input alone, so a second flow run replays each tool task's result.
+        capabilities=[counter, PrefectDurability(tool_task_config=TaskConfig(cache_policy=PrefectAgentInputs()))],
+    )
+    prompt = f'Count {uuid.uuid4()}'
+
+    @flow(name='test_prefect_durability_copy_state')
+    async def run_durable_agent() -> str:
+        return (await agent.run(prompt)).output
+
+    # The second task started from the change the first one recorded.
+    assert await run_durable_agent() == 'counted 2'
+    assert tool_runs == [1, 2]
+    # A second flow run with the same inputs gets each task's result from the cache, change included.
+    assert await run_durable_agent() == 'counted 2'
+    assert tool_runs == [1, 2]
+
+
+async def test_prefect_durability_a_tool_call_made_inside_a_task_records_its_state_change_in_that_task() -> None:
+    """A tool task's call through the run's tool manager records its change in that task's result.
+
+    So a flow run that takes the outer task from the cache, without running it or the nested call, has the change. The
+    nested call starts from the outer task's own change, so the two don't conflict on the first run either.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    counter = _CopyCalls()
+    inner_runs: list[str] = []
+
+    async def outer(ctx: RunContext[None]) -> str:
+        counter.counts(ctx).append('outer')
+        assert ctx.tool_manager is not None
+        await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested'))
+        return 'outer done'
+
+    async def inner(ctx: RunContext[None]) -> str:
+        inner_runs.append('inner')
+        counter.counts(ctx).append('inner')
+        return 'inner done'
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('outer', {}, tool_call_id='call-outer')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    class _Reports(AbstractCapability[None]):
+        async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+            reports.append(list(counter.counts(ctx)))
+            return result
+
+    reports: list[list[str]] = []
+    agent = Agent(
+        FunctionModel(model),
+        name='prefect_durability_nested_copy_state',
+        deps_type=type(None),
+        tools=[outer, inner],
+        capabilities=[
+            counter,
+            _Reports(),
+            PrefectDurability(tool_task_config=TaskConfig(cache_policy=PrefectAgentInputs())),
+        ],
+    )
+    prompt = f'Nest {uuid.uuid4()}'
+
+    @flow(name='test_prefect_durability_nested_copy_state')
+    async def run_durable_agent() -> str:
+        return (await agent.run(prompt)).output
+
+    assert await run_durable_agent() == 'done'
+    assert reports == [['outer', 'inner']]
+    assert inner_runs == ['inner']
+    # The second flow run takes the outer task's result from the cache, the nested call's change included.
+    assert await run_durable_agent() == 'done'
+    assert reports == [['outer', 'inner']] * 2
+    assert inner_runs == ['inner']
 
 
 @pytest.mark.parametrize(
@@ -3109,7 +3219,9 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
 def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     """An empty `CapabilityLoadDeltaPart.unloaded` stays out of the key, so a flow retried across the upgrade that added it hits.
 
-    The digests were computed before the field existed. An unload stays in the key.
+    The digests were computed before the field existed. An unload stays in the key, and so does the record of the
+    tools it kept, `_prepared_tools`, once set. A unit test, as a recorded run can't show a key matching one computed
+    before a field existed.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
@@ -3122,6 +3234,26 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     assert key_for(load) == snapshot('9ae38b6fa104f2d29261acaeba06bfd4')
     assert key_for(history) == snapshot('7ea0fd75bd622bad710f9378c64e65fe')
     assert key_for(replace(load, unloaded=['refunds'])) != key_for(load)
+    assert key_for(replace(load, unloaded=['refunds'], reloadable=True)) != key_for(replace(load, unloaded=['refunds']))
+    unload = replace(load, unloaded=['refunds'], reloadable=True)
+    assert key_for(replace(unload, _prepared_tools=_PreparedToolsRecord(hash='0'))) != key_for(unload)
+
+
+def test_cache_policy_keys_keep_a_set_tools_removed():
+    """An empty `ToolAvailabilityDeltaPart.tools_removed` stays out of the key, as the fields before it were hashed; a removal stays in.
+
+    The digest was computed before the field existed. A unit test, as a recorded run can't show a key matching one
+    computed before a field existed.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    reveal = ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='load')
+
+    def key_for(value: ToolAvailabilityDeltaPart) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(reveal) == snapshot('0335a3c81148f9cf0142f39b6c2b8b01')
+    assert key_for(replace(reveal, tools_removed=['look'])) != key_for(reveal)
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
@@ -3937,6 +4069,37 @@ def test_cache_key_projects_permission_layers_only_when_set():
     assert projected_cache_inputs({'ctx': ctx})['ctx']['_permission_layers'] == layer
 
 
+def test_cache_key_projects_model_request_parameters_only_when_set():
+    """A durable `process_history` reading the request's parameters must not replay a history processed for others.
+
+    A unit test: no provider response shows a cache key, so the keys of a capability operation's task inputs are
+    compared directly.
+    """
+
+    def key(params: ModelRequestParameters | None) -> str | None:
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', model_request_parameters=params)
+        # The inputs `PrefectOperationBackend` gives a capability operation's task: `CapabilityCacheIdentity`'s
+        # projection, then the operation's sequence key and ordinal.
+        logical_inputs: tuple[object, ...] = ('test', {'messages': []}, ctx, 'sequence', 0)
+        return PrefectAgentInputs().compute_key(
+            task_ctx=MagicMock(),
+            inputs={'operation_name': 'process_history', 'logical_inputs': logical_inputs},
+            flow_parameters={},
+        )
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert 'model_request_parameters' not in projected_cache_inputs({'ctx': ctx})['ctx']
+
+    tool_a = ModelRequestParameters(function_tools=[ToolDefinition(name='a')], revealed_tool_names={'x', 'y'})
+    assert key(tool_a) != key(ModelRequestParameters(function_tools=[ToolDefinition(name='b')]))
+    assert key(tool_a) != key(None)
+    assert key(tool_a) == key(
+        ModelRequestParameters(function_tools=[ToolDefinition(name='a')], revealed_tool_names={'y', 'x'})
+    )
+    projected = projected_cache_inputs({'ctx': replace(ctx, model_request_parameters=tool_a)})['ctx']
+    assert projected['model_request_parameters']['revealed_tool_names'] == ['x', 'y']
+
+
 def test_cache_key_run_context_projection_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Prefect cache-key hashing.
 
@@ -3969,6 +4132,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'capability_active',  # derived from loaded_capability_ids plus the static capability set, which are projected
         '_mcp_tool_defs_cache',  # live per-run memo of MCP tool defs, reconstructed from messages
         '_appended_messages',  # live record of the history, which `messages` already projects
+        '_code_unloaded_cache',  # live memo of what `messages`, which is projected, records of unloads
         '_event_stream_buffer',  # live per-run event buffer drained in flow code, not a task input
         '_pending_immediate_dispatches',  # live stream-deduplication state, not a task input
         '_event_stream_replacements',  # live legacy-replacement state applied at stream position, not a task input
@@ -4001,12 +4165,16 @@ def test_cache_key_run_context_projection_is_exhaustive():
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace
+        # Projected as `_capability_state`, the serialized `tool_access='copy'` values a tool task starts from, and
+        # only when there are any.
+        '_run_state',
     }
     projected_only_when_set = {
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
         '_permission_layers',  # so keys of calls without a managed layer don't change
+        'model_request_parameters',  # set only while `process_history` runs, so keys of tool tasks don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -4022,6 +4190,8 @@ def test_cache_key_run_context_projection_is_exhaustive():
     )
     # A context that doesn't set them hashes as it did before they were projected.
     assert projected.isdisjoint(projected_only_when_set | projected_via_derived_key)
+    # Nor does the key `_run_state` is projected as, when there's no copied state.
+    assert '_capability_state' not in projected
 
     # Each field set to its own value, so a projection that reads, transforms or drops the wrong one shows here.
     populated = RunContext(
@@ -4052,6 +4222,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
             discovered_tool_names=frozenset({'anchored-tool'}), loaded_capability_ids=frozenset({'anchored-cap'})
         ),
         _tool_name_path=('prefix_',),
+        _run_state=_run_state_with_notes(['noted']),
         user_id='u-1',
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
@@ -4098,10 +4269,46 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'workspace': {'provider': 'fake', 'id': 'ws'},
                 '_tool_name_path': ('prefix_',),
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
+                '_capability_state': {'_Notes.lines': ['noted']},
                 'user_id': 'u-1',
             }
         }
     )
+
+
+class _Notes(AbstractCapability[None]):
+    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
+
+
+def _run_state_with_notes(lines: list[str]) -> CapabilityStateValues:
+    run_state = CapabilityStateValues()
+    run_state.set(_Notes(), _Notes.lines, lines)
+    return run_state
+
+
+class _Seen(AbstractCapability[None]):
+    ids: ClassVar[CapabilityState[set[int]]] = CapabilityState(set[int], tool_access='copy')
+
+
+def test_cache_key_capability_state_ignores_set_order():
+    """A set in copied capability state is keyed by its items, not the order it iterates them in.
+
+    That order depends on how the set was built, and for strings on `PYTHONHASHSEED`, so a flow retried on another
+    worker would otherwise miss the cache. Two ints that land in the same hash slot iterate in insertion order, which
+    shows the same thing in one process.
+
+    A unit test: the cache-key projection never reaches a provider, so no recorded exchange shows it.
+    """
+    first, second = {1, 9}, {9, 1}
+    assert first == second and list(first) != list(second)
+
+    def projected(ids: set[int]) -> object:
+        run_state = CapabilityStateValues()
+        run_state.set(_Seen(), _Seen.ids, ids)
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), _run_state=run_state)
+        return projected_cache_inputs({'ctx': ctx})['ctx']['_capability_state']
+
+    assert projected(first) == projected(second) == snapshot({'_Seen.ids': [1, 9]})
 
 
 async def test_repeated_run_hits_cache():
@@ -8102,3 +8309,20 @@ async def test_prefect_per_step_drop_deactivates_at_the_same_step_when_the_flow_
 
     assert attempts == 2
     assert executions == [['activate at step 1', 'deactivate at step 2']] * 2
+
+
+def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowered_one_is_kept() -> None:
+    """Keys of operator-only agents stay what they were before the field existed; a lowered definition keys apart.
+
+    The digest was computed before `ToolDefinition.description_authority` existed. Unit test because key stability
+    across the upgrade can't be observed through a recorded run.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='tool', description='Do it')
+
+    def key_for(value: ToolDefinition) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'tool_def': value}, flow_parameters={})
+
+    assert key_for(tool_def) == snapshot('b075d6fdfe3850c5171e8f4914a70f22')
+    assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)

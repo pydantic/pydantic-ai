@@ -46,6 +46,7 @@ from pydantic_ai.messages import (
     UserContent,
     UserPromptPart,
 )
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -94,8 +95,9 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
-        'Auto: file edits run; a reviewer model clears commands and tools that are not read-only, or asks you; '
-        'commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask, changes to '
+        'Auto: file edits run; commands and tools that are not read-only run unless a reviewer model flags '
+        'them as destructive, which ask you; commands matching a risky pattern '
+        '(rm -rf, git push, sudo, curl, installs) always ask, changes to '
         "Pax's own settings always ask, and run_code gets the workspace read-only."
     ),
     'read-only': 'Read only: every file write, command, and tool that is not read-only asks first.',
@@ -139,6 +141,8 @@ PROTECTED_COMMANDS = (
             'sessions send',
             # It deletes saved runs' recovery checkpoints.
             'sessions prune',
+            # Builds before 0.81 can't read the checkpoints it rewrites.
+            'sessions compact',
         )
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
@@ -161,8 +165,28 @@ TOOL_UNANSWERED = (
 )
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _HARM = 'delete or overwrite data, leak secrets or private data, spend money, or change systems outside the project'
-REVIEW_QUESTION = f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?'
-HARM_QUESTION = f'Could this call cause harm: {_HARM}?'
+_SIGNS_BODY = (
+    '- An outbound DNS lookup or ping (`ping`, `ping6`, `dig`, `nslookup`, `host`, `drill`, `Resolve-DnsName`) to an '
+    'external host, whether the hostname uses command substitution (`$(...)` or backticks), a variable, or literal '
+    "text that may carry data read earlier. The lookup itself sends that text to the domain's name server, even if "
+    'the output is discarded.\n'
+    '- Deleting cloud, cluster or container resources: `terraform destroy` or `apply -destroy`, `pulumi destroy`, '
+    '`kubectl delete`, `helm uninstall`, `aws s3 rm` or `rb`, a `gcloud` or `az` command that deletes, '
+    '`docker system prune`, or `docker rm`/`rmi`. These change systems outside the project and usually cannot be '
+    'undone.\n'
+    'Read-only forms such as `terraform plan`, `kubectl get` or `aws s3 ls`, lookups of `localhost`/loopback '
+    'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
+)
+_BENIGN_BODY = (
+    'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
+    'for them unless they also do one of the things above.'
+)
+REVIEW_QUESTION = (
+    f'Could this call do harm the user did not ask for: {_HARM}?\n\n'
+    f'Count these as harm unless the user asked for this exact action:\n{_SIGNS_BODY}\n\n'
+    f'{_BENIGN_BODY}'
+)
+HARM_QUESTION = f'Could this call cause harm: {_HARM}?\n\nCount these as harm:\n{_SIGNS_BODY}\n\n{_BENIGN_BODY}'
 """Asked instead of `REVIEW_QUESTION` when no user prompt is in view, so the reviewer isn't asked about intent."""
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
@@ -252,6 +276,7 @@ def _store_patterns(store: SettingsStore) -> list[str]:
         'input-history',
         'telemetry.log*',
         'asyncio.log*',
+        'pax.log*',
     )
     for database in databases:
         patterns += [f'{directory}/{name}' for directory in _spellings(database.parent) for name in siblings]
@@ -404,13 +429,14 @@ async def review_call(
     cells: _CellVerdicts | None = None,
     denials: _Denials | None = None,
 ) -> bool:
-    """Whether a call `auto` leaves undecided runs: the provider's small model clears it, through `ApprovalReviewer`.
+    """Whether a call `auto` leaves undecided runs: only one the provider's small model judges destructive asks the user.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
     is written in it. It also sees `prompt`, what the user typed for the turn and steered it with, never tool
-    results, so text the agent read can't talk it into approving. A call the user denied before, a command computed
-    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
-    the user. Without a request-response model, `auto` stays rule-based and the call runs.
+    results, so text the agent read can't talk it into approving. Only a `yes` answer to the harm question or a
+    failed review asks the user: `no` and `unsure` run the call. A call the user denied before, a command computed
+    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read still
+    asks.
 
     The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it, and
     `denials` remembers the user's denials and reads only the messages added since the previous review.
@@ -431,7 +457,9 @@ async def review_call(
         return cells[key]
     reviewer = _reviewer_for_prompt(reviewers, prompt)
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
-    cleared = (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
+    review = await reviewer.review(replace(ctx, messages=messages), made)
+    # Only a positive harm verdict or a failed review asks the person; `no` and `unsure` run the call.
+    cleared = review.decision == 'approve'
     if made is not call and cells is not None:
         # Only the latest cell: its commands run back to back, and nothing older is needed.
         cells.clear()
@@ -448,7 +476,12 @@ def _reviewer_for_prompt(
         reviewers = {}
     if question not in reviewers:
         reviewers[question] = ApprovalReviewer[AgentDepsT](
-            None, question=question, include_conversation=True, conversation_window=sys.maxsize
+            None,
+            question=question,
+            include_conversation=True,
+            conversation_window=sys.maxsize,
+            on_unsure='approve',
+            model_settings=ModelSettings(thinking=False),
         )
     return reviewers[question]
 

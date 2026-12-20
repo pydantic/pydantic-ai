@@ -12,6 +12,7 @@ import pickle
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import Any
 
 import pydantic
@@ -41,6 +42,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
     _agent_graph,
+    capture_run_messages,
 )
 from pydantic_ai._compaction_requests import RequestedCompaction
 from pydantic_ai.agent import AgentRunResult
@@ -53,6 +55,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
+    DynamicCapability,
     Hooks,
     ModelFallback,
     ReinjectSystemPrompt,
@@ -77,7 +80,9 @@ from pydantic_ai.messages import (
     CapabilityPart,
     CapabilitySource,
     DataCapabilityPart,
+    InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessagesTypeAdapter,
@@ -103,6 +108,7 @@ from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 with try_import() as ui_adapters_available:
     from pydantic_ai.ui.ag_ui import AGUIAdapter
+    from pydantic_ai.ui.ag_ui._utils import ENCRYPTED_VALUE_VERSION, detect_ag_ui_version, parse_ag_ui_version
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 COMPACTION_USAGE = RequestUsage(input_tokens=1000, output_tokens=50)
@@ -2141,6 +2147,52 @@ async def test_capability_loads_after_a_provider_compaction_end_the_kept_message
     assert 'get_forecast' in offered[-1]
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_compaction_rebaselines_a_withdrawn_catalog_on_the_request_it_sends():
+    """The next request, even from reloaded history, extends the prefix the compaction paid for.
+
+    A regression test for #18460, adapted from #18480 by @liaopinghua: a `DynamicCapability` drops a deferred
+    capability and the compaction keeps the request withdrawing its catalog. The compaction request is sent the
+    current instructions, and its new baseline already leaves the catalog out, so no withdrawal is left on it.
+    """
+    seen: list[tuple[list[ModelMessage], AgentInfo]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((messages, info))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    def refunds(ctx: RunContext[bool]) -> Capability[bool] | None:
+        return Capability(id='refunds', description='Refund tools.', defer_loading=True) if ctx.deps else None
+
+    agent = Agent(FunctionModel(model), deps_type=bool, capabilities=[DynamicCapability(refunds, per_run_step=True)])
+    first = await agent.run('Hello', deps=True)
+    compacted = await agent.run(
+        'Continue',
+        deps=False,
+        message_history=first.all_messages(),
+        capabilities=[RequestOnce(), Returns(_summary_keeping(0))],
+    )
+    history = ModelMessagesTypeAdapter.validate_json(compacted.all_messages_json())
+    following = await agent.run('Again', deps=False, message_history=history)
+
+    (_, initial), (messages, current), (later, next_info) = seen
+    assert initial.instructions and 'refunds' in initial.instructions
+    assert current.instructions is None
+    assert texts(messages) == ['summary', 'Continue']
+    assert next_info.instructions == current.instructions
+    assert next_info.function_tools == current.function_tools
+    assert ModelMessagesTypeAdapter.dump_json(later[: len(messages)]) == ModelMessagesTypeAdapter.dump_json(messages)
+
+    # The compacted request's new baseline leaves the catalog out, so it carries no withdrawal of it.
+    request = history[-2]
+    assert isinstance(request, ModelRequest)
+    assert request.instructions is None
+    assert not any(isinstance(part, InstructionDeltaPart) for part in request.parts)
+    assert not any(isinstance(part, InstructionDeltaPart) for message in messages for part in message.parts)
+    assert isinstance(request.parts[-1], InstructionBaselinePart)
+    assert not any(isinstance(part, InstructionBaselinePart) for part in following.new_messages()[0].parts)
+
+
 async def test_capability_loads_recorded_again_state_their_instructions_on_the_compacted_request():
     """The request a compaction re-records a load for carries the capability's instructions along with its tools.
 
@@ -2278,12 +2330,14 @@ async def test_a_lowered_deferred_capability_s_load_a_compaction_drops_states_it
     assert len(result.compactions) == 1
     # Request 2 is the compacted one.
     assert [user_channel_statements(messages, 'Weather runbook.') for messages in sent] == [0, 1, 1, 1]
+    # Its catalog entry is a lowered block of its own, stated once per request, and restated once too.
+    assert [user_channel_statements(messages, 'weather: Weather forecasts.') for messages in sent] == [1, 1, 1, 1]
     assert [
         (index, part.content, part.authority)
         for index, message in enumerate(result.all_messages())
         for part in message.parts
         if isinstance(part, InstructionDeltaPart)
-    ] == [(1, 'Weather runbook.', 'user')]
+    ] == [(1, 'weather: Weather forecasts.', 'user'), (2, 'Weather runbook.', 'user')]
 
 
 async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
@@ -2319,6 +2373,273 @@ async def test_lowered_instructions_a_compaction_withdraws_are_not_restated():
     assert len(result.compactions) == 1
     # Request 1 is the compacted one.
     assert user_channel_statements(sent[1], 'Weather runbook.') == 0
+
+
+@dataclass
+class CompactPastFour(AbstractCapability[None]):
+    """Requests compaction once a request has more than four messages, keeping only the request being answered.
+
+    Only the `primary` model's requests are compacted.
+    """
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if len(request_context.messages) > 4:
+            ctx.request_compaction(reason='threshold')
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        if request.conversation_request.model.model_name != 'primary':
+            return None
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='h', kept_from=1
+        )
+
+
+async def run_status_turns(
+    model: FunctionModel, *capabilities: AbstractCapability[None], turns: int = 4, stream: bool = False
+) -> list[ModelMessage]:
+    """Run `turns` turns continuing one history, with an `on_change='append'` block that's `v1`, then `v2`.
+
+    Returns the history they leave.
+    """
+    status = {'value': 'v1'}
+    agent = Agent(
+        model, deps_type=type(None), instructions='Be brief.', capabilities=[*capabilities, CompactPastFour()]
+    )
+
+    @agent.instructions(name='status', on_change='append')
+    def status_block() -> str:
+        return f'STATUS={status["value"]}'
+
+    history: list[ModelMessage] = []
+    for turn in range(turns):
+        status['value'] = 'v1' if turn == 0 else 'v2'
+        if stream:
+            async with agent.run_stream('hi', message_history=history) as streamed:
+                await streamed.get_output()
+            history = streamed.all_messages()
+        else:
+            history = (await agent.run('hi', message_history=history)).all_messages()
+    return history
+
+
+def baselines(messages: Sequence[ModelMessage]) -> list[tuple[int, list[str]]]:
+    """Where `messages` open an instruction window, with the append-mode values each opens it with."""
+    return [
+        (index, [block.content for block in part.instructions if isinstance(block, InstructionPart)])
+        for index, message in enumerate(messages)
+        for part in message.parts
+        if isinstance(part, InstructionBaselinePart)
+    ]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_compacting_request_opens_the_new_instruction_window(stream: bool):
+    """The request a compaction is sent with opens the instruction window it starts, with the current values.
+
+    A regression test for #18218: the request was sent the old window's prefix, without the change the compaction
+    dropped the statement of, and the window opened on the next request, whose prefix then differed from it.
+    """
+    instructions: list[str | None] = []
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def respond_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        respond(messages, info)
+        yield 'ok'
+
+    history = await run_status_turns(
+        FunctionModel(respond, stream_function=respond_stream, model_name='primary'), stream=stream
+    )
+
+    # Request 3 is the compacted one: its prefix has the block's current value, and request 4 is sent the same prefix.
+    assert isinstance(sent[2][0].parts[0], CompactionPart)
+    assert ['STATUS=v1' in (text or '') for text in instructions] == [True, True, False, False]
+    assert 'STATUS=v2' in (instructions[2] or '')
+    assert instructions[3] == instructions[2]
+    # The window opens on the compacted request, after the summary (merged into it), and the next one continues it.
+    assert [type(part).__name__ for part in history[0].parts] == snapshot(
+        ['CompactionPart', 'UserPromptPart', 'InstructionBaselinePart']
+    )
+    assert baselines(history) == [(0, ['STATUS=v2'])]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_discarded_compaction_leaves_the_steps_instruction_window(stream: bool):
+    """An attempt that isn't sent its compaction is sent the window the step recorded, which history keeps."""
+    instructions: list[str | None] = []
+    sent: list[list[ModelMessage]] = []
+    down = [False, False, True]
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def answer_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        answer(messages, info)
+        yield 'ok'
+
+    def primary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if down.pop(0):
+            raise ModelAPIError('primary', 'down')
+        return answer(messages, info)
+
+    async def primary_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        primary(messages, info)
+        yield 'ok'
+
+    history = await run_status_turns(
+        FunctionModel(primary, stream_function=primary_stream, model_name='primary'),
+        ModelFallback(FunctionModel(answer, stream_function=answer_stream, model_name='fallback')),
+        turns=3,
+        stream=stream,
+    )
+
+    # The primary's compacted attempt failed, and the fallback isn't compacted for: it answers request 3 with the
+    # history uncompacted, in the window request 1 opened, which history keeps.
+    assert not any(isinstance(part, CompactionPart) for message in sent[2] for part in message.parts)
+    assert instructions[2] == instructions[0]
+    assert baselines(history) == [(0, ['STATUS=v1'])]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_compaction_retrying_a_context_overflow_opens_the_new_instruction_window(stream: bool):
+    """A compacted attempt the model rejects for its size is compacted again, and the resend opens the window.
+
+    The first compaction is discarded for the second, which records the window again on the request it's sent with.
+    """
+    instructions: list[str | None] = []
+    overflowed: list[bool] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, CompactionPart) for message in messages for part in message.parts) and not overflowed:
+            overflowed.append(True)
+            raise ModelContextWindowExceededError('primary', 'context_length_exceeded')
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def respond_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        respond(messages, info)
+        yield 'ok'
+
+    history = await run_status_turns(
+        FunctionModel(respond, stream_function=respond_stream, model_name='primary'), turns=3, stream=stream
+    )
+
+    # Request 3's compacted attempt overflowed, and its resend, compacted again, has the block's current value.
+    assert overflowed == [True]
+    assert 'STATUS=v2' in (instructions[2] or '')
+    # The window opens on the resent request, after the summary, which the retry's compaction keeps as its own message.
+    assert [[type(part).__name__ for part in message.parts] for message in history] == snapshot(
+        [['CompactionPart'], ['UserPromptPart', 'InstructionBaselinePart'], ['TextPart']]
+    )
+    assert baselines(history) == [(1, ['STATUS=v2'])]
+
+
+async def test_a_compacted_attempt_that_fails_before_it_is_sent_leaves_the_steps_instruction_window():
+    """A compacted attempt that fails while it's prepared for sending leaves history with the window the step recorded.
+
+    The request isn't sent the compaction's window, so the history the run leaves doesn't record it.
+    """
+
+    class CountingModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            compacted = any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+            return RequestUsage(input_tokens=100 if compacted else 1)
+
+    model = CountingModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]), model_name='primary')
+    history = await run_status_turns(model, turns=2)
+    agent = Agent(model, deps_type=type(None), instructions='Be brief.', capabilities=[CompactPastFour()])
+
+    @agent.instructions(name='status', on_change='append')
+    def status_block() -> str:
+        return 'STATUS=v2'
+
+    limits = UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=10)
+    with capture_run_messages() as messages:
+        with pytest.raises(UsageLimitExceeded, match='per_request_input_tokens_limit'):
+            await agent.run('hi', message_history=history, usage_limits=limits)
+
+    # The compaction was never committed, and the request it would have been sent with keeps the step's window.
+    assert not any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+    assert baselines(messages) == [(0, ['STATUS=v1'])]
+
+
+async def add_redaction(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+    """Add a part to the instruction parts the request is sent."""
+    parameters = request_context.model_request_parameters
+    request_context.model_request_parameters = replace(
+        parameters, instruction_parts=[*(parameters.instruction_parts or []), InstructionPart(content='Redacted.')]
+    )
+    return request_context
+
+
+@pytest.mark.moves_cache_prefix(
+    reason="a hook's instruction parts keep the compacting request in the old window, which opens on the next request"
+)
+@pytest.mark.parametrize('hook', ['before_model_request', 'prepare_model_request'])
+async def test_a_compacting_request_a_hook_changed_the_instructions_of_stays_in_its_window(hook: str):
+    """A compacting request whose instruction parts a hook changed is sent the hook's parts, in the step's window.
+
+    The window the compaction starts opens on the next request instead, so history holds what each request was sent:
+    a `before_model_request` hook's parts are recorded as the hook left them, which can't be recorded again for another
+    window, and a `prepare_model_request` hook's are made from the step's window, for this attempt only.
+    """
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    hooks = (
+        Hooks[None](before_model_request=add_redaction)
+        if hook == 'before_model_request'
+        else Hooks[None](prepare_model_request=add_redaction)
+    )
+    history = await run_status_turns(FunctionModel(respond, model_name='primary'), hooks)
+
+    # Request 3 is the compacted one: it's sent request 2's prefix, with the hook's part, and request 4 the new window.
+    assert instructions[2] == instructions[1]
+    assert all((text or '').endswith('Redacted.') for text in instructions)
+    assert ['STATUS=v1' in (text or '') for text in instructions] == [True, True, True, False]
+    assert isinstance(history[0].parts[0], CompactionPart)
+    assert baselines(history) == snapshot([(2, ['STATUS=v2'])])
+
+
+async def test_a_compacting_request_keeps_a_prepare_hooks_in_place_redaction_of_its_instructions():
+    """A `prepare_model_request` hook that redacts an instruction part in place redacts it on the compacted request too.
+
+    The hook edits the attempt's own copy of the part, so the compaction sees the change and keeps the hook's parts.
+    """
+    instructions: list[str | None] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        instructions.append(info.instructions)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    async def redact(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        for part in request_context.model_request_parameters.instruction_parts or []:
+            if 'STATUS' in part.content:
+                part.content = '[redacted]'
+        return request_context
+
+    await run_status_turns(FunctionModel(respond, model_name='primary'), Hooks[None](prepare_model_request=redact))
+
+    assert len(instructions) == 4
+    assert not any('STATUS' in (text or '') for text in instructions)
 
 
 @dataclass
@@ -3613,26 +3934,49 @@ def _through_ag_ui(messages: list[ModelMessage]) -> list[ModelMessage]:
 
 
 @pytest.mark.skipif(not ui_adapters_available(), reason='UI adapter dependencies not installed')
-# The lowest `ag-ui-protocol` can't carry `tool_kind` either, and says so.
-@pytest.mark.filterwarnings('ignore:ag-ui-protocol 0.1.10 predates:UserWarning')
-@pytest.mark.parametrize('round_trip', [_through_vercel_ai, _through_ag_ui])
-async def test_a_history_rebuilt_without_run_id_keeps_the_reset(
+@pytest.mark.parametrize(
+    'round_trip',
+    [
+        _through_vercel_ai,
+        pytest.param(
+            _through_ag_ui,
+            # Below it, the `load_capability` exchange loads back as a plain tool call, so the history has no load.
+            marks=pytest.mark.skipif(
+                not ui_adapters_available() or parse_ag_ui_version(detect_ag_ui_version()) < ENCRYPTED_VALUE_VERSION,
+                reason='`ag-ui-protocol` before 0.1.11 has no carrier for `tool_kind`',
+            ),
+        ),
+    ],
+)
+async def test_a_history_rebuilt_without_run_id_keeps_the_load(
     round_trip: Callable[[list[ModelMessage]], list[ModelMessage]],
 ):
-    """A UI adapter rebuilds the history without `run_id`, so its compaction still unloads the capability.
+    """A UI adapter rebuilds the history without `run_id`, and its provider compaction still keeps the capability loaded.
 
-    The "a compaction resets loads" contract of #7225 and #7271 stays for such a history until the design
-    decision in https://github.com/pydantic/pydantic-ai/issues/17183.
+    The compaction came back on the response that ended the turn, so the next run's first request records the load
+    again: the capability's tool is offered and runs, and its instructions are stated after the compaction (#17183).
     """
     provider = _InRequestCompaction(answers=True)
     agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
     history = round_trip((await agent.run('hi')).all_messages())
     assert all(message.run_id is None for message in history if isinstance(message, ModelResponse))
+    assert recorded_load_ids(history) == []
 
     result = await agent.run('again', message_history=history)
 
-    assert 'get_forecast' not in provider.offered[2]
-    assert recorded_load_ids(result.all_messages()) == []
+    assert 'get_forecast' in provider.offered[2]
+    assert recorded_load_ids(result.new_messages()) == ['weather']
+    assert [
+        part.content
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'get_forecast'
+    ] == ['Sunny in Rome']
+    sent = provider.sent[2]
+    compaction = next(
+        index for index, message in enumerate(sent) if any(isinstance(part, CompactionPart) for part in message.parts)
+    )
+    assert _stated(sent[compaction:]) == 1
 
 
 async def test_a_capability_no_longer_deferred_is_not_recorded_after_an_in_request_compaction():
@@ -3649,13 +3993,15 @@ async def test_a_capability_no_longer_deferred_is_not_recorded_after_an_in_reque
 
 
 async def test_records_from_the_hook_path_are_not_repeated():
-    """A provider's compaction response through the `compact_history` hook already has the records."""
+    """A provider's compaction response through the `compact_history` hook already has the records.
+
+    The next request's restore looks at that response too, and finds them.
+    """
 
     def native(request: CompactionRequest) -> CompactionResult:
         part = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'gAAA'})
         return CompactionResult(
-            # A hook's response has no `run_id`; this one has, so the next request's restore looks at it too.
-            messages=[ModelResponse(parts=[part], provider_name='openai', run_id='earlier'), *request.messages[-3:]],
+            messages=[ModelResponse(parts=[part], provider_name='openai'), *request.messages[-3:]],
             part=part,
             handler='native',
             kept_from=1,
@@ -3865,12 +4211,12 @@ async def test_the_latest_part_survives_an_in_request_provider_compaction():
     assert recorded_load_ids(messages) == ['weather']
 
 
-@pytest.mark.parametrize('same_timestamp', [False, True])
-async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_older_one(same_timestamp: bool):
+@pytest.mark.parametrize('timestamps', ['distinct', 'same', 'naive'])
+async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_older_one(timestamps: str):
     """A compaction that keeps an older part of a key but drops the latest one leaves the restored one the latest.
 
     It's added again ahead of the older part, so a later compaction tells which is latest by when they were created,
-    also when the clock gave both the same timestamp.
+    also when the clock gave both the same timestamp, and when the caller gave one a naive timestamp, read as UTC.
     """
 
     def keep_the_first_request(request: CompactionRequest) -> CompactionResult:
@@ -3882,8 +4228,10 @@ async def test_a_restored_part_stays_the_latest_when_the_compaction_kept_an_olde
         )
 
     older, latest = _board('a', 'a v1'), _board('a', 'a v2')
-    if same_timestamp:
+    if timestamps == 'same':
         latest.timestamp = older.timestamp
+    elif timestamps == 'naive':
+        latest.timestamp = (older.timestamp + timedelta(seconds=1)).replace(tzinfo=None)
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('one'), older]),
         ModelResponse(parts=[TextPart('ok')]),
@@ -3993,6 +4341,31 @@ async def test_resuming_on_an_in_request_compaction_response_restores_the_latest
     resumed = len(provider.offered)
 
     result = await agent.run('again' if answers else None, message_history=history)
+
+    assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v2']
+    assert 'a v2' in repr(_after_the_compaction(provider.sent[resumed]))
+
+
+async def test_a_history_stored_without_run_id_restores_the_latest_part():
+    """A store that drops message metadata loses `run_id`, but keeps the parts: the next run adds the latest again.
+
+    A UI adapter also drops `run_id`, but it keeps capability parts on the server, so its history has none to add.
+    """
+    provider = _InRequestCompaction(answers=True, then_calls=0)
+    agent = Agent(provider.model(), deps_type=type(None), capabilities=[_forecaster()])
+    before: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('before'), _board('a', 'a v1'), _board('a', 'a v2')]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    history = (await agent.run('hi', message_history=before)).all_messages()[:6]
+    for message in history:
+        message.run_id = None
+    assert isinstance(history[-1], ModelResponse) and isinstance(history[-1].parts[0], CompactionPart)
+    assert _capability_contents(_after_the_compaction(history)) == []
+
+    resumed = len(provider.offered)
+
+    result = await agent.run('again', message_history=history)
 
     assert _capability_contents(_after_the_compaction(result.all_messages())) == ['a v2']
     assert 'a v2' in repr(_after_the_compaction(provider.sent[resumed]))

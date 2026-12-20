@@ -10,11 +10,11 @@ import json
 import re
 import time
 import warnings
-from collections.abc import AsyncIterable, AsyncIterator, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -33,6 +33,7 @@ from pydantic_ai._context_size import mark_context_input_tokens
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    Capability,
     CombinedCapability,
     CompactionModelRequest,
     CompactionRequest,
@@ -81,6 +82,7 @@ from pydantic_ai.messages import (
     PartStartEvent,
     RetryFeedbackPart,
     RetryInfo,
+    StatePart,
     StructuredContent,
     SystemPromptPart,
     TextContent,
@@ -88,6 +90,7 @@ from pydantic_ai.messages import (
     TextPart as _TP,
     TextPartDelta,
     ThinkingPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolKind,
     ToolResultSource,
@@ -177,6 +180,9 @@ with try_import() as anthropic_imports:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from tests.models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+
+with try_import() as claude_agent_imports:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
 
 with try_import() as openai_imports:
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
@@ -404,6 +410,10 @@ def _retry_history() -> list[ModelMessage]:
 
 _BASE64_PAYLOAD = base64.b64encode(b'binary blob 0123 4567 89ab' * 10).decode()
 _COMPACT_JSON = '{"id": 1, "name": "x", "tags": [1, 2, 3]}' * 10
+
+
+_LOOKUP_WITHDRAWN = ToolAvailabilityDeltaPart(tools_removed=['lookup'])
+"""What a run of an agent without `lookup` records about the history's calls to it, on the last request."""
 
 
 def _parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart | ModelResponsePart]:
@@ -828,7 +838,7 @@ class TestSlidingWindowCompaction:
         sw = SlidingWindowCompaction(keep_messages=5, preserve_first_user_message=False)
         messages = _retry_history()
         result = await compacted(sw, messages)
-        assert _parts(_kept(result)) == _parts(messages[1:])
+        assert _parts(_kept(result)) == [*_parts(messages[1:]), _LOOKUP_WITHDRAWN]
 
     @pytest.mark.parametrize(('tool_name', 'cutoff'), [('fn', 1), (None, 2)])
     async def test_keep_tokens_keeps_a_legacy_retry_with_its_call_only_when_it_names_a_tool(
@@ -1245,6 +1255,7 @@ _EXPECTED_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'bedrock_guardrail_config',
         'bedrock_inference_profile',
         'bedrock_request_metadata',
+        'claude_agent_config_dir',
         'extra_headers',
         'google_interactions_safety_settings',
         'google_labels',
@@ -1297,6 +1308,8 @@ _NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
         'cerebras_clear_thinking',
         'cerebras_disable_reasoning',
         'citations',
+        'claude_agent_inherit_mcp_servers',
+        'claude_agent_keep_transcripts',
         'decision_boolean_threshold',
         'decision_route_threshold',
         'extra_body',
@@ -1471,7 +1484,7 @@ class TestCompaction:
         summary, *kept = await compacted(comp, messages)
         assert isinstance(summary, ModelRequest)
         assert summary.parts == [_ours('summary')]
-        assert _parts(kept) == _parts(messages[1:])
+        assert _parts(kept) == [*_parts(messages[1:]), _LOOKUP_WITHDRAWN]
 
     async def test_keep_zero_keeps_the_request_being_answered(self):
         comp = SummarizingCompaction(
@@ -1705,6 +1718,14 @@ class TestCompaction:
             google_interactions_safety_settings=[{'type': 'hate_speech', 'threshold': 'block_low_and_above'}],
         )
         assert await _run_summary_settings(interactions_run) == [interactions_expected, interactions_run]
+
+    @pytest.mark.skipif(not claude_agent_imports(), reason='claude-agent not installed')
+    async def test_summary_inherits_claude_agent_config_directory(self, tmp_path: Path):
+        settings = ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path, claude_agent_inherit_mcp_servers=True)
+        assert await _run_summary_settings(settings) == [
+            ClaudeAgentModelSettings(claude_agent_config_dir=tmp_path),
+            settings,
+        ]
 
     @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
     async def test_summary_inherits_bedrock_allowlisted_settings(self):
@@ -7814,6 +7835,243 @@ def test_estimate_drops_loaded_capability_statements_from_before_a_compaction():
     without = estimate_token_count([ModelRequest(parts=[UserPromptPart('')]), compacted, window_opener])
 
     assert with_loaded == without
+
+
+class _CartItem(TypedDict):
+    name: str
+    qty: int
+    note: str
+
+
+class _Cart(TypedDict):
+    items: list[_CartItem]
+
+
+def _stated(key: str, value: Callable[[], object]) -> Capability[object]:
+    """A `Capability` stating what `value` returns under `key` at `'user'` authority, with `@capability.state`."""
+    capability = Capability[object]()
+    capability.state(authority='user', key=key)(value)
+    return capability
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
+async def test_compaction_in_a_hook_restates_the_state_it_dropped(strategy: Literal['sliding_window', 'summarizing']):
+    """A strategy that drops the request holding a key's latest statement sends the model the current value."""
+
+    def cart(qty: int) -> _Cart:
+        return {'items': [{'name': f'item{i}', 'qty': qty if i == 3 else i, 'note': 'a long note'} for i in range(12)]}
+
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    compactor = (
+        SlidingWindowCompaction(keep_messages=2)
+        if strategy == 'sliding_window'
+        else SummarizingCompaction(
+            model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='Summary.')])),
+            keep_messages=2,
+        )
+    )
+    state: dict[str, _Cart] = {'cart': cart(1)}
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[
+            _stated('cart', lambda: state['cart']),
+            CompactPastMessages(7),
+            compactor,
+        ],
+    )
+    history: list[ModelMessage] = []
+    for turn in range(4):
+        if turn == 3:
+            state['cart'] = cart(77)
+        history = (await agent.run(f'Turn {turn}', message_history=history)).all_messages()
+    # The change to 77 is a patch on turn 3's request, which the compaction on the next request drops.
+    assert StatePart.current(history, 'cart').change is not None  # pyright: ignore[reportOptionalMemberAccess]
+
+    result = await agent.run('Turn 4', message_history=history)
+
+    text = ''.join(
+        item.content
+        for message in sent[-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        for item in part.content
+        if isinstance(item, TextContent)
+    )
+    # The model reads the current value of item 3. The sliding window keeps turn 0's full statement as the baseline,
+    # so it gets a patch against that; the summary keeps no statement, so it gets the full value.
+    patched = '[{"op":"replace","path":"/items/3/qty","value":77}]' in text
+    assert patched == (strategy == 'sliding_window')
+    assert re.findall(r'"name":"item3","qty":(\d+),', text)[-1] == ('1' if patched else '77')
+    latest = StatePart.current(result.all_messages(), 'cart')
+    stated = StatePart.current(history, 'cart')
+    # History records what the model was sent: a patch when it kept the baseline, the full value otherwise.
+    assert latest is not None and stated is not None
+    assert (latest.change is not None) == patched
+    assert latest.content == stated.content
+
+
+@dataclass
+class _RedactDocument(AbstractCapability[object]):
+    remove: bool = False
+
+    async def before_model_request(
+        self, ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        messages = list(request_context.messages)
+        for index, message in enumerate(messages):
+            if not isinstance(message, ModelRequest):
+                continue
+            parts: list[ModelRequestPart] = []
+            for part in message.parts:
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                    text = part.content.replace('Middle-marker', 'masked-middle').replace(
+                        'Final-marker', 'masked-final'
+                    )
+                    part = dataclasses.replace(part, content=text)
+                if isinstance(part, StatePart) and part.key == 'doc' and part.text == 'synthetic-secret':
+                    if self.remove:
+                        continue
+                    part = dataclasses.replace(part, content='[redacted]', change=None, base_hash=None)
+                parts.append(part)
+            messages[index] = dataclasses.replace(message, parts=parts)
+        edited = ModelMessagesTypeAdapter.dump_json(messages)
+        assert b'Middle-marker' not in edited and b'Final-marker' not in edited
+        assert b'masked-middle' in edited and b'masked-final' in edited
+        assert (b'[redacted]' in edited) == (not self.remove)
+        assert b'synthetic-secret' not in edited
+        assert b'synthetic-secret' in ModelMessagesTypeAdapter.dump_json(ctx.messages)
+        return dataclasses.replace(request_context, messages=messages)
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
+async def test_compaction_does_not_restore_a_redacted_value_from_a_dropped_request(
+    strategy: Literal['sliding_window', 'summarizing'],
+):
+    sent: list[bytes] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(ModelMessagesTypeAdapter.dump_json(messages))
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    value = 'public'
+    state = _stated('doc', lambda: value)
+    model = FunctionModel(respond)
+    seed = Agent(model, capabilities=[state])
+    first = await seed.run('First turn')
+    value = 'synthetic-secret'
+    second = await seed.run('Middle-marker ' + 'padding ' * 256, message_history=first.all_messages())
+    assert b'synthetic-secret' in sent[-1]
+
+    compactor = (
+        SlidingWindowCompaction(keep_messages=2)
+        if strategy == 'sliding_window'
+        else SummarizingCompaction(
+            model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='Summary.')])),
+            keep_messages=2,
+        )
+    )
+    agent = Agent(model, capabilities=[state, _RedactDocument(), CompactPastMessages(4), compactor])
+    result = await agent.run('Final-marker', message_history=second.all_messages())
+    latest = StatePart.current(result.all_messages(), 'doc')
+    assert latest is not None and latest.text == 'synthetic-secret' and latest.statement_type == 'baseline'
+
+    assert len(sent) == 3
+    assert b'Final-marker' in ModelMessagesTypeAdapter.dump_json(result.all_messages())
+    assert b'Final-marker' not in sent[-1] and b'masked-final' in sent[-1]
+    assert b'Middle-marker' not in sent[-1] and b'masked-middle' not in sent[-1]
+    assert sent[-1].rfind(b'[redacted]') > sent[-1].rfind(b'public')
+    assert b'synthetic-secret' not in sent[-1]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
+@pytest.mark.parametrize('order', ['redactor_first', 'redactor_last'])
+@pytest.mark.parametrize('remove', [True, False], ids=['remove', 'redact'])
+async def test_main_model_request_never_gets_a_redacted_state_value_back(
+    strategy: Literal['sliding_window', 'summarizing'], order: Literal['redactor_first', 'redactor_last'], remove: bool
+):
+    """A hook that rewrites a request and removes its statement redacts it, whichever order the hooks run in."""
+    sent: list[bytes] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(ModelMessagesTypeAdapter.dump_json(messages))
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    value = 'public'
+    state = _stated('doc', lambda: value)
+    model = FunctionModel(respond)
+    seed = Agent(model, capabilities=[state])
+    first = await seed.run('First turn')
+    value = 'synthetic-secret'
+    second = await seed.run('Middle-marker ' + 'padding ' * 256, message_history=first.all_messages())
+
+    compactor = (
+        SlidingWindowCompaction(keep_messages=2)
+        if strategy == 'sliding_window'
+        else SummarizingCompaction(
+            model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='Summary.')])),
+            keep_messages=2,
+        )
+    )
+    redactor = _RedactDocument(remove=remove)
+    compaction: list[AbstractCapability[object]] = [CompactPastMessages(4), compactor]
+    capabilities = [state, redactor, *compaction] if order == 'redactor_first' else [state, *compaction, redactor]
+    result = await Agent(model, capabilities=capabilities).run('Final-marker', message_history=second.all_messages())
+
+    assert b'synthetic-secret' not in sent[-1]
+    assert (b'[redacted]' in sent[-1]) == (not remove)
+    # Persisted history keeps the raw value: the redaction is request-only.
+    latest = StatePart.current(result.all_messages(), 'doc')
+    assert latest is not None and latest.text == 'synthetic-secret'
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('edit', ['control', 'redact', 'remove'])
+async def test_summarizer_input_respects_request_only_state_redaction(edit: Literal['control', 'redact', 'remove']):
+    summary_inputs: list[bytes] = []
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        summary_inputs.append(ModelMessagesTypeAdapter.dump_json(messages))
+        return ModelResponse(parts=[TextPart(content='Summary.')])
+
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart(content='ok')]))
+    value = 'public'
+    state = _stated('doc', lambda: value)
+    seed = Agent(model, capabilities=[state])
+    first = await seed.run('First turn')
+    value = 'synthetic-secret'
+    second = await seed.run('Middle-marker ' + 'padding ' * 256, message_history=first.all_messages())
+    history = second.all_messages()
+    latest = StatePart.current(history, 'doc')
+    assert latest is not None and latest.text == 'synthetic-secret'
+
+    compactor = SummarizingCompaction(
+        model=FunctionModel(summarize),
+        keep_messages=2,
+    )
+    capabilities: list[AbstractCapability[object]] = [state]
+    if edit != 'control':
+        capabilities.append(_RedactDocument(remove=edit == 'remove'))
+    capabilities.extend([CompactPastMessages(4), compactor])
+    agent = Agent(model, capabilities=capabilities)
+    await agent.run('Final-marker', message_history=history)
+
+    assert summary_inputs, 'The summarizer was not called'
+    if edit != 'control':
+        assert all(b'Middle-marker' not in request and b'Final-marker' not in request for request in summary_inputs)
+        assert any(b'masked-middle' in request for request in summary_inputs)
+        assert all(b'synthetic-secret' not in request for request in summary_inputs)
+        assert any(b'[redacted]' in request for request in summary_inputs) == (edit == 'redact')
+    else:
+        assert any(b'Middle-marker' in request and b'synthetic-secret' in request for request in summary_inputs)
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
