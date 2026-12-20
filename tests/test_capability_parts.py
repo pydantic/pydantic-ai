@@ -53,6 +53,7 @@ from pydantic_ai.capabilities import (
     PrepareTools,
     ProcessHistory,
     WrapperCapability,
+    combined as combined_capability,
 )
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapNodeRunHandler, WrapRunHandler
 from pydantic_ai.computer_use import ComputerCallPart, ComputerReturnPart
@@ -4064,6 +4065,84 @@ def test_a_capability_below_operator_cannot_change_the_request_instructions() ->
     )
     with pytest.raises(UserError, match="'none' authority, so it cannot add to or change the request's instructions"):
         agent.run_sync('Run the tests.')
+
+
+@dataclass
+class _ReordersInstructions(AbstractCapability[Any]):
+    """Reverses the order of the request's instruction parts in `before_model_request`, changing none of them."""
+
+    received: list[str] = field(default_factory=list[str])
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        parts = request_context.model_request_parameters.instruction_parts or []
+        self.received = [part.content for part in parts]
+        request_context.model_request_parameters = replace(
+            request_context.model_request_parameters, instruction_parts=parts[::-1]
+        )
+        return request_context
+
+
+def test_a_capability_below_operator_can_reorder_the_request_instructions() -> None:
+    """Unchanged instruction parts in another order are compared each with every part, and add nothing."""
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    capability = _ReordersInstructions(id='plugin')
+    agent = Agent(model, instructions=['Be careful.', 'Be brief.'], capabilities=[capability.with_authority('none')])
+    assert agent.run_sync('Run the tests.').output == 'Done.'
+    assert sorted(capability.received) == ['Be brief.', 'Be careful.']
+
+
+@dataclass
+class _DropsResponses(AbstractCapability[Any]):
+    """Leaves the model's responses out of the request in `before_model_request`, keeping them in history."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages = [m for m in request_context.messages if isinstance(m, ModelRequest)]
+        return request_context
+
+
+@dataclass
+class _ReadsTheRequest(AbstractCapability[Any]):
+    """Runs `before_model_request` without changing the request."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return request_context
+
+
+@pytest.mark.parametrize(('drops_responses', 'snapshots'), [(False, 1), (True, 2)])
+def test_a_request_hook_below_operator_shares_its_snapshot_with_the_same_history(
+    monkeypatch: pytest.MonkeyPatch, drops_responses: bool, snapshots: int
+) -> None:
+    """A held request hook snapshots the history its messages mirror to only when that holds other messages.
+
+    Without the response an earlier hook left out of the request, the history's own snapshot is what tells that the
+    response was received, not added by the held hook.
+    """
+    taken = 0
+    take_snapshot = combined_capability.snapshot_messages
+
+    def counting(messages: Sequence[ModelMessage]) -> _enqueue.MessagesSnapshot:
+        nonlocal taken
+        taken += 1
+        return take_snapshot(messages)
+
+    monkeypatch.setattr(combined_capability, 'snapshot_messages', counting)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi.')]),
+        ModelResponse(parts=[TextPart('Hello.')]),
+    ]
+    capabilities: list[AbstractCapability[Any]] = [_ReadsTheRequest(id='plugin').with_authority('none')]
+    if drops_responses:
+        capabilities.insert(0, _DropsResponses())
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    result = Agent(model, capabilities=capabilities).run_sync('Run the tests.', message_history=history)
+    assert result.output == 'Done.'
+    assert taken == snapshots
 
 
 def test_an_unchanged_part_whose_metadata_does_not_survive_a_copy_keeps_its_voice() -> None:

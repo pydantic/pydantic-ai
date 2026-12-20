@@ -91,6 +91,7 @@ if TYPE_CHECKING:
         KnownModelName,
         Model,
         ModelRequestContext,
+        ModelRequestParameters,
         ModelResolutionContext,
     )
     from pydantic_ai.output import OutputContext, OutputMode, OutputObjectDefinition
@@ -2070,12 +2071,22 @@ class _RunHistory:
 
     @classmethod
     def of(
-        cls, cap_ctx: RunContext[Any], held: tuple[str, Authority], messages: list[ModelMessage] | None = None
+        cls,
+        cap_ctx: RunContext[Any],
+        held: tuple[str, Authority],
+        messages: list[ModelMessage] | None = None,
+        snapshot: MessagesSnapshot | None = None,
     ) -> _RunHistory:
-        """The history `messages`, a `before_model_request` hook's, mirror their appends to, or else `cap_ctx`'s."""
+        """The history `messages`, a `before_model_request` hook's, mirror their appends to, or else `cap_ctx`'s.
+
+        `snapshot`, of `messages` as they are now, is shared when the history holds the very same messages in the same
+        order: a snapshot only records what its messages say, so it's then the history's too.
+        """
         history = messages.mirrored if isinstance(messages, HistoryMirroringMessages) else None
         history = cap_ctx.messages if history is None else history
-        return cls(history, snapshot_messages(history), held)
+        if snapshot is None or messages is None or not _holds_the_same(history, messages):
+            snapshot = snapshot_messages(history)
+        return cls(history, snapshot, held)
 
     @classmethod
     def held_by(cls, cap_ctx: RunContext[Any], held: tuple[str, Authority] | None) -> _RunHistory | None:
@@ -2119,6 +2130,11 @@ class _RunHistory:
             yield
         finally:
             self.closed = True
+
+
+def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMessage]) -> bool:
+    """Whether `history` holds the very messages `messages` does, in the same order."""
+    return len(history) == len(messages) and all(a is b for a, b in zip(history, messages))
 
 
 @contextmanager
@@ -2181,7 +2197,7 @@ async def _request_hook_held(
     if held is None or not _overrides_hook(capability, hook):
         return await run_hook(cap_ctx, request_context)
     snapshot = snapshot_messages(request_context.messages)
-    history = _RunHistory.of(cap_ctx, held, request_context.messages)
+    history = _RunHistory.of(cap_ctx, held, request_context.messages, snapshot)
     instructions = _InstructionsSaid.of(request_context)
 
     def hold_added() -> None:
@@ -2251,13 +2267,7 @@ def _check_instructions_unchanged(
     """
     params = request_context.model_request_parameters
     if (
-        any(
-            not any(
-                says_the_same(part, old) and params.instruction_visibility_of(part) == visibility
-                for old, visibility in instructions.parts
-            )
-            for part in params.instruction_parts or ()
-        )
+        not _instruction_parts_said_before(params, instructions.parts)
         or params.prompted_output_template != instructions.prompted_output_template
         or params.output_object != instructions.output_object
         or params.output_mode != instructions.output_mode
@@ -2268,6 +2278,26 @@ def _check_instructions_unchanged(
             "instructions, which the model reads as the operator's. Only a capability with operator authority can "
             'write instructions.'
         )
+
+
+def _instruction_parts_said_before(
+    params: ModelRequestParameters, said: Sequence[tuple[InstructionPart, InstructionVisibility]]
+) -> bool:
+    """Whether each of `params`' instruction parts says what one in `said` did, and goes where that one went.
+
+    Unchanged parts are where they were, so they're compared in order first, and each with every part only if not.
+    """
+    parts = params.instruction_parts or []
+    if len(parts) == len(said) and all(_said_as(params, part, *old) for part, old in zip(parts, said)):
+        return True
+    return all(any(_said_as(params, part, *old) for old in said) for part in parts)
+
+
+def _said_as(
+    params: ModelRequestParameters, part: InstructionPart, old: InstructionPart, visibility: InstructionVisibility
+) -> bool:
+    """Whether instruction part `part` says what `old` did, and goes where it went, per its `visibility`."""
+    return says_the_same(part, old) and params.instruction_visibility_of(part) == visibility
 
 
 async def _after_model_request_held(
