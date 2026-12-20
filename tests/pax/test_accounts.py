@@ -308,6 +308,7 @@ async def test_a_pool_fails_closed_on_a_renamed_pinned_account(tmp_path: Path) -
     store.rename_model(old='claude-code@work:opus', new='claude-code@work:opus2')
     with pytest.raises(UserError, match=r'`claude-code@work:opus` was renamed to `claude-code@work:opus2`'):
         await resolver.resolve('claude-code:opus')
+    assert answers(await resolver.resolve('claude-code@work:opus2')) == ['work answered opus2']
 
 
 async def test_a_pool_skips_a_plugin_account_whose_sign_in_is_gone(tmp_path: Path) -> None:
