@@ -164,11 +164,14 @@ async def test_a_failed_build_is_retried(tmp_path: Path, monkeypatch: pytest.Mon
 
 async def test_stopping_cancels_a_build_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     index = SearchIndex(tmp_path / 'sessions.db')
-    started = anyio.Event()
+    started, cancelled = anyio.Event(), anyio.Event()
 
     async def never(query: str, **kwargs: object) -> object:
         started.set()
-        await anyio.sleep_forever()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            cancelled.set()
 
     monkeypatch.setattr(index.source, 'search', never)
     await index.wait()  # Nothing started yet.
@@ -177,6 +180,7 @@ async def test_stopping_cancels_a_build_in_progress(tmp_path: Path, monkeypatch:
     await started.wait()
 
     await index.stop(_OWNER)
+    assert cancelled.is_set()
     assert not index.ready
     await index.stop(_OWNER)
 
