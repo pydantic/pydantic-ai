@@ -57,6 +57,7 @@ from pydantic_ai_harness.step_persistence import (
     SnapshotState,
     SqliteStepStore,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 def _user(content: str) -> ModelRequest:
@@ -460,6 +461,35 @@ class TestSqliteIndexedHistorySource:
                 tg.start_soon(search)
 
         assert results == [expected] * 4
+
+    async def test_a_conversation_search_does_not_wait_for_a_refresh_of_every_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A search of one conversation runs while a search of every run on the same source is still indexing."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed(store)
+        memory = InMemoryStepStore()
+        await _seed(memory)
+        source = SqliteIndexedHistorySource(store)
+        scoped, everything = (
+            ConversationSearchToolset(source, tool_id='conversation-search', max_matches=10, context_lines=5, scope=scope)
+            for scope in ('conversation', 'all')
+        )
+        expected = _excerpts(await _search(_toolset(memory, scope='conversation'), 'zebra', conversation_id='c2'))
+        found: list[list[str]] = []
+
+        async def search_one_conversation() -> None:
+            # Before the fix, this waited for the refresh it runs inside, which waits for it in turn.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                found.append(_excerpts(await _search(scoped, 'zebra', conversation_id='c2')))
+
+        # The refresh of every run is loading its first run's snapshots.
+        _interleave(monkeypatch, 'SELECT seq, messages FROM snapshots', search_one_conversation)
+        assert 'ZEBRA' in await _search(everything, 'zebra')
+
+        assert found == [expected]
+        assert 'zebra secret' in found[0][0]
 
     async def test_a_run_indexed_meanwhile_is_kept(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Another process indexing the same run first leaves its rows in place."""
