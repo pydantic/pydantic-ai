@@ -541,6 +541,18 @@ async def test_rename_without_connection_settings_writes_no_rename_record(tmp_pa
     assert not (isinstance(resolved, str) and 'renamed to' in resolved)
 
 
+def test_duplicate_model_store_refuses_a_taken_name_and_copies_settingless_models(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    store = context.store
+    store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
+    store.add_model(name='openai:taken')
+    with pytest.raises(ValueError, match='already has a saved entry or settings'):
+        store.duplicate_model(source='openai:src', name='openai:taken')
+    store.duplicate_model(source='openai:taken', name='openai:copy')
+    assert 'openai:copy' in store.models()
+    assert store.model_settings('openai:copy') == {}
+
+
 async def test_duplicate_model_refuses_when_a_dependent_would_change_endpoint(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:proxy', settings={'base_url': 'https://proxy.example/v1'})
