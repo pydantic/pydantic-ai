@@ -41,6 +41,9 @@ with try_import() as imports_successful:
     from pydantic_ai import _mcp_compat
     from pydantic_ai.mcp import MCPToolset
 
+with try_import() as otel_sdk_installed:
+    import opentelemetry.sdk.trace  # noqa: F401  # pyright: ignore[reportUnusedImport]
+
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='FastMCP 4.1.2 or later not installed'),
     pytest.mark.skipif(imports_successful() and not _mcp_compat.MCP_SDK_V2, reason='skills need FastMCP 4'),
@@ -506,6 +509,7 @@ def test_include_skills_refused_under_durable_execution(server: FastMCP):
     )
 
 
+@pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_skill_ids_are_content_in_traces(server: FastMCP, instrumented: Instrumented, include_content: bool):
     """A skill's id names a skill the server wrote, so the attributes that name the run's capabilities leave it out
