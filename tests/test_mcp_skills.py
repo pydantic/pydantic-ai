@@ -595,7 +595,7 @@ async def test_reads_share_one_session_per_run(
     sessions: list[None] = []
     enter_client = MCPToolset._enter_client  # pyright: ignore[reportPrivateUsage]
 
-    async def counted(self: MCPToolset[Any], exit_stack: AsyncExitStack) -> Any:
+    async def counted(self: MCPToolset[object], exit_stack: AsyncExitStack) -> tuple[bool, RunContext[object] | None]:
         sessions.append(None)
         return await enter_client(self, exit_stack)
 
@@ -603,7 +603,7 @@ async def test_reads_share_one_session_per_run(
 
     static_headers = {'X-User': 'alice'}
 
-    def per_run(ctx: RunContext[Any]) -> dict[str, str]:
+    def per_run(ctx: RunContext[None]) -> dict[str, str]:
         return static_headers
 
     capability = MCP(
@@ -613,7 +613,9 @@ async def test_reads_share_one_session_per_run(
         include_skills=True,
     )
     agent = Agent(
-        FunctionModel(calls_then_text(load(), read('references/FORMS.md'), read('logo.png'))), capabilities=[capability]
+        FunctionModel(calls_then_text(load(), read('references/FORMS.md'), read('logo.png'))),
+        deps_type=type(None),
+        capabilities=[capability],
     )
     try:
         async with app.router.lifespan_context(app):
