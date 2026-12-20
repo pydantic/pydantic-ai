@@ -5,9 +5,9 @@ Registered by `tests/conftest.py`, and active only when `PYDANTIC_AI_RSS_LOG` na
 (https://github.com/pydantic/pydantic-ai/issues/18659).
 
 Each worker writes one tab-separated file, named after its xdist worker id, with a row for every contiguous run of tests
-from one module: the resident set size before its first test and after its last, and how many objects
-`tests/gc_isolation.py` had frozen after its last test. Frozen objects are only collected after the last test of the
-session, so a module whose `frozen_after` jumps keeps objects in reference cycles alive for the rest of the run.
+from one module: the resident set size before its first test and after its last, and how many GC-tracked objects
+`tests/gc_isolation.py` had frozen once the module was done, including its module-scoped fixtures' teardown. Growth in
+`frozen_after` is either new live objects (imports, caches) or cyclic garbage that stays frozen until the session ends.
 """
 
 from __future__ import annotations as _annotations
@@ -53,6 +53,8 @@ class ModuleMemoryLog:
     def pytest_runtest_logstart(self, nodeid: str) -> None:
         module = nodeid.split('::', 1)[0]
         if module != self._module:
+            # `gc_isolation` has just frozen everything the previous module left, its module fixtures' teardown included.
+            self._frozen_after = gc.get_freeze_count()
             self._write_row()
             self._module = module
             self._tests = 0
@@ -60,7 +62,7 @@ class ModuleMemoryLog:
         self._tests += 1
 
     def pytest_runtest_logfinish(self) -> None:
-        # Read here, not when the next module starts: the session's last collection unfreezes everything first.
+        # For the session's last row: its last collection unfreezes everything before `pytest_sessionfinish`.
         self._rss_after = _rss_kib()
         self._frozen_after = gc.get_freeze_count()
 
