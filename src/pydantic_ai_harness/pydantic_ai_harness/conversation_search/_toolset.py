@@ -275,6 +275,9 @@ def format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> st
 
     `terms=None` keeps content full-length so the BM25 index matches terms past the display
     cutoff; otherwise each part is clipped for display around the first of `terms` it contains.
+
+    A message's text is its parts' lines joined, with nothing rendered for the message as a whole:
+    `SqliteIndexedHistorySource` caches words part by part and relies on it.
     """
     lines: list[str] = []
 
