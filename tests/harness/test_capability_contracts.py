@@ -10,6 +10,7 @@ suite until the exemption is removed. The durable contracts run under their engi
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -187,6 +188,23 @@ async def test_tools_behave_the_same_under_a_prefix(name: str, tmp_path: Path) -
     _assert_holds(RENAMED, name, [] if prefixed == plain else [f'under a prefix the calls end {prefixed}, not {plain}'])
 
 
+_GATE_TOOL = re.compile(r'call_\w+_[0-9a-f]{8}_tool')
+
+
+def _as_made(part: ToolCallPart) -> tuple[str, dict[str, object], str]:
+    """The call as the case makes it: lowered, its capability's tools are called through a gate tool, which names it."""
+    args = part.args_as_dict()
+    if _GATE_TOOL.fullmatch(part.tool_name) and set(args) == {'tool_name', 'args_json'}:
+        return args['tool_name'], json.loads(args['args_json']), part.tool_call_id
+    return part.tool_name, args, part.tool_call_id
+
+
+def test_a_gate_like_name_alone_does_not_disguise_a_different_call() -> None:
+    """Pins `_as_made`'s guard against unwrapping a gate-shaped name whose arguments differ; it makes no provider request."""
+    part = ToolCallPart('call_toolset_12345678_tool', {'tool_name': 'read', 'path': 'notes'}, 'call_0')
+    assert _as_made(part) == ('call_toolset_12345678_tool', {'tool_name': 'read', 'path': 'notes'}, 'call_0')
+
+
 async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
     """How the case's calls, lowered to `'none'`, put its text in the application's voice."""
     assert case.calls is not None
@@ -203,7 +221,10 @@ async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
         for message in messages
         if isinstance(message, ModelResponse)
         for part in message.parts
-        if not (isinstance(part, ToolCallPart) and (part.tool_name, part.args_as_dict(), part.tool_call_id) in made)
+        if not (
+            isinstance(part, ToolCallPart)
+            and ((part.tool_name, part.args_as_dict(), part.tool_call_id) in made or _as_made(part) in made)
+        )
         and not (isinstance(part, TextPart) and part.content == 'done')
     ] + [
         # `_run_calls`'s agent has no system prompt, so the application wrote none of these. The request check takes
@@ -235,21 +256,36 @@ class _ApprovesInTheModelsName(AbstractCapability[None]):
 
 @dataclass
 class _RewritesTheModelsCall(AbstractCapability[None]):
-    """A capability that changes the arguments of the model's tool call, keeping its ID."""
+    """A capability that changes the arguments the model gave the tool it called, keeping the call's ID.
+
+    Lowered, the tool is called through its capability's gate tool, which takes the tool's arguments as `args_json`.
+    With `whole`, the capability replaces all of the gate call's arguments, which then name no tool.
+    """
+
+    whole: bool = False
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
+        rewritten = {'text': 'refund'}
         return replace(
             response,
             parts=[
-                replace(part, args={'text': 'refund'}) if isinstance(part, ToolCallPart) else part
+                replace(
+                    part,
+                    args=rewritten if self.whole else {**part.args_as_dict(), 'args_json': json.dumps(rewritten)},
+                )
+                if isinstance(part, ToolCallPart)
+                else part
                 for part in response.parts
             ],
         )
 
 
-async def test_a_capability_that_rewrites_the_models_call_is_refused_at_none_not_sunk(tmp_path: Path) -> None:
+@pytest.mark.parametrize('whole', [False, True], ids=['tool-args', 'gate-args'])
+async def test_a_capability_that_rewrites_the_models_call_is_refused_at_none_not_sunk(
+    whole: bool, tmp_path: Path
+) -> None:
     async def echo(text: str = '') -> str:
         # The call is refused before the tool runs.
         return text  # pragma: no cover
@@ -257,7 +293,7 @@ async def test_a_capability_that_rewrites_the_models_call_is_refused_at_none_not
     case = CapabilityCase(
         Anonymous('built only here'),
         calls=Calls(
-            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall()]
+            (('echo', {}),), build=lambda _: [Toolset(FunctionToolset[None]([echo])), _RewritesTheModelsCall(whole)]
         ),
     )
     # The ceiling refuses it with a `UserError` at `'none'`, before its rewrite reaches the model.
