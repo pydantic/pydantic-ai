@@ -4,7 +4,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Itera
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, cast
@@ -2068,11 +2068,23 @@ class _InstructionsSaid:
             # Copied, as a hook can edit its JSON schema in place.
             output_object=deepcopy(params.output_object),
             output_mode=params.output_mode,
-            # Copied, as a hook can edit a schema or a native tool's description in place. A native tool only shallowly,
-            # so a field it compares by identity still compares equal.
+            # Copied, as a hook can edit a schema or a native tool's description or lists in place.
             tool_texts={key: deepcopy(_tool_text(tool_def)) for key, tool_def in _request_tool_defs(params)},
-            native_tools=[copy(tool) for tool in params.native_tools],
+            native_tools=[_native_tool_copy(tool) for tool in params.native_tools],
         )
+
+
+def _native_tool_copy(tool: AbstractNativeTool) -> AbstractNativeTool:
+    """A copy of `tool` with its own lists and dicts, such as `MCPServerTool.allowed_tools`, so an edit to one is seen.
+
+    Its other fields are shared, so a field it compares by identity still compares equal.
+    """
+    copied = copy(tool)
+    for tool_field in fields(tool):
+        value = getattr(tool, tool_field.name)
+        if isinstance(value, list | dict):
+            setattr(copied, tool_field.name, deepcopy(value))
+    return copied
 
 
 def _check_instructions_unchanged(
@@ -2163,7 +2175,7 @@ async def _prepare_tools_held(
         return await capability.prepare_tools(cap_ctx, tool_defs)
     texts = {tool_def.name: _tool_text(tool_def) for tool_def in tool_defs}
     # What each definition was handed at: one it kept can't come back at more, which would undo a lowering upstream.
-    authorities = {tool_def.name: tool_def.description_authority for tool_def in tool_defs}
+    authorities: dict[str, Authority] = {tool_def.name: tool_def.description_authority for tool_def in tool_defs}
     handed = [
         replace(
             tool_def,
