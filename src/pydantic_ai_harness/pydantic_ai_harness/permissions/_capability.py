@@ -89,18 +89,22 @@ annotated `ToolAnnotations(read_only=False)`."""
 
 _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write', 'tool': 'tool call'}
 
+_PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
+"""What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
+
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
-    r'\brm\s+(-\S*[rRf]|--recursive\b|--force\b)',
-    r'\bgit\s+push\b',
-    r'\bgit\s+(reset\s+--hard|clean)\b',
+    rf'\brm{_PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
+    rf'\bgit{_PROGRAM_END}\s+push\b',
+    rf'\bgit{_PROGRAM_END}\s+(reset\s+--hard|clean)\b',
     r'\bsudo\b',
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
-    r'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get)\s+(install|add)\b',
-    r'\buv\s+(add|pip\s+install|tool\s+install)\b',
+    rf'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get){_PROGRAM_END}\s+(install|add)\b',
+    rf'\buv{_PROGRAM_END}\s+(add|pip\s+install|tool\s+install)\b',
     r'\b(mkfs|dd)\b',
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
-history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
+history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
+ignoring case. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
@@ -317,7 +321,11 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     ask_commands: Sequence[str] = DEFAULT_ASK_COMMANDS
     """Regular expressions for the commands and IPython cells `'auto'` asks about, searched for anywhere in the command
-    or in the cell's whole code, Python included, so a name such as `dd` matches too."""
+    or in the cell's whole code, Python included, so a name such as `dd` matches too.
+
+    Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
+    asks like `git push`.
+    """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False
@@ -369,7 +377,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Compile `ask_commands` and `protected_commands`, so a bad one fails when the capability is built."""
         warn_deferred_control('Permissions', self.defer_loading)
         try:
-            self._patterns = tuple(re.compile(pattern) for pattern in self.ask_commands)
+            # Both, since ignoring case can drop a match: `(?!cat PUBLIC)` excludes `cat public` only then.
+            self._patterns = tuple(
+                re.compile(pattern, flags) for pattern in self.ask_commands for flags in (0, re.IGNORECASE)
+            )
         except re.error as error:
             raise UserError(f'Permissions.ask_commands has an invalid pattern: {error}') from error
         self._protected_rules = tuple(PermissionRule[AgentDepsT]('ask', command=c) for c in self.protected_commands)
