@@ -92,10 +92,11 @@ those throwaway files and its settings last for that one command. Those
 files sit in a temporary directory that is also the command's home directory, so the CLI doesn't load the
 user's `~/.aws/cli/alias`, whose `!` aliases run a shell command, and a `~` in a
 file argument such as `fileb://~/data.bin` names that directory, not the user's
-home. An `aws` that only runs from the user's home directory, such as a
-`pip install --user` AWS CLI v1 or an asdf or mise shim, can't start there: set
-`aws_cli_path` to the real binary, or set `PYTHONUSERBASE`, `ASDF_DATA_DIR` or
-`MISE_DATA_DIR` in the agent's environment, which `aws_cli` passes on. Output is
+home. `PYTHONUSERBASE`, `ASDF_DATA_DIR`, `MISE_DATA_DIR` and `MISE_CONFIG_DIR` keep
+pointing into the real home directory unless the agent's environment sets them,
+so an AWS CLI v1 installed with `pip --user`, or an asdf or mise shim, still
+starts. For another launcher that needs the home directory, set `aws_cli_path`
+to the real binary. Output is
 labelled with `[stdout]` / `[stderr]` markers and an `[exit code: N]` line on
 non-zero exit. When it exceeds `max_output_chars` the **tail** is kept (the head
 is dropped), so errors survive truncation. The cap applies to the command's

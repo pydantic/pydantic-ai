@@ -8,7 +8,9 @@ async-context lifecycle (observing the `docker` commands it runs).
 from __future__ import annotations
 
 import math
+import site
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,9 @@ from pydantic_ai_harness.localstack import LocalStack, LocalStack as Exported, L
 from tests.harness._recording_durability import RecordingDurability
 
 from ._http_server import HttpResponse, http_server, refused_tcp_port
+
+_HOME_INSTALL_VARIABLES = ('PYTHONUSERBASE', 'ASDF_DATA_DIR', 'MISE_DATA_DIR', 'MISE_CONFIG_DIR')
+"""Where an `aws` installed under the home directory finds its files."""
 
 
 def _toolset(
@@ -335,6 +340,31 @@ class TestAwsCli:
         assert cli_home == profile == config_file.parent
         assert cli_home != home
         assert not cli_home.exists()
+
+    @pytest.mark.parametrize(
+        ('variable', 'expected'),
+        [
+            pytest.param('PYTHONUSERBASE', lambda home: site.getuserbase(), id='pip-user'),
+            pytest.param('ASDF_DATA_DIR', lambda home: str(home / '.asdf'), id='asdf'),
+            pytest.param('MISE_DATA_DIR', lambda home: str(home / '.local' / 'share' / 'mise'), id='mise-data'),
+            pytest.param('MISE_CONFIG_DIR', lambda home: str(home / '.config' / 'mise'), id='mise-config'),
+        ],
+    )
+    async def test_an_aws_installed_under_home_still_finds_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, expected: Callable[[Path], str]
+    ) -> None:
+        """A `pip --user` CLI or an asdf or mise shim starts from the real home, which the moved `HOME` hides."""
+        home = tmp_path / 'home'
+        monkeypatch.setenv('HOME', str(home))
+        for name in (*_HOME_INSTALL_VARIABLES, 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'):
+            monkeypatch.delenv(name, raising=False)
+        stub = _make_stub(tmp_path, f'printf "%s" "${variable}"')
+
+        assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == f'[stdout]\n{expected(home)}'
+
+        # One the agent's environment sets is kept.
+        monkeypatch.setenv(variable, '/opt/chosen')
+        assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == '[stdout]\n/opt/chosen'
 
     async def test_stdin_is_closed(self, tmp_path: Path) -> None:
         """A command that reads stdin, like `s3 cp - s3://bucket/key`, sees EOF instead of hanging."""

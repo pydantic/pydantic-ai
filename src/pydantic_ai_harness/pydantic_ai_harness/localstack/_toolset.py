@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import site
 import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -368,9 +369,18 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
         falls back to `~/.aws/config` and `~/.aws/credentials`, where `aws configure`
         would read or overwrite the real AWS settings of the user running the agent.
         The home directory points there too, so the CLI doesn't read the user's `~/.aws/cli/alias`,
-        whose `!` aliases run a shell command.
+        whose `!` aliases run a shell command. An `aws` that starts from the real home directory,
+        a `pip --user` install or an asdf or mise shim, keeps finding its files there through
+        variables the CLI never reads the alias file from.
         """
         env = {key: value for key, value in os.environ.items() if not key.startswith('AWS_')}
+        home = os.path.expanduser('~')
+        env.setdefault('PYTHONUSERBASE', site.getuserbase())
+        env.setdefault('ASDF_DATA_DIR', os.path.join(home, '.asdf'))
+        data_home = env.get('XDG_DATA_HOME') or os.path.join(home, '.local', 'share')
+        config_home = env.get('XDG_CONFIG_HOME') or os.path.join(home, '.config')
+        env.setdefault('MISE_DATA_DIR', os.path.join(data_home, 'mise'))
+        env.setdefault('MISE_CONFIG_DIR', os.path.join(config_home, 'mise'))
         env['HOME'] = config_dir
         # Where Windows looks for the home directory.
         env['USERPROFILE'] = config_dir
