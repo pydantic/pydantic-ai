@@ -6,6 +6,7 @@ state for the pending message queue, not part of the wire-serializable message h
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -1390,6 +1391,8 @@ def _same_scalar(a: object, b: object) -> bool:
     """Whether `a` equals `b`, a boolean being only itself: `1 == True` in Python, but a tool that tells `true` from `1`."""
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
     return a == b
 
 
@@ -1422,6 +1425,8 @@ def _fingerprint(item: object) -> object:
 
 def _fingerprint_scalar(item: object) -> object:
     """`_fingerprint` of a value with no parts: itself, a boolean only itself as `says_the_same` has it."""
+    if isinstance(item, float) and math.isnan(item):
+        return (float, 'nan')
     try:
         hash(item)
     except TypeError:
