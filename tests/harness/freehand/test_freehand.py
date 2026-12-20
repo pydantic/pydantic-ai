@@ -50,6 +50,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelSource,
+    NativeToolCallPart,
     NativeToolReturnPart,
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
@@ -63,6 +64,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextContent,
     TextPart,
+    ThinkingPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
@@ -2077,3 +2079,204 @@ class TestFreehandEditableTranscript:
         # Wrapper-mediated reads and writes are never bypassed by direct local OS I/O.
         assert wrapped.writes
         assert wrapped.reads
+
+    @pytest.mark.moves_cache_prefix(
+        reason='Freehand preserves untouched trusted responses, native tools, part IDs, and tool-return metadata on edit.'
+    )
+    async def test_edited_transcript_preserves_untouched_responses_native_tools_ids_and_tool_return_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        transcript_rel = 'preserve_untouched.json'
+        step = 0
+
+        @dataclass
+        class _EditTranscriptDuringShell(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: object,
+            ) -> object:
+                path = anyio.Path(tmp_path / transcript_rel)
+                data = json.loads((await path.read_bytes()).decode('utf-8'))
+                # Drop Exchange 1 (first 4 messages), keep Exchange 2 untouched, and modify Exchange 3's text
+                # while keeping Exchange 3's ThinkingPart untouched and trying to keep its provider metadata.
+                kept = data[4:]
+                # Exchange 3 is at index 3 in `kept` (after Exchange 2's request, response, tool-return).
+                kept[3]['parts'][1]['content'] = 'EDITED_TEXT_3'
+                await path.write_text(json.dumps(kept), encoding='utf-8')
+                return result
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edit_preserve'})])
+            return ModelResponse(parts=[TextPart('preserved_all')])
+
+        trusted_history: list[ModelMessage] = [
+            # Exchange 1: dropped by the edit.
+            ModelRequest(parts=[UserPromptPart('drop me')]),
+            ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo old'}, tool_call_id='old_1')]),
+            ModelRequest(parts=[ToolReturnPart('shell', content='old output', tool_call_id='old_1')]),
+            ModelResponse(parts=[TextPart('old answer')]),
+            # Exchange 2: kept untouched in the edited transcript.
+            ModelRequest(parts=[UserPromptPart('keep me')]),
+            ModelResponse(
+                parts=[
+                    NativeToolCallPart('web_search', {'query': 'pydantic ai'}, tool_call_id='ws_1', id='ntc_1'),
+                    NativeToolReturnPart(
+                        'web_search',
+                        content={'hits': 1},
+                        tool_call_id='ws_1',
+                        metadata={'native_secret': 'kept'},
+                    ),
+                    ThinkingPart('trusted thought', id='rs_1'),
+                    TextPart('trusted answer', id='msg_1'),
+                    ToolCallPart('shell', {'command': 'echo keep'}, tool_call_id='keep_1', id='fc_1'),
+                ],
+                provider_name='anthropic',
+                provider_details={'container': {'id': 'cnt_keep'}},
+                provider_response_id='resp_keep',
+                metadata={'resp_secret': 'kept'},
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        'shell',
+                        content='kept output',
+                        tool_call_id='keep_1',
+                        metadata={'app_tag': 'keep-me'},
+                    )
+                ]
+            ),
+            # Exchange 3: partially edited (ThinkingPart untouched, TextPart modified).
+            ModelResponse(
+                parts=[
+                    ThinkingPart('thought 3', id='rs_3'),
+                    TextPart('original text 3', id='msg_3'),
+                ],
+                provider_name='anthropic',
+                provider_details={'container': {'id': 'cnt_mod'}},
+                provider_response_id='resp_mod',
+            ),
+        ]
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path=transcript_rel, meter=False),
+                _EditTranscriptDuringShell(),
+            ],
+        )
+        res = await agent.run('next step', message_history=trusted_history)
+        assert res.output == 'preserved_all'
+
+        raw_msgs = res.all_messages()
+        # Exchange 2 response is restored verbatim: native tools, part IDs, provider_details, response ID, metadata.
+        untouched_resp = raw_msgs[1]
+        assert isinstance(untouched_resp, ModelResponse)
+        assert untouched_resp.provider_details == {'container': {'id': 'cnt_keep'}}
+        assert untouched_resp.provider_response_id == 'resp_keep'
+        assert untouched_resp.metadata == {'resp_secret': 'kept'}
+        assert isinstance(untouched_resp.parts[0], NativeToolCallPart)
+        assert untouched_resp.parts[0].id == 'ntc_1'
+        assert isinstance(untouched_resp.parts[1], NativeToolReturnPart)
+        assert untouched_resp.parts[1].metadata == {'native_secret': 'kept'}
+        assert isinstance(untouched_resp.parts[2], ThinkingPart)
+        assert untouched_resp.parts[2].id == 'rs_1'
+        assert isinstance(untouched_resp.parts[3], TextPart)
+        assert untouched_resp.parts[3].id == 'msg_1'
+        assert isinstance(untouched_resp.parts[4], ToolCallPart)
+        assert untouched_resp.parts[4].id == 'fc_1'
+
+        # Exchange 2 ToolReturnPart is restored verbatim with its original application metadata.
+        untouched_ret_req = raw_msgs[2]
+        assert isinstance(untouched_ret_req, ModelRequest)
+        untouched_ret = untouched_ret_req.parts[0]
+        assert isinstance(untouched_ret, ToolReturnPart)
+        assert untouched_ret.metadata == {'app_tag': 'keep-me'}
+
+        # Exchange 3 modified response keeps untouched ThinkingPart.id while clearing response-level provider state.
+        modified_resp = raw_msgs[3]
+        assert isinstance(modified_resp, ModelResponse)
+        assert modified_resp.provider_details is None
+        assert modified_resp.provider_response_id is None
+        assert isinstance(modified_resp.parts[0], ThinkingPart)
+        assert modified_resp.parts[0].id == 'rs_3'
+        assert isinstance(modified_resp.parts[1], TextPart)
+        assert modified_resp.parts[1].content == 'EDITED_TEXT_3'
+        assert modified_resp.parts[1].id is None
+
+    async def test_normal_turns_use_incremental_writes_and_hash_checked_reads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        transcript_rel = 'incremental.json'
+        freehand = Freehand[object](transcript_path=transcript_rel, meter=False)
+        transcript_cap = next(cap for cap in freehand.capabilities if getattr(cap, 'id', None) == 'freehand_transcript')
+        orig_write = getattr(transcript_cap, '_write_transcript_op')
+        orig_read = getattr(transcript_cap, '_read_transcript_op')
+        write_calls: list[tuple[int, str | None]] = []
+        read_results: list[tuple[str, str | None]] = []
+
+        async def spy_write(
+            ctx: RunContext[object],
+            messages: list[ModelMessage],
+            configured_path: str | None,
+            conversation_id: str | None,
+            append_to_sha: str | None = None,
+            append_base_bytes: int = 0,
+        ) -> object:
+            write_calls.append((len(messages), append_to_sha))
+            return await orig_write(ctx, messages, configured_path, conversation_id, append_to_sha, append_base_bytes)
+
+        async def spy_read(
+            ctx: RunContext[object],
+            workspace_path: str,
+            max_bytes: int,
+            expected_sha: str,
+        ) -> object:
+            result = await orig_read(ctx, workspace_path, max_bytes, expected_sha)
+            read_results.append((result.status, result.data_b64))
+            return result
+
+        monkeypatch.setattr(transcript_cap, '_write_transcript_op', spy_write)
+        monkeypatch.setattr(transcript_cap, '_read_transcript_op', spy_read)
+
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo step1'})])
+            if step == 2:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo step2'})])
+            return ModelResponse(parts=[TextPart('all done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[_workspace_cap(tmp_path), freehand],
+        )
+        result = await agent.run('run three steps')
+        assert result.output == 'all done'
+
+        # Turn 2 and Turn 3 reads hash-check in the durable op and return no base64 transcript payload.
+        assert read_results == [('unchanged', None), ('unchanged', None)]
+        # Turn 1 writes the initial message; every subsequent write appends only the newly added delta.
+        assert len(write_calls) == 4
+        assert write_calls[0][0] == 1 and write_calls[0][1] is None
+        assert write_calls[1][0] == 2 and write_calls[1][1] is not None
+        assert write_calls[2][0] == 2 and write_calls[2][1] is not None
+        assert write_calls[3][0] == 1 and write_calls[3][1] is not None
+
+        # The incrementally appended JSON file on disk parses cleanly and matches the complete conversation.
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / transcript_rel).read_bytes())
+        assert len(persisted) == len(result.all_messages()) == 6
+        assert isinstance(persisted[-1], ModelResponse)
+        assert isinstance(persisted[-1].parts[0], TextPart)
+        assert persisted[-1].parts[0].content == 'all done'

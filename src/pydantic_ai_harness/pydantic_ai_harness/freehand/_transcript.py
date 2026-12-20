@@ -94,13 +94,6 @@ _TRUSTED_ONLY_REQUEST_PART_TYPES = (
     LoadCapabilityReturnPart,
     ToolSearchReturnPart,
 )
-_PRESERVED_REQUEST_PART_TYPES = (
-    SystemPromptPart,
-    UserPromptPart,
-    SpeechPart,
-    RetryFeedbackPart,
-    *_TRUSTED_ONLY_REQUEST_PART_TYPES,
-)
 _TRUSTED_ONLY_RESPONSE_PART_TYPES = (
     LoadCapabilityCallPart,
     ToolSearchCallPart,
@@ -141,8 +134,9 @@ class _TranscriptWriteResult:
 class _TranscriptReadResult:
     """Recorded outcome of reading `transcript.json` inside a durable unit."""
 
-    status: Literal['missing', 'oversized', 'ok']
+    status: Literal['missing', 'oversized', 'unchanged', 'ok']
     data_b64: str | None = None
+    sha256: str | None = None
     size_bytes: int = 0
 
 
@@ -153,6 +147,7 @@ class _TranscriptState:
     workspace_path: str | None = None
     saved_sha: str | None = None
     synced_messages: tuple[ModelMessage, ...] | None = None
+    synced_part_counts: tuple[int, ...] | None = None
     checked_turn_ids: tuple[str, ...] | None = None
     saved_len: int = 0
     saved_bytes: int = 0
@@ -218,35 +213,60 @@ def _request_part_key(part: ModelRequestPart) -> bytes:
     return _REQUEST_PART_ADAPTER.dump_json(_strip_request_part_metadata(_REQUEST_PART_ADAPTER.validate_json(dumped)))
 
 
+def _normalize_response_part_for_key(part: ModelResponsePart) -> ModelResponsePart:
+    projected = _strip_response_part_metadata(part)
+    return replace(projected, timestamp=_KEY_EPOCH) if isinstance(projected, BaseToolReturnPart) else projected
+
+
 def _response_part_key(part: ModelResponsePart) -> bytes:
     """Canonical JSON bytes of `part` as projected to `transcript.json`, ignoring volatile timestamps."""
-    projected = _strip_response_part_metadata(part)
-    if isinstance(projected, BaseToolReturnPart):
-        projected = replace(projected, timestamp=_KEY_EPOCH)
-    dumped = _RESPONSE_PART_ADAPTER.dump_json(projected)
+    dumped = _RESPONSE_PART_ADAPTER.dump_json(_normalize_response_part_for_key(part))
     return _RESPONSE_PART_ADAPTER.dump_json(_strip_response_part_metadata(_RESPONSE_PART_ADAPTER.validate_json(dumped)))
 
 
+def _response_key(message: ModelResponse) -> bytes:
+    """Canonical JSON bytes of `message` as projected to `transcript.json`, ignoring volatile timestamps."""
+    projected = replace(
+        message,
+        parts=[_normalize_response_part_for_key(part) for part in message.parts],
+        timestamp=_KEY_EPOCH,
+        metadata=None,
+    )
+    reloaded = _MESSAGE_ADAPTER.validate_json(_MESSAGE_ADAPTER.dump_json(projected))
+    assert isinstance(reloaded, ModelResponse)
+    return _MESSAGE_ADAPTER.dump_json(
+        replace(reloaded, parts=[_strip_response_part_metadata(part) for part in reloaded.parts], metadata=None)
+    )
+
+
 def _build_trusted_request_pool(messages: Sequence[ModelMessage]) -> dict[bytes, deque[ModelRequestPart]]:
-    """Index untouched server-authored and user request parts from trusted history for single-use restoration."""
+    """Index untouched request parts from trusted history for single-use restoration."""
     pool: dict[bytes, deque[ModelRequestPart]] = {}
     for message in messages:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
-            if isinstance(part, _PRESERVED_REQUEST_PART_TYPES):
-                pool.setdefault(_request_part_key(part), deque()).append(part)
+            pool.setdefault(_request_part_key(part), deque()).append(part)
     return pool
 
 
-def _build_trusted_response_pool(messages: Sequence[ModelMessage]) -> dict[bytes, deque[ModelResponsePart]]:
-    """Index untouched framework/load response parts from trusted history for single-use restoration."""
-    pool: dict[bytes, deque[ModelResponsePart]] = {}
+def _build_trusted_response_pool(messages: Sequence[ModelMessage]) -> dict[bytes, deque[ModelResponse]]:
+    """Index untouched `ModelResponse`s from trusted history for single-use whole-response restoration."""
+    pool: dict[bytes, deque[ModelResponse]] = {}
     for message in messages:
-        if not isinstance(message, ModelResponse):
-            continue
-        for part in message.parts:
-            if isinstance(part, _TRUSTED_ONLY_RESPONSE_PART_TYPES):
+        if isinstance(message, ModelResponse):
+            pool.setdefault(_response_key(message), deque()).append(message)
+    return pool
+
+
+def _build_remaining_response_part_pool(
+    remaining: Mapping[bytes, deque[ModelResponse]],
+) -> dict[bytes, deque[ModelResponsePart]]:
+    """Index parts of unmatched trusted `ModelResponse`s for single-use per-part restoration."""
+    pool: dict[bytes, deque[ModelResponsePart]] = {}
+    for bucket in remaining.values():
+        for message in bucket:
+            for part in message.parts:
                 pool.setdefault(_response_part_key(part), deque()).append(part)
     return pool
 
@@ -321,7 +341,7 @@ def _sanitize_edited_request(
     merged: list[tuple[int, ModelRequestPart]] = []
     untrusted: list[tuple[int, ModelRequestPart]] = []
     for part_index, part in enumerate(message.parts):
-        if isinstance(part, _PRESERVED_REQUEST_PART_TYPES) and (bucket := trusted_pool.get(_request_part_key(part))):
+        if bucket := trusted_pool.get(_request_part_key(part)):
             merged.append((part_index, bucket.popleft()))
         elif not isinstance(part, _TRUSTED_ONLY_REQUEST_PART_TYPES):
             untrusted.append((part_index, part))
@@ -367,14 +387,13 @@ def _sanitize_edited_response(
     message: ModelResponse,
     trusted_pool: dict[bytes, deque[ModelResponsePart]],
 ) -> ModelResponse | None:
-    """Restore untouched framework/load response parts and sanitize new or modified response parts."""
+    """Restore untouched parts from unmatched trusted responses and sanitize new or modified parts."""
     merged: list[tuple[int, ModelResponsePart]] = []
     untrusted: list[tuple[int, ModelResponsePart]] = []
     for part_index, part in enumerate(message.parts):
-        if isinstance(part, _TRUSTED_ONLY_RESPONSE_PART_TYPES):
-            if bucket := trusted_pool.get(_response_part_key(part)):
-                merged.append((part_index, bucket.popleft()))
-        else:
+        if bucket := trusted_pool.get(_response_part_key(part)):
+            merged.append((part_index, bucket.popleft()))
+        elif not isinstance(part, _TRUSTED_ONLY_RESPONSE_PART_TYPES):
             untrusted.append((part_index, part))
 
     for part_index, part in untrusted:
@@ -398,16 +417,24 @@ def _sanitize_edited_messages(
     edited: Sequence[ModelMessage],
     trusted_prefix: Sequence[ModelMessage],
 ) -> list[ModelMessage]:
-    """Sanitize an edited transcript while preserving untouched server-authored and user parts verbatim."""
+    """Sanitize an edited transcript while preserving untouched trusted messages and parts verbatim."""
     stripped_prefix = _strip_request_scoped_parts(trusted_prefix)
     trusted_requests = _build_trusted_request_pool(stripped_prefix)
     trusted_responses = _build_trusted_response_pool(stripped_prefix)
+    matched_responses: dict[int, ModelResponse] = {}
+    for message_index, message in enumerate(edited):
+        if isinstance(message, ModelResponse) and (bucket := trusted_responses.get(_response_key(message))):
+            matched_responses[message_index] = bucket.popleft()
+    trusted_response_parts = _build_remaining_response_part_pool(trusted_responses)
+
     sanitized: list[ModelMessage] = []
     for message_index, message in enumerate(edited):
         if isinstance(message, ModelRequest):
             if (req := _sanitize_edited_request(message, message_index, trusted_requests)) is not None:
                 sanitized.append(req)
-        elif (resp := _sanitize_edited_response(message, trusted_responses)) is not None:
+        elif (untouched := matched_responses.get(message_index)) is not None:
+            sanitized.append(untouched)
+        elif (resp := _sanitize_edited_response(message, trusted_response_parts)) is not None:
             sanitized.append(resp)
     return sanitized
 
@@ -501,20 +528,21 @@ def _exceeds_json_depth(raw: bytes, max_depth: int) -> bool:
     return False
 
 
+def _project_message(message: ModelMessage) -> ModelMessage:
+    if isinstance(message, ModelRequest):
+        return replace(message, parts=[_strip_request_part_metadata(part) for part in message.parts], metadata=None)
+    return replace(message, parts=[_strip_response_part_metadata(part) for part in message.parts], metadata=None)
+
+
+def _dump_message_lines(messages: Sequence[ModelMessage]) -> bytes:
+    return b',\n'.join(_MESSAGE_ADAPTER.dump_json(_project_message(message)) for message in messages)
+
+
 def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
-    projected: list[ModelMessage] = []
-    for message in _strip_request_scoped_parts(messages):
-        if isinstance(message, ModelRequest):
-            projected.append(
-                replace(message, parts=[_strip_request_part_metadata(part) for part in message.parts], metadata=None)
-            )
-        else:
-            projected.append(
-                replace(message, parts=[_strip_response_part_metadata(part) for part in message.parts], metadata=None)
-            )
-    if not projected:  # pragma: no cover
+    cleaned = _strip_request_scoped_parts(messages)
+    if not cleaned:  # pragma: no cover
         return b'[]\n'
-    return b'[\n' + b',\n'.join(_MESSAGE_ADAPTER.dump_json(message) for message in projected) + b'\n]\n'
+    return b'[\n' + _dump_message_lines(cleaned) + b'\n]\n'
 
 
 def _find_response_index(
@@ -713,7 +741,9 @@ def _write_local_nofollow(anchor: Path, rel_parts: Sequence[str], data: bytes, l
             os.close(file_fd)
 
 
-def _read_local_capped(anchor: Path, rel_parts: Sequence[str], max_bytes: int, label: str) -> _TranscriptReadResult:
+def _read_local_capped(
+    anchor: Path, rel_parts: Sequence[str], max_bytes: int, label: str
+) -> tuple[Literal['missing', 'oversized', 'ok'], bytes | None, int]:
     """Read at most `max_bytes` bytes below `anchor` via `dir_fd` and `O_NOFOLLOW` without buffering oversized files."""
     o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
     try:
@@ -723,7 +753,7 @@ def _read_local_capped(anchor: Path, rel_parts: Sequence[str], max_bytes: int, l
         finally:
             os.close(dir_fd)
     except FileNotFoundError:
-        return _TranscriptReadResult(status='missing')
+        return 'missing', None, 0
     except OSError as error:
         if error.errno == errno.ELOOP:  # pragma: no branch
             raise WorkspaceError(
@@ -733,7 +763,7 @@ def _read_local_capped(anchor: Path, rel_parts: Sequence[str], max_bytes: int, l
     try:
         st = os.fstat(fd)
         if st.st_size > max_bytes:
-            return _TranscriptReadResult(status='oversized', size_bytes=st.st_size)
+            return 'oversized', None, st.st_size
         with os.fdopen(fd, 'rb') as handle:
             fd = -1
             data = handle.read(max_bytes + 1)
@@ -741,8 +771,51 @@ def _read_local_capped(anchor: Path, rel_parts: Sequence[str], max_bytes: int, l
         if fd >= 0:
             os.close(fd)
     if len(data) > max_bytes:  # pragma: no cover
-        return _TranscriptReadResult(status='oversized', size_bytes=len(data))
-    return _TranscriptReadResult(status='ok', data_b64=base64.b64encode(data).decode('ascii'), size_bytes=len(data))
+        return 'oversized', None, len(data)
+    return 'ok', data, len(data)
+
+
+async def _write_transcript_bytes(
+    workspace: Workspace,
+    workspace_path: str,
+    raw: bytes,
+    label: str,
+) -> None:
+    """Write `raw` to `workspace_path`, using `dir_fd` + `O_NOFOLLOW` on unwrapped local workspaces."""
+    working_dir = await workspace.working_dir()
+    anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
+    if _is_direct_local_workspace(workspace):
+        if anchor != working_dir:
+            await workspace.make_dir(anchor)
+        await anyio.to_thread.run_sync(_write_local_nofollow, Path(anchor), rel_parts, raw, label)
+    else:
+        await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, label)
+        await workspace.make_dir(workspace.paths.dirname(workspace_path))
+        await workspace.write_bytes(workspace_path, raw)
+
+
+async def _read_transcript_bytes(
+    workspace: Workspace,
+    workspace_path: str,
+    max_bytes: int,
+) -> tuple[Literal['missing', 'oversized', 'ok'], bytes | None, int]:
+    """Read `workspace_path` up to `max_bytes`, keeping direct OS I/O off wrapped workspaces."""
+    if _is_direct_local_workspace(workspace):
+        working_dir = await workspace.working_dir()
+        anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
+        return await anyio.to_thread.run_sync(_read_local_capped, Path(anchor), rel_parts, max_bytes, workspace_path)
+    entry = await stat_or_none(workspace, workspace_path)
+    if entry is None:
+        return 'missing', None, 0
+    if entry.size is not None and entry.size > max_bytes:
+        return 'oversized', None, entry.size
+    try:
+        raw = await workspace.read_bytes(workspace_path)
+    except FileNotFoundError:  # pragma: no cover
+        return 'missing', None, 0
+    if len(raw) > max_bytes:  # pragma: no cover
+        return 'oversized', None, len(raw)
+    return 'ok', raw, len(raw)
 
 
 async def _prepare_transcript_path(
@@ -808,21 +881,24 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         messages: list[ModelMessage],
         configured_path: str | None,
         conversation_id: str | None,
-    ) -> _TranscriptWriteResult:
-        """Persist `messages` to `transcript.json` inside a durable unit so replays reuse the exact hash."""
+        append_to_sha: str | None = None,
+        append_base_bytes: int = 0,
+    ) -> _TranscriptWriteResult | None:
+        """Persist `messages` (or append newly added messages when `append_to_sha` matches) inside a durable unit."""
         workspace_path = await _prepare_transcript_path(ctx.workspace, configured_path, conversation_id)
-        working_dir = await ctx.workspace.working_dir()
-        anchor, rel_parts = _split_inside_working_dir(ctx.workspace, workspace_path, working_dir)
-        label = configured_path or workspace_path
-        raw = _dump_messages(messages)
-        if _is_direct_local_workspace(ctx.workspace):
-            if anchor != working_dir:
-                await ctx.workspace.make_dir(anchor)
-            await anyio.to_thread.run_sync(_write_local_nofollow, Path(anchor), rel_parts, raw, label)
+        if append_to_sha is not None:
+            status, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, append_base_bytes)
+            if (
+                status != 'ok'
+                or existing is None
+                or not existing.endswith(b'\n]\n')
+                or _sha256(existing) != append_to_sha
+            ):
+                return None
+            raw = existing[:-3] + b',\n' + _dump_message_lines(_strip_request_scoped_parts(messages)) + b'\n]\n'
         else:
-            await _ensure_no_symlink_path(ctx.workspace, anchor, rel_parts, workspace_path, label)
-            await ctx.workspace.make_dir(ctx.workspace.paths.dirname(workspace_path))
-            await ctx.workspace.write_bytes(workspace_path, raw)
+            raw = _dump_messages(messages)
+        await _write_transcript_bytes(ctx.workspace, workspace_path, raw, configured_path or workspace_path)
         return _TranscriptWriteResult(workspace_path=workspace_path, sha256=_sha256(raw), size_bytes=len(raw))
 
     @durable_operation('read_transcript')
@@ -831,26 +907,21 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         workspace_path: str,
         max_bytes: int,
+        expected_sha: str,
     ) -> _TranscriptReadResult:
-        """Read `transcript.json` up to `max_bytes` inside a durable unit without buffering oversized files."""
-        if _is_direct_local_workspace(ctx.workspace):
-            working_dir = await ctx.workspace.working_dir()
-            anchor, rel_parts = _split_inside_working_dir(ctx.workspace, workspace_path, working_dir)
-            return await anyio.to_thread.run_sync(
-                _read_local_capped, Path(anchor), rel_parts, max_bytes, workspace_path
-            )
-        entry = await stat_or_none(ctx.workspace, workspace_path)
-        if entry is None:
-            return _TranscriptReadResult(status='missing')
-        if entry.size is not None and entry.size > max_bytes:
-            return _TranscriptReadResult(status='oversized', size_bytes=entry.size)
-        try:
-            raw = await ctx.workspace.read_bytes(workspace_path)
-        except FileNotFoundError:  # pragma: no cover
-            return _TranscriptReadResult(status='missing')
-        if len(raw) > max_bytes:  # pragma: no cover
-            return _TranscriptReadResult(status='oversized', size_bytes=len(raw))
-        return _TranscriptReadResult(status='ok', data_b64=base64.b64encode(raw).decode('ascii'), size_bytes=len(raw))
+        """Read `transcript.json` up to `max_bytes`, returning bytes only when its hash differs from `expected_sha`."""
+        status, raw, size_bytes = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
+        if status != 'ok' or raw is None:
+            return _TranscriptReadResult(status=status, size_bytes=size_bytes)
+        disk_sha = _sha256(raw)
+        if disk_sha == expected_sha:
+            return _TranscriptReadResult(status='unchanged', sha256=disk_sha, size_bytes=size_bytes)
+        return _TranscriptReadResult(
+            status='ok',
+            data_b64=base64.b64encode(raw).decode('ascii'),
+            sha256=disk_sha,
+            size_bytes=size_bytes,
+        )
 
     async def _persist_transcript(
         self,
@@ -859,10 +930,30 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         messages: Sequence[ModelMessage],
     ) -> None:
         cleaned = _strip_request_scoped_parts(messages)
-        written = await self._write_transcript_op(ctx, cleaned, self.transcript_path, ctx.conversation_id)
+        written: _TranscriptWriteResult | None = None
+        if (
+            state.saved_sha is not None
+            and state.synced_messages is not None
+            and state.synced_part_counts is not None
+            and len(cleaned) > len(state.synced_messages)
+            and tuple(cleaned[: len(state.synced_messages)]) == state.synced_messages
+            and tuple(len(msg.parts) for msg in cleaned[: len(state.synced_messages)]) == state.synced_part_counts
+        ):
+            written = await self._write_transcript_op(
+                ctx,
+                cleaned[len(state.synced_messages) :],
+                self.transcript_path,
+                ctx.conversation_id,
+                append_to_sha=state.saved_sha,
+                append_base_bytes=state.saved_bytes,
+            )
+        if written is None:
+            written = await self._write_transcript_op(ctx, cleaned, self.transcript_path, ctx.conversation_id)
+        assert written is not None
         state.workspace_path = written.workspace_path
         state.saved_sha = written.sha256
         state.synced_messages = tuple(cleaned)
+        state.synced_part_counts = tuple(len(msg.parts) for msg in cleaned)
         state.saved_len = len(cleaned)
         state.saved_bytes = written.size_bytes
 
@@ -969,7 +1060,7 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         prefix = _strip_request_scoped_parts(messages[:anchor])
         prefix_bytes = _dump_messages(prefix)
         max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, len(prefix_bytes))
-        read = await self._read_transcript_op(ctx, candidate_path, max_bytes)
+        read = await self._read_transcript_op(ctx, candidate_path, max_bytes, _sha256(prefix_bytes))
         if read.status == 'oversized':
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
             state.workspace_path = candidate_path
@@ -986,10 +1077,8 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
             )
         if read.data_b64 is None:
             return None
+        assert read.sha256 is not None
         raw = base64.b64decode(read.data_b64)
-        disk_sha = _sha256(raw)
-        if disk_sha == _sha256(prefix_bytes):
-            return None
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
@@ -1003,7 +1092,7 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
                 on_disk = None
             if on_disk is not None and _find_response_index(on_disk, anchor_call_ids) is not None:
                 return None
-        return await self._adopt_edit(ctx, state, messages, raw, disk_sha, anchor=anchor)
+        return await self._adopt_edit(ctx, state, messages, raw, read.sha256, anchor=anchor)
 
     async def process_history(
         self,
@@ -1014,7 +1103,7 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         state = self._state(ctx)
         if state.saved_sha is not None and state.workspace_path is not None:
             max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, state.saved_bytes)
-            read = await self._read_transcript_op(ctx, state.workspace_path, max_bytes)
+            read = await self._read_transcript_op(ctx, state.workspace_path, max_bytes, state.saved_sha)
             if read.status == 'oversized':
                 display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
                 return self._reject_edit(
@@ -1027,10 +1116,8 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
                     f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)',
                 )
             if read.data_b64 is not None:
-                raw = base64.b64decode(read.data_b64)
-                disk_sha = _sha256(raw)
-                if disk_sha != state.saved_sha:
-                    return await self._adopt_edit(ctx, state, messages, raw, disk_sha)
+                assert read.sha256 is not None
+                return await self._adopt_edit(ctx, state, messages, base64.b64decode(read.data_b64), read.sha256)
         elif (adopted := await self._try_adopt_pending_edit_on_resume(ctx, state, messages)) is not None:
             return adopted
 
