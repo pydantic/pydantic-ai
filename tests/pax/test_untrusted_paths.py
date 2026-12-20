@@ -381,6 +381,27 @@ def test_untrusted_paths_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert lowered().get(own('.')) == 'none'
 
 
+def test_a_symlinked_gitmodules_is_not_followed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `.gitmodules` symlink lowers the whole folder without its target being opened, by Pax or by git."""
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    target = tmp_path / 'gitmodules'
+    target.write_text('[submodule "b"]\n\tpath = real\n')
+    (folder / '.gitmodules').symlink_to(target)
+
+    def no_git() -> str:
+        raise AssertionError('git should not read a symlinked `.gitmodules`')
+
+    monkeypatch.setattr('pydantic_ai_pax.runtime.session.git_executable', no_git)
+    paths = untrusted_paths_authority([], working_dir=folder) or {}
+    assert paths.get(str(folder.resolve())) == 'none'
+    assert str(folder.resolve() / 'real') not in paths
+    # A dangling link, whose target `is_file` would report missing, lowers the folder too.
+    target.unlink()
+    paths = untrusted_paths_authority([], working_dir=folder) or {}
+    assert paths.get(str(folder.resolve())) == 'none'
+
+
 def test_a_global_file_inside_an_untrusted_path_loses_its_grant(tmp_path: Path) -> None:
     """Unit-tested: a session reads its global files from your home, which a test can't point outside its folder."""
     folder = tmp_path / 'repo'
