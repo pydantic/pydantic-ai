@@ -1164,6 +1164,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         the guard against the model call and cancels it on a violation. In a durable run, the guard runs in a
         unit of its own (see `BaseDurabilityCapability.dispatch_concurrent_unit`), or first on an engine without them.
         """
+        # This hook sees the request before `before_model_request` does, so it revives delegated messages too.
+        _revive_parent_messages(ctx, request_context.messages)
         if ctx.run_step > 1:
             return await handler(request_context)
         parts, original = _find_prompt_part(ctx, request_context.messages)

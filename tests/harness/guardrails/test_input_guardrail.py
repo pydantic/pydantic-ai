@@ -886,7 +886,7 @@ class TestInputGuardrailRedaction:
         task = ParentMessagePart(content='the task', source=ModelSource('agent that delegated your task to you'))
         part = UnknownCapabilityPart(content=['the task'], source=task.source, kind=task.kind, rendering=task.rendering)
 
-        with pytest.raises(UserError, match="can't screen the 'subagents.parent_message' part"):
+        with pytest.raises(UserError, match=r"can't screen the 'subagents\.parent_message' part"):
             await agent.run(None, message_history=[ModelRequest(parts=[part])])
 
     async def test_a_sub_agent_resumed_from_history_screens_its_task_and_each_message_sent_to_it_once(self):
