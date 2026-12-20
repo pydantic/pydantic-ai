@@ -49,7 +49,6 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_live_prompt import editor
 
-
 _OutputT = TypeVar('_OutputT')
 
 
@@ -1249,6 +1248,8 @@ async def test_a_parallel_input_guardrail_block_after_the_response_streamed_ends
 
     assert result.output == 'blocked after the stream'
     assert result.all_messages() == session.messages
+    # The response the refusal took the place of was streamed in full, and billed.
+    assert result.usage.requests == 1
     last = session.messages[-1]
     assert isinstance(last, ModelResponse)
     assert last.text == 'blocked after the stream'

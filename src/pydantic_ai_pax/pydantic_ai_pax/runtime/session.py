@@ -3386,6 +3386,8 @@ class Session(Generic[DepsT, OutputT]):
                 'new_message_index': min(len(previous), len(messages)),
                 'run_id': run_id,
                 'conversation_id': self.summary.id,
+                # The run billed the response the skip took the place of.
+                **({'usage': context.usage} if (context := self._last_context) is not None else {}),
             }
         )
 
