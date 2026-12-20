@@ -9062,6 +9062,41 @@ async def test_session_enqueue_failed_send_loses_only_its_own_message() -> None:
     assert sorted(sent + still_queued) == ['three', 'two']
 
 
+async def test_session_enqueue_change_while_an_earlier_message_sends_is_respected() -> None:
+    """A drain doesn't take a message dequeued, or given another priority, while an earlier one of its own was sending."""
+
+    class _HoldsFirstSend(BlockingRealtimeConnection):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.sending = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            if isinstance(content, str) and not self.sending.is_set():
+                self.sending.set()
+                await self.release.wait()
+            await super().send_input(content)
+
+    conn = _HoldsFirstSend()
+    agent: Agent[None, str] = Agent()
+
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        enqueue_ids: dict[str, str] = {}
+        for text in ('one', 'two', 'three'):
+            enqueue_id = session.enqueue(text)
+            assert enqueue_id is not None
+            enqueue_ids[text] = enqueue_id
+        await _until(conn.sending.is_set)
+        assert session.dequeue(enqueue_ids['two'])
+        assert session.set_enqueue_priority(enqueue_ids['three'], 'when_idle')
+        conn.release.set()
+        await asyncio.gather(*session._background_tasks, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+
+        assert [item for item in conn.sent if isinstance(item, str)] == ['one']
+        # Still queued, for the `when_idle` drain once the reply to 'one' is over.
+        assert session.dequeue(enqueue_ids['three'])
+
+
 async def test_session_enqueue_after_close_raises() -> None:
     agent: Agent[None, str] = Agent()
     async with agent.realtime(FakeRealtimeModel(FakeRealtimeConnection([]))).session() as session:
