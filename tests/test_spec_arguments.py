@@ -13,9 +13,8 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai._template import validate_from_spec_args
-from pydantic_ai.capabilities import WebFetch
+from pydantic_ai.capabilities import Thinking, WebFetch
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.exceptions import UserError
 
 if TYPE_CHECKING:
     from decimal import Decimal as _OnlyForTypeChecking
@@ -102,23 +101,8 @@ class _Variadic(AbstractCapability[Any]):
 
 
 @dataclass
-class _Checked(AbstractCapability[Any]):
-    @classmethod
-    def from_spec(cls, size: int = 1) -> '_Checked':
-        if not isinstance(size, int):
-            raise UserError('`size` must be a whole number')
-        return cls()  # pragma: no cover
-
-
-@dataclass
-class _Fragile(AbstractCapability[Any]):
-    size: int = 1
-
-    @classmethod
-    def from_spec(cls, size: int = 1) -> '_Fragile':
-        if size < 1:
-            return cls()  # pragma: no cover
-        return cls(size=size)
+class _Choice(AbstractCapability[Any]):
+    mode: Literal['a', 'b'] = 'a'
 
 
 @dataclass
@@ -145,8 +129,6 @@ def _load(cls: type[AbstractCapability[Any]], arguments: Any) -> Any:
         ({'flag': 1}, 'flag'),
         ({'vision': 'false'}, 'vision'),
         ({'described': 'false'}, 'described'),
-        ({'switches': ['false']}, 'switches'),
-        ({'named_switches': {'a': 'true'}}, 'named_switches'),
         ('false', 'flag'),
     ],
 )
@@ -218,22 +200,32 @@ def test_a_structured_value_is_checked_but_passed_on_as_given() -> None:
         'opaque': 'anything',
     }
 
-    with pytest.raises(ValueError, match='invalid value for `settings`'):
-        _load(_Structured, {'settings': {'depth': 'deep'}})
-    with pytest.raises(ValueError, match='invalid value for `options`'):
-        _load(_Structured, {'options': {'depth': 'deep'}})
+    # A structured value that doesn't match is left to `from_spec`, which converts and checks such data itself.
+    assert _load(_Structured, {'settings': {'depth': 'deep'}}).received['settings'] == {'depth': 'deep'}
+    assert _load(_Structured, {'options': {'depth': 'deep'}}).received['options'] == {'depth': 'deep'}
     with pytest.raises(ValueError, match='invalid value for `callback`'):
         _load(_Structured, {'callback': 'not callable'})
 
 
 def test_a_directly_structured_value_is_checked_but_passed_on_as_given() -> None:
-    """A model, dataclass or `TypedDict` hint outside a union is validated too, though such a type sets its config."""
+    """A model, dataclass or `TypedDict` hint outside a union is handled the same, though it sets its own config."""
     given = {'settings': {'depth': 1}, 'options': {'depth': 2}, 'limits': {'depth': 3}}
     assert _load(_DirectlyStructured, given).received == given
 
     for name in given:
-        with pytest.raises(ValueError, match=f'invalid value for `{name}`'):
-            _load(_DirectlyStructured, {**given, name: {'depth': 'deep'}})
+        invalid = {**given, name: {'depth': 'deep'}}
+        assert _load(_DirectlyStructured, invalid).received == invalid
+
+
+def test_a_mismatch_in_a_container_is_left_to_the_capability() -> None:
+    """A capability checks container arguments itself, with its own message, so a mismatch in one isn't refused here."""
+    capability = _load(_Flags, {'switches': ['false'], 'named_switches': {'a': 'true'}})
+    assert capability.switches == ['false']
+    assert capability.named_switches == {'a': 'true'}
+    with pytest.raises(ValueError, match='`dimensions` must contain exactly two integers'):
+        Agent.from_spec(
+            {'model': 'test', 'capabilities': [{'ImageGeneration': {'local': False, 'dimensions': [1280]}}]}
+        )
 
 
 def test_keywords_for_a_var_keyword_parameter_are_passed_on() -> None:
@@ -245,27 +237,23 @@ def test_keywords_for_a_var_keyword_parameter_are_passed_on() -> None:
         validate_from_spec_args(_Variadic, (), {'flag': 'false', **metadata}, {})
 
 
-@pytest.mark.parametrize('capability', ['WebFetch', 'WebSearch'])
-def test_a_hint_pydantic_cant_build_as_a_whole_is_checked_by_member(capability: str) -> None:
-    """`local` includes a generic `Tool[AgentDepsT]`, so its other members are validated one by one, `bool` strictly."""
-    for invalid in (0, 1):
-        with pytest.raises(ValueError, match='invalid value for `local`'):
-            Agent.from_spec({'model': 'test', 'capabilities': [{capability: {'local': invalid}}]})
-    Agent.from_spec({'model': 'test', 'capabilities': [{capability: {'local': True}}]})
-
+def test_a_hint_pydantic_cant_build_is_passed_on_as_given() -> None:
+    """`local` includes a generic `Tool[AgentDepsT]`, which Pydantic can't build a validator for once it's needed."""
     tool = Tool(_callback)
-    _, kwargs = validate_from_spec_args(WebFetch, (), {'local': tool}, {})
-    assert kwargs['local'] is tool
+    for value in (True, 'markdownify', tool, 1):
+        _, kwargs = validate_from_spec_args(WebFetch, (), {'local': value}, {})
+        assert kwargs['local'] is value
 
 
-def test_a_capabilitys_own_argument_error_wins() -> None:
-    """A capability that explains a bad argument itself keeps its message; a crash on the bad value doesn't."""
-    with pytest.raises(ValueError, match='`size` must be a whole number'):
-        _load(_Checked, {'size': 'big'})
-    with pytest.raises(ValueError, match='invalid value for `size`'):
-        _load(_Fragile, {'size': 'big'})
-    with pytest.raises(ValueError, match='invalid value for `size`'):
-        _load(_Fragile, {'size': 1.5})
+def test_literal_choices_alone_are_left_to_the_capability() -> None:
+    """A `bool` beside `Literal` choices is still strict, but a hint of only choices is the capability's to check."""
+    with pytest.raises(ValueError, match='invalid value for `effort`'):
+        Agent.from_spec({'model': 'test', 'capabilities': [{'Thinking': {'effort': 'false'}}]})
+    agent = Agent.from_spec({'model': 'test', 'capabilities': [{'Thinking': {'effort': 'high'}}]})
+    [thinking] = [c for c in agent.root_capability.capabilities if isinstance(c, Thinking)]
+    assert thinking.effort == 'high'
+
+    assert _load(_Choice, {'mode': 'c'}).mode == 'c'
 
 
 def test_unresolved_hints_pass_arguments_on_as_given() -> None:

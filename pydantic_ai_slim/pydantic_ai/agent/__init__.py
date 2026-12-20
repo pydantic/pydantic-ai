@@ -7114,12 +7114,8 @@ def _capabilities_from_spec(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> AbstractCapability[Any]:
-        try:
-            validated_args, validated_kwargs = validate_from_spec_args(cap_cls, args, kwargs, template_context)
-        except ValueError as mismatch:
-            _raise_own_argument_error(cap_cls, args, kwargs)
-            raise mismatch
-        return cap_cls.from_spec(*validated_args, **validated_kwargs)
+        args, kwargs = validate_from_spec_args(cap_cls, args, kwargs, template_context)
+        return cap_cls.from_spec(*args, **kwargs)
 
     # Set context so nested from_spec calls (e.g. PrefixTools) can reuse the registry
     ctx = _agent_spec.CapabilitySpecContext(registry=registry, instantiate=_instantiate_cap)
@@ -7138,25 +7134,6 @@ def _capabilities_from_spec(
         return capabilities
     finally:
         _agent_spec.capability_spec_context.reset(token)
-
-
-def _raise_own_argument_error(
-    cap_cls: type[AbstractCapability[Any]], args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> None:
-    """Raise the error a capability's own argument checks give for spec arguments that don't match their hints.
-
-    Capabilities like `ModelFallback` explain a bad argument in their own terms, such as listing the valid names, which
-    says more than a Pydantic validation error. Their checks raise `UserError` or `ValueError`. Anything else the call
-    raises, like a `TypeError` from using the bad value, isn't such an explanation, and is dropped for the caller's
-    validation error. A capability that accepts the arguments as given returns normally, and the caller reports the
-    mismatch.
-    """
-    try:
-        cap_cls.from_spec(*args, **kwargs)
-    except (exceptions.UserError, ValueError):
-        raise
-    except Exception:
-        pass
 
 
 @dataclasses.dataclass(init=False)

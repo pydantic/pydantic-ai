@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import types
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
-from pydantic import ConfigDict, PydanticUserError, StrictBool, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, PydanticUserError, StrictBool, TypeAdapter, ValidationError
+from typing_extensions import is_typeddict
 
 from pydantic_ai._spec import _spec_annotation_hints  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.template import TemplateStr
@@ -46,11 +48,15 @@ def validate_from_spec_args(
     one, using the deps_type/deps_schema from `validation_context`.
 
     Only a value whose hint is made of scalars, `TemplateStr`, `Literal`s and containers of those is replaced by its
-    validated form. Any other value, such as one for a `BaseModel` or dataclass parameter, is checked and then passed
-    on as given, since a `from_spec` may expect the plain data. A parameter without a usable hint is passed on as given.
+    validated form. Any other value, such as one for a `BaseModel` or dataclass parameter, is passed on as given, since
+    a `from_spec` may expect the plain data. A parameter without a usable hint is passed on as given.
+
+    A mismatch is refused here only for a hint of scalars and classes, such as `bool`, `int | None` or
+    `bool | Literal['auto']`. For a hint of only `Literal` choices, or one with a container or structured type in it,
+    the value is passed on as given, for the capability to check with its own error message.
 
     Raises:
-        ValueError: An argument doesn't match its parameter's hint.
+        ValueError: An argument doesn't match its parameter's hint of scalars and classes.
     """
     from pydantic_ai.agent.spec import (
         _capability_schema_target,  # pyright: ignore[reportPrivateUsage]
@@ -93,32 +99,51 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     try:
         validated = adapter.validate_python(value, context=validation_context)
     except ValidationError as e:
-        raise ValueError(f'invalid value for `{name}`: {e}') from e
+        mismatch = str(e)
     except PydanticUserError:
-        # Building the validator was deferred, and it can't resolve a type in the hint, such as a generic `Tool[T]`.
-        return _validate_by_member(name, hint, value, validation_context)
-    return validated if _passes_validated(hint) else value
+        # Building the validator was deferred, and it can't resolve a type in the hint, such as a generic `Tool[T]`,
+        # which the published schema can't describe either.
+        return value
+    else:
+        return validated if _passes_validated(hint) else value
+    if not _raises_on_mismatch(hint):
+        # The capability converts such data itself, and its `from_spec` explains a bad value in its own terms.
+        return value
+    raise ValueError(f'invalid value for `{name}`: {mismatch}')
 
 
-def _validate_by_member(name: str, hint: Any, value: Any, validation_context: dict[str, Any]) -> Any:
-    """`value` checked against each member of a `hint` Pydantic can't build a validator for as a whole.
+def _raises_on_mismatch(hint: Any) -> bool:
+    """Whether a value that doesn't match `hint` is refused here, rather than left to the capability's `from_spec`.
 
-    A member Pydantic can build a validator for is validated as usual, so a `bool` member stays strict. A member it
-    can't is checked with `isinstance` against its class, and a value is passed on as given when that isn't possible.
+    A hint made of scalars and classes is checked here, which is what keeps a quoted `'false'` out of a `bool`, also
+    when the `bool` shares the hint with `Literal` choices. A capability typically checks the rest itself, with its own
+    error message, so a mismatch is left to it: a hint of only `Literal` choices, and one with a container or a
+    structured type in it, such as a `tuple[int, int]`, a model or a dataclass.
     """
-    members = get_args(hint) if get_origin(hint) in (Union, types.UnionType) else (hint,)
-    for member in members:
-        try:
-            validated = _adapter(_strict_bools(member)).validate_python(value, context=validation_context)
-        except ValidationError:
-            continue
-        except Exception:
-            member_class = get_origin(member) or member
-            if not isinstance(member_class, type) or isinstance(value, member_class):
-                return value
-            continue
-        return validated if _passes_validated(member) else value
-    raise ValueError(f'invalid value for `{name}`: {value!r} matches none of {hint}')
+    members = _members(hint)
+    if any(_is_structured(member) for member in members):
+        return False
+    return not all(get_origin(member) is Literal or member is type(None) for member in members)
+
+
+def _members(hint: Any) -> list[Any]:
+    """The members of a union `hint`, with `Annotated` metadata removed, or `hint` itself."""
+    origin = get_origin(hint)
+    if origin in (Union, types.UnionType):
+        return [member for argument in get_args(hint) for member in _members(argument)]
+    if origin is Annotated:
+        return _members(get_args(hint)[0])
+    return [hint]
+
+
+def _is_structured(hint: Any) -> bool:
+    """Whether `hint` is a container, or a type whose value a spec gives as data: a model, dataclass or `TypedDict`."""
+    target = get_origin(hint) or hint
+    if target in _CONTAINER_ORIGINS:
+        return True
+    return isinstance(target, type) and (
+        issubclass(target, BaseModel) or dataclasses.is_dataclass(target) or is_typeddict(target)
+    )
 
 
 def _adapter(hint: Any) -> TypeAdapter[Any]:
