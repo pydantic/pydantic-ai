@@ -15,7 +15,7 @@ A model reads everything in its context the same way, whoever wrote it: your ins
 |---|---|---|---|
 | **System** | You, the operator: your code and configuration | `'operator'` | Your [instructions](agent.md#instructions) at the front, and later changes as a [mid-conversation system message](#the-system-voice-mid-conversation) |
 | **User** | The person or app the agent works for | `'user'` | Their own messages, in the user's turn |
-| **Data** | Content a capability inserts that the model didn't ask for | `'user'` or `'none'` | A `<pyai:data kind="...">` frame on the user channel, with a note in the system voice saying who wrote it |
+| **Data** | Content a capability inserts that the model didn't ask for | `'none'` | A `<pyai:data kind="...">` frame on the user channel, with a note in the system voice saying who wrote it |
 | **Tool** | Whatever a tool returned to a call the model made | `'none'` | The tool result slot of that call |
 
 The rules Pydantic AI is designed to follow, where it applies authority:
