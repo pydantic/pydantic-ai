@@ -929,8 +929,9 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai_harness.freehand._transcript.EditableTranscript._adopt_edit',
             'pydantic_ai_harness.freehand._transcript.EditableTranscript._reject_edit',
+            'pydantic_ai_harness.freehand._transcript.EditableTranscript._try_adopt_pending_edit_on_resume',
             'pydantic_ai_harness.freehand._transcript.EditableTranscript.process_history',
-            'pydantic_ai_harness.freehand._transcript._extract_tail',
+            'pydantic_ai_harness.freehand._transcript._sanitize_edited_messages',
             'pydantic_ai_harness.freehand._transcript._strip_request_scoped_parts',
             'pydantic_ai_harness.freehand._transcript._with_revert_note',
         ],

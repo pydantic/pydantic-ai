@@ -4,36 +4,46 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
-from typing import TYPE_CHECKING, Any, ClassVar
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs, durable_operation
 from pydantic_ai.exceptions import ModelHTTPError, RetryModelRequest
 from pydantic_ai.messages import (
     BaseToolReturnPart,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
     DataCapabilityPart,
+    InstructionBaselinePart,
     InstructionCapabilityPart,
+    InstructionDeltaPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    ModelSettingsDeltaPart,
+    ModelSource,
     OperatorSource,
     OperatorText,
     StatePart,
     StructuredContent,
     SystemPromptPart,
     TextContent,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     UnknownCapabilityPart,
+    UserContent,
     UserPromptPart,
+    UserSource,
     sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
@@ -50,9 +60,38 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 
+_WORKSPACE_TRANSCRIPT_AUTHOR: Final = 'workspace transcript file'
+_KEY_EPOCH: Final = datetime(2000, 1, 1, tzinfo=UTC)
+_REQUEST_PART_ADAPTER: Final[TypeAdapter[ModelRequestPart]] = TypeAdapter(ModelRequestPart)
+_PRESERVED_REQUEST_PART_TYPES = (
+    SystemPromptPart,
+    UserPromptPart,
+    CapabilityPart,
+    CompactionPart,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    CapabilityLoadDeltaPart,
+    ToolAvailabilityDeltaPart,
+    ModelSettingsDeltaPart,
+)
+
+
 @dataclass(kw_only=True)
 class FreehandTranscriptNotePart(InstructionCapabilityPart, namespace='freehand', name='transcript_note'):
     """The request-scoped status note `Freehand` enqueues after loading, rejecting, or reverting a transcript edit."""
+
+
+@dataclass(kw_only=True)
+class FreehandEditedTranscriptPart(
+    DataCapabilityPart[str | Sequence[UserContent]],
+    namespace='freehand',
+    name='edited_transcript',
+    tag='edited_transcript',
+):
+    """A new or modified user-turn entry loaded from an edited `transcript.json`.
+
+    Framed as data at `'none'` authority (`ModelSource('workspace transcript file')`), never in the user's voice.
+    """
 
 
 @dataclass(frozen=True)
@@ -70,7 +109,8 @@ class _TranscriptState:
 
     workspace_path: str | None = None
     saved_sha: str | None = None
-    synced_sha: str | None = None
+    synced_messages: tuple[ModelMessage, ...] | None = None
+    checked_turn_ids: tuple[str, ...] | None = None
     saved_len: int = 0
     saved_bytes: int = 0
     turn_tool_call_ids: tuple[str, ...] | None = None
@@ -82,6 +122,11 @@ class _TranscriptState:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _edited_record_id(message_index: int, part_index: int) -> str:
+    digest = hashlib.sha256(f'freehand:edited:{message_index}:{part_index}'.encode()).hexdigest()
+    return f'{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}'
 
 
 def _is_request_scoped(part: object) -> bool:
@@ -108,30 +153,150 @@ def _leading_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemProm
     return [part for part in messages[0].parts if isinstance(part, SystemPromptPart)]
 
 
-def _strip_trusted_system_prompts(
-    edited: list[ModelMessage],
+def _missing_opening_system_prompts(
+    opening: ModelRequest,
     trusted: Sequence[SystemPromptPart],
-) -> tuple[list[ModelMessage], bool]:
-    """Remove exact copies of the run's trusted opening `SystemPromptPart`s before untrusted sanitization.
+) -> list[SystemPromptPart]:
+    """Return any opening trusted `SystemPromptPart`s that are not already present on `opening`."""
+    if not trusted:
+        return []
+    present = {(part.content, part.dynamic_ref) for part in opening.parts if isinstance(part, SystemPromptPart)}
+    return [part for part in trusted if (part.content, part.dynamic_ref) not in present]
 
-    Unchanged server-authored system prompts are restored from trusted history after `sanitize_messages`, so
-    removing their exact copies avoids lowering them into duplicate user-level data while still letting
-    `sanitize_messages` lower any forged or modified `SystemPromptPart`. Returns `(to_sanitize, opening_only_trusted)`
-    where `opening_only_trusted` is `True` when removing the trusted copies emptied `edited[0]`.
-    """
-    if not trusted or not edited or not isinstance(edited[0], ModelRequest):
-        return edited, False
-    trusted_keys = {(part.content, part.dynamic_ref) for part in trusted}
-    remaining = [
-        part
-        for part in edited[0].parts
-        if not (isinstance(part, SystemPromptPart) and (part.content, part.dynamic_ref) in trusted_keys)
-    ]
-    if len(remaining) == len(edited[0].parts):
-        return edited, False
-    if not remaining:
-        return edited[1:], True
-    return [replace(edited[0], parts=remaining), *edited[1:]], False
+
+def _request_part_key(part: ModelRequestPart) -> bytes:
+    """Canonical JSON bytes of `part` as projected to `transcript.json`, ignoring volatile timestamps."""
+    projected = _strip_request_part_metadata(part)
+    if isinstance(projected, SystemPromptPart | UserPromptPart | CapabilityPart):
+        projected = replace(projected, timestamp=_KEY_EPOCH)
+    dumped = _REQUEST_PART_ADAPTER.dump_json(projected)
+    return _REQUEST_PART_ADAPTER.dump_json(_strip_request_part_metadata(_REQUEST_PART_ADAPTER.validate_json(dumped)))
+
+
+def _build_trusted_part_pool(messages: Sequence[ModelMessage]) -> dict[bytes, deque[ModelRequestPart]]:
+    """Index untouched server-authored and user parts from trusted in-memory history for single-use restoration."""
+    pool: dict[bytes, deque[ModelRequestPart]] = {}
+    for message in _strip_request_scoped_parts(messages):
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, _PRESERVED_REQUEST_PART_TYPES):
+                pool.setdefault(_request_part_key(part), deque()).append(part)
+    return pool
+
+
+def _strip_reserved_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    if metadata is None or '__pydantic_ai__' not in metadata:
+        return metadata
+    remaining = {key: value for key, value in metadata.items() if key != '__pydantic_ai__'}
+    return remaining or None
+
+
+def _lower_untrusted_part(part: ModelRequestPart, message_index: int, part_index: int) -> ModelRequestPart:
+    """Keep new or modified workspace-transcript content at `'none'` authority, never user or operator authority."""
+    if isinstance(part, UserPromptPart):
+        return FreehandEditedTranscriptPart(
+            content=part.content,
+            source=ModelSource(_WORKSPACE_TRANSCRIPT_AUTHOR),
+            timestamp=part.timestamp,
+            record_id=_edited_record_id(message_index, part_index),
+        )
+    if isinstance(part, CapabilityPart) and isinstance(part.source, UserSource):
+        return replace(part, source=ModelSource(_WORKSPACE_TRANSCRIPT_AUTHOR))
+    return part
+
+
+def _sanitize_untrusted_part(
+    message: ModelRequest,
+    part: ModelRequestPart,
+    metadata: dict[str, Any] | None,
+) -> tuple[list[ModelRequestPart], dict[str, Any] | None, bool]:
+    sanitized = sanitize_messages(
+        [replace(message, parts=[part], metadata=metadata)],
+        max_authority='user',
+        strip_instructions=True,
+        strip_compaction_parts=False,
+        allowed_file_url_schemes=('http', 'https'),
+        allowed_file_url_force_download=(),
+        allow_uploaded_files=False,
+        strip_workspace_refs=True,
+        strip_provider_part_state=True,
+    )
+    if not sanitized:
+        return [], None, False
+    req = sanitized[0]
+    assert isinstance(req, ModelRequest)
+    return list(req.parts), req.metadata, True
+
+
+def _sanitize_edited_request(
+    message: ModelRequest,
+    message_index: int,
+    trusted_pool: dict[bytes, deque[ModelRequestPart]],
+) -> ModelRequest | None:
+    """Restore untouched trusted parts from in-memory history and sanitize/lower only new or modified parts."""
+    merged: list[tuple[int, ModelRequestPart]] = []
+    untrusted: list[tuple[int, ModelRequestPart]] = []
+    for part_index, part in enumerate(message.parts):
+        if isinstance(part, _PRESERVED_REQUEST_PART_TYPES) and (bucket := trusted_pool.get(_request_part_key(part))):
+            merged.append((part_index, bucket.popleft()))
+        else:
+            untrusted.append((part_index, part))
+
+    sanitized_metadata: dict[str, Any] | None = None
+    captured_metadata = False
+    for offset, (part_index, part) in enumerate(untrusted):
+        part_meta = message.metadata if offset == 0 else None
+        kept_parts, req_meta, kept = _sanitize_untrusted_part(message, part, part_meta)
+        if offset == 0 and kept:
+            sanitized_metadata = req_meta
+            captured_metadata = True
+        for sanitized_part in kept_parts:
+            merged.append((part_index, _lower_untrusted_part(sanitized_part, message_index, part_index)))
+
+    if not merged:
+        return None
+    merged.sort(key=lambda item: item[0])
+    final_metadata = sanitized_metadata if captured_metadata else _strip_reserved_metadata(message.metadata)
+    return replace(message, parts=[part for _, part in merged], instructions=None, metadata=final_metadata)
+
+
+def _sanitize_edited_response(message: ModelResponse) -> ModelResponse | None:
+    """Sanitize an edited `ModelResponse`, stripping provider state and response-level provider references."""
+    resolved_ids = {part.tool_call_id for part in message.parts if isinstance(part, ToolCallPart)}
+    sanitized = sanitize_messages(
+        [message],
+        max_authority='user',
+        strip_instructions=True,
+        strip_compaction_parts=False,
+        allowed_file_url_schemes=('http', 'https'),
+        allowed_file_url_force_download=(),
+        allow_uploaded_files=False,
+        strip_workspace_refs=True,
+        strip_provider_part_state=True,
+        resolved_tool_call_ids=resolved_ids,
+    )
+    if not sanitized:  # pragma: no cover
+        return None
+    resp = sanitized[0]
+    assert isinstance(resp, ModelResponse)
+    return replace(resp, provider_details=None, provider_response_id=None)
+
+
+def _sanitize_edited_messages(
+    edited: Sequence[ModelMessage],
+    trusted_prefix: Sequence[ModelMessage],
+) -> list[ModelMessage]:
+    """Sanitize an edited transcript while preserving untouched server-authored and user parts verbatim."""
+    trusted_pool = _build_trusted_part_pool(trusted_prefix)
+    sanitized: list[ModelMessage] = []
+    for message_index, message in enumerate(edited):
+        if isinstance(message, ModelRequest):
+            if (req := _sanitize_edited_request(message, message_index, trusted_pool)) is not None:
+                sanitized.append(req)
+        elif (resp := _sanitize_edited_response(message)) is not None:  # pragma: no branch
+            sanitized.append(resp)
+    return sanitized
 
 
 def _strip_nested_content_metadata(content: Any) -> Any:
@@ -207,57 +372,95 @@ def _find_response_index(
 ) -> int | None:
     """Locate the current turn's `ModelResponse` by its tool-call IDs, surviving prior history rewrites."""
     if turn_tool_call_ids is not None:  # pragma: no branch
-        for index in range(len(messages) - 1, -1, -1):  # pragma: no branch
+        for index in range(len(messages) - 1, -1, -1):
             message = messages[index]
             if (
                 isinstance(message, ModelResponse)
                 and tuple(call.tool_call_id for call in message.tool_calls) == turn_tool_call_ids
             ):
                 return index
-    return None  # pragma: no cover
+    return None
+
+
+def _pending_tool_turn_anchor(messages: Sequence[ModelMessage]) -> int | None:
+    """If `messages` resumes right after a tool-call response (e.g. deferred tool or interruption), return its index."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, ModelResponse):
+            return index if message.tool_calls else None
+    return None
 
 
 def _extract_tail(
     messages: Sequence[ModelMessage],
     turn_tool_call_ids: tuple[str, ...] | None,
     saved_len: int,
-) -> list[ModelMessage]:
-    """Extract the current-turn messages after the last persisted prefix, surviving history rewrites."""
-    anchor = _find_response_index(messages, turn_tool_call_ids)
-    if anchor is not None:  # pragma: no branch
-        return _strip_request_scoped_parts(messages[anchor:])
-    return _strip_request_scoped_parts(messages[saved_len:])  # pragma: no cover
+    *,
+    anchor: int | None = None,
+) -> tuple[list[ModelMessage], list[ModelMessage]]:
+    """Split `messages` into `(trusted_prefix, current_turn_tail)`, surviving prior history rewrites."""
+    resolved_anchor = anchor if anchor is not None else _find_response_index(messages, turn_tool_call_ids)
+    if resolved_anchor is not None:  # pragma: no branch
+        return _strip_request_scoped_parts(messages[:resolved_anchor]), _strip_request_scoped_parts(
+            messages[resolved_anchor:]
+        )
+    return _strip_request_scoped_parts(messages[:saved_len]), _strip_request_scoped_parts(
+        messages[saved_len:]
+    )  # pragma: no cover
 
 
 def _tool_return_ids(request: ModelRequest) -> set[str]:
     return {part.tool_call_id for part in request.parts if isinstance(part, ToolReturnPart)}
 
 
-def _validate_request_returns(pending_calls: set[str] | None, return_ids: set[str]) -> str | None:
-    if pending_calls:
-        if missing := pending_calls - return_ids:
-            return f'missing tool return(s) for call id(s): {", ".join(sorted(missing))}'
-        if extra := return_ids - pending_calls:
-            return f'unexpected tool return(s) without matching tool call: {", ".join(sorted(extra))}'
-        return None
-    if return_ids:
-        return f'tool return(s) without preceding tool call: {", ".join(sorted(return_ids))}'
-    return None
+def _validate_request_returns(
+    pending_calls: set[str] | None,
+    seen_returns: set[str],
+    return_ids: set[str],
+) -> tuple[str | None, bool]:
+    """Validate `return_ids` against `pending_calls`, returning `(error, all_answered)`."""
+    if not pending_calls:
+        if return_ids:
+            return f'tool return(s) without preceding tool call: {", ".join(sorted(return_ids))}', False
+        return None, False
+    if extra := return_ids - pending_calls:
+        return f'unexpected tool return(s) without matching tool call: {", ".join(sorted(extra))}', False
+    seen_returns.update(return_ids)
+    return None, pending_calls <= seen_returns
+
+
+def _tool_call_ids(response: ModelResponse) -> set[str]:
+    return {part.tool_call_id for part in response.parts if isinstance(part, ToolCallPart)}
+
+
+def _unanswered_calls_error(pending_calls: set[str], seen_returns: set[str], *, saw_request: bool) -> str:
+    if saw_request:
+        missing = pending_calls - seen_returns
+        return f'missing tool return(s) for call id(s): {", ".join(sorted(missing))}'
+    return 'unanswered tool call(s) before next assistant response'
 
 
 def _validate_tool_pairs(messages: Sequence[ModelMessage]) -> str | None:
-    """Ensure every `ToolCallPart` is answered in the immediately following `ModelRequest` and no return is orphaned."""
+    """Ensure every `ToolCallPart` is answered in the following `ModelRequest`(s) and no return is orphaned."""
     pending_calls: set[str] | None = None
+    seen_returns: set[str] = set()
+    saw_request = False
     for message in messages:
         if isinstance(message, ModelResponse):
             if pending_calls:
-                return 'unanswered tool call(s) before next assistant response'
-            call_ids = {part.tool_call_id for part in message.parts if isinstance(part, ToolCallPart)}
-            pending_calls = call_ids or None
+                return _unanswered_calls_error(pending_calls, seen_returns, saw_request=saw_request)
+            pending_calls = _tool_call_ids(message) or None
+            seen_returns.clear()
+            saw_request = False
             continue
-        if problem := _validate_request_returns(pending_calls, _tool_return_ids(message)):
+        saw_request = True
+        problem, done = _validate_request_returns(pending_calls, seen_returns, _tool_return_ids(message))
+        if problem is not None:
             return problem
-        pending_calls = None
+        if done:
+            pending_calls = None
+            seen_returns.clear()
+            saw_request = False
     if pending_calls:  # pragma: no cover
         return 'transcript ends with unanswered tool call(s)'
     return None
@@ -372,7 +575,7 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         written = await self._write_transcript_op(ctx, cleaned, self.transcript_path, ctx.conversation_id)
         state.workspace_path = written.workspace_path
         state.saved_sha = written.sha256
-        state.synced_sha = _sha256(_dump_messages(cleaned))
+        state.synced_messages = tuple(cleaned)
         state.saved_len = len(cleaned)
         state.saved_bytes = written.size_bytes
 
@@ -403,9 +606,11 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         messages: list[ModelMessage],
         raw: bytes,
         disk_sha: str,
+        *,
+        anchor: int | None = None,
     ) -> list[ModelMessage]:
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-        tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len)
+        trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
         try:
             edited = ModelMessagesTypeAdapter.validate_json(raw)
         except ValidationError as error:
@@ -416,36 +621,16 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         if (problem := _validate_edited_messages(edited, tail)) is not None:
             return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
 
-        trusted_system_prompts = _leading_system_prompts(messages)
-        to_sanitize, opening_only_trusted = _strip_trusted_system_prompts(edited, trusted_system_prompts)
-        sanitized = sanitize_messages(
-            to_sanitize,
-            max_authority='user',
-            strip_instructions=True,
-            strip_compaction_parts=False,
-            allowed_file_url_schemes=('http', 'https'),
-            allowed_file_url_force_download=(),
-            allow_uploaded_files=False,
-            strip_workspace_refs=True,
-            strip_provider_part_state=True,
-        )
-        sanitized = [
-            replace(message, provider_details=None, provider_response_id=None)
-            if isinstance(message, ModelResponse)
-            else message
-            for message in sanitized
-        ]
-        if opening_only_trusted:
-            sanitized = [ModelRequest(parts=list(trusted_system_prompts)), *sanitized]
+        sanitized = _sanitize_edited_messages(edited, trusted_prefix)
         if (problem := _validate_edited_messages(sanitized, tail)) is not None:
             return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
 
         before_len = state.saved_len
         before_bytes = state.saved_bytes
         combined = [*sanitized, *tail]
-        if trusted_system_prompts and not opening_only_trusted:
-            assert isinstance(combined[0], ModelRequest)
-            combined[0] = replace(combined[0], parts=[*trusted_system_prompts, *combined[0].parts])
+        assert isinstance(combined[0], ModelRequest)
+        if missing_opening := _missing_opening_system_prompts(combined[0], _leading_system_prompts(trusted_prefix)):
+            combined[0] = replace(combined[0], parts=[*missing_opening, *combined[0].parts])
         state.last_good = list(messages)
         state.edit_pending = True
         ctx.instrumentation.record_decision(
@@ -463,6 +648,40 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         state.pending_note = f'Loaded edited transcript ({before_len} -> {len(sanitized)} messages{tail_note}).'
         return combined
 
+    async def _try_adopt_pending_edit_on_resume(
+        self,
+        ctx: RunContext[AgentDepsT],
+        state: _TranscriptState,
+        messages: list[ModelMessage],
+    ) -> list[ModelMessage] | None:
+        """Adopt a pending workspace edit left when the previous run ended right after a tool turn."""
+        anchor = _pending_tool_turn_anchor(messages)
+        if anchor is None:
+            return None
+        candidate_path = await ctx.workspace.resolve(resolve_transcript_path(self.transcript_path, ctx.conversation_id))
+        encoded = await self._read_transcript_op(ctx, candidate_path)
+        if encoded is None:
+            return None
+        raw = base64.b64decode(encoded)
+        disk_sha = _sha256(raw)
+        prefix = _strip_request_scoped_parts(messages[:anchor])
+        prefix_bytes = _dump_messages(prefix)
+        if disk_sha == _sha256(prefix_bytes):
+            return None
+        anchor_response = messages[anchor]
+        assert isinstance(anchor_response, ModelResponse)
+        anchor_call_ids = tuple(call.tool_call_id for call in anchor_response.tool_calls)
+        try:
+            on_disk = ModelMessagesTypeAdapter.validate_json(raw)
+        except ValidationError:
+            on_disk = None
+        if on_disk is not None and _find_response_index(on_disk, anchor_call_ids) is not None:
+            return None
+        state.workspace_path = candidate_path
+        state.saved_len = len(prefix)
+        state.saved_bytes = len(prefix_bytes)
+        return await self._adopt_edit(ctx, state, messages, raw, disk_sha, anchor=anchor)
+
     async def process_history(
         self,
         ctx: RunContext[AgentDepsT],
@@ -477,6 +696,8 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
                 disk_sha = _sha256(raw)
                 if disk_sha != state.saved_sha:
                     return await self._adopt_edit(ctx, state, messages, raw, disk_sha)
+        elif (adopted := await self._try_adopt_pending_edit_on_resume(ctx, state, messages)) is not None:
+            return adopted
 
         await self._persist_transcript(ctx, state, messages)
         return messages
@@ -572,9 +793,12 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
     ) -> ValidatedToolArgs:
         """Sync `transcript.json` before tools run if compaction or a later `process_history` hook rewrote history."""
         state = self._state(ctx)
+        if state.turn_tool_call_ids is None or state.checked_turn_ids == state.turn_tool_call_ids:
+            return args
+        state.checked_turn_ids = state.turn_tool_call_ids
         anchor = _find_response_index(ctx.messages, state.turn_tool_call_ids)
         if anchor is not None:  # pragma: no branch
-            prefix = ctx.messages[:anchor]
-            if _sha256(_dump_messages(prefix)) != state.synced_sha:
+            prefix = _strip_request_scoped_parts(ctx.messages[:anchor])
+            if tuple(prefix) != state.synced_messages:
                 await self._persist_transcript(ctx, state, prefix)
         return args

@@ -674,8 +674,8 @@ def test_coder_members_and_parameters() -> None:
         'RepairToolArguments',
         '_ReportExhaustedRetries',
         'WrapUpAtLimits',
-        '_DefaultCaching',
-        '_SetToolStrict',
+        'DefaultCaching',
+        'SetToolStrict',
     ]
     files = next(item for item in coder.capabilities if isinstance(item, FileSystem))
     assert (files.root_dir, files.content_hashes, files.tools, files.max_image_side) == (

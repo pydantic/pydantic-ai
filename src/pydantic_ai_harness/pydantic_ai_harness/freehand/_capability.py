@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._coding_helpers import DefaultCaching, SetToolStrict
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.freehand._instructions import FreehandGuidance, validate_transcript_path
@@ -33,30 +32,6 @@ class _FreehandToolOutputs(ToolOutputLimits[AgentDepsT]):
 
     def _read_hint(self, ctx: RunContext[AgentDepsT], handle: str) -> str:
         return f' Read it with `shell` at {handle!r}.'
-
-
-@dataclass
-class _FreehandCaching(AbstractCapability[AgentDepsT]):
-    """Turns on prompt caching unless the model, agent, or an earlier capability already set `cache`."""
-
-    def get_model_settings(self) -> Callable[[RunContext[AgentDepsT]], ModelSettings]:
-        def unless_configured(ctx: RunContext[AgentDepsT]) -> ModelSettings:
-            return ModelSettings() if 'cache' in (ctx.model_settings or {}) else ModelSettings(cache=True)
-
-        return unless_configured
-
-
-@dataclass
-class _FreehandToolStrict(AbstractCapability[AgentDepsT]):
-    """Sets `strict` on `Freehand`'s `shell` tool when left unset."""
-
-    strict: bool
-
-    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        return [
-            replace(tool_def, strict=self.strict) if tool_def.strict is None and tool_def.name == 'shell' else tool_def
-            for tool_def in tool_defs
-        ]
 
 
 @dataclass(init=False)
@@ -141,9 +116,9 @@ class Freehand(CombinedCapability[AgentDepsT]):
         if meter:
             capabilities.append(TurnMeter[AgentDepsT](context_window=context_window))
         if caching:
-            capabilities.append(_FreehandCaching[AgentDepsT]())
+            capabilities.append(DefaultCaching[AgentDepsT]())
         if strict is not None:
-            capabilities.append(_FreehandToolStrict[AgentDepsT](strict=strict))
+            capabilities.append(SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset({'shell'})))
         super().__init__(capabilities)
 
     @classmethod

@@ -1136,9 +1136,9 @@ CASES: dict[str, CapabilityCase] = {
             'than merging'
         )
     ),
-    '_DefaultCaching': CapabilityCase(Anonymous('Coder-local caching default; it yields to any `cache` already set')),
-    '_SetToolStrict': CapabilityCase(
-        Anonymous('Coder-local strict default; it only fills a `strict` still unset, so the first wins')
+    'DefaultCaching': CapabilityCase(Anonymous('Coding-harness caching default; it yields to any `cache` already set')),
+    'SetToolStrict': CapabilityCase(
+        Anonymous('Coding-harness strict default; it only fills a `strict` still unset, so the first wins')
     ),
     '_ReportExhaustedRetries': CapabilityCase(
         Anonymous(
@@ -1224,12 +1224,6 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('Freehand-local workspace transcript sync; each Freehand instance manages its own path')
     ),
     'TurnMeter': CapabilityCase(Anonymous('Freehand-local per-turn status meter; a hook that composes')),
-    '_FreehandCaching': CapabilityCase(
-        Anonymous('Freehand-local caching default; it yields to any `cache` already set')
-    ),
-    '_FreehandToolStrict': CapabilityCase(
-        Anonymous('Freehand-local strict default; it only fills a `strict` still unset, so the first wins')
-    ),
     'Freehand': CapabilityCase(
         Anonymous('a packaged harness; composing two is composing their members'),
         build=_workspace(Freehand),
