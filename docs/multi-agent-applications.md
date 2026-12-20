@@ -459,10 +459,10 @@ graph TB
 When a workflow changes business data, such as issuing a refund or updating a record, let agents propose the change and let your code commit it:
 
 1. **Extract**: agents with read-only tools turn unstructured input into typed findings. They never write.
-2. **Decide**: one step turns the findings into a typed plan. This is usually plain code; when the decision needs judgment, it can be a single agent whose output is the plan.
+2. **Decide**: one step turns the findings into a typed plan. This is usually plain code; when the decision needs judgment, it can be a single agent whose output is the plan (a typed value, not an output function that applies it).
 3. **Write**: application code applies the plan inside a lock, checks that the data the plan was based on hasn't changed since it was read, and records an idempotency key so that a retry, or a crash after the write, doesn't apply the plan twice.
 
-As long as no agent is given a tool that writes, no model call can change data, so a misread input produces a wrong plan that your code can reject, log, or show to a person, rather than a half-finished set of writes made from inside an agent loop. It also replaces chains of narrow agents that each write part of the result with one typed plan that is applied in a single place.
+As long as nothing an agent runs can write (no tool, including the tools a toolset, MCP server or capability adds, and no [output function](output.md#output-functions), output validator or hook), no model call can change data, so a misread input produces a wrong plan that your code can reject, log, or show to a person, rather than a half-finished set of writes made from inside an agent loop. It also replaces chains of narrow agents that each write part of the result with one typed plan that is applied in a single place.
 
 ```python {title="extract_decide_write.py"}
 from dataclasses import dataclass, field
