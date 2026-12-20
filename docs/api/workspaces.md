@@ -8,6 +8,7 @@
             - ReadOnlyWorkspace
             - AuthorityWorkspace
             - lowest_authority_under
+            - host_realpath
             - LocalWorkspaceBackend
             - WindowsWorkspaceBackend
             - UnavailableWorkspace
