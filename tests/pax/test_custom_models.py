@@ -166,6 +166,21 @@ async def test_second_process_fails_closed_on_a_renamed_away_id(tmp_path: Path) 
         await resolver.expand('deepseek@*:deepseek-chat')
 
 
+async def test_second_process_fails_closed_on_qualified_spellings_of_a_renamed_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:my-vllm'])
+    context.store.save_model_settings('openai:my-vllm', {'base_url': 'https://vllm.internal/v1', 'api_key': 'WORK_KEY'})
+    context.rename_model('openai:my-vllm', 'openai:my-vllm-2')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    settings = Settings.model_validate({'accounts': [{'account': 'openai'}]})
+    resolver = ModelResolver(console=QUIET, store=SettingsStore(context.store.path), settings=lambda: settings)
+    for name in ('openai@default:my-vllm', 'openai@work:my-vllm', 'openai@*:my-vllm'):
+        with pytest.raises(UserError, match=r'`openai:my-vllm` was renamed to `openai:my-vllm-2`'):
+            await resolver.resolve(name)
+
+
 def test_rename_keeps_another_sessions_unrelated_change_saved_during_the_move(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

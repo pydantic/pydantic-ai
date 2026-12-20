@@ -1057,7 +1057,7 @@ The currently configured model is kept in the list when upgrading.
 | --- | --- |
 | `/model` | Pick a saved model or chain, add one, or edit or delete one |
 | `/model NAME` | Select `NAME`, adding it first if needed |
-| `/model add` | Browse providers and their models |
+| `/model add` | Browse providers or add a custom model by ID |
 | `/model add NAME` | The same as `/model NAME` |
 | `/model decision` | Pick the [decision model](#a-decision-model), type one, or turn it off |
 | `/model decision NAME` | Set `run.decision_model` to `NAME` |

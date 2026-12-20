@@ -293,13 +293,21 @@ class ModelResolver:
         return await to_thread.run_sync(check, abandon_on_cancel=True)
 
     async def _built(self, name: str) -> dict[str, str]:
-        """The `base_url` and `api_key` saved for building `name`, when set."""
+        """The `base_url` and `api_key` saved for building `name`, when set.
+
+        A candidate the model was renamed away from fails closed: every spelling that inherits
+        connection settings through it would otherwise build against the provider's default endpoint.
+        """
         built: dict[str, str] = {}
         for setting, candidates in connection_candidates(name).items():
             for candidate in candidates:
                 if (value := await self._saved(candidate, setting)) is not None:
                     built[setting] = value
                     break
+            else:
+                for candidate in candidates:
+                    if (renamed := await self._renamed(candidate)) is not None:
+                        raise UserError(f'`{candidate}` was renamed to `{renamed}`; select it with /model.')
         return built
 
     async def _saved(self, name: str, setting: str) -> str | None:
