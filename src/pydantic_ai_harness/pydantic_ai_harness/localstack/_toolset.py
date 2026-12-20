@@ -115,7 +115,8 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
     Commands are executed as an argument vector (no shell), so shell operators
     and redirection in the command string have no effect. Each command runs with
     stdin closed and with its own empty AWS config and credentials files in place
-    of `~/.aws/config` and `~/.aws/credentials`.
+    of `~/.aws/config` and `~/.aws/credentials`, and with that directory as its
+    home, so the CLI doesn't load the user's `~/.aws/cli/alias`.
 
     `LocalStack` passes `operations` so that each command and health check runs
     as one of its durable operations, whose result durable execution records
@@ -366,8 +367,13 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
         The config and credentials files point into `config_dir`, so the CLI never
         falls back to `~/.aws/config` and `~/.aws/credentials`, where `aws configure`
         would read or overwrite the real AWS settings of the user running the agent.
+        The home directory points there too, so the CLI doesn't read the user's `~/.aws/cli/alias`,
+        whose `!` aliases run a shell command.
         """
         env = {key: value for key, value in os.environ.items() if not key.startswith('AWS_')}
+        env['HOME'] = config_dir
+        # Where Windows looks for the home directory.
+        env['USERPROFILE'] = config_dir
         env['AWS_CONFIG_FILE'] = os.path.join(config_dir, 'config')
         env['AWS_SHARED_CREDENTIALS_FILE'] = os.path.join(config_dir, 'credentials')
         env['AWS_ACCESS_KEY_ID'] = self._access_key_id

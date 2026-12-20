@@ -322,6 +322,22 @@ class TestAwsCli:
         assert not credentials_file.parent.exists()
         assert not home.exists()
 
+    async def test_cli_home_is_the_per_command_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The CLI must not read the user's `~/.aws/cli/alias`, whose `!` aliases run a shell command."""
+        home = tmp_path / 'home'
+        monkeypatch.setenv('HOME', str(home))
+        monkeypatch.setenv('USERPROFILE', str(home))
+        stub = _make_stub(tmp_path, 'printf "%s\\n" "$HOME" "$USERPROFILE" "$AWS_CONFIG_FILE"')
+
+        result = await _toolset(aws_cli_path=stub).aws_cli('s3 ls')
+
+        cli_home, profile, config_file = (Path(line) for line in result.removeprefix('[stdout]\n').splitlines())
+        assert cli_home == profile == config_file.parent
+        assert cli_home != home
+        assert not cli_home.exists()
+
     async def test_stdin_is_closed(self, tmp_path: Path) -> None:
         """A command that reads stdin, like `s3 cp - s3://bucket/key`, sees EOF instead of hanging."""
         stub = _make_stub(tmp_path, 'cat')

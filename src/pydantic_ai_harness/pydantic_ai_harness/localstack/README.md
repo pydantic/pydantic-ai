@@ -88,7 +88,11 @@ Commands run as an argument vector (no shell), so shell operators and
 redirection in the command string have no effect. Each command runs with stdin
 closed and with its own empty AWS config and credentials files in place of
 `~/.aws/config` and `~/.aws/credentials`, so `aws configure` reads and writes
-those throwaway files and its settings last for that one command. Output is
+those throwaway files and its settings last for that one command. That
+directory is also the command's home directory, so the CLI doesn't load the
+user's `~/.aws/cli/alias`, whose `!` aliases run a shell command, and a `~` in a
+file argument such as `fileb://~/data.bin` names that directory, not the user's
+home. Output is
 labelled with `[stdout]` / `[stderr]` markers and an `[exit code: N]` line on
 non-zero exit. When it exceeds `max_output_chars` the **tail** is kept (the head
 is dropped), so errors survive truncation. The cap applies to the command's
@@ -101,7 +105,9 @@ the model can make any tool call run, set the agent's `tool_timeout`.
 The AWS CLI can read from and write to local files through arguments such as
 `--body`, `file://`, `fileb://`, `s3 cp`, and similar service commands. Treat
 this capability as both AWS-emulator access and AWS CLI access to the process's
-filesystem.
+filesystem. Writing a file
+that a program on the host later runs or reads as configuration, such as a
+shell startup file, can amount to running commands on the host.
 
 ## Service controls
 
