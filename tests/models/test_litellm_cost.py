@@ -16,6 +16,7 @@ import httpx2
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import ModelInvalidResponseError
 
 from ..conftest import try_import
 
@@ -116,3 +117,31 @@ async def test_non_litellm_provider_ignores_litellm_header(allow_model_requests:
     result = await Agent(OpenAIChatModel('gpt-4o', provider=provider)).run('hello')
     assert result.usage.cost == ESTIMATE
     assert 'cost' not in result.response.usage.details
+
+
+async def test_litellm_plain_text_response_with_header_is_rejected(allow_model_requests: None):
+    """A non-JSON 200 carrying the cost header still reaches the normal invalid-response error."""
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda _: httpx2.Response(
+                200,
+                text='not json',
+                headers={'content-type': 'text/plain', 'x-litellm-response-cost': '0.0042'},
+            )
+        )
+    )
+    model = _litellm_model(http_client=client)
+    with pytest.raises(ModelInvalidResponseError):
+        await Agent(model).run('hello')
+
+
+def test_map_usage_keeps_unrelated_integer_cost_detail():
+    """Without the LiteLLM flag, a flat integer `usage.cost` stays in `details` as it did before."""
+    from openai.types.chat import ChatCompletion
+
+    from pydantic_ai.models.openai._response_fields import map_usage
+
+    response = ChatCompletion.model_validate(_completion_body() | {'usage': {**_completion_body()['usage'], 'cost': 7}})
+    request_usage = map_usage(response, 'openai', 'https://api.openai.com/v1', 'gpt-4o')
+
+    assert request_usage.details.get('cost') == 7
