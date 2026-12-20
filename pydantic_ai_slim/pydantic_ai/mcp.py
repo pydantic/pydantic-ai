@@ -26,8 +26,10 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import urlsplit
 
 import anyio
+import httpx2
 import pydantic_core
 from pydantic import AnyUrl, Field, TypeAdapter
 from typing_extensions import TypedDict
@@ -40,7 +42,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefin
 # importing a family that the other generation's installs don't ship.
 from ._context_size import context_input_tokens
 from ._genai_prices import fill_response_cost
-from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
+from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets.abstract import AbstractToolset, ToolsetTool
@@ -78,6 +80,7 @@ from mcp import types as mcp_types
 # (`fastmcp-slim[client]`) does NOT ship, so guard that import separately — `MCPToolsetClient` widens to `Any`
 # for it, and code that takes an in-process server is unreachable in that environment.
 if TYPE_CHECKING:
+    import httpx
     from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
 else:
@@ -95,6 +98,37 @@ from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from ._usage_reservations import RequestReservation
 from .settings import ModelSettings
+
+# fastmcp 3 raises legacy `httpx`'s `HTTPStatusError`, fastmcp 4 `httpx2`'s; legacy `httpx` may not be installed.
+_HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusError]] = (
+    httpx2.HTTPStatusError,
+    # Without legacy `httpx` the second entry repeats the first, which an `except` clause accepts.
+    httpx2.HTTPStatusError if legacy_httpx is None else legacy_httpx.HTTPStatusError,  # pyright: ignore[reportAssignmentType]
+)
+
+
+def _status_error_at_origin(
+    error: httpx2.HTTPStatusError | httpx.HTTPStatusError,
+) -> httpx2.HTTPStatusError | httpx.HTTPStatusError:
+    """A copy of an HTTP status error that exposes only its status and the URL's origin.
+
+    The text of such an error carries the server's full URL, path and query included, and the request it
+    carries can hold credentials in its URL and headers, so the request is rebuilt with only its method and
+    the origin. The response itself is kept and its request rebound to that copy, so its headers and its
+    body, read or still streaming, pass through exactly as they arrived: only its request changes, keeping
+    its method and origin and dropping its headers.
+    `type(error)` is one of two HTTPX families' errors, and pyright can't pair it with its own `request` and
+    `response`, so it flags the arguments below as the other family's.
+    """
+    parsed = urlsplit(str(error.request.url))
+    origin = f'{parsed.scheme}://{parsed.netloc.rpartition("@")[2]}'
+    request = type(error.request)(error.request.method, origin)
+    error.response.request = request  # pyright: ignore[reportAttributeAccessIssue]
+    return type(error)(
+        f'HTTP status {error.response.status_code} from {origin}',
+        request=request,  # pyright: ignore[reportArgumentType]
+        response=error.response,  # pyright: ignore[reportArgumentType]
+    )
 
 
 class _MCPSDKServer(Protocol):
@@ -1505,7 +1539,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # once initialization fully succeeds, so `_initialized` can't see stale data from a
         # session that got torn down mid-setup.
         async with AsyncExitStack() as exit_stack:
-            keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            status_error: httpx2.HTTPStatusError | httpx.HTTPStatusError | None = None
+            keeps_connection = False
+            session_run_context: RunContext[object] | None = None
+            try:
+                keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            except _HTTP_STATUS_ERRORS as e:
+                # Report only the status and the origin: the error's text and request carry only those, and
+                # its response passes through as it arrived. The copy is raised below, outside this handler,
+                # so no link in its cause chain reaches the error it was cut from.
+                status_error = _status_error_at_origin(e)
+            if status_error is not None:
+                raise status_error
             # A modern (sessionless) session has no `initialize` handshake, so server
             # metadata comes from era-neutral client properties; older clients only populate
             # `initialize_result`.

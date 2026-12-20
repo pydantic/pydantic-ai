@@ -16,6 +16,7 @@ from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
     BaseToolReturnPart,
     BinaryContent,
+    CapabilityLoadDeltaPart,
     FileUrl,
     ModelMessage,
     ModelRequest,
@@ -26,6 +27,7 @@ from pydantic_ai.messages import (
     NativeToolReturnPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     TextContent,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnContent,
     ToolReturnPart,
@@ -289,14 +291,67 @@ def client_request_part(
     return part
 
 
+def record_tool_ui_visibility(
+    visibility_by_tool_name: dict[str, ToolUIVisibility], tool_name: str, visibility: ToolUIVisibility | None
+) -> None:
+    """Record a `ui_visibility` stamp for `tool_name`: a `'private'` one stands, so a tool once private stays hidden."""
+    if visibility is not None and visibility_by_tool_name.get(tool_name) != 'private':
+        visibility_by_tool_name[tool_name] = visibility
+
+
+def record_unloaded_tool_ui_visibilities(
+    visibility_by_tool_name: dict[str, ToolUIVisibility], part: CapabilityLoadDeltaPart
+) -> None:
+    """Record the tools an unload's record keeps as `'private'`, so no reveal of one goes to a client after the unload."""
+    if (record := part._prepared_tools) is not None:  # pyright: ignore[reportPrivateUsage]
+        for name in record.private:
+            record_tool_ui_visibility(visibility_by_tool_name, name, 'private')
+
+
+def tool_ui_visibilities(messages: Sequence[ModelMessage]) -> dict[str, ToolUIVisibility]:
+    """The `ui_visibility` stamps `messages` hold for each function tool, by name.
+
+    Read from its calls and returns, and from what an unloaded capability's record keeps of its tools. A tool
+    stamped `'private'` anywhere is `'private'`, so every availability record naming it is hidden alike.
+    """
+    visibility_by_tool_name: dict[str, ToolUIVisibility] = {}
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, (ToolCallPart, ToolReturnPart)):
+                record_tool_ui_visibility(visibility_by_tool_name, part.tool_name, part.ui_visibility)
+            elif isinstance(part, CapabilityLoadDeltaPart):
+                record_unloaded_tool_ui_visibilities(visibility_by_tool_name, part)
+    return visibility_by_tool_name
+
+
+def client_tool_availability_delta(
+    part: ToolAvailabilityDeltaPart,
+    visibility_by_tool_name: Mapping[str, ToolUIVisibility],
+    default_ui_visibility: ToolUIVisibility,
+) -> ToolAvailabilityDeltaPart | None:
+    """`part` as a client is sent it: its reveals of tools that aren't `'private'`, and `None` if there are none.
+
+    A tool's visibility is its stamp in `visibility_by_tool_name`, else `default_ui_visibility`. A removal is the
+    server's record, which a client is never sent, so a record of removals alone sends nothing.
+    """
+    added = [name for name in part.tools_added if visibility_by_tool_name.get(name, default_ui_visibility) != 'private']
+    if not added:
+        return None
+    if len(added) == len(part.tools_added) and not part.tools_removed:
+        return part
+    return replace(part, tools_added=added, tools_removed=[])
+
+
 def client_view(messages: Sequence[ModelMessage], default_ui_visibility: ToolUIVisibility) -> list[ModelMessage]:
     """`messages` as a client is sent them, by each tool part's `ui_visibility` stamp.
 
     A `'private'` call and its return are left out, a `'redacted'` return gets the placeholder, and a message
-    left with no parts is dropped. A part with no stamp takes its call's, then `default_ui_visibility`. The messages
-    themselves are not changed.
+    left with no parts is dropped. A part with no stamp takes its call's, then `default_ui_visibility`. A
+    `'private'` tool's name is left out of the tool availability records too (see `client_tool_availability_delta`),
+    by the stamps anywhere in `messages`. The messages themselves are not changed.
     """
     visibility_by_call_id: dict[str, ToolUIVisibility] = {}
+    visibility_by_tool_name = tool_ui_visibilities(messages)
     view: list[ModelMessage] = []
     for message in messages:
         if isinstance(message, ModelResponse):
@@ -310,7 +365,12 @@ def client_view(messages: Sequence[ModelMessage], default_ui_visibility: ToolUIV
             request_parts = [
                 shown
                 for part in message.parts
-                if (shown := client_request_part(part, visibility_by_call_id, default_ui_visibility)) is not None
+                if (
+                    shown := client_tool_availability_delta(part, visibility_by_tool_name, default_ui_visibility)
+                    if isinstance(part, ToolAvailabilityDeltaPart)
+                    else client_request_part(part, visibility_by_call_id, default_ui_visibility)
+                )
+                is not None
             ]
             projected = message_with_parts(message, request_parts)
         if projected is not None:

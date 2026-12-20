@@ -193,8 +193,9 @@ Without a `description`, the catalog line is `Tools from the NAME MCP server.`, 
 it stays the same when the server connects or fails: the catalog is part of the
 agent's instructions, so it never carries the server's own instructions or title.
 Write a `description`: the agent decides whether to load the server from it.
-A server below `"operator"` authority is listed as `Tools from the NAME MCP server.`
-instead, whatever its `description` (see below). `/mcp tools NAME` lists the tools either way.
+A server below `"operator"` authority is not in the catalog: its entry goes out as a block
+of framed data at the server's authority, reading `Tools from the NAME MCP server.` whatever
+its `description` (see below). `/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -264,19 +265,27 @@ Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
 authority what the server adds mid-conversation, such as its instructions, has with
 the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
-instructions. An on-demand server below `"operator"` is listed in the catalog as
-`Tools from the NAME MCP server.`, not by its `description` or its own instructions.
-An unrecognized value is an error. Its tool names and descriptions
-still reach the model as the server wrote them.
+instructions. An on-demand server below `"operator"` is left out of the catalog: its entry goes out as
+framed data at its authority, reading `Tools from the NAME MCP server.` rather than its
+`description` or its own instructions, and the model still loads it by its id.
+An unrecognized value is an error. Below `"operator"` (at `"user"` or `"none"`), the server's tool
+names and descriptions don't reach the model as tool definitions either: it gets
+one `call_mcp_<hash>_tool` gate tool (named by a hash of the server id, which stays out of tool definitions) and the server's tools as a catalog sent as data.
+Because the model calls them through that gate tool, the server's tools are no longer
+callable from code mode's `run_code` or through `ToolBridge`.
 
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
 field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
-in an untrusted or undecided folder, `"operator"` in a trusted one. Outside a Git
-repository, a file Pax finds in a folder above the session's is also capped at that
-folder's own decision, so trusting a subfolder doesn't extend to it. Omitted, it has
-as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
+in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
+`.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
+up to the repository root, Pax uses the session
+folder's trust level, even when a `/workspace` conversation runs in a sandbox.
+Outside a Git repository, a file Pax finds in a parent
+folder is also capped by that folder's own trust decision. Trusting a subfolder
+doesn't extend trust to its parents. If you omit `authority`, the server gets the
+maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.
@@ -1401,7 +1410,8 @@ history ends before the load. Reloading it appends what changed; disabling it ap
 note, which doesn't remove the earlier text from the history. Only a capability that contributes
 instructions alone joins the group; one returned as a function, deferred itself, with tools,
 declaring a class authority below operator, or overriding any hook stays bound as before, since a
-group member's hooks apply only while the group is loaded. An instance lowered via `with_authority`
+group member's hooks apply only while the group is loaded. A `Capability`'s `@capability.state`
+keys join the group with it too, and are stated once the group loads. An instance lowered via `with_authority`
 can join, but its instructions still arrive as framed data. Unloading or reloading a plugin loaded
 before the conversation began still changes the instructions. With `--agent`, an agent that has no
 on-demand capability gains the `load_capability` tool when the first such group is bound, which
@@ -1704,8 +1714,9 @@ hides harness's run-start warning about them. A skill directory or `SKILL.md`
 that cannot be read is skipped with a notice, and the other skills still load.
 Any other error reading the folders when `coder` loads prints
 `Skills are off: ...` and leaves skills out of runs in the launch directory; a
-run elsewhere still loads its own, and if those fail it warns `Skills are off:
-...` and leaves skills out of that run only. The
+run elsewhere still loads its own, and if those fail it emits a Python warning
+(`Skills are off: ...`, written to `pax.log` during an interactive session when
+warnings are enabled) and leaves skills out of that run only. The
 setting is tagged `coder-skill-folders`, so a Pax build without it
 ignores a saved value instead of failing to load `coder`.
 

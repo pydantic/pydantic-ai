@@ -314,7 +314,10 @@ async def test_interrupt_batching_stops_at_shell_passthrough(tmp_path: Path) -> 
     assert len(seen_requests) == 3
     assert seen_requests[:2] == [['start'], ['alpha']]
     assert seen_requests[2][-1] == 'beta'
-    assert any('<shell_output command="echo shell-passthrough"' in str(item) for item in seen_requests[2][:-1])
+    assert any(
+        '<pyai:data kind="pax.shell_output" command="echo shell-passthrough"' in str(item)
+        for item in seen_requests[2][:-1]
+    )
     shell_parts = [
         part
         for message in shell.session.messages
@@ -575,7 +578,7 @@ async def test_interrupt_batching_never_promotes_peer_data_to_user_instructions(
     assert wire_user_parts[1:4] == ['user-one', 'user-two', 'user-three']
     assert 'peer note only' not in wire_user_parts[:4]
     assert any(
-        isinstance(content, str) and '<peer_message' in content and 'not by the user' in content
+        isinstance(content, str) and '<pyai:data kind="peers.message"' in content and 'not by the user' in content
         for content in wire_user_parts[4:]
     )
 

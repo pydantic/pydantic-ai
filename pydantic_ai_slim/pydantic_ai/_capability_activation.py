@@ -43,6 +43,13 @@ async def activate_capabilities(
     return await _dispatcher(ctx)._activate(ctx)  # pyright: ignore[reportPrivateUsage]
 
 
+async def deactivate_unloaded(ctx: RunContext[AgentDepsT], unloaded: set[str]) -> None:
+    """End only the activations named by this unload, leaving their toolsets entered until run teardown."""
+    record = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
+    selected = [cap for cap in record.values() if cap.defer_loading is True and cap.id in unloaded]
+    raise_deactivation_errors(await roll_back_activation(ctx, selected))
+
+
 async def deactivate_capabilities(ctx: RunContext[AgentDepsT]) -> None:
     """Fire `on_deactivate` for every capability still active, in reverse order of activation, shielded from cancellation.
 
