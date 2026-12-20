@@ -282,8 +282,15 @@ Each message counts once, plus once per part hash: a request that collects a par
 them, at roughly 80 bytes each, so counting messages alone would not bound the memory.
 """
 
-_MAX_PARTS = 20_000
-"""How many decoded parts one source keeps, with their hashes and words, for the next version of their message."""
+_MAX_PARTS_BYTES = 16_000_000
+"""How much stored JSON the decoded parts one source keeps, for the next version of their message, add up to.
+
+The decoded parts and their words take a few times that. The cache pays off for requests that collect many small
+parts, so it is weighed in bytes, not parts.
+"""
+
+_MAX_CACHED_PART_BYTES = 65_536
+"""The largest stored JSON of a part kept decoded; a larger one, such as restored media, is decoded each time."""
 
 _PART_KEY_CHARS = 16
 """Hex characters of each part hash the index keeps: 64 bits, so two distinct parts share one only by chance."""
@@ -380,6 +387,8 @@ class _Part:
     """A decoded part, with its `part_hashes` entry (of a request's part) and words once computed."""
 
     part: ModelRequestPart | ModelResponsePart
+    size: int
+    """The length of the part's stored JSON, which `_MAX_PARTS_BYTES` weighs it by."""
     hash: str | None = None
     words: list[str] | None = None
 
@@ -530,6 +539,8 @@ class _StoredRecords:
         self.fresh_keys: dict[str, _Keys] = {}
         """The keys of the messages the latest decode found, which its caller takes out as it reads them."""
         self._parts: OrderedDict[_PartKey, _Part] = OrderedDict()
+        self._parts_size = 0
+        """The summed `size` of `_parts`, as `_MAX_PARTS_BYTES` counts it."""
         self._assembled: dict[int, tuple[_Keys, list[str], ModelMessage, list[_PartKey]]] = {}
         self._layouts: OrderedDict[str, tuple[ModelMessage, list[_PartKey]]] = OrderedDict()
         """Each recently decoded message without its parts, and its parts' keys, to put it together again."""
@@ -546,6 +557,7 @@ class _StoredRecords:
         self.fresh_words.clear()
         self.fresh_keys.clear()
         self._parts.clear()
+        self._parts_size = 0
         self._layouts.clear()
         self._layout_parts = 0
 
@@ -767,8 +779,8 @@ class _StoredRecords:
         if (layout := self._layouts.get(sha256)) is None:
             return None
         shell, keys = layout
-        # Only after more than `_MAX_PARTS` parts were decoded since; the caller then decodes the message again.
-        if any(key not in self._parts for key in keys):  # pragma: no cover
+        # Only for a part too large to keep, or one let go since; the caller then decodes the message again.
+        if any(key not in self._parts for key in keys):
             return None
         return replace(shell, parts=[self._parts[key].part for key in keys])
 
@@ -784,28 +796,40 @@ class _StoredRecords:
         assert is_object_list(parts), 'not a stored message'
         kind = str(value.get('kind'))
         # In stored order: parts that differ only in key order serialize, and so hash, differently.
-        keys: list[_PartKey] = [
-            (kind, hashlib.blake2b(json.dumps(part, separators=(',', ':')).encode(), digest_size=16).digest())
-            for part in parts
-        ]
+        texts = [json.dumps(part, separators=(',', ':')) for part in parts]
+        keys: list[_PartKey] = [(kind, hashlib.blake2b(text.encode(), digest_size=16).digest()) for text in texts]
         missing = [index for index, key in enumerate(keys) if key not in self._parts]
         (shell,) = ModelMessagesTypeAdapter.validate_python([{**value, 'parts': [parts[i] for i in missing]}])
-        for index, part in zip(missing, shell.parts):
-            self._parts[keys[index]] = _Part(part=part)
-        message = replace(shell, parts=[self._parts[key].part for key in keys])
+        decoded = {
+            index: self._keep(keys[index], _Part(part=part, size=len(texts[index])))
+            for index, part in zip(missing, shell.parts)
+        }
+        entries = [decoded.get(index) or self._parts[key] for index, key in enumerate(keys)]
+        message = replace(shell, parts=[entry.part for entry in entries])
         hashes: list[str] = []
         words: list[str] = []
-        for index, key in enumerate(keys):
-            self._parts.move_to_end(key)
-            part_hash, part_words = self._part_keys(self._parts[key], message, index)
+        for index, (key, entry) in enumerate(zip(keys, entries)):
+            if key in self._parts:
+                self._parts.move_to_end(key)
+            part_hash, part_words = self._part_keys(entry, message, index)
             words.extend(part_words)
             if part_hash is not None:
                 hashes.append(part_hash)
-        while len(self._parts) > _MAX_PARTS:
-            # A production cache limit.
-            self._parts.popitem(last=False)  # pragma: no cover
         self._assembled[id(message)] = (_keys(message, hashes or None), words, replace(shell, parts=[]), keys)
         return message
+
+    def _keep(self, key: _PartKey, entry: _Part) -> _Part:
+        """Keep a newly decoded part for the next version of its message, unless it is too large; return it.
+
+        A large part, such as restored media or a long tool return, is decoded each time instead.
+        """
+        if entry.size <= _MAX_CACHED_PART_BYTES:
+            self._parts[key] = entry
+            self._parts_size += entry.size
+        while self._parts_size > _MAX_PARTS_BYTES:
+            # A production cache limit.
+            self._parts_size -= self._parts.popitem(last=False)[1].size  # pragma: no cover
+        return entry
 
     @staticmethod
     def _part_keys(cached: _Part, message: ModelMessage, index: int) -> tuple[str | None, list[str]]:

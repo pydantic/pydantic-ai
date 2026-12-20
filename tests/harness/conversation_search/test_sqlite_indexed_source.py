@@ -26,6 +26,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BinaryContent,
+    CompactionPart,
     InstructionDeltaPart,
     InstructionId,
     ModelMessage,
@@ -831,6 +832,20 @@ class TestStoredMessages:
 
         assert 'the shared HERON question' in rendered
         assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words = 'stale'") == [(0,)]
+
+    async def test_a_part_too_large_to_keep_is_decoded_again(self, tmp_path: Path) -> None:
+        """A message whose compaction note is removed is put together again, and a large part comes from the store."""
+        memory = InMemoryStepStore()
+        sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
+        report = UserPromptPart(content='the big OKAPI report ' + 'filler ' * 10_000)
+        request = ModelRequest(parts=[report, CompactionPart(content='older turns were left out', kind='truncation')])
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', [request, _reply('noted')], minute=1)
+
+        expected = _excerpts(await _search(_toolset(memory, context_lines=0), 'okapi'))
+
+        assert _excerpts(await _search(_toolset(sqlite, context_lines=0), 'okapi')) == expected
+        assert 'the big OKAPI report' in expected[0]
 
     async def test_a_conversation_search_derives_only_its_own_messages(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
