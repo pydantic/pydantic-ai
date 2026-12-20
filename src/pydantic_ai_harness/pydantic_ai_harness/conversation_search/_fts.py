@@ -1059,7 +1059,14 @@ class _SqliteSearchIndex:
             if every_run and len(stale) >= _PREPARE_FROM_RUNS:
                 await self._prepare()
             for run_id, (state, rerender) in stale.items():
-                loaded = await self._load(run_id, rerender)
+                try:
+                    loaded = await self._load(run_id, rerender)
+                except _Undecodable:
+                    # A stored message whose keys were kept no longer decodes, as the scan logs and skips one.
+                    _logger.warning(
+                        'Run %s left stale: a stored message it holds does not decode', run_id, exc_info=True
+                    )
+                    continue
                 try:
                     await anyio.to_thread.run_sync(self._sync_replace, run_id, state, loaded, rerender)
                 except _MissingDocument:
@@ -1366,13 +1373,20 @@ class SqliteIndexedHistorySource:
         loaded: dict[int, tuple[list[tuple[str, str]], list[ModelMessage]]] = {}
         for run_id, run_windows in by_run.items():
             spans = [(window.start, window.start + len(window.keys)) for window in run_windows]
-            for window, found in zip(run_windows, await self._index.windows(run_id, spans)):
+            try:
+                found_windows = await self._index.windows(run_id, spans)
+            except _Undecodable:
+                _logger.warning('Matches in run %s left out: a stored message they show does not decode', run_id)
+                continue
+            for window, found in zip(run_windows, found_windows):
                 loaded[id(window)] = found
         # Read after the histories, so a run id reused before or during the reload is caught.
         registrations = await self._index.read(lambda reader: reader.registrations(list(by_run)))
         matches: list[HistoryMatch] = []
         for window in windows:
-            keys, messages = loaded[id(window)]
+            if (found := loaded.get(id(window))) is None:
+                continue
+            keys, messages = found
             if keys != window.keys or registrations.get(window.run.run_id) != window.registration:
                 continue
             matches.append(

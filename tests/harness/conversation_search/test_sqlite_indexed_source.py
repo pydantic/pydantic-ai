@@ -833,6 +833,30 @@ class TestStoredMessages:
         assert 'the shared HERON question' in rendered
         assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words = 'stale'") == [(0,)]
 
+    async def test_a_stored_message_that_stops_decoding_is_left_out_not_raised(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the broken EEL note')], minute=1)
+        await _seed_run(store, 'r2', [_user('the healthy EEL note')], minute=2)
+        assert 'the broken EEL note' in await _search(_toolset(store), 'eel')
+        # Its keys are kept, so later decodes run outside the snapshot read that skips one that fails.
+        await _write(
+            database,
+            'UPDATE snapshot_messages SET message = \'{"kind": "request", "parts": [{"part_kind": "bogus"}]}\' '
+            'WHERE sha256 IN (SELECT r.sha256 FROM snapshot_message_refs r JOIN snapshots s ON s.seq = r.snapshot_seq '
+            "WHERE s.run_id = 'r1')",
+        )
+        await _write(database, "UPDATE conversation_search_runs SET snapshot_count = 0 WHERE run_id = 'r1'")
+
+        rendered = await _search(_toolset(store), 'eel')
+
+        assert 'the healthy EEL note' in rendered
+        assert 'broken' not in rendered
+        assert 'Run r1 left stale' in caplog.text
+        assert 'Matches in run r1 left out' in caplog.text
+
     async def test_a_message_holding_the_same_part_twice_is_found_as_the_scan_finds_it(self, tmp_path: Path) -> None:
         memory = InMemoryStepStore()
         sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
