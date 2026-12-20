@@ -1,0 +1,201 @@
+"""Tests that an agent spec's capability arguments are validated against the parameters its published schema describes.
+
+Not VCR tests: loading a spec builds capabilities locally, with no model request involved.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Annotated, Any, Dict, Literal  # noqa: UP035
+
+import pytest
+from pydantic import BaseModel, Field
+
+from pydantic_ai import Agent
+from pydantic_ai._template import validate_from_spec_args
+from pydantic_ai.capabilities import WebFetch
+from pydantic_ai.capabilities.abstract import AbstractCapability
+
+if TYPE_CHECKING:
+    from decimal import Decimal as _OnlyForTypeChecking
+
+
+class _Settings(BaseModel):
+    depth: int
+
+
+@dataclass
+class _Options:
+    depth: int
+
+
+class _NoSchema:
+    """A type Pydantic can't build a validator for."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> Any:
+        raise TypeError('no schema for this type')
+
+
+@dataclass
+class _Flags(AbstractCapability[Any]):
+    """Loaded through the default `from_spec`, so its `__init__` is what the schema publishes."""
+
+    flag: bool = False
+    vision: bool | Literal['auto'] = True
+    described: Annotated[bool, Field(description='A described flag.')] = False
+    switches: list[bool] = field(default_factory=list[bool])
+    named_switches: Dict[str, bool] = field(default_factory=dict[str, bool])  # noqa: UP006
+    counts: tuple[int, ...] = ()
+    count: int = 1
+    ratio: float = 1.0
+    label: str = ''
+
+
+@dataclass
+class _Structured(AbstractCapability[Any]):
+    received: dict[str, Any] = field(default_factory=dict[str, Any])
+
+    @classmethod
+    def from_spec(
+        cls,
+        settings: _Settings | None = None,
+        options: _Options | None = None,
+        anything: Any = None,
+        untyped=None,  # pyright: ignore[reportMissingParameterType]
+        callback: Callable[[], None] | None = None,
+        opaque: _NoSchema | None = None,
+    ) -> '_Structured':
+        return cls(
+            received={
+                'settings': settings,
+                'options': options,
+                'anything': anything,
+                'untyped': untyped,
+                'callback': callback,
+                'opaque': opaque,
+            }
+        )
+
+
+@dataclass
+class _Unresolved(AbstractCapability[Any]):
+    received: Any = None
+
+    @classmethod
+    def from_spec(cls, value: '_OnlyForTypeChecking | None' = None) -> '_Unresolved':
+        return cls(received=value)
+
+
+def _load(cls: type[AbstractCapability[Any]], arguments: Any) -> Any:
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{cls.__name__: arguments}]},
+        custom_capability_types=[cls],
+    )
+    return next(c for c in agent.root_capability.capabilities if isinstance(c, cls))
+
+
+@pytest.mark.parametrize(
+    ('arguments', 'parameter'),
+    [
+        ({'flag': 'false'}, 'flag'),
+        ({'flag': 1}, 'flag'),
+        ({'vision': 'false'}, 'vision'),
+        ({'described': 'false'}, 'described'),
+        ({'switches': ['false']}, 'switches'),
+        ({'named_switches': {'a': 'true'}}, 'named_switches'),
+        ('false', 'flag'),
+    ],
+)
+def test_a_bool_is_strict(arguments: Any, parameter: str) -> None:
+    """A quoted or numeric value for a `bool` is refused, naming the parameter, wherever the `bool` sits in the hint."""
+    with pytest.raises(ValueError, match=f"Failed to instantiate capability '_Flags'.*invalid value for `{parameter}`"):
+        _load(_Flags, arguments)
+
+
+def test_valid_values_load_and_numbers_are_lax() -> None:
+    """Booleans load as given, and a number of another numeric type is converted, as JSON Schema allows."""
+    capability = _load(
+        _Flags,
+        {
+            'flag': True,
+            'vision': 'auto',
+            'described': True,
+            'switches': [True, False],
+            'named_switches': {'a': False},
+            'counts': [1, 2.0],
+            'count': 3.0,
+            'ratio': 2,
+            'label': 'text',
+        },
+    )
+    assert capability.flag is True
+    assert capability.vision == 'auto'
+    assert capability.described is True
+    assert capability.switches == [True, False]
+    assert capability.named_switches == {'a': False}
+    assert capability.counts == (1, 2)
+    assert capability.count == 3 and isinstance(capability.count, int)
+    assert capability.ratio == 2.0 and isinstance(capability.ratio, float)
+    assert capability.label == 'text'
+
+
+def test_a_default_from_spec_capability_is_validated() -> None:
+    """A built-in capability using the default `from_spec` is checked against its `__init__`, as its schema is."""
+    with pytest.raises(ValueError, match='invalid value for `enable_citations`'):
+        Agent.from_spec({'model': 'test', 'capabilities': [{'WebFetch': {'enable_citations': 'false'}}]})
+    agent = Agent.from_spec({'model': 'test', 'capabilities': [{'WebFetch': {'enable_citations': False}}]})
+    [web_fetch] = [c for c in agent.root_capability.capabilities if isinstance(c, WebFetch)]
+    assert web_fetch.enable_citations is False
+
+
+def _callback() -> None:
+    pass  # pragma: no cover
+
+
+def test_a_structured_value_is_checked_but_passed_on_as_given() -> None:
+    """A value for a model or dataclass parameter is validated, but `from_spec` still gets the data it was given."""
+    capability = _load(
+        _Structured,
+        {
+            'settings': {'depth': 1},
+            'options': {'depth': 2},
+            'anything': 'false',
+            'untyped': 'false',
+            'callback': _callback,
+            'opaque': 'anything',
+        },
+    )
+    assert capability.received == {
+        'settings': {'depth': 1},
+        'options': {'depth': 2},
+        'anything': 'false',
+        'untyped': 'false',
+        'callback': _callback,
+        'opaque': 'anything',
+    }
+
+    with pytest.raises(ValueError, match='invalid value for `settings`'):
+        _load(_Structured, {'settings': {'depth': 'deep'}})
+    with pytest.raises(ValueError, match='invalid value for `options`'):
+        _load(_Structured, {'options': {'depth': 'deep'}})
+    with pytest.raises(ValueError, match='invalid value for `callback`'):
+        _load(_Structured, {'callback': 'not callable'})
+
+
+def test_unresolved_hints_pass_arguments_on_as_given() -> None:
+    """When the hints don't resolve, the schema lists the capability by name only, so nothing is validated."""
+    assert _load(_Unresolved, {'value': 'false'}).received == 'false'
+
+
+def test_positional_arguments_past_the_named_parameters_are_passed_on() -> None:
+    """Values for a `*args` have no per-value hint, so they're passed on as given."""
+
+    @dataclass
+    class Variadic(AbstractCapability[Any]):
+        @classmethod
+        def from_spec(cls, first: bool, *rest: Any) -> 'Variadic':
+            return cls()  # pragma: no cover
+
+    args, kwargs = validate_from_spec_args(Variadic, (True, 'false', 2), {}, {})
+    assert args == (True, 'false', 2)
+    assert kwargs == {}
