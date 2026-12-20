@@ -3,10 +3,12 @@
 Not VCR tests: they drive local shell and session batching with `FunctionModel` and make no provider request.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
+from typing import TypeVar
 
 import anyio
 import pytest
@@ -14,14 +16,15 @@ from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext
-from pydantic_ai.capabilities import CombinedCapability
+from pydantic_ai import Agent, AgentStreamEvent, DeferredToolRequests, RunContext, SkipModelRequest
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PartStartEvent,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -45,6 +48,9 @@ from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is_plain_followup
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_live_prompt import editor
+
+
+_OutputT = TypeVar('_OutputT')
 
 
 def _shell(
@@ -1182,6 +1188,89 @@ async def test_batched_prompt_over_pending_deferred_requests_screened_by_input_g
     assert 'FORBIDDEN_DEFERRED' in screened[0]
     assert 'third ok' in screened[0]
     assert model_called is parallel
+
+
+def _blocks_after_the_stream(output_type: type[_OutputT]) -> Agent[None, _OutputT]:
+    """An agent whose parallel input guard blocks only once its stream handler has received the whole response.
+
+    The run then raises the guard's refusal instead of ending with it, as the handler may have acted on the
+    response. The end of the event stream releases the guard, so the order is fixed rather than raced.
+    """
+    received = anyio.Event()
+
+    @dataclass
+    class ReleaseAtStreamEnd(AbstractCapability[None]):
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[None], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            streamed = False
+            async for event in stream:
+                streamed = streamed or isinstance(event, PartStartEvent)
+                yield event
+            # Not after the stream of the deferred tool results a resumed run handles first.
+            if streamed:
+                received.set()
+
+    async def guard(prompt: str) -> GuardrailResult:
+        await received.wait()
+        return GuardrailResult.block('blocked after the stream')
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'should not answer'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        deps_type=type(None),
+        output_type=output_type,
+        capabilities=[InputGuardrail(guard=guard, parallel=True), ReleaseAtStreamEnd()],
+    )
+
+    @agent.tool_plain
+    def danger(cmd: str) -> str:
+        return cmd  # pragma: no cover
+
+    return agent
+
+
+@pytest.mark.parametrize('pending', [False, True], ids=['plain', 'over-pending-deferred'])
+async def test_a_parallel_input_guardrail_block_after_the_response_streamed_ends_the_turn_with_its_refusal(
+    tmp_path: Path, pending: bool
+) -> None:
+    """The turn returns and keeps the refusal, as when the block comes first, instead of failing with it."""
+    agent = _blocks_after_the_stream(str)
+    if pending:
+        session = await _session_with_pending_deferred(tmp_path, agent)
+    else:
+        store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+        session = Session(agent, deps=None, conversations=store, workspace=tmp_path)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        result = await session.prompt('FORBIDDEN')
+
+    assert result.output == 'blocked after the stream'
+    assert result.all_messages() == session.messages
+    last = session.messages[-1]
+    assert isinstance(last, ModelResponse)
+    assert last.text == 'blocked after the stream'
+    assert 'should not answer' not in repr(session.messages)
+    assert session.summary.outcome == 'completed'
+
+
+async def test_a_parallel_input_guardrail_block_after_the_response_streamed_fails_a_structured_output_turn(
+    tmp_path: Path,
+) -> None:
+    """A refusal can't be a structured output, so that turn still fails with it."""
+
+    class Answer(BaseModel):
+        text: str
+
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = Session(_blocks_after_the_stream(Answer), deps=None, conversations=store, workspace=tmp_path)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(SkipModelRequest):
+        await session.prompt('FORBIDDEN')
+
+    assert session.summary.outcome == 'failed'
 
 
 async def test_session_prompt_with_none_text_and_extra_prompts_delivers_and_screens_all_entries() -> None:

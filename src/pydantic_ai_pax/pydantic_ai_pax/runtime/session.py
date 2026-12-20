@@ -22,10 +22,11 @@ from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePath
-from typing import Generic, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
+from pydantic import TypeAdapter
 
 from pydantic_ai import (
     Agent,
@@ -35,6 +36,7 @@ from pydantic_ai import (
     CompactionRunResult,
     ModelRequestNode,
     RunContext,
+    SkipModelRequest,
     capture_run_messages,
 )
 from pydantic_ai._context_size import context_tokens
@@ -154,6 +156,9 @@ from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
+
+_RUN_RESULT = TypeAdapter(AgentRunResult[Any])
+"""Builds the result of a turn a skip ended after its response streamed, from a result's public fields."""
 
 STEERING = 'pax_steering'
 """Request metadata marking the user's steering message, so a UI can tell it from input a capability enqueues."""
@@ -3330,16 +3335,17 @@ class Session(Generic[DepsT, OutputT]):
                         workspace=workspace,
                         deferred_results=deferred_results,
                     )
-                    self._close_steering()
-                    self._messages = result.all_messages()
-                    await self._save_completed_turn()
-                    await self._checkpoint.clear()
-                    return result
+                    return await self._finish_turn(result)
                 except get_cancelled_exc_class() as cancelled:
                     # Core captures partial responses and tool results during cleanup.
                     # If cancellation precedes graph startup, retain at least the prompt.
                     await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted], run_id=run_id)
                     raise
+                except SkipModelRequest as skip:
+                    if (result := self._skipped_turn_result(skip, messages, previous=previous, run_id=run_id)) is None:
+                        await self._save_failed_turn(skip, messages, run_id=run_id)
+                        raise
+                    return await self._finish_turn(result)
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id)
                     raise
@@ -3350,6 +3356,38 @@ class Session(Generic[DepsT, OutputT]):
             self.steering_reported = bool(
                 self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
             )
+
+    async def _finish_turn(self, result: AgentRunResult[OutputT]) -> AgentRunResult[OutputT]:
+        """Keep and save a turn that ended with `result`, and return it."""
+        self._close_steering()
+        self._messages = result.all_messages()
+        await self._save_completed_turn()
+        await self._checkpoint.clear()
+        return result
+
+    def _skipped_turn_result(
+        self, skip: SkipModelRequest, messages: list[ModelMessage], *, previous: Sequence[ModelMessage], run_id: str
+    ) -> AgentRunResult[OutputT] | None:
+        """The result of a turn that a skip ended after the run's stream handler had the model's whole response.
+
+        A parallel `InputGuardrail` can block the prompt only once a fast model's response has streamed in full.
+        The run then raises the guard's refusal rather than ending with it, since the handler may have acted on the
+        response, so the turn ends here as it does when the block comes first: with the refusal as its last
+        response and its output. Only a text output can be the refusal, so for another output type this is `None`
+        and the turn fails as before.
+        """
+        if self.agent.output_type is not str or not messages or not isinstance(messages[-1], ModelRequest):
+            return None
+        response = replace(skip.response, run_id=run_id, conversation_id=self.summary.id)
+        return _RUN_RESULT.validate_python(
+            {
+                'output': response.text or '',
+                'messages': [*messages, response],
+                'new_message_index': min(len(previous), len(messages)),
+                'run_id': run_id,
+                'conversation_id': self.summary.id,
+            }
+        )
 
     async def _save_cancelled_turn(
         self, cancelled: BaseException, messages: list[ModelMessage], *, run_id: str
