@@ -3008,7 +3008,9 @@ Choose it to type your own answer instead of the suggested options, including fo
 multi-select questions. Enter submits nonblank text. Esc returns to the choices
 and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow keys
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
-not submit an answer or select choices. The conversation stays visible while you type. Custom answers
+not submit an answer or select choices. A paste on one of the choices is ignored, and so is the Enter
+right after it, so text pasted and sent into the terminal, such as a message another tool delivers,
+never approves a tool call or picks an answer; press Enter again to choose. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
 A question from a session the terminal does not show, such as one the browser opened, waits until
 you show that session there with `/resume` before the picker opens, so keys you type for the session
