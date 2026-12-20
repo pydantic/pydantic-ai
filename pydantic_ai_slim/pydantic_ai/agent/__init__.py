@@ -7114,8 +7114,14 @@ def _capabilities_from_spec(
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> AbstractCapability[Any]:
-        args, kwargs = validate_from_spec_args(cap_cls, args, kwargs, template_context)
-        return cap_cls.from_spec(*args, **kwargs)
+        try:
+            validated_args, validated_kwargs = validate_from_spec_args(cap_cls, args, kwargs, template_context)
+        except ValueError:
+            # A capability that checks its arguments itself explains a mismatch in its own terms, so its error wins.
+            # If it accepts the value as given instead, the mismatch is reported.
+            cap_cls.from_spec(*args, **kwargs)
+            raise
+        return cap_cls.from_spec(*validated_args, **validated_kwargs)
 
     # Set context so nested from_spec calls (e.g. PrefixTools) can reuse the registry
     ctx = _agent_spec.CapabilitySpecContext(registry=registry, instantiate=_instantiate_cap)

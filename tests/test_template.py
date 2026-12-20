@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -138,7 +139,26 @@ class _TemplateCap(AbstractCapability[Any]):
         return cls(text=text)  # pragma: lax no cover
 
 
+@dataclass
+class _ContainerTemplateCap(AbstractCapability[Any]):
+    """Test capability with templates in abstract containers in its `from_spec` hints."""
+
+    @classmethod
+    def from_spec(
+        cls, lines: Sequence[TemplateStr[Any] | str], named: Mapping[str, TemplateStr[Any] | str]
+    ) -> _ContainerTemplateCap:
+        return cls()  # pragma: no cover
+
+
 class TestValidateFromSpecArgs:
+    def test_resolves_templates_in_abstract_containers(self) -> None:
+        """A `Sequence` or `Mapping` of templates gets its strings compiled, as a `list` or `dict` of them does."""
+        ctx: dict[str, Any] = {'deps_type': MyDeps}
+        arguments = {'lines': ['Hello {{name}}'], 'named': {'a': 'Hello {{name}}'}}
+        _args, kwargs = validate_from_spec_args(_ContainerTemplateCap, (), arguments, ctx)
+        assert isinstance(kwargs['lines'][0], TemplateStr)
+        assert isinstance(kwargs['named']['a'], TemplateStr)
+
     def test_resolves_template_in_positional_arg(self) -> None:
         ctx: dict[str, Any] = {'deps_type': MyDeps}
         args, _kwargs = validate_from_spec_args(_TemplateCap, ('Hello {{name}}',), {}, ctx)

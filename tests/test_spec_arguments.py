@@ -3,7 +3,7 @@
 Not VCR tests: loading a spec builds capabilities locally, with no model request involved.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Dict, Literal  # noqa: UP035
 
@@ -15,7 +15,6 @@ from pydantic_ai import Agent
 from pydantic_ai._template import validate_from_spec_args
 from pydantic_ai.capabilities import WebFetch
 from pydantic_ai.capabilities.abstract import AbstractCapability
-from pydantic_ai.template import TemplateStr
 
 if TYPE_CHECKING:
     from decimal import Decimal as _OnlyForTypeChecking
@@ -67,7 +66,7 @@ class _Structured(AbstractCapability[Any]):
         settings: _Settings | None = None,
         options: _Options | None = None,
         anything: Any = None,
-        untyped=None,  # pyright: ignore[reportMissingParameterType]
+        untyped=None,  # pyright: ignore[reportMissingParameterType,reportUnknownParameterType]
         callback: Callable[[], None] | None = None,
         opaque: _NoSchema | None = None,
     ) -> '_Structured':
@@ -92,15 +91,6 @@ class _DirectlyStructured(AbstractCapability[Any]):
     @classmethod
     def from_spec(cls, settings: _Settings, options: _Options, limits: _Limits) -> '_DirectlyStructured':
         return cls(received={'settings': settings, 'options': options, 'limits': limits})
-
-
-@dataclass
-class _Templates(AbstractCapability[Any]):
-    @classmethod
-    def from_spec(
-        cls, lines: Sequence[TemplateStr[Any] | str], named: Mapping[str, TemplateStr[Any] | str]
-    ) -> '_Templates':
-        return cls()  # pragma: no cover
 
 
 @dataclass
@@ -223,14 +213,6 @@ def test_a_directly_structured_value_is_checked_but_passed_on_as_given() -> None
     for name in given:
         with pytest.raises(ValueError, match=f'invalid value for `{name}`'):
             _load(_DirectlyStructured, {**given, name: {'depth': 'deep'}})
-
-
-def test_templates_compile_in_abstract_containers() -> None:
-    """A `Sequence` or `Mapping` of templates gets its strings compiled, as a `list` or `dict` of them does."""
-    arguments = {'lines': ['Hi {{name}}'], 'named': {'a': 'Hi {{name}}'}}
-    _, kwargs = validate_from_spec_args(_Templates, (), arguments, {})
-    assert isinstance(kwargs['lines'][0], TemplateStr)
-    assert isinstance(kwargs['named']['a'], TemplateStr)
 
 
 def test_keywords_for_a_var_keyword_parameter_are_passed_on() -> None:

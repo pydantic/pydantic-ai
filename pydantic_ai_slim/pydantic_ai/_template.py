@@ -94,6 +94,9 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
         validated = adapter.validate_python(value, context=validation_context)
     except ValidationError as e:
         raise ValueError(f'invalid value for `{name}`: {e}') from e
+    except PydanticUserError:
+        # Building the validator was deferred, and it can't resolve a type in the hint, such as a generic `Tool[T]`.
+        return value
     return validated if _passes_validated(hint) else value
 
 
