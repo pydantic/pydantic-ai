@@ -1165,8 +1165,9 @@ jobs:
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
   # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
-  # root of `tests/` that scan the Harness and Pax source, which that change can break and no other
-  # job on its route runs (#18929); they read the source only, so once per version is enough.
+  # root of `tests/` that read the Harness source, its bundled skills or its docs pages, which such a
+  # change can break and no other job on its route runs (#18929). They only read files, so once per
+  # version is enough.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
@@ -1210,7 +1211,8 @@ jobs:
       SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2 }}
       TEST_PATHS: >-
         ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
-        tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py'
+        tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
+        tests/test_download_guard.py tests/test_skill_references.py tests/test_docs_navigation.py'
         || 'tests/harness tests/pax') || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
