@@ -14,7 +14,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai._ssrf import is_cloud_metadata_ip, is_private_ip
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import close_tag, open_tag, register_tag
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
@@ -405,8 +405,9 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
     def _result_body(self, result: Mapping[str, object]) -> str:
         """A result's page markdown in `'full_page'` mode, else its highlight, within the text budget.
 
-        Page text can't pass for another result: a full page is framed in a `<page_content>` tag, and a
-        highlight goes on one line. A result whose scrape failed has no markdown, so its highlight stands in.
+        A full page is framed in a `<page_content>` tag and sent as the site served it: a frame-like tag in it
+        isn't escaped, and core notes text in a tool return that looks like one of its frames. A highlight goes
+        on one line. A result whose scrape failed has no markdown, so its highlight stands in.
         When domain filters are configured, full-page markdown is attached only if the scraped page's final
         URL (`metadata.url`) is present and passes the same domain policy.
         """
@@ -419,7 +420,8 @@ class FirecrawlSearchToolset(FunctionToolset[AgentDepsT]):
             if not self._is_usable_result_url(final_url):
                 markdown = ''
         if markdown:
-            return wrap(_PAGE_CONTENT_TAG, truncate_head_within(markdown, self._max_text_chars))
+            page = truncate_head_within(markdown, self._max_text_chars)
+            return f'{open_tag(_PAGE_CONTENT_TAG)}{page}{close_tag(_PAGE_CONTENT_TAG)}'
         return truncate_head_within(one_line(_text(result.get('description'))), self._max_text_chars)
 
     def _is_usable_result_url(self, url: str) -> bool:
