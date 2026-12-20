@@ -586,6 +586,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     wrapper applies before the load too, so one that hides or guards the agent's tools keeps
     doing so; the tools it adds stay hidden until the load.
 
+    Wrapping or merging a deferred capability keeps it deferred: a
+    [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] given an `id` of its own over
+    one is deferred under that `id`, and capabilities merged under one `id` are deferred if any of
+    them is.
+
     Requires a stable [`id`][pydantic_ai.capabilities.AbstractCapability.id] so
     message history can identify the capability. A
     [`description`][pydantic_ai.capabilities.AbstractCapability.description] or
@@ -2896,8 +2901,19 @@ def _resolve_duplicates(
         _reject_class_crossing_id(capability_id, {type(survivor) for survivor in surviving})
         if not _declares_default_id(type(combined_duplicate)):
             raise UserError(_repeated_id_message(capability_id, surviving))
-        combined_duplicate = _no_more_trusted(combined_duplicate.combine(surviving), surviving)
+        combined_duplicate = _no_less_deferred(
+            _no_more_trusted(combined_duplicate.combine(surviving), surviving), surviving
+        )
     return combined_duplicate
+
+
+def _no_less_deferred(
+    combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
+) -> AbstractCapability[AgentDepsT]:
+    """`combined`, deferred if any of `merged` is: combining never reveals what one of them kept hidden until loaded."""
+    if combined.defer_loading is True or not any(capability.defer_loading is True for capability in merged):
+        return combined
+    return _utils.replace_no_init(combined, defer_loading=True)
 
 
 def _no_more_trusted(
