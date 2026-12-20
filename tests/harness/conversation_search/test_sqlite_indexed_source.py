@@ -1397,7 +1397,9 @@ class TestDeltaSnapshots:
         for store in (memory, sqlite):
             await _seed(store)
             await _seed_deltas(store)
-            snapshots = [[ModelRequest(parts=events[:count])] for count in range(1, len(events) + 1)]
+            snapshots: list[list[ModelMessage]] = [
+                [ModelRequest(parts=events[:count])] for count in range(1, len(events) + 1)
+            ]
             await _seed_run(store, 'events', *snapshots, conversation_id='c4', minute=8)
         _layout_deltas(database)
         for name, limit in (('_MAX_PARTS_BYTES', 400), ('_MAX_LAYOUTS', 3), ('_MAX_REMEMBERED_KEYS', 5)):
