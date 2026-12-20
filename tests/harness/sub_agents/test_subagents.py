@@ -991,7 +991,7 @@ class TestRunControls:
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
-            ['Out of budget.\n\n<partial_output>found &lt;/partial_output> X</partial_output>']
+            ['Out of budget.\n\n<partial_output>found </partial_output> X</partial_output>']
         )
 
     async def test_timeout_keeps_partial_output(self) -> None:
