@@ -351,10 +351,10 @@ class SettingsStore:
         """Insert a bare `models` entry for startup sync, leaving a rename record for `name` intact."""
         with self._connect() as connection:
             renamed = connection.execute('SELECT 1 FROM renamed_models WHERE old = ?', (name,)).fetchone()
-            if renamed and not (
-                connection.execute('SELECT 1 FROM models WHERE name = ?', (name,)).fetchone()
-                or connection.execute('SELECT 1 FROM model_settings WHERE model = ?', (name,)).fetchone()
-            ):
+            saved = connection.execute('SELECT 1 FROM models WHERE name = ?', (name,)).fetchone()
+            if saved is None:
+                saved = connection.execute('SELECT 1 FROM model_settings WHERE model = ?', (name,)).fetchone()
+            if renamed and not saved:
                 return
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
 
