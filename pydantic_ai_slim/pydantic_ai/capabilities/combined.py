@@ -1133,6 +1133,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     _hold_raised_from_error_hook(held, new_error, handed=error, said=said)
                     error = new_error
                     continue
+                _hold_added_to(history)
                 if held is not None:
                     raise _writes_model_turn(held, 'return a response from `on_model_request_error`')
                 return recovered
@@ -2115,7 +2116,7 @@ def _run_hook_held(
     Yields the history, for the handler, or `None` when nothing is held.
     """
     held = _held_to_ceiling(cap_ctx, hook)
-    if held is None or getattr(type(capability), hook) is getattr(AbstractCapability, hook):
+    if held is None or not _overrides_hook(capability, hook):
         yield None
         return
     history = _RunHistory.of(cap_ctx, held)
@@ -2126,6 +2127,17 @@ def _run_hook_held(
         history.hold_added()
         raise
     history.hold_added()
+
+
+def _overrides_hook(capability: AbstractCapability[Any], hook: _RunHook) -> bool:
+    """Whether `capability` has code of its own in `hook`, so there's anything to hold.
+
+    A wrapper hands every hook on, so it only does when it overrides the hook itself or what it wraps does.
+    """
+    if isinstance(capability, WrapperCapability):
+        own = getattr(type(capability), hook) is not getattr(WrapperCapability, hook)
+        return own or _overrides_hook(capability.wrapped, hook)
+    return getattr(type(capability), hook) is not getattr(AbstractCapability, hook)
 
 
 def _hold_added_to(history: _RunHistory | None) -> None:
