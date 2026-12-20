@@ -330,6 +330,8 @@ def store_run(
     return result.all_messages()
 ```
 
+See [A full transcript and a compacted context](../harness/conversation-store.md#a-full-transcript-and-a-compacted-context) for why keeping the append-only UI transcript separate from the agent's persisted `message_history` avoids re-summarizing on every run.
+
 ## Pydantic AI Harness
 
 [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/) packages a menu of ready-made, model-agnostic [compaction strategies](https://pydantic.dev/docs/ai/harness/compaction/): mostly zero-LLM history editing (sliding-window trimming, clearing old tool results, deduplicating repeated file reads, clamping oversized message parts) plus LLM summarization for when that's not enough, and a `TieredCompaction` orchestrator (the recommended default) that escalates from cheap to expensive strategies only as far as needed to fit the target.

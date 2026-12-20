@@ -161,6 +161,38 @@ On a connection:
 - `save` advances the [`revision`][pydantic_ai.conversation.Conversation.revision] of the conversation you pass it. After a rollback the stored conversation doesn't
   have that revision, so load the conversation again before you save it again.
 
+## A full transcript and a compacted context
+
+If you reload a `ConversationStore` that keeps the full history (every summarized message plus each summary) on every run, a summarizing capability sees the full uncompacted history again and summarizes on every run ([#15061](https://github.com/pydantic/pydantic-ai/issues/15061)).
+
+To keep both a full, append-only transcript for a UI and a compacted context for the agent, store them separately after each run:
+
+1. **Agent context:** persist `result.all_messages()` (the compacted history) and pass it back as `message_history`. Compaction then triggers again only when the compacted history crosses the threshold again.
+2. **UI transcript:** append to a separate log you never rewrite using `result.compactions`. Each [`CompactionRecord.summarized`][pydantic_ai.messages.CompactionRecord.summarized] holds the messages a compaction replaced (see [`store_run`](../capabilities/compaction.md#storing-the-full-conversation)).
+
+```python {title="split_transcript_and_context.py"}
+from typing import Any
+
+from pydantic_ai import CompactionRecord, ModelMessage
+from pydantic_ai.agent import AgentRunResult
+
+
+def record_run(
+    transcript: list[ModelMessage | CompactionRecord],
+    previous_context: list[ModelMessage],
+    result: AgentRunResult[Any],
+) -> list[ModelMessage]:
+    """Append this run to the UI transcript and return the compacted history for the next run."""
+    position = len(previous_context)
+    for record in result.compactions:
+        assert record.summarized is not None
+        transcript.extend(record.summarized[position:])
+        transcript.append(record)
+        position = record.kept_from + max(0, position - len(record.summarized))
+    transcript.extend(result.all_messages()[position:])
+    return result.all_messages()
+```
+
 ## Related
 
 - [Storing conversations](../persistence.md#using-a-conversation-store): how a conversation store works, in core.
