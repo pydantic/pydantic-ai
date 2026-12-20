@@ -9070,11 +9070,14 @@ async def test_session_enqueue_change_while_an_earlier_message_sends_is_respecte
             super().__init__([])
             self.sending = asyncio.Event()
             self.release = asyncio.Event()
+            self.senders: dict[str, asyncio.Task[Any] | None] = {}
 
         async def send_input(self, content: RealtimeInput) -> None:
-            if isinstance(content, str) and not self.sending.is_set():
-                self.sending.set()
-                await self.release.wait()
+            if isinstance(content, str):
+                self.senders[content] = asyncio.current_task()
+                if not self.sending.is_set():
+                    self.sending.set()
+                    await self.release.wait()
             await super().send_input(content)
 
     conn = _HoldsFirstSend()
@@ -9094,6 +9097,7 @@ async def test_session_enqueue_change_while_an_earlier_message_sends_is_respecte
 
         # 'two' was dequeued, and 'three' went out later, from the `when_idle` drain its new priority started.
         assert [item for item in conn.sent if isinstance(item, str)] == ['one', 'three']
+        assert conn.senders['three'] is not conn.senders['one']
 
 
 async def test_session_enqueue_after_close_raises() -> None:
