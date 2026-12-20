@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "`RealtimeEvent` gains `DeferredToolCallsWaitStartEvent` and `DeferredToolCallsWaitEndEvent`, which a realtime session already yields while a token-taking `HandleDeferredToolCalls` handler waits; the union now says so. Existing members are unchanged; a consumer matching exhaustively over `RealtimeEvent` sees two new cases. The alternative, not emitting them in sessions, would leave a live session unable to show a pending approval.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15578"
+}

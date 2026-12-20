@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,6 +26,16 @@ from pydantic import BaseModel, Field
 
 WORKFLOW = Path(__file__).parent.parent / 'workflows' / 'pr-gates.yml'
 REVIEW_WORKFLOW = WORKFLOW.with_name('pr-review-gates.yml')
+# What the pending step publishes for the cleanup step to read.
+GATE_LIST = json.dumps(
+    [
+        'Gate: clean douwebot approval',
+        'Gate: .github changes by a maintainer',
+        'Gate: review findings dispositioned',
+        'Gate: dependency cooldown exemption approved',
+    ],
+    separators=(',', ':'),
+)
 PATH = f'.github/api-compatibility-waivers/{"a" * 64}.json'
 OTHER_PATH = f'.github/api-compatibility-waivers/{"b" * 64}.json'
 ALLOWLIST = '.github/api-compatibility-allowlist.json'
@@ -279,8 +290,19 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
     status_token = f'${{{{ steps.{token.id}.outputs.token }}}}'
     assert pending.id == 'pending'
     assert pending.settings['github-token'] == status_token
-    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in rest)
-    evaluate = rest[-1]
+    *setup, download, wait, again, evaluate, _cleanup = rest
+    assert all(step.condition == "steps.pending.outputs.active == 'true'" for step in [*setup, evaluate])
+    # Only a merge group has a verification to download.
+    assert download.condition == "steps.pending.outputs.active == 'true' && needs.review-target.outputs.group != ''"
+    # One retry, only after the download ran and failed on a verification that succeeded.
+    retry = "steps.download.outcome == 'failure' && needs.merge-group-verify.result == 'success'"
+    assert (wait.condition, again.condition) == (retry, retry)
+    assert wait.run == 'sleep 30'
+    assert (again.uses, again.settings, again.continue_on_error) == (
+        download.uses,
+        download.settings,
+        download.continue_on_error,
+    )
     assert evaluate.env['GATE_STATUS_TOKEN'] == status_token
     for step in (pending, evaluate):
         assert step.env['GH_TOKEN'] == '${{ github.token }}'
@@ -319,9 +341,26 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     publisher = workflow.jobs['review-statuses']
     assert publisher.needs == ['review-target', 'merge-group-verify']
     assert publisher.condition == "${{ !cancelled() && needs.review-target.result == 'success' }}"
-    evaluate = publisher.steps[-1].model_dump()['env']
-    assert evaluate['MERGE_VERIFICATION'] == '${{ needs.merge-group-verify.outputs.merges }}'
+    # The last step is the cleanup after a failed run; the evaluation comes just before it.
+    evaluate = publisher.steps[-2].model_dump()['env']
+    (produce, upload), (download, _, again) = verify.steps[-2:], publisher.steps[-5:-2]
+    assert upload.uses.startswith('actions/upload-artifact@')
+    assert upload.settings['path'] == produce.model_dump()['env']['MERGE_VERIFICATION']
+    assert upload.settings['if-no-files-found'] == 'error'
+    # This run's artifact only, by id: no `run-id` or token, `none` rather than every artifact, and a flat layout.
+    assert download.uses.startswith('actions/download-artifact@')
+    assert download.settings == {
+        'artifact-ids': "${{ needs.merge-group-verify.outputs.artifact-id || 'none' }}",
+        'path': '${{ runner.temp }}/merge-verification',
+        'merge-multiple': 'true',
+    }
+    filename = upload.settings['path'].rsplit('/', 1)[1]
+    assert evaluate['MERGE_VERIFICATION'] == f'{download.settings["path"]}/{filename}'
     assert evaluate['VERIFY_RESULT'] == '${{ needs.merge-group-verify.result }}'
+    # The outcome of whichever download ran last.
+    assert evaluate['DOWNLOAD_OUTCOME'] == (
+        f"${{{{ steps.{download.id}.outcome == 'success' && 'success' || steps.{again.id}.outcome }}}}"
+    )
 
 
 def test_the_review_gates_environment_has_one_user():
@@ -364,6 +403,14 @@ def test_review_observer_is_read_only_and_schema_matches_the_trusted_publisher()
     for job in observer.jobs.values():
         assert not job.permissions
         assert all(not step.uses for step in job.steps)
+    # A burst of events on one PR wakes the gates once: each wake-up waits before it completes, so the next
+    # event's run cancels it, and the gates skip a cancelled wake-up.
+    raw = yaml.load(WORKFLOW.with_name('pr-review-gates-events.yml').read_text(), Loader=yaml.BaseLoader)
+    assert raw['concurrency'] == {
+        'group': 'pr-review-gates-events-${{ github.event.pull_request.number }}',
+        'cancel-in-progress': 'true',
+    }
+    assert observer.jobs['wake'].steps[0].run == 'sleep 15'
     bots = _Workflow.model_validate(yaml.load(WORKFLOW.with_name('bots.yml').read_text(), Loader=yaml.BaseLoader))
     assert bots.run_name is None
     reviewer = bots.jobs['review']
@@ -376,6 +423,11 @@ def test_review_observer_is_read_only_and_schema_matches_the_trusted_publisher()
         )
     )
     assert json.loads(args[args.index('--json-schema') + 1]) == ReviewResult.model_json_schema()
+    # The reviewer may fetch only listed hosts: a bare `WebFetch` would let a page a PR links to steer the review.
+    tools = args[args.index('--allowedTools') + 1].split(',')
+    fetches = [tool for tool in tools if tool.startswith('WebFetch')]
+    assert fetches
+    assert [tool for tool in fetches if not re.fullmatch(r'WebFetch\(domain:[a-z0-9.-]+\)', tool)] == []
 
 
 def test_review_failure_reports_distinguish_cancellation_from_failure():
@@ -580,12 +632,12 @@ console.log(JSON.stringify(results));
             continue
         assert output['returncode'] == 0
         if scenario == 'checks-group':
-            assert output['outputs'] == {'group': OLD_HEAD, 'active': 'true'}
+            assert output['outputs'] == {'group': OLD_HEAD, 'head': OLD_HEAD, 'gates': GATE_LIST, 'active': 'true'}
             assert output['calls'] == [['run', {'owner': 'pydantic', 'repo': 'pydantic-ai', 'run_id': 900}]]
         else:
             expected: dict[str, str | int] = {'number': 8, 'head': OLD_HEAD, 'repository': 888}
             if outcome == 'active':
-                expected['active'] = 'true'
+                expected |= {'gates': GATE_LIST, 'active': 'true'}
             assert output['outputs'] == expected
             # A review run cannot name a fork's owner, so it looks the branch up across repositories.
             lookup = (
@@ -668,8 +720,17 @@ class ReviewGitHub:
     )
     # `None`: the author created the branch at the head.
     pushes: list[review_gates.Push] | None = None
+    compared: dict[tuple[str, str], set[str] | None] = field(default_factory=dict[tuple[str, str], set[str] | None])
+    # The paths that git sees renamed between two commits, by `(base, head)`; the path they had at `base`, by their path at `head`.
+    # `None`: git cannot compare the commits.
+    renamed: dict[tuple[str, str], dict[str, str] | None] = field(
+        default_factory=dict[tuple[str, str], dict[str, str] | None]
+    )
     trees: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    # The text of each file at each commit, by `(path, commit)`; a file missing from a commit doesn't exist there.
+    texts: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
     on_base: set[str] = field(default_factory=lambda: {OLD_HEAD})
+    symlinks: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
     statuses: list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]] = field(
         default_factory=list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]]
     )
@@ -752,6 +813,15 @@ class ReviewGitHub:
     def merge_base(self, base: str, head: str) -> str:
         return head if head in self.on_base else base
 
+    def is_symlink(self, path: str, ref: str) -> bool:
+        return (path, ref) in self.symlinks
+
+    def changed_between(self, base: str, head: str) -> set[str] | None:
+        return self.compared.get((base, head))
+
+    def renames_between(self, base: str, head: str) -> dict[str, str] | None:
+        return self.renamed.get((base, head), {})
+
     def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
         assert (repo, ref) == ('head/r', 'feature')
         if self.pushes is None:
@@ -761,6 +831,9 @@ class ReviewGitHub:
 
     def protected_files(self, sha: str) -> dict[str, str]:
         return self.trees[sha]
+
+    def file_text(self, path: str, ref: str) -> str | None:
+        return self.texts.get((path, ref))
 
     def issue_created_at(self, number: int) -> datetime | None:
         return self.issues.get(number)
@@ -776,8 +849,10 @@ class ReviewGitHub:
         self.statuses.append((head, gate, state))
 
 
-def push(before: str, after: str, actor: review_gates.ReviewUser | None) -> review_gates.Push:
-    return review_gates.Push(before=before, after=after, actor=actor)
+def push(
+    before: str, after: str, actor: review_gates.ReviewUser | None, at: datetime = datetime(2026, 10, 26, tzinfo=UTC)
+) -> review_gates.Push:
+    return review_gates.Push(before=before, after=after, actor=actor, timestamp=at)
 
 
 def verdicts(github: ReviewGitHub) -> dict[review_gates.ReviewGate, pr_gates.Verdict]:
@@ -791,6 +866,7 @@ def verdicts(github: ReviewGitHub) -> dict[review_gates.ReviewGate, pr_gates.Ver
     return {
         **review_gates.review_verdicts(*snapshot),
         'dispositions': review_gates.finding_dispositions(*snapshot),
+        'cooldown': review_gates.cooldown_exemption(github, snapshot[1], snapshot[2]),
     }
 
 
@@ -799,7 +875,7 @@ def test_review_bar_by_size(size: review_gates.Size):
     github = ReviewGitHub(size_label=size, current_reviews=[])
     result = verdicts(github)
     assert bool(result['douwebot'].failures) is (size != 'size: S')
-    assert set(result) == {'douwebot', 'github-dir', 'dispositions'}
+    assert set(result) == {'douwebot', 'github-dir', 'dispositions', 'cooldown'}
     github.current_reviews = [review()]
     assert all(not item.failures for item in verdicts(github).values())
 
@@ -892,6 +968,36 @@ def test_findings_before_a_clean_retry_still_make_the_head_unclean(state: str, l
 
 
 @pytest.mark.parametrize(
+    'body',
+    [
+        pytest.param(
+            json.loads(
+                publication(
+                    ReviewResult(verdict='REQUEST_CHANGES', comments=[], discussion='Finding to address'),
+                    HEAD,
+                    20,
+                    engine=None,
+                )
+            )['body'],
+            id='findings',
+        ),
+        pytest.param(
+            f'No blocking findings.\n\nOptional: mention this in the release notes\n\n<!-- douwebot:review run=20 head={HEAD} -->',
+            id='approval-with-remark',
+        ),
+    ],
+)
+def test_a_dismissed_review_sets_its_body_findings_aside(body: str):
+    """A maintainer's dismissal clears a review's body findings; a later clean approval then passes the head."""
+    findings = review(9, state='APPROVED', body=body)
+    assert verdicts(ReviewGitHub(current_reviews=[findings, review()]))['douwebot'].failures
+    dismissed = findings.model_copy(update={'state': 'DISMISSED'})
+    assert not verdicts(ReviewGitHub(current_reviews=[dismissed, review()]))['douwebot'].failures
+    # A dismissed review is not an approval either, so the head still needs a clean one of its own.
+    assert verdicts(ReviewGitHub(current_reviews=[dismissed]))['douwebot'].failures
+
+
+@pytest.mark.parametrize(
     ('state', 'body', 'discussion', 'resolved', 'fails'),
     [
         pytest.param('APPROVED', 'Optional: consider this', '', True, False, id='resolved-optional'),
@@ -902,6 +1008,8 @@ def test_findings_before_a_clean_retry_still_make_the_head_unclean(state: str, l
         pytest.param('APPROVED', 'Note: Optional: consider this', '', True, True, id='prefix-not-leading'),
         pytest.param('APPROVED', 'Optional: consider this', 'Discussion', True, True, id='body-discussion'),
         pytest.param('CHANGES_REQUESTED', 'Optional: consider this', '', True, True, id='changes-requested-parent'),
+        # A dismissed approval is no longer an approval, so its resolved optional finding blocks again.
+        pytest.param('DISMISSED', 'Optional: consider this', '', True, True, id='dismissed-approval'),
     ],
 )
 def test_only_resolved_optional_findings_on_an_approval_stay_clean(
@@ -1040,6 +1148,7 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'cooldown', 'success'),
     ]
     github.current_reviews = [review()]
     assert review_gates.reconcile_reviews(github, ENV) == 0
@@ -1047,9 +1156,11 @@ def test_reevaluation_replaces_a_failure_with_success_on_the_live_head():
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'cooldown', 'success'),
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'success'),
+        (HEAD, 'cooldown', 'success'),
     ]
 
 
@@ -1064,6 +1175,7 @@ def test_a_failed_disposition_lookup_leaves_the_douwebot_status_its_own():
         (HEAD, 'douwebot', 'success'),
         (HEAD, 'github-dir', 'success'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'cooldown', 'success'),
     ]
 
 
@@ -1082,6 +1194,7 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'cooldown', 'failure'),
     ]
 
     class Moving(ReviewGitHub):
@@ -1095,6 +1208,7 @@ def test_errors_and_changing_snapshots_fail_closed(error: Exception):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'cooldown', 'failure'),
     ]
 
 
@@ -1161,6 +1275,8 @@ def queued_pull(
     merged: bool = False,
     expected: dict[str, str] | None = None,
     merge_failure: bool = False,
+    comments: list[review_gates.ReviewComment] | None = None,
+    current_reviews: list[review_gates.Review] | None = None,
 ) -> ReviewGitHub:
     return ReviewGitHub(
         author=author,
@@ -1172,6 +1288,8 @@ def queued_pull(
         merged=merged,
         expected=expected,
         merge_failure=merge_failure,
+        comments=comments or [],
+        current_reviews=[review()] if current_reviews is None else current_reviews,
     )
 
 
@@ -1186,7 +1304,19 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
         queued={7: queued_pull()},
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'success'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
+
+
+def merge_group_with(carried: ReviewGitHub) -> ReviewGitHub:
+    return ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
 
 
 @pytest.mark.parametrize(
@@ -1202,12 +1332,14 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
     ids=['author', 'pusher', 'closed'],
 )
 def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_fails(carried: ReviewGitHub):
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'failure'}
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'dispositions': 'success',
+        'github-dir': 'failure',
+        'cooldown': 'success',
+    }
 
 
 @pytest.mark.parametrize('failing', [7, 8])
@@ -1260,14 +1392,21 @@ def test_merge_group_that_main_already_holds_reports_success_without_evaluation(
         (GROUP, 'douwebot', 'success'),
         (GROUP, 'github-dir', 'success'),
         (GROUP, 'dispositions', 'success'),
+        (GROUP, 'cooldown', 'success'),
     ]
-    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 3
+    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 4
 
 
 def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
     github = ReviewGitHub(queue=review_gates.MergeQueue(base_head=AHEAD_GROUP, entries=[]), ancestors=None)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
-    assert merge_group_statuses(github)['github-dir'] == 'failure'
+    # Nothing was read, so no judged gate reports a pass.
+    assert merge_group_statuses(github) == {
+        'douwebot': 'failure',
+        'dispositions': 'failure',
+        'github-dir': 'failure',
+        'cooldown': 'failure',
+    }
 
 
 def test_merge_group_still_judges_a_group_the_queue_lists_when_main_would_contain_it():
@@ -1351,13 +1490,109 @@ def test_merge_group_reads_the_changed_files_of_a_carried_pull_request_once():
         files=[ChangedFile(filename=SCRIPT)],
         trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
     assert carried.reads == 1
+
+
+def test_a_failed_disposition_lookup_in_a_merge_group_fails_only_the_dispositions_gate(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def issues_down(number: int) -> datetime | None:
+        raise GateError('Server Error (HTTP 502)')
+
+    carried = queued_pull(comments=[finding(), reply('Tracked in #12')])
+    monkeypatch.setattr(carried, 'issue_created_at', issues_down)
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
+    assert merge_group_statuses(github) == {
+        'douwebot': 'success',
+        'dispositions': 'failure',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
+
+
+def test_a_review_landing_while_the_merge_group_reads_is_judged_before_the_group_passes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    carried = queued_pull()
+    reads = 0
+
+    def reviews() -> list[review_gates.Review]:
+        nonlocal reads
+        reads += 1
+        # A blocking douwebot review arrives right after the first read.
+        return [review()] if reads == 1 else [review(), review(11, state='CHANGES_REQUESTED')]
+
+    monkeypatch.setattr(carried, 'reviews', reviews)
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github) == {
+        'douwebot': 'failure',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
+
+
+def test_a_merge_group_whose_pull_request_keeps_changing_fails_closed(monkeypatch: pytest.MonkeyPatch):
+    carried = queued_pull()
+    reads = 0
+
+    def reviews() -> list[review_gates.Review]:
+        nonlocal reads
+        reads += 1
+        return [review(reads)]
+
+    monkeypatch.setattr(carried, 'reviews', reviews)
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
+    assert merge_group_statuses(github) == {
+        'douwebot': 'failure',
+        'dispositions': 'failure',
+        'github-dir': 'failure',
+        'cooldown': 'failure',
+    }
+
+
+def carried_statuses(carried: ReviewGitHub) -> dict[review_gates.ReviewGate, review_gates.CommitStatus]:
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    return merge_group_statuses(github)
+
+
+def test_merge_group_fails_the_dispositions_gate_for_a_carried_pull_request_with_an_unanswered_finding():
+    statuses = carried_statuses(queued_pull(comments=[finding()]))
+    assert statuses == {
+        'douwebot': 'success',
+        'dispositions': 'failure',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
+
+
+def test_merge_group_fails_the_douwebot_gate_for_a_carried_pull_request_without_a_clean_approval():
+    statuses = carried_statuses(queued_pull(current_reviews=[]))
+    assert statuses == {
+        'douwebot': 'failure',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
+
+
+def test_merge_group_passes_the_review_gates_for_a_clean_carried_pull_request():
+    statuses = carried_statuses(
+        queued_pull(comments=[finding(), reply('Declined: covered by the type checker.', MAINTAINER)])
+    )
+    assert statuses == {
+        'douwebot': 'success',
+        'dispositions': 'success',
+        'github-dir': 'success',
+        'cooldown': 'success',
+    }
 
 
 @pytest.mark.parametrize(
@@ -1433,10 +1668,7 @@ def test_merge_group_holds_a_path_the_merge_base_lacks_to_the_pull_request_head(
         trees=trees,
         expected={MOVED: group_blob},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == state
 
@@ -1639,10 +1871,7 @@ def test_a_missing_verification_fails_only_a_group_that_needs_a_merge(files: lis
         files=[ChangedFile(filename=name) for name in files],
         trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == (1 if merges else 0)
     assert merge_group_statuses(github)['github-dir'] == state
     assert len(calls) == merges
@@ -1663,10 +1892,7 @@ def test_a_verification_that_leaves_out_a_pull_request_that_needs_a_merge_fails_
         files=[ChangedFile(filename=SCRIPT)],
         trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
     assert merge_group_statuses(github)['github-dir'] == 'failure'
 
@@ -1687,13 +1913,147 @@ def test_a_carried_pull_request_with_no_protected_change_makes_no_merge_call():
         files=[ChangedFile(filename='docs/unrelated.md')],
         trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
     assert carried.merges == 0
+
+
+def test_a_transient_status_failure_is_retried_until_the_post_succeeds(monkeypatch: pytest.MonkeyPatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(review_gates, '_sleep', sleeps.append)
+    errors = ['`gh api x` failed: unexpected end of JSON input', '`gh api x` failed: HTTP 502: Bad Gateway']
+    calls: list[str] = []
+
+    def api(*args: str, input: str | None = None, token: str | None = None) -> str:
+        calls.append(args[-1])
+        if len(calls) <= len(errors):
+            raise GateError(errors[len(calls) - 1])
+        return ''
+
+    github = review_gates.ReviewGhCli('o/r', 7, 'status-token')
+    monkeypatch.setattr(github, '_api', api)
+    github.status(HEAD, 'douwebot', 'success', 'ok', 'https://example.com')
+    assert len(calls) == 3
+    assert sleeps == [2.0, 5.0]
+
+
+@pytest.mark.parametrize(
+    ('error', 'attempts'),
+    [
+        ('`gh api x` failed: unexpected end of JSON input', 3),
+        ('`gh api x` failed: HTTP 503: Service Unavailable', 3),
+        ('`gh api x` failed: Post "https://api.github.com/x": unexpected EOF', 3),
+        ('`gh api x` failed: Post "https://api.github.com/x": net/http: Client.Timeout exceeded', 3),
+        ('`gh api x` failed: HTTP 403: rate limit exceeded', 1),
+        ('`gh api x` failed: HTTP 422: Validation Failed', 1),
+    ],
+)
+def test_a_status_failure_is_raised_after_the_retries_it_deserves(
+    monkeypatch: pytest.MonkeyPatch, error: str, attempts: int
+):
+    sleeps: list[float] = []
+    monkeypatch.setattr(review_gates, '_sleep', sleeps.append)
+    calls: list[int] = []
+
+    def api(*args: str, input: str | None = None, token: str | None = None) -> str:
+        calls.append(1)
+        raise GateError(error)
+
+    github = review_gates.ReviewGhCli('o/r', 7, 'status-token')
+    monkeypatch.setattr(github, '_api', api)
+    with pytest.raises(GateError, match=re.escape(error)):
+        github.status(HEAD, 'douwebot', 'success', 'ok', 'https://example.com')
+    assert len(calls) == attempts
+    assert len(sleeps) == attempts - 1
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='Node.js is required to execute the workflow JavaScript')
+def test_the_cleanup_marks_only_this_runs_still_pending_gates_as_error():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    script = workflow.jobs['review-statuses'].steps[-1].settings['script']
+    ours, theirs = (f'https://github.com/pydantic/pydantic-ai/actions/runs/{run}' for run in (1, 2))
+    # Newest first, over two pages, as `listCommitStatusesForRef` returns them.
+    pages = [
+        [
+            {'context': 'Gate: clean douwebot approval', 'state': 'pending', 'target_url': ours},
+            {'context': 'Gate: .github changes by a maintainer', 'state': 'success', 'target_url': ours},
+            {'context': 'Gate: review findings dispositioned', 'state': 'pending', 'target_url': theirs},
+        ],
+        [
+            {'context': 'Gate: .github changes by a maintainer', 'state': 'pending', 'target_url': ours},
+            {'context': 'Gate: review findings dispositioned', 'state': 'pending', 'target_url': ours},
+            {'context': 'check', 'state': 'pending', 'target_url': ours},
+        ],
+    ]
+    harness = (
+        """
+const [pages, gateList] = JSON.parse(process.argv[1]);
+process.env.HEAD_SHA = 'head-sha';
+process.env.GATES = JSON.stringify(gateList);
+const context = {serverUrl: 'https://github.com', runId: 1, repo: {owner: 'pydantic', repo: 'pydantic-ai'}};
+const writes = [];
+const github = {
+  rest: {repos: {listCommitStatusesForRef: 'list', createCommitStatus: async value => {writes.push(value);}}},
+  paginate: {iterator: async function* (method, args) {
+    if (method !== 'list' || args.ref !== 'head-sha') throw new Error('Unexpected API');
+    for (const data of pages) yield {data};
+  }}
+};
+"""
+        + script
+        + """
+console.log(JSON.stringify(writes));
+"""
+    )
+    gates = json.loads(GATE_LIST)
+    result = subprocess.run(
+        ['node', '--input-type=module', '-e', harness, json.dumps([pages, gates])], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    # Only the gate whose newest status is still this run's `pending`: not a final verdict, not another run's.
+    assert json.loads(result.stdout) == [
+        {
+            'owner': 'pydantic',
+            'repo': 'pydantic-ai',
+            'sha': 'head-sha',
+            'context': 'Gate: clean douwebot approval',
+            'state': 'error',
+            'description': 'The gate run failed before its verdict; re-run PR Review Gates.',
+            'target_url': ours,
+        }
+    ]
+
+
+def test_the_publisher_marks_the_gates_it_left_pending_as_error_when_the_job_fails():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    steps = workflow.jobs['review-statuses'].steps
+    pending = next(step for step in steps if step.id == 'pending')
+    cleanup = steps[-1]
+    assert "core.setOutput('head', head);" in pending.settings['script']
+    assert "core.setOutput('gates', JSON.stringify(gates));" in pending.settings['script']
+    # A POST that fails partway through must still leave `active` set, or the cleanup never runs.
+    assert pending.settings['script'].index("core.setOutput('active'") < pending.settings['script'].index(
+        'createCommitStatus'
+    )
+    assert cleanup.condition == "(failure() || cancelled()) && steps.pending.outputs.active == 'true'"
+    assert cleanup.uses == pending.uses
+    assert (
+        cleanup.settings['github-token']
+        == pending.settings['github-token']
+        == '${{ steps.status-token.outputs.token }}'
+    )
+    assert cleanup.env == {
+        'HEAD_SHA': '${{ steps.pending.outputs.head }}',
+        'GATES': '${{ steps.pending.outputs.gates }}',
+    }
+    script = cleanup.settings['script']
+    assert '${{' not in script
+    assert "state: 'error'" in script
+    assert "status.state !== 'pending' || status.target_url !== url" in script
+    # The pending step's list is the only one, so the cleanup can't miss a gate it marks pending.
+    assert 'JSON.parse(process.env.GATES)' in script
+    assert not re.findall(r"'Gate: [^']+'", script)
 
 
 def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dict[str, str]) -> ReviewGitHub:
@@ -1713,10 +2073,7 @@ def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dic
         files=[ChangedFile(filename=SCRIPT)],
         trees={OLD_HEAD: {SCRIPT: '100644 0'}, GROUP: {SCRIPT: '100644 1'}, HEAD: {SCRIPT: '100644 1'}},
     )
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: carried},
-    )
+    github = merge_group_with(carried)
 
     def build(
         repo: str, number: int, status_token: str, verified: dict[int, review_gates.VerifiedMerge] | None = None
@@ -1731,7 +2088,7 @@ def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dic
     monkeypatch.setattr(review_gates, 'merge_protected_files', merge)
     for name, value in {**ENV, 'MERGE_GROUP_SHA': GROUP, 'GATE_STATUS_TOKEN': 'placeholder'}.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv('GITHUB_OUTPUT', str(tmp_path / 'output'))
+    monkeypatch.setenv('MERGE_VERIFICATION', str(tmp_path / 'merge-verification.json'))
     monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
     return github
 
@@ -1741,45 +2098,98 @@ def run_verify_job(monkeypatch: pytest.MonkeyPatch) -> int:
     return review_gates.main()
 
 
-def run_publisher_job(monkeypatch: pytest.MonkeyPatch, payload: str, result: str) -> int:
+def run_publisher_job(monkeypatch: pytest.MonkeyPatch, result: str, download: str = 'success') -> int:
     monkeypatch.setattr(sys, 'argv', ['review_gates.py'])
-    monkeypatch.setenv('MERGE_VERIFICATION', payload)
     monkeypatch.setenv('VERIFY_RESULT', result)
+    monkeypatch.setenv('DOWNLOAD_OUTCOME', download)
     return review_gates.main()
 
 
-def verification_output(tmp_path: Path) -> str:
-    name, _, payload = (tmp_path / 'output').read_text().rstrip('\n').partition('=')
-    assert name == 'merges'
-    return payload
-
-
-def test_the_verify_job_output_feeds_the_publisher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
+@pytest.mark.parametrize('files', [1, 2000], ids=['small', 'over-the-env-limit'])
+def test_the_verify_job_file_feeds_the_publisher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, files: int):
+    merged = {SCRIPT: '100644 1'} | {f'.github/{index:0100}': '100644 1' for index in range(files - 1)}
+    github = stub_main(monkeypatch, tmp_path, merged)
     assert run_verify_job(monkeypatch) == 0
-    assert run_publisher_job(monkeypatch, verification_output(tmp_path), 'success') == 0
+    # Linux caps one environment string at 128 KB.
+    assert ((tmp_path / 'merge-verification.json').stat().st_size > 128 * 1024) == (files > 1)
+    assert run_publisher_job(monkeypatch, 'success') == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
 
 
-def test_an_oversized_verification_fails_the_verify_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    stub_main(monkeypatch, tmp_path, {SCRIPT: 'x' * 900_000})
-    assert run_verify_job(monkeypatch) == 1
-    assert not (tmp_path / 'output').exists()
-
-
 @pytest.mark.parametrize(
-    ('payload', 'result'),
-    [(None, 'failure'), (None, 'skipped'), ('not json', 'success')],
-    ids=['failed-job', 'skipped-job', 'malformed-payload'],
+    ('content', 'result'),
+    [
+        ('kept', 'failure'),
+        ('kept', 'skipped'),
+        (None, 'success'),
+        ('directory', 'success'),
+        (b'not json', 'success'),
+        (b'\xff', 'success'),
+    ],
+    ids=['failed-job', 'skipped-job', 'missing-file', 'unreadable-file', 'invalid-json', 'invalid-utf8'],
 )
 def test_the_publisher_fails_closed_on_a_verification_it_cannot_use(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, payload: str | None, result: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str | bytes | None, result: str
 ):
     github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
     assert run_verify_job(monkeypatch) == 0
-    payload = verification_output(tmp_path) if payload is None else payload
-    assert run_publisher_job(monkeypatch, payload, result) == 1
+    path = tmp_path / 'merge-verification.json'
+    if content != 'kept':
+        path.unlink()
+        if content == 'directory':
+            path.mkdir()
+        elif isinstance(content, bytes):
+            path.write_bytes(content)
+    assert run_publisher_job(monkeypatch, result) == 1
     assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+@pytest.mark.parametrize(
+    ('first', 'again', 'expected'),
+    [
+        ('success', 'skipped', 'success'),
+        ('failure', 'success', 'success'),
+        ('failure', 'failure', 'failure'),
+        ('failure', 'skipped', 'failure'),
+    ],
+    ids=['first-download', 'retry-succeeds', 'retry-fails', 'no-retry'],
+)
+def test_the_publisher_reads_the_file_only_after_a_successful_download(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first: str,
+    again: str,
+    expected: review_gates.CommitStatus,
+):
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    expression = workflow.jobs['review-statuses'].steps[-2].env['DOWNLOAD_OUTCOME']
+    # Actions' `&&` and `||` return an operand, as Python's `and` and `or` do.
+    for source, value in {
+        'steps.download.outcome': repr(first),
+        'steps.download-again.outcome': repr(again),
+        '&&': 'and',
+        '||': 'or',
+    }.items():
+        expression = expression.replace(source, value)
+    outcome = str(eval(expression.removeprefix('${{ ').removesuffix(' }}')))
+
+    github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
+    assert run_verify_job(monkeypatch) == 0
+    # The file is there in every case: a failed download can leave one behind.
+    assert run_publisher_job(monkeypatch, 'success', download=outcome) == (expected == 'failure')
+    assert merge_group_statuses(github)['github-dir'] == expected
+
+
+def test_the_publisher_reads_no_verification_outside_a_merge_group(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    stub_main(monkeypatch, tmp_path, {})
+    monkeypatch.delenv('MERGE_GROUP_SHA')
+    monkeypatch.delenv('MERGE_VERIFICATION')
+
+    def reconcile(github: ReviewGitHub, env: object) -> int:
+        return 0
+
+    monkeypatch.setattr(review_gates, 'reconcile_reviews', reconcile)
+    assert run_publisher_job(monkeypatch, 'skipped') == 0
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():
@@ -1833,7 +2243,12 @@ def test_merge_group_ignores_an_entry_the_queue_has_not_built():
 )
 def test_merge_group_fails_closed(github: ReviewGitHub):
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
-    assert merge_group_statuses(github)['github-dir'] == 'failure'
+    assert merge_group_statuses(github) == {
+        'douwebot': 'failure',
+        'dispositions': 'failure',
+        'github-dir': 'failure',
+        'cooldown': 'failure',
+    }
 
 
 def test_gh_cli_reads_the_merge_queue_in_one_query():
@@ -1900,6 +2315,7 @@ def test_every_gate_fails_on_a_head_that_several_open_prs_share(opened: str):
         (HEAD, 'douwebot', 'failure'),
         (HEAD, 'github-dir', 'failure'),
         (HEAD, 'dispositions', 'failure'),
+        (HEAD, 'cooldown', 'failure'),
     ]
 
 
@@ -2445,7 +2861,12 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
             calls.append(args)
             match args[-1]:
                 case 'repos/fork/r/activity?ref=refs%2Fheads%2Ffix%2Fa%26b&per_page=100':
-                    activity = {'id': 1, 'ref': 'refs/heads/fix/a&b', 'activity_type': 'push'}
+                    activity = {
+                        'id': 1,
+                        'ref': 'refs/heads/fix/a&b',
+                        'activity_type': 'push',
+                        'timestamp': '2026-10-26T00:00:00Z',
+                    }
                     return json.dumps(
                         [
                             [activity | {'before': BRANCHED, 'after': HEAD, 'actor': APP.model_dump()}],
@@ -2521,7 +2942,7 @@ def test_publisher_body_fallback_writes_the_optional_prefix():
     assert '\n\n### `a.py:3` (`RIGHT`)\n\nOptional: rename this\n\n' in body
 
 
-@pytest.mark.parametrize('engine', ['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'])
+@pytest.mark.parametrize('engine', ['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra', 'opencode-refuseless'])
 def test_publisher_engine_attribution_preserves_the_gate(engine: publish_douwebot_review.ReviewEngine):
     result = ReviewResult(verdict='APPROVE', comments=[], discussion='')
     body = json.loads(publication(result, HEAD, 20, engine=engine))['body']
@@ -2785,3 +3206,1246 @@ def test_gate_uses_shared_calculator_with_base_attributes(
             review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull)
     else:
         assert review_gates.ReviewGhCli('o/r', 7, 'status-token').size(pull) == 'size: M'
+
+
+PYPROJECT = 'pyproject.toml'
+EARLIER = '2026-12-02T00:00:00Z'
+LATER = '2026-12-09T00:00:00Z'
+
+
+def pyproject(exclude_newer: str | None = '7 days', **packages: str | bool) -> str:
+    """A `pyproject.toml` with uv's cooldown keys; `__` in a keyword stands for a hyphen in a package name."""
+    lines = ['[project]', 'name = "x"', '[tool.uv]']
+    if exclude_newer is not None:
+        lines.append(f'exclude-newer = {json.dumps(exclude_newer)}')
+    if packages:
+        lines.append('[tool.uv.exclude-newer-package]')
+        lines += [f'{name.replace("__", "-")} = {json.dumps(cutoff)}' for name, cutoff in packages.items()]
+    return '\n'.join(lines)
+
+
+def cooldown_github(
+    base: str | None,
+    head: str | None,
+    *,
+    path: str = PYPROJECT,
+    status: str | None = None,
+    reviews: list[review_gates.Review] | None = None,
+    author: review_gates.ReviewUser = WRITER,
+    pushes: list[review_gates.Push] | None = None,
+    pushed: dict[str, str | None] | None = None,
+    extra: dict[tuple[str, str], str] | None = None,
+    patch: str | None = None,
+) -> ReviewGitHub:
+    """A pull request by a maintainer that changes `path` from `base` to `head` text, at the base and at the head."""
+    texts = {(path, commit): text for commit, text in {OLD_HEAD: base, HEAD: head, **(pushed or {})}.items() if text}
+    texts |= extra or {}
+    return ReviewGitHub(
+        author=(author.login, 'User'),
+        author_permission='write',
+        writers={MAINTAINER.login, WRITER.login, author.login},
+        files=[ChangedFile(filename=path, status=status, patch=patch)],
+        texts=texts,
+        pushes=pushes,
+        current_reviews=[review(user=MAINTAINER)] if reviews is None else reviews,
+    )
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (pyproject(), pyproject(termflow__md=LATER), True),
+        (pyproject(termflow__md=EARLIER), pyproject(termflow__md=LATER), True),
+        (pyproject(termflow__md=LATER), pyproject(termflow__md=EARLIER), False),
+        (pyproject(termflow__md=EARLIER), pyproject(termflow__md=False), True),
+        (pyproject(termflow__md=False), pyproject(termflow__md=EARLIER), False),
+        (pyproject(termflow__md=EARLIER), pyproject(), False),
+        (pyproject(termflow__md=EARLIER), pyproject(termflow__md=EARLIER, logfire=False), True),
+        (pyproject(termflow__md=EARLIER), pyproject(termflow__md=EARLIER), False),
+        (pyproject('7 days'), pyproject('1 day'), True),
+        (pyproject('7 days'), pyproject('P1D'), True),
+        (pyproject('7 days'), pyproject('2 weeks'), False),
+        (pyproject('7 days'), pyproject('7 days 1 hour'), False),
+        (pyproject('7 days'), pyproject(None), True),
+        (pyproject(None), pyproject('7 days'), False),
+        (pyproject('7 days'), pyproject(EARLIER), True),
+        (pyproject('2026-12-02'), pyproject(EARLIER), False),
+        (pyproject('2026-12-02'), pyproject(LATER), True),
+        (pyproject('7 days'), pyproject('a while'), True),
+        # A numeric value is a type uv rejects, so it drops the table and lifts the cooldown: it must never
+        # parse as `false` (or as a datetime), whatever the old cutoff was.
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = 0\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = 0.0\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = 1\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = 2\n', True),
+        (pyproject('7 days'), '[tool.uv]\nexclude-newer = 0\n', True),
+        ('[tool.uv]\nexclude-newer = 0\n', '[tool.uv]\nexclude-newer = 0\n', False),
+        (
+            '[tool.uv]\nexclude-newer-package = { foo = false }\n',
+            '[tool.uv]\nexclude-newer-package = { foo = 0 }\n',
+            True,
+        ),
+        (
+            '[tool.uv.pip]\nexclude-newer = false\n',
+            '[tool.uv.pip]\nexclude-newer = 0.0\n',
+            True,
+        ),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = ["7 days"]\n', True),
+        ('[tool.uv]\nexclude-newer = false\n', '[tool.uv]\nexclude-newer = { days = 7 }\n', True),
+        # uv rejects these spellings and then ignores the whole `[tool.uv]` table, which lifts the cooldown.
+        (pyproject('7 days'), pyproject('7 Days'), True),
+        (pyproject('7 days'), pyproject(' 7 days'), True),
+        (pyproject('7 days'), pyproject('2 days 1 week'), True),
+        (pyproject('7 days'), pyproject('P'), True),
+        (pyproject('7 days'), pyproject('1 day 1 day'), True),
+        (pyproject('7 days'), pyproject('P1W'), False),
+        (pyproject('7 days'), pyproject('1 wk 1 day'), False),
+        # A bare date is read in the machine's time zone, so the old one counts from its earliest instant.
+        (pyproject('2025-01-01'), pyproject('2025-01-02T11:59:00Z'), True),
+        (pyproject('2025-01-02'), pyproject('2025-01-01T23:00:00Z'), False),
+        # Python orders an ISO week date, but uv rejects it and then ignores the whole `[tool.uv]` table.
+        (pyproject('2026-12-30'), pyproject('2026-W48-1'), True),
+        (pyproject('2026-12-30T00:00:00Z'), pyproject('2026-W48-1T00:00:00Z'), True),
+        # A table that uv rejects is caught by the lock comparison, not here: another key's change is no widening.
+        (pyproject(), pyproject() + '\nfoo = 1', False),
+        (pyproject() + '\nfoo = 1', pyproject() + '\nfoo = 2', False),
+        (pyproject() + '\ncompile-bytecode = true', pyproject() + '\ncompile-bytecode = "yes"', False),
+        (pyproject(), pyproject() + '\nexclude_newer = "1 second"', False),
+        (pyproject(), pyproject() + '\nexclude_newer_package = 1', False),
+        (pyproject(), pyproject() + '\n[tool.uv.pip]\nexclude_newer = 1', False),
+        (pyproject('2026-12-30T00:00:00Z'), pyproject('2026-11-23T00:00:00.1234567890Z'), True),
+        (pyproject('2026-12-30T00:00:00Z'), pyproject('2026-11-23T00:00:00.123456789Z'), False),
+        (pyproject() + '\nfoo = 1', pyproject(), False),
+        (pyproject() + '\nfoo = 1', pyproject() + '\nfoo = 1', False),
+        (
+            pyproject() + '\n[tool.uv.pip]\nexclude-newer = "7 days"',
+            pyproject() + '\n[tool.uv.pip]\nindex-url = "x"',
+            False,
+        ),
+        (pyproject() + '\n[tool.uv.pip]\nexclude-newer = "7 days"', pyproject(), False),
+        # The keys decide, not the text: a reordered table, a comment and an unrelated edit leave the gate alone.
+        (
+            pyproject(a=EARLIER, b=EARLIER),
+            pyproject(b=EARLIER, a=EARLIER) + '\n# exclude-newer-package = { c = false }\n',
+            False,
+        ),
+        # An inline table is the same key under another spelling.
+        (pyproject(), pyproject() + '\nexclude-newer-package = { termflow-md = false }', True),
+        (pyproject(), '[project]\nname = "x"\n[tool.uv]\nexclude-newer-package = { termflow-md = false }', True),
+        (None, pyproject(termflow__md=EARLIER), True),
+        (None, '[project]\nname = "x"\n', False),
+    ],
+    ids=[
+        'new-entry',
+        'cutoff-later',
+        'cutoff-earlier',
+        'entry-lifted',
+        'entry-restored',
+        'entry-removed',
+        'entry-added-next-to-existing',
+        'entry-unchanged',
+        'global-shorter-window',
+        'global-iso-shorter-window',
+        'global-longer-window',
+        'global-longer-sum',
+        'global-removed',
+        'global-added',
+        'global-relative-to-absolute',
+        'date-to-earlier-timestamp',
+        'date-to-later-timestamp',
+        'global-unreadable',
+        'global-false-to-zero',
+        'global-false-to-zero-float',
+        'global-false-to-one',
+        'global-false-to-two',
+        'global-to-zero',
+        'global-zero-unchanged',
+        'package-false-to-zero',
+        'pip-false-to-zero-float',
+        'global-false-to-list',
+        'global-false-to-table',
+        'global-capitalized-unit',
+        'global-leading-space',
+        'global-units-out-of-order',
+        'global-empty-iso',
+        'global-repeated-unit',
+        'global-iso-weeks-longer',
+        'global-abbreviated-weeks',
+        'date-to-timestamp-inside-its-span',
+        'date-to-earlier-timestamp-outside-its-span',
+        'week-date',
+        'week-date-timestamp',
+        'unknown-key-added',
+        'unknown-key-changed',
+        'bad-value',
+        'underscore-global',
+        'underscore-package-table',
+        'underscore-pip',
+        'ten-fractional-digits',
+        'nine-fractional-digits',
+        'unknown-key-removed',
+        'unknown-key-unchanged',
+        'pip-other-key-added',
+        'pip-cutoff-removed',
+        'reordered-and-commented',
+        'inline-table-added',
+        'inline-table-replaces-global-table',
+        'new-file-with-entry',
+        'new-file-without-entry',
+    ],
+)
+def test_the_cooldown_gate_triggers_on_a_parsed_exemption_that_is_added_or_widened(
+    base: str | None, head: str, triggers: bool
+) -> None:
+    result = verdicts(cooldown_github(base, head, reviews=[]))['cooldown']
+    assert bool(result.failures) is triggers
+    if not triggers:
+        assert result.summary and len(result.summary[0]) <= 140
+
+
+@pytest.mark.parametrize(
+    ('nested', 'triggers'),
+    [
+        ('[project]\nname = "n"\n[tool.uv]\n', True),
+        ('[project]\nname = "n"\n[tool.uv.sources]\n', True),
+        ('[project]\nname = "n"\n[tool.ruff]\n', False),
+        ('[project]\nname = "n"\n[tool.uv]\nexclude-newer = "30 days"\n', False),
+        ('[project]\nname = "n"\n[tool.uv]\nexclude-newer = "1 day"\n', True),
+    ],
+    ids=['empty-table', 'other-keys-only', 'no-table', 'longer-own-window', 'shorter-own-window'],
+)
+def test_a_nested_project_that_sets_its_own_uv_table_stops_inheriting_the_cutoffs(nested: str, triggers: bool) -> None:
+    """uv skips a `pyproject.toml` with no `[tool.uv]` and reads the nearest parent's, so a table of its own drops that."""
+    path = 'sub/pyproject.toml'
+    github = cooldown_github(
+        '[project]\nname = "n"\n',
+        nested,
+        path=path,
+        reviews=[],
+        extra={(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): pyproject()},
+    )
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+@pytest.mark.parametrize(
+    ('members', 'exclude', 'triggers'),
+    [
+        ('["packages/*"]', '[]', False),
+        ('["packages/x"]', '[]', False),
+        ('["packages/*"]', '["packages/x"]', True),
+        ('["other/*"]', '[]', True),
+        ('["packages/**"]', '[]', True),
+    ],
+    ids=['glob', 'named', 'excluded', 'not-listed', 'recursive-glob-unread'],
+)
+def test_a_workspace_member_uses_the_cutoffs_of_the_workspace_root(members: str, exclude: str, triggers: bool) -> None:
+    """uv ignores a member's own `[tool.uv]`, so its later cutoff widens nothing; a directory outside the workspace does."""
+    root = pyproject() + f'\n[tool.uv.workspace]\nmembers = {members}\nexclude = {exclude}\n'
+    github = cooldown_github(
+        '[project]\nname = "n"\n',
+        '[project]\nname = "n"\n[tool.uv]\nexclude-newer = "1 day"\n',
+        path='packages/x/pyproject.toml',
+        reviews=[],
+        extra={(PYPROJECT, OLD_HEAD): root, (PYPROJECT, HEAD): root},
+    )
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_a_long_enclosing_line_costs_nothing_per_matching_line() -> None:
+    text = 'x' * 500_000 + ':\n' + ''.join('  a: --exclude-newer\n' for _ in range(20_000))
+    github = cooldown_github(text, text + '  b: 1\n', path=COOLDOWN_WORKFLOW, reviews=[])
+    started = time.perf_counter()
+    assert not verdicts(github)['cooldown'].failures
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize(
+    ('before', 'after', 'triggers'),
+    [
+        ('', '[tool.uv.sources]\nx = { git = "https://example.com/x" }', True),
+        ('', '[tool.uv.sources]\nx = { url = "https://example.com/x.whl" }', True),
+        ('', '[tool.uv.sources]\nx = { path = "../x" }', True),
+        ('', '[tool.uv.sources]\nx = [{ git = "https://example.com/x", marker = "sys_platform == \'linux\'" }]', True),
+        (
+            '[tool.uv.sources]\nx = { git = "https://example.com/x", rev = "a" }',
+            '[tool.uv.sources]\nx = { git = "https://example.com/x", rev = "b" }',
+            True,
+        ),
+        ('', '[tool.uv.sources]\nx = { workspace = true }', False),
+        ('', '[tool.uv.sources]\nx = { path = "libs/x" }', False),
+        ('', '[tool.uv.sources]\nx = { index = "pytorch" }', False),
+        ('[tool.uv.sources]\nx = { git = "https://example.com/x" }', '', False),
+        (
+            '[tool.uv.sources]\nx = { git = "https://example.com/x" }',
+            '[tool.uv.sources]\nx = { git = "https://example.com/x" }',
+            False,
+        ),
+    ],
+    ids=[
+        'git',
+        'url',
+        'outside-path',
+        'marker-list',
+        'rev-changed',
+        'workspace',
+        'inside-path',
+        'index',
+        'removed',
+        'same',
+    ],
+)
+def test_the_cooldown_gate_judges_a_package_source_outside_the_registry(
+    before: str, after: str, triggers: bool
+) -> None:
+    """A git, URL or out-of-repository source takes its package from where no cutoff applies."""
+    github = cooldown_github(pyproject() + '\n' + before, pyproject() + '\n' + after, reviews=[])
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_a_script_source_outside_the_registry_triggers() -> None:
+    github = cooldown_github(
+        script(),
+        script('[tool.uv.sources]\nx = { git = "https://example.com/x" }'),
+        path=INLINE_SCRIPT,
+        reviews=[],
+        extra={(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): pyproject()},
+    )
+    assert verdicts(github)['cooldown'].failures
+
+
+INLINE_SCRIPT = 'src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py'
+
+
+def script(inline: str = '') -> str:
+    """A PEP 723 script whose inline metadata carries the lines of `inline` after its `dependencies`."""
+    metadata = ['requires-python = ">=3.11"', 'dependencies = []', *inline.splitlines()]
+    return '\n'.join(['# /// script', *(f'# {line}'.rstrip() for line in metadata), '# ///', 'print(1)', ''])
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (script(), script('[tool.uv]\nexclude-newer-package = { pyyaml = false }'), True),
+        (script(), script('[tool.uv]\nexclude-newer = "2099-01-01"'), True),
+        (script(), script('[tool.uv]\nexclude-newer = false'), True),
+        (script(), script('[tool.uv]\nexclude-newer = "30 days"'), False),
+        (script('[tool.uv]\nexclude-newer = false'), script('[tool.uv]\nexclude-newer = "30 days"'), False),
+        (script(), script() + 'print(2)\n', False),
+        (script(), 'print(1)\n', False),
+        ('print(1)\n', script('[tool.uv]\nexclude-newer-package = { pyyaml = false }'), True),
+        (script(), script('[tool.uv]\nfoo = 1'), False),
+        (script(), '# /// other\n' + script('[tool.uv]\nexclude-newer = "2099-01-01"'), True),
+        (
+            script().replace('\n', '\r\n'),
+            script('[tool.uv]\nexclude-newer-package = { pyyaml = false }').replace('\n', '\r\n'),
+            True,
+        ),
+    ],
+    ids=[
+        'package-lifted',
+        'later-global',
+        'global-disabled',
+        'longer-global',
+        'restored',
+        'body-only',
+        'block-removed',
+        'block-added',
+        'unknown-key',
+        'after-another-block-type',
+        'crlf',
+    ],
+)
+def test_the_cooldown_gate_judges_the_inline_metadata_of_a_script_that_ci_runs(
+    base: str, head: str, triggers: bool
+) -> None:
+    """An inline `[tool.uv]` overrides the root's cutoffs key by key for `uv run --script`."""
+    github = cooldown_github(
+        base,
+        head,
+        path=INLINE_SCRIPT,
+        reviews=[],
+        extra={(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): pyproject()},
+    )
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_a_script_with_two_metadata_blocks_is_unreadable() -> None:
+    github = cooldown_github(script(), script() + script(), path=INLINE_SCRIPT, reviews=[])
+    with pytest.raises(GateError, match='Cannot read the dependency cooldown keys'):
+        verdicts(github)
+
+
+def test_repeated_script_headers_are_read_in_linear_time() -> None:
+    text = '# /// script\n# x\n' * 200_000
+    github = cooldown_github(text, text + 'print(2)\n', path=INLINE_SCRIPT, reviews=[])
+    started = time.perf_counter()
+    assert not verdicts(github)['cooldown'].failures
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize('cutoff', ['"not-a-cutoff"', 'true'])
+def test_an_exempt_package_given_a_value_uv_rejects_triggers(cutoff: str) -> None:
+    """uv drops the whole `[tool.uv]` table for the bad value, which lifts the global cutoff."""
+    base = '[exclude-newer-package]\nxx = false'
+    head = f'[exclude-newer-package]\nxx = {cutoff}'
+    assert verdicts(cooldown_github(base, head, path='uv.toml', reviews=[]))['cooldown'].failures
+
+
+COOLDOWN_WORKFLOW = '.github/workflows/ci.yml'
+
+
+@pytest.mark.parametrize(
+    ('patch', 'triggers'),
+    [
+        ('@@ -1,2 +1,3 @@\n run: uv lock\n+run: uv lock --exclude-newer-package foo=2026-12-01', True),
+        ('@@ -1,2 +1,3 @@\n env:\n+  UV_EXCLUDE_NEWER: "2026-12-01"', True),
+        ('@@ -1,2 +1,3 @@\n-  UV_EXCLUDE_NEWER_PACKAGE: foo=2026-12-01', True),
+        ("@@ -1 +1 @@\n-sed -i '/exclude-newer/d' pyproject.toml\n+sed -i '/Exclude_Newer/d' pyproject.toml", True),
+        ("@@ -1,2 +1,3 @@\n+import re; text = re.sub(r'exclude-newer.*', '', text)", True),
+        ('@@ -3,3 +3,4 @@\n # exclude-newer stays\n+run: uv lock', False),
+        ('@@ -1 +1 @@\n-run: uv sync\n+run: uv sync --locked', False),
+        ('@@ -1 +1 @@\n+run: uv lock --no-config', True),
+        ('@@ -1,2 +1,3 @@\n env:\n+  UV_NO_CONFIG: 1', True),
+        ('@@ -1 +1 @@\n+run: uv sync --config-file /tmp/uv.toml', True),
+        ('@@ -1,2 +1,3 @@\n env:\n+  UV_CONFIG_FILE: /tmp/uv.toml', True),
+        ('@@ -1 +1 @@\n+run: uvx ruff check', False),
+    ],
+    ids=[
+        'flag',
+        'env',
+        'removed-env',
+        'canary-rewrite',
+        'script-rewrite',
+        'context-line',
+        'unrelated',
+        'no-config-flag',
+        'no-config-env',
+        'config-file-flag',
+        'config-file-env',
+        'uvx',
+    ],
+)
+def test_the_cooldown_gate_triggers_on_a_changed_line_that_mentions_the_settings_under_dot_github(
+    patch: str, triggers: bool
+) -> None:
+    github = cooldown_github('run: uv lock', 'run: uv lock', path=COOLDOWN_WORKFLOW, patch=patch, reviews=[])
+    result = verdicts(github)['cooldown']
+    assert bool(result.failures) is triggers
+    if triggers:
+        assert result.failures[0].startswith(
+            f'Adds or widens a cooldown exemption ({COOLDOWN_WORKFLOW}: a line that mentions the cooldown settings)'
+        )
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        ('run: uv lock', 'run: uv lock --exclude-newer 0', True),
+        ('run: uv lock --exclude-newer 0', 'run: uv lock', True),
+        ('run: uv lock --exclude-newer 0', 'run: uv lock --exclude-newer 0', False),
+        ('run: uv lock', 'run: uv sync', False),
+    ],
+)
+def test_without_a_diff_the_cooldown_gate_compares_the_lines_that_mention_the_settings(
+    base: str, head: str, triggers: bool
+) -> None:
+    github = cooldown_github(base, head, path=COOLDOWN_WORKFLOW, reviews=[])
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_the_cooldown_gate_matches_the_text_of_the_makefile_that_ci_runs() -> None:
+    patch = '@@ -1 +1 @@\n+\tUV_NO_CONFIG=1 uv sync'
+    assert verdicts(cooldown_github('x', 'y', path='Makefile', patch=patch, reviews=[]))['cooldown'].failures
+    other = cooldown_github('x', 'y', path='docs/Makefile', patch=patch, reviews=[])
+    assert not verdicts(other)['cooldown'].failures
+
+
+def jobs_text(line_in: str, line: str = 'UV_NO_CONFIG: 1') -> str:
+    """A workflow with the same environment in two jobs, `line` in the one named `line_in`."""
+    body = ''.join(f'  {job}:\n    env:\n      {line if job == line_in else "OTHER: 1"}\n' for job in ('a', 'b'))
+    return 'jobs:\n' + body
+
+
+def test_a_line_moved_to_another_job_counts_as_a_change_without_a_diff() -> None:
+    assert verdicts(cooldown_github(jobs_text('a'), jobs_text('b'), path=COOLDOWN_WORKFLOW, reviews=[]))[
+        'cooldown'
+    ].failures
+    unchanged = cooldown_github(jobs_text('a'), jobs_text('a'), path=COOLDOWN_WORKFLOW, reviews=[])
+    assert not verdicts(unchanged)['cooldown'].failures
+
+
+def test_the_pusher_who_moved_a_line_to_another_job_cannot_approve_it() -> None:
+    pushes = [push(BRANCHED, HEAD, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(
+        jobs_text('a'),
+        jobs_text('b'),
+        path=COOLDOWN_WORKFLOW,
+        pushes=pushes,
+        pushed={BRANCHED: jobs_text('a')},
+        patch='@@ -1 +1 @@\n-      UV_NO_CONFIG: 1\n+      UV_NO_CONFIG: 1',
+    )
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+@pytest.mark.parametrize(('line', 'triggers'), [('UV_NO_CONFIG: 1', True), ('OTHER: 1', False)])
+def test_a_pure_rename_of_a_file_holding_a_matched_line_triggers_the_cooldown_gate(line: str, triggers: bool) -> None:
+    github = cooldown_github(None, jobs_text('a', line), path=COOLDOWN_WORKFLOW, reviews=[])
+    github.files = [ChangedFile(filename=COOLDOWN_WORKFLOW, previous_filename='docs/ci.yml', status='renamed')]
+    github.texts[('docs/ci.yml', OLD_HEAD)] = jobs_text('a', line)
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_a_push_to_a_workflow_that_a_later_push_renamed_still_excludes_its_pusher() -> None:
+    pushed_line = jobs_text('a')
+    pushes = [push(BRANCHED, HEAD, WRITER), push(PUSHED, BRANCHED, MAINTAINER), push(NO_COMMIT, PUSHED, WRITER)]
+    github = cooldown_github(
+        None, pushed_line, path=COOLDOWN_WORKFLOW, pushes=pushes, reviews=[review(user=MAINTAINER)]
+    )
+    github.files = [
+        ChangedFile(
+            filename=COOLDOWN_WORKFLOW,
+            previous_filename='docs/ci.yml',
+            status='renamed',
+            patch='@@ -1 +1 @@\n+      UV_NO_CONFIG: 1',
+        )
+    ]
+    github.texts |= {
+        ('docs/ci.yml', OLD_HEAD): jobs_text('a', 'OTHER: 1'),
+        ('docs/ci.yml', PUSHED): jobs_text('a', 'OTHER: 1'),
+        ('docs/ci.yml', BRANCHED): pushed_line,
+    }
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+STEPS_BEFORE = 'steps:\n  - uses: x\n    env:\n      UV_NO_CONFIG: 1\n'
+STEPS_AFTER = 'steps:\n  - name: release\n    run: echo hi\n    env:\n      UV_NO_CONFIG: 1\n'
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'patch'),
+    [
+        # Inserted lines re-parent an unchanged line into another step.
+        (
+            STEPS_BEFORE,
+            STEPS_AFTER,
+            '@@ -1,4 +1,5 @@\n steps:\n-  - uses: x\n+  - name: release\n+    run: echo hi\n     env:\n',
+        ),
+        # A diff that keeps the moved line as context and moves its neighbours instead.
+        (jobs_text('a'), jobs_text('b'), '@@ -1,3 +1,3 @@\n-      OTHER: 1\n+      OTHER: 2\n       UV_NO_CONFIG: 1\n'),
+    ],
+    ids=['re-parented', 'context-move'],
+)
+def test_a_matched_line_that_a_diff_leaves_as_context_but_moves_triggers_the_cooldown_gate(
+    base: str, head: str, patch: str
+) -> None:
+    github = cooldown_github(base, head, path=COOLDOWN_WORKFLOW, patch=patch, reviews=[])
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_a_push_to_a_workflow_that_a_later_push_renamed_from_a_path_the_head_never_had_excludes_its_pusher() -> None:
+    """One pusher created `tmp.yml`, another renamed it: only the head's renames name the intermediate path."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(
+        None,
+        jobs_text('a'),
+        path=COOLDOWN_WORKFLOW,
+        pushes=pushes,
+        reviews=[review(user=MAINTAINER)],
+        patch='@@ -0,0 +1 @@\n+      UV_NO_CONFIG: 1',
+    )
+    github.texts[('.github/workflows/tmp.yml', BRANCHED)] = jobs_text('a')
+    github.renamed[BRANCHED, HEAD] = {COOLDOWN_WORKFLOW: '.github/workflows/tmp.yml'}
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_a_push_that_git_cannot_compare_with_the_head_counts_as_a_change_to_the_keys() -> None:
+    """A merge that brought 100 files or more hides the rename that followed the push of `tmp.yml`."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(
+        None,
+        jobs_text('a'),
+        path=COOLDOWN_WORKFLOW,
+        pushes=pushes,
+        reviews=[review(user=MAINTAINER)],
+        patch='@@ -0,0 +1 @@\n+      UV_NO_CONFIG: 1',
+    )
+    github.renamed[BRANCHED, HEAD] = None
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_a_force_pushed_history_still_passes_with_an_approval_from_an_account_that_did_not_push() -> None:
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(
+        None, jobs_text('a'), path=COOLDOWN_WORKFLOW, pushes=pushes, patch='@@ -0,0 +1 @@\n+      UV_NO_CONFIG: 1'
+    )
+    github.renamed[BRANCHED, HEAD] = None
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_a_push_to_a_pyproject_that_a_later_push_moved_to_another_directory_excludes_its_pusher() -> None:
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(None, WIDENED, path='new/pyproject.toml', pushes=pushes, reviews=[review(user=MAINTAINER)])
+    github.texts[('tmp/pyproject.toml', BRANCHED)] = WIDENED
+    github.renamed[BRANCHED, HEAD] = {'new/pyproject.toml': 'tmp/pyproject.toml'}
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+@pytest.mark.parametrize('path', sorted(review_gates.GATE_FILES))
+def test_the_cooldown_gate_does_not_judge_its_own_code_tests_or_documentation(path: str) -> None:
+    github = cooldown_github('', '', path=path, patch='@@ -1 +1 @@\n+exclude-newer = 1', reviews=[])
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_a_second_maintainer_approves_a_line_that_mentions_the_settings() -> None:
+    github = cooldown_github(
+        'x', 'uv lock --exclude-newer 0', path=COOLDOWN_WORKFLOW, patch='@@ -1 +1 @@\n+--exclude-newer 0'
+    )
+    assert verdicts(github)['cooldown'].summary == [
+        f'Adds or widens a cooldown exemption ({COOLDOWN_WORKFLOW}: a line that mentions the cooldown settings); approved by @maintainer.'
+    ]
+
+
+RUNNER_LOCK_TEXT = """version = 1
+
+[options]
+exclude-newer = "0001-01-01T00:00:00Z"
+exclude-newer-span = "{span}"
+
+[options.exclude-newer-package]
+{packages}
+"""
+
+
+def runner_lock(span: str = 'P7D', **packages: str | bool) -> str:
+    entries = '\n'.join(f'{name} = {json.dumps(cutoff)}' for name, cutoff in packages.items())
+    return RUNNER_LOCK_TEXT.format(span=span, packages=entries)
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (runner_lock(), runner_lock(boxd=LATER), True),
+        (runner_lock(boxd=EARLIER), runner_lock(boxd=False), True),
+        (runner_lock(boxd=EARLIER), runner_lock(boxd=LATER), True),
+        (runner_lock('P7D'), runner_lock('P1D'), True),
+        (runner_lock(boxd=LATER), runner_lock(boxd=EARLIER), False),
+        (runner_lock(boxd=EARLIER), runner_lock(), False),
+        (runner_lock(boxd=EARLIER), runner_lock(boxd=EARLIER), False),
+    ],
+)
+def test_the_cooldown_gate_judges_the_options_of_the_runner_lockfile(base: str, head: str, triggers: bool) -> None:
+    github = cooldown_github(base, head, path=review_gates.RUNNER_LOCK, patch='@@ -1 +1 @@\n+exclude-newer', reviews=[])
+    assert bool(verdicts(github)['cooldown'].failures) is triggers
+
+
+def test_every_script_with_inline_metadata_is_judged_by_the_cooldown_gate() -> None:
+    root = Path(__file__).resolve().parents[2]
+    found = subprocess.run(
+        ['git', 'grep', '-l', '-z', '-e', '^# /// script[[:space:]]*$'],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # `git grep` exits 1 when nothing matches; any other status is a failed run, not an empty result.
+    assert found.returncode in {0, 1}, found.stderr
+    with_metadata = {path for path in found.stdout.split('\0') if path and not path.endswith('.md')}
+    assert with_metadata == review_gates.COOLDOWN_SCRIPTS
+
+
+def test_the_cooldown_gate_reads_a_pyproject_at_any_depth_and_passes_other_files() -> None:
+    nested = 'packages/x/pyproject.toml'
+    assert verdicts(cooldown_github(pyproject(), pyproject(a=False), path=nested, reviews=[]))['cooldown'].failures
+    other = cooldown_github(pyproject(), pyproject(a=False), path='docs/pyproject.toml.md', reviews=[])
+    assert verdicts(other)['cooldown'].summary == ['No file adds or widens a dependency cooldown exemption.']
+    assert not verdicts(other)['cooldown'].failures
+
+
+@pytest.mark.parametrize('commit', [OLD_HEAD, HEAD], ids=['base', 'head'])
+def test_a_symlinked_cooldown_file_fails_the_cooldown_gate(commit: str) -> None:
+    github = cooldown_github(pyproject(), pyproject(), reviews=[])
+    github.symlinks.add((PYPROJECT, commit))
+    with pytest.raises(GateError, match='is a symbolic link'):
+        verdicts(github)
+
+
+def test_gh_cli_is_symlink_reads_the_type_of_the_entry_in_its_directory_listing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listings = {
+        'repos/o/r/contents/pkg%20x?ref=abc': [{'name': 'uv.toml', 'type': 'symlink'}, {'name': 'a', 'type': 'file'}],
+        'repos/o/r/contents?ref=abc': [{'name': 'uv.toml', 'type': 'file'}],
+        'repos/o/r/contents/big?ref=abc': [{'name': f'f{n}', 'type': 'file'} for n in range(1000)],
+    }
+
+    def fake_api(self: review_gates.ReviewGhCli, *args: str, **_: object) -> str:
+        if args[-1] == 'repos/o/r/contents/bad?ref=abc':
+            raise GateError('HTTP 404: No commit found for the ref abc')
+        if args[-1] not in listings:
+            raise GateError('HTTP 404')
+        return json.dumps(listings[args[-1]])
+
+    monkeypatch.setattr(review_gates.ReviewGhCli, '_api', fake_api)
+    github = review_gates.ReviewGhCli('o/r', 1, 'status-token', None)
+    assert github.is_symlink('pkg x/uv.toml', 'abc')
+    assert not github.is_symlink('pkg x/a', 'abc')
+    assert not github.is_symlink('uv.toml', 'abc')
+    assert not github.is_symlink('gone/uv.toml', 'abc')
+    with pytest.raises(GateError, match='No commit found'):
+        github.is_symlink('bad/uv.toml', 'abc')
+    with pytest.raises(GateError, match='lists 1000 entries or more'):
+        github.is_symlink('big/uv.toml', 'abc')
+
+
+def test_moving_a_file_away_removes_the_cutoffs_of_its_old_directory() -> None:
+    github = cooldown_github(None, pyproject(a=False), path='new/pyproject.toml', reviews=[])
+    github.files = [
+        ChangedFile(filename='new/pyproject.toml', previous_filename='old/pyproject.toml', status='renamed')
+    ]
+    github.texts[('old/pyproject.toml', OLD_HEAD)] = pyproject(a=False)
+    result = verdicts(github)['cooldown']
+    assert result.failures[0].startswith('Adds or widens a cooldown exemption (old/: `global exclude-newer`)')
+
+
+def test_the_cooldown_gate_passes_a_deleted_pyproject_and_fails_closed_on_a_missing_or_unreadable_head() -> None:
+    assert not verdicts(cooldown_github(pyproject(None, a=False), None, status='removed', reviews=[]))[
+        'cooldown'
+    ].failures
+    # Deleting a file that sets the global cutoff removes it.
+    assert verdicts(cooldown_github(pyproject(), None, status='removed', reviews=[]))['cooldown'].failures
+    with pytest.raises(GateError, match=re.escape('Cannot read pyproject.toml at the head')):
+        verdicts(cooldown_github(pyproject(), None, reviews=[]))
+    with pytest.raises(
+        GateError, match=re.escape('Cannot read the dependency cooldown keys of pyproject.toml: TOMLDecodeError')
+    ):
+        verdicts(cooldown_github(pyproject(), 'not = [toml', reviews=[]))
+    with pytest.raises(GateError, match='ValidationError'):
+        verdicts(cooldown_github(pyproject(), '[tool.uv]\nexclude-newer-package = 3', reviews=[]))
+
+
+WIDENED = pyproject(termflow__md=LATER)
+
+
+def test_a_second_maintainer_approval_on_the_current_head_passes_the_cooldown_gate() -> None:
+    result = verdicts(cooldown_github(pyproject(), WIDENED))['cooldown']
+    assert not result.failures
+    assert result.summary == ['Adds or widens a cooldown exemption (./: `termflow-md`); approved by @maintainer.']
+
+
+def test_a_widened_exemption_without_an_approval_fails_the_cooldown_gate() -> None:
+    failures = verdicts(cooldown_github(pyproject(), WIDENED, reviews=[]))['cooldown'].failures
+    assert failures == [
+        "Adds or widens a cooldown exemption (./: `termflow-md`): needs another maintainer's approval of this head.",
+        'The approver needs write access and must not be @writer, the author or an account that pushed a change to these keys.',
+    ]
+
+
+@pytest.mark.parametrize(
+    'reviews',
+    [
+        [review(user=WRITER)],
+        [review(user=MAINTAINER, head=OLD_HEAD)],
+        [review(user=STRANGER)],
+        [review(user=APP)],
+        [review(user=MAINTAINER, state='COMMENTED')],
+        [review(1, user=MAINTAINER), review(2, user=MAINTAINER, state='CHANGES_REQUESTED')],
+        [review(1, user=MAINTAINER), review(2, user=MAINTAINER, state='DISMISSED')],
+    ],
+    ids=['author', 'older-head', 'non-maintainer', 'app', 'comment-only', 'changes-requested-later', 'dismissed'],
+)
+def test_no_other_review_passes_the_cooldown_gate(reviews: list[review_gates.Review]) -> None:
+    assert verdicts(cooldown_github(pyproject(), WIDENED, reviews=reviews))['cooldown'].failures
+
+
+def test_a_later_approval_replaces_the_same_reviewers_earlier_change_request() -> None:
+    reviews = [review(1, user=MAINTAINER, state='CHANGES_REQUESTED'), review(2, user=MAINTAINER)]
+    assert not verdicts(cooldown_github(pyproject(), WIDENED, reviews=reviews))['cooldown'].failures
+
+
+def test_an_account_that_pushed_a_change_to_the_keys_cannot_approve_them() -> None:
+    pushes = [push(BRANCHED, HEAD, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    kept = pyproject(termflow__md=EARLIER)
+    github = cooldown_github(pyproject(), WIDENED, pushes=pushes, pushed={BRANCHED: kept})
+    assert verdicts(github)['cooldown'].failures
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+    # Another maintainer's approval still counts.
+    github.current_reviews = [review(user=review_gates.ReviewUser(id=17, login='second', type='User'))]
+    github.writers.add('second')
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_an_account_that_pushed_other_changes_may_approve_the_cooldown_gate() -> None:
+    pushes = [push(BRANCHED, HEAD, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(pyproject(), WIDENED, pushes=pushes, pushed={BRANCHED: WIDENED})
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_an_untraced_branch_fails_the_cooldown_gate() -> None:
+    github = cooldown_github(pyproject(), WIDENED, pushes=[push(BRANCHED, HEAD, WRITER)])
+    assert verdicts(github)['cooldown'].failures == [
+        'The repository activity log does not trace this branch back to its base, so its pushers are unknown.'
+    ]
+
+
+def test_a_merge_group_judges_the_cooldown_gate_on_each_carried_pull_request() -> None:
+    """A status from admission was judged against the base the pull request had then; the queue's base decides now."""
+    carried = queued_pull(author=(WRITER.login, 'User'), current_reviews=[])
+    carried.writers = {MAINTAINER.login, WRITER.login}
+    carried.files = [ChangedFile(filename=PYPROJECT)]
+    carried.texts = {(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): WIDENED}
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'failure'
+    carried.current_reviews = [review(user=MAINTAINER)]
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'success'
+
+
+def test_a_merge_group_fails_the_cooldown_gate_of_a_pull_request_that_no_longer_targets_the_queue_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    carried = queued_pull(author=(WRITER.login, 'User'), current_reviews=[review(user=MAINTAINER)])
+    carried.writers = {MAINTAINER.login, WRITER.login}
+    carried.files = [ChangedFile(filename=PYPROJECT)]
+    carried.texts = {(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): pyproject()}
+    original = carried.pull_request()
+    retargeted = original.model_copy(update={'base': original.base.model_copy(update={'ref': 'release'})})
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'success'
+    monkeypatch.setattr(carried, 'pull_request', lambda: retargeted)
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'failure'
+
+
+def test_a_uv_toml_sets_the_same_cutoffs_as_a_pyproject() -> None:
+    """uv reads `uv.toml` ahead of `pyproject.toml`, so an exemption there skips no review."""
+    base, head = '[exclude-newer-package]\nxx = "2026-12-02T00:00:00Z"', '[exclude-newer-package]\nxx = false'
+    assert verdicts(cooldown_github(base, head, path='uv.toml', reviews=[]))['cooldown'].failures
+    assert not verdicts(cooldown_github(base, base, path='uv.toml', reviews=[]))['cooldown'].failures
+
+
+def test_a_global_cutoff_of_false_disables_the_cooldown() -> None:
+    github = cooldown_github('[tool.uv]\nexclude-newer = "7 days"', '[tool.uv]\nexclude-newer = false', reviews=[])
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_an_unreadable_pushed_state_counts_as_a_change_and_excludes_its_pusher() -> None:
+    """A commit with merge-conflict markers must not fail the other gates; its pusher cannot approve."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(pyproject(), WIDENED, pushes=pushes, pushed={BRANCHED: '<<<<<<< HEAD\n[tool.uv'})
+    assert verdicts(github)['cooldown'].failures
+    github.current_reviews = [review(user=review_gates.ReviewUser(id=17, login='second', type='User'))]
+    github.writers.add('second')
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_a_renamed_file_keeps_the_pusher_who_wrote_the_exemption_at_its_old_path() -> None:
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(None, WIDENED, path='new/pyproject.toml', pushes=pushes, reviews=[review(user=MAINTAINER)])
+    github.files = [
+        ChangedFile(filename='new/pyproject.toml', previous_filename='old/pyproject.toml', status='renamed')
+    ]
+    github.texts[('old/pyproject.toml', OLD_HEAD)] = pyproject()
+    github.texts[('old/pyproject.toml', BRANCHED)] = WIDENED
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_a_respelled_package_name_keeps_the_pusher_who_wrote_the_exemption() -> None:
+    """uv keys a package by its normalized name, so `termflow_md` and `termflow-md` are one entry."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = cooldown_github(
+        pyproject(), pyproject(termflow__md=LATER), pushes=pushes, pushed={BRANCHED: pyproject(termflow_md=LATER)}
+    )
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_a_push_that_changes_other_cutoffs_does_not_exclude_its_pusher() -> None:
+    """An approver who merged `main` into the branch changed another entry, not the widened one."""
+    head = pyproject(a=LATER, termflow__md=LATER)
+    pushes = [push(PUSHED, HEAD, WRITER), push(BRANCHED, PUSHED, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(
+        pyproject(a=LATER), head, pushes=pushes, pushed={BRANCHED: pyproject(a=EARLIER), PUSHED: pyproject(a=LATER)}
+    )
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_gh_cli_file_text_quotes_the_path_and_does_not_read_a_missing_commit_as_a_missing_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    answer = ['HTTP 404: Not Found']
+
+    def fake_api(self: GhCli, *args: str, **_: object) -> str:
+        calls.append(args[-1])
+        raise GateError(answer[0])
+
+    monkeypatch.setattr(GhCli, '_api', fake_api)
+    github = GhCli('o/r', 1)
+    assert github.file_text('a?ref=x&b=/pyproject.toml', 'f' * 40) is None
+    assert calls == [f'repos/o/r/contents/a%3Fref%3Dx%26b%3D/pyproject.toml?ref={"f" * 40}']
+    answer[0] = 'No commit found for the ref ffff (HTTP 404)'
+    with pytest.raises(GateError, match='No commit found'):
+        github.file_text('pyproject.toml', 'f' * 40)
+
+
+def test_a_new_uv_toml_shadows_the_pyproject_cutoffs() -> None:
+    """uv reads `uv.toml` and ignores `[tool.uv]` next to it, so a file without the global cutoff lifts it."""
+    for shadow in ('[exclude-newer-package]\nxx = "2026-12-02T00:00:00Z"', 'exclude-newer = "1 day"'):
+        github = cooldown_github(pyproject(), pyproject(), reviews=[])
+        github.files = [ChangedFile(filename='uv.toml', status='added')]
+        github.texts[('uv.toml', HEAD)] = shadow
+        assert verdicts(github)['cooldown'].failures
+    github.texts[('uv.toml', HEAD)] = 'exclude-newer = "2 weeks"'
+    assert not verdicts(github)['cooldown'].failures
+
+
+def test_a_uv_toml_renamed_away_lifts_the_global_cutoff() -> None:
+    github = cooldown_github(pyproject(None), pyproject(None), reviews=[])
+    github.files = [ChangedFile(filename='x.toml', previous_filename='uv.toml', status='renamed')]
+    github.texts[('uv.toml', OLD_HEAD)] = 'exclude-newer = "7 days"'
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_a_file_the_cooldown_gate_cannot_read_fails_only_its_own_status() -> None:
+    github = cooldown_github(pyproject(), 'not = [toml', reviews=[review()])
+    assert review_gates.reconcile_reviews(github, ENV) == 1
+    assert {gate: state for _, gate, state in github.statuses} == {
+        'douwebot': 'success',
+        'github-dir': 'success',
+        'dispositions': 'success',
+        'cooldown': 'failure',
+    }
+
+
+def test_a_move_between_directories_is_judged_in_both() -> None:
+    """A `uv.toml` moved to the root shadows the root `[tool.uv]`; one moved away unshadows a weaker one."""
+    into_root = cooldown_github(pyproject(), pyproject(), reviews=[])
+    into_root.files = [ChangedFile(filename='uv.toml', previous_filename='clai/uv.toml', status='renamed')]
+    into_root.texts[('clai/uv.toml', OLD_HEAD)] = into_root.texts[('uv.toml', HEAD)] = 'native-tls = true'
+    assert verdicts(into_root)['cooldown'].failures
+    out_of_root = cooldown_github(pyproject('1 day'), pyproject('1 day'), reviews=[])
+    out_of_root.files = [ChangedFile(filename='clai/uv.toml', previous_filename='uv.toml', status='renamed')]
+    out_of_root.texts[('uv.toml', OLD_HEAD)] = out_of_root.texts[('clai/uv.toml', HEAD)] = 'exclude-newer = "7 days"'
+    assert verdicts(out_of_root)['cooldown'].failures
+
+
+def test_two_different_unreadable_pushed_states_exclude_the_pusher_between_them() -> None:
+    pushes = [push(PUSHED, HEAD, WRITER), push(BRANCHED, PUSHED, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(
+        pyproject(), WIDENED, pushes=pushes, pushed={BRANCHED: 'x = [1', PUSHED: 'x = [2\ntermflow-md = false'}
+    )
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+
+
+@pytest.mark.parametrize('cutoff', [f'{"9" * 30} days', f'P{"9" * 5000}D'])
+def test_a_duration_no_timedelta_holds_counts_as_a_later_cutoff(cutoff: str) -> None:
+    assert verdicts(cooldown_github(pyproject(), pyproject(cutoff), reviews=[]))['cooldown'].failures
+
+
+@dataclass
+class NonUtf8(ReviewGitHub):
+    """A cooldown file whose bytes are not UTF-8 at the given commits."""
+
+    broken: set[str] = field(default_factory=set[str])
+
+    def file_text(self, path: str, ref: str) -> str | None:
+        if path == PYPROJECT and ref in self.broken:
+            raise UnicodeDecodeError('utf-8', ref.encode(), 0, 1, 'invalid start byte')
+        return super().file_text(path, ref)
+
+
+def non_utf8(
+    *refs: str, reviews: list[review_gates.Review] | None = None, pushes: list[review_gates.Push] | None = None
+) -> NonUtf8:
+    github = cooldown_github(pyproject(), WIDENED, reviews=reviews, pushes=pushes)
+    return NonUtf8(**vars(github), broken=set(refs))
+
+
+def test_a_cooldown_file_that_is_not_utf8_fails_only_the_cooldown_status() -> None:
+    github = non_utf8(HEAD, reviews=[review()])
+    assert review_gates.reconcile_reviews(github, ENV) == 1
+    assert {gate: state for _, gate, state in github.statuses} == {
+        'douwebot': 'success',
+        'github-dir': 'success',
+        'dispositions': 'success',
+        'cooldown': 'failure',
+    }
+
+
+def test_a_pushed_commit_with_a_cooldown_file_that_is_not_utf8_excludes_its_pusher() -> None:
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    github = non_utf8(BRANCHED, pushes=pushes)
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_a_renamed_file_carries_over_only_cutoffs_it_set() -> None:
+    """A file that did not set the source directory's cutoffs does not hand them to its new directory."""
+    github = cooldown_github(pyproject(), pyproject(), reviews=[])
+    github.files = [ChangedFile(filename='newproj/uv.toml', previous_filename='notes.toml', status='renamed')]
+    github.texts[('newproj/uv.toml', HEAD)] = '[exclude-newer-package]\nlogfire = false'
+    assert verdicts(github)['cooldown'].failures
+    github.files = [ChangedFile(filename='newproj/uv.toml', previous_filename='uv.toml', status='copied')]
+    assert verdicts(github)['cooldown'].failures
+
+
+def test_a_package_named_like_the_global_cutoff_is_its_own_key() -> None:
+    """The pusher who widened the package entry `exclude-newer` must not read as unchanged against the global key."""
+    pushes = [push(BRANCHED, HEAD, WRITER), push(NO_COMMIT, BRANCHED, MAINTAINER)]
+    widened = pyproject(exclude__newer=LATER)
+    github = cooldown_github(pyproject(), widened, pushes=pushes, pushed={BRANCHED: pyproject(exclude__newer=EARLIER)})
+    assert 'must not be @maintainer, @writer' in verdicts(github)['cooldown'].failures[1]
+
+
+def test_an_approval_that_predates_the_last_push_to_the_keys_does_not_count() -> None:
+    """GitHub can move an approval's `commit_id` to a later head; its `submitted_at` still names the earlier one."""
+    pushes = [push(BRANCHED, HEAD, WRITER, datetime(2026, 10, 28, tzinfo=UTC)), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(pyproject(), WIDENED, pushes=pushes, reviews=[review(user=MAINTAINER)])
+    assert verdicts(github)['cooldown'].failures
+
+
+LOCKFILE = 'uv' + '.lock'
+
+
+def lockfile(span: str = 'P7D', packages: str = '', body: str = '') -> str:
+    """A lockfile whose `[options]` records the cutoffs it resolved with; `body` stands for its resolved packages."""
+    lines = ['version = 1', '[options]', 'exclude-newer = "0001-01-01T00:00:00Z"', f'exclude-newer-span = "{span}"']
+    if packages:
+        lines += ['[options.exclude-newer-package]', packages]
+    return '\n'.join(lines) + f'\n{body}'
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (lockfile(), lockfile(packages='termflow-md = "2026-12-09T00:00:00Z"'), True),
+        (lockfile(packages='a = "2026-12-02T00:00:00Z"'), lockfile(packages='a = "2026-12-09T00:00:00Z"'), True),
+        (lockfile(packages='a = "2026-12-02T00:00:00Z"'), lockfile(packages='a = false'), True),
+        (lockfile(span='P30D'), lockfile(), True),
+        (lockfile(), lockfile(), False),
+        (
+            lockfile(body='[[package]]\nname = "a"\nversion = "1"'),
+            lockfile(body='[[package]]\nname = "a"\nversion = "2"'),
+            False,
+        ),
+        (lockfile(packages='a = false'), lockfile(), False),
+        (lockfile(), lockfile(span='P30D'), False),
+    ],
+)
+def test_the_cooldown_gate_reads_the_options_a_lockfile_resolved_with(base: str, head: str, triggers: bool) -> None:
+    result = verdicts(cooldown_github(base, head, path=LOCKFILE, reviews=[]))['cooldown']
+    assert bool(result.failures) is triggers
+
+
+def test_a_lockfile_options_exemption_needs_approval_from_a_second_maintainer() -> None:
+    head = lockfile(packages='termflow-md = "2026-12-09T00:00:00Z"')
+    assert verdicts(cooldown_github(lockfile(), head, path=LOCKFILE))['cooldown'].summary == [
+        f'Adds or widens a cooldown exemption ({LOCKFILE}: `termflow-md`); approved by @maintainer.'
+    ]
+
+
+def test_a_pull_request_that_changes_too_many_cooldown_files_is_refused() -> None:
+    github = cooldown_github(pyproject(), pyproject())
+    github.files = [ChangedFile(filename=f'm{n}/pyproject.toml') for n in range(review_gates.MAX_COOLDOWN_FILES + 1)]
+    with pytest.raises(GateError, match='More than 50 changed files'):
+        verdicts(github)
+
+
+def test_a_pusher_of_files_past_the_compare_budget_cannot_approve_them() -> None:
+    """Files that were never compared leave no known change, so every push counts: it excludes its pusher."""
+    pushes = [push(BRANCHED, HEAD, MAINTAINER), push(NO_COMMIT, BRANCHED, WRITER)]
+    github = cooldown_github(None, None, pushes=pushes)
+    github.files = [
+        ChangedFile(filename=f'.github/workflows/w{n}.yml', status='modified', patch=None)
+        for n in range(review_gates.MAX_TEXT_COMPARES + 1)
+    ]
+    github.compared = {(BRANCHED, HEAD): set(), (NO_COMMIT, BRANCHED): set()}
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+@pytest.mark.parametrize(
+    ('count', 'triggers'),
+    [(review_gates.MAX_TEXT_COMPARES, False), (review_gates.MAX_TEXT_COMPARES + 1, True), (150, True)],
+)
+def test_many_changed_workflow_files_need_the_approval_instead_of_failing_the_gate(count: int, triggers: bool) -> None:
+    """Comparing both ends of a file costs two reads, so a pull request past the budget is counted, not refused."""
+    github = cooldown_github(None, None, reviews=[])
+    github.files = [
+        ChangedFile(filename=f'.github/workflows/w{n}.yml', status='modified', patch='@@ -1 +1 @@\n-a: 1\n+a: 2')
+        for n in range(count)
+    ]
+    verdict = verdicts(github)['cooldown']
+    assert bool(verdict.failures) is triggers
+
+
+def test_a_branch_with_too_many_files_to_read_is_refused() -> None:
+    pushes: list[review_gates.Push] = []
+    after = HEAD
+    for number in range(1, review_gates.MAX_COOLDOWN_READS + 2):
+        before = f'{number:040x}'
+        pushes.append(push(before, after, WRITER))
+        after = before
+    pushes.append(push(NO_COMMIT, after, WRITER))
+    with pytest.raises(GateError, match='more than 200 files'):
+        verdicts(cooldown_github(pyproject(), WIDENED, pushes=pushes))
+
+
+def test_the_cooldown_gate_reads_each_file_at_each_commit_once() -> None:
+    github = cooldown_github(pyproject(), WIDENED)
+    reads: list[tuple[str, str]] = []
+    original = github.file_text
+    github.file_text = lambda path, ref: (reads.append((path, ref)), original(path, ref))[1]
+    verdicts(github)
+    assert len(reads) == len(set(reads))
+
+
+def test_a_retarget_while_the_merge_group_reads_a_pull_request_rereads_its_changed_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cooldown verdict must see the files of the base it is judged against, not those of the base before."""
+    carried = queued_pull(author=(WRITER.login, 'User'), current_reviews=[])
+    carried.writers = {MAINTAINER.login, WRITER.login}
+    carried.texts = {(PYPROJECT, OLD_HEAD): pyproject(), (PYPROJECT, HEAD): WIDENED}
+    original = carried.pull_request()
+    pulls = iter([original])
+    retargeted = original.model_copy(update={'base': original.base.model_copy(update={'sha': BRANCHED})})
+    files = iter([[ChangedFile(filename=SCRIPT)], [ChangedFile(filename=PYPROJECT)]])
+    monkeypatch.setattr(carried, 'pull_request', lambda: next(pulls, retargeted))
+    monkeypatch.setattr(carried, 'changed_files', lambda: next(files, [ChangedFile(filename=PYPROJECT)]))
+    github = merge_group_with(carried)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['cooldown'] == 'failure'
+
+
+def test_gh_cli_changed_between_names_renames_and_gives_up_on_a_full_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = {
+        'few': {
+            'status': 'ahead',
+            'files': [{'filename': 'a.toml', 'previous_filename': 'b.toml'}, {'filename': 'c.py'}],
+        },
+        'diverged': {'status': 'diverged', 'files': [{'filename': 'a.toml'}]},
+        'full': {'status': 'ahead', 'files': [{'filename': f'f{n}.py'} for n in range(100)]},
+    }
+    answer = ['few']
+    calls: list[str] = []
+
+    def fake_api(self: review_gates.ReviewGhCli, *args: str, **_: object) -> str:
+        calls.append(args[-1])
+        return json.dumps(pages[answer[0]])
+
+    monkeypatch.setattr(review_gates.ReviewGhCli, '_api', fake_api)
+    github = review_gates.ReviewGhCli('o/r', 1, 'status-token', None)
+    assert github.changed_between('x', 'y') == {'a.toml', 'b.toml', 'c.py'}
+    assert calls == ['repos/o/r/compare/x...y?per_page=100']
+    answer[0] = 'full'
+    assert github.changed_between('x', 'y') is None
+    answer[0] = 'diverged'
+    assert github.changed_between('x', 'y') is None
+
+
+def test_a_long_branch_is_walked_without_reading_the_pushes_that_leave_the_cooldown_files_alone() -> None:
+    """Only one push changes the key; the rest, more than the read caps allow, cost a comparison each."""
+    third = review_gates.ReviewUser(id=99, login='third', type='User')
+    shas = [f'{number:040x}' for number in range(1, review_gates.MAX_COOLDOWN_READS + 21)]
+    changing = 10
+
+    def judged(approver: review_gates.ReviewUser) -> review_gates.Verdict:
+        pushes: list[review_gates.Push] = []
+        after = HEAD
+        for number, sha in enumerate(shas):
+            pushes.append(push(sha, after, MAINTAINER if number == changing else WRITER))
+            after = sha
+        pushes.append(push(NO_COMMIT, after, WRITER))
+        github = cooldown_github(pyproject(), WIDENED, pushes=pushes, reviews=[review(user=approver)])
+        github.writers.add(third.login)
+        github.compared = {(sha, later): set() for sha, later in zip(shas, [HEAD, *shas], strict=False)}
+        github.compared[shas[changing], shas[changing - 1]] = {PYPROJECT}
+        github.texts[PYPROJECT, shas[0]] = WIDENED
+        github.texts[PYPROJECT, shas[changing]] = pyproject()
+        return verdicts(github)['cooldown']
+
+    assert not judged(third).failures
+    assert 'must not be @maintainer, @writer' in judged(MAINTAINER).failures[1]
+
+
+def test_a_push_to_a_lockfile_that_a_later_push_renamed_still_excludes_its_pusher() -> None:
+    """The earlier push touched only the lockfile's old path, which the head no longer has."""
+    widened = lockfile(packages='termflow-md = "2026-12-09T00:00:00Z"')
+    pushes = [push(BRANCHED, HEAD, WRITER), push(PUSHED, BRANCHED, MAINTAINER), push(NO_COMMIT, PUSHED, WRITER)]
+    github = cooldown_github(None, widened, path='new/uv.lock', pushes=pushes, reviews=[review(user=MAINTAINER)])
+    github.files = [ChangedFile(filename='new/uv.lock', previous_filename='old/uv.lock', status='renamed')]
+    github.texts |= {
+        ('old/uv.lock', OLD_HEAD): lockfile(),
+        ('old/uv.lock', PUSHED): lockfile(),
+        ('old/uv.lock', BRANCHED): widened,
+    }
+    github.compared = {
+        (BRANCHED, HEAD): {'old/uv.lock', 'new/uv.lock'},
+        (PUSHED, BRANCHED): {'old/uv.lock'},
+    }
+    assert 'must not be @maintainer' in verdicts(github)['cooldown'].failures[1]
+
+
+INDEX = '\n[[tool.uv.index]]\nname = "override"\nurl = "https://pypi.org/simple"\n'
+
+
+@pytest.mark.parametrize(
+    ('base', 'head', 'triggers'),
+    [
+        (pyproject(), pyproject() + INDEX + 'exclude-newer = false\n', True),
+        (pyproject(), pyproject() + INDEX + 'exclude-newer = "30 days"\n', True),
+        (
+            pyproject() + INDEX + 'exclude-newer = "7 days"\n',
+            pyproject() + INDEX + 'exclude-newer = "30 days"\n',
+            False,
+        ),
+        (pyproject() + INDEX + 'exclude-newer = "30 days"\n', pyproject() + INDEX + 'exclude-newer = "7 days"\n', True),
+        (pyproject() + INDEX + 'exclude-newer = "7 days"\n', pyproject(), False),
+        (pyproject(), pyproject() + INDEX + 'exclude-newer-package = {xx = "2026-12-09T00:00:00Z"}\n', True),
+        (pyproject(termflow__md='2026-12-16T00:00:00Z'), pyproject(termflow__md='2026-12-16'), True),
+        (pyproject(termflow__md='2026-12-16'), pyproject(termflow__md='2026-12-16T00:00:00Z'), False),
+        (pyproject(termflow__md='2026-12-16'), pyproject(termflow__md='9999-12-31'), True),
+        (pyproject(), pyproject() + '\n[tool.uv.pip]\nexclude-newer = false\n', True),
+        (pyproject(), pyproject() + '\n[tool.uv.pip.exclude-newer-package]\nxx = false\n', True),
+        (
+            pyproject() + '\n[tool.uv.pip]\nexclude-newer = "7 days"\n',
+            pyproject() + '\n[tool.uv.pip]\nexclude-newer = "30 days"\n',
+            False,
+        ),
+        (
+            pyproject() + INDEX + 'exclude-newer = "7 days"\n',
+            pyproject() + INDEX + 'exclude-newer = false\nexclude-newer-package = {exclude-newer = "7 days"}\n',
+            True,
+        ),
+        (pyproject(termflow__md='2026-12-16T00:00:00Z'), pyproject(termflow__md='2026-12-16T00:00:00'), True),
+        (pyproject(termflow__md='2026-12-16T00:00:00'), pyproject(termflow__md='2026-12-16T00:00:00Z'), True),
+    ],
+    ids=[
+        'index-disabled',
+        'index-new-cutoff',
+        'index-tightened',
+        'index-loosened',
+        'index-removed',
+        'index-package',
+        'timestamp-to-date',
+        'date-to-timestamp',
+        'date-overflow',
+        'pip-disabled',
+        'pip-package',
+        'pip-tightened',
+        'index-package-named-like-the-index-cutoff',
+        'timestamp-to-local-timestamp',
+        'local-timestamp-to-timestamp',
+    ],
+)
+def test_an_index_cutoff_or_a_bare_date_is_judged_like_any_other_cutoff(base: str, head: str, triggers: bool) -> None:
+    github = cooldown_github(base, head, reviews=[])
+    assert bool(verdicts(github)['cooldown'].failures) is triggers

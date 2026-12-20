@@ -77,6 +77,7 @@ def emit_otel_events(
     target: str,
     scoring_run_id: str,
     include_baggage: bool = True,
+    include_content: bool = True,
 ) -> None:
     """Emit one `gen_ai.evaluation.result` OTel event per result/failure.
 
@@ -99,6 +100,8 @@ def emit_otel_events(
             every key from the current OTel baggage as an attribute, except keys in
             the reserved `gen_ai.evaluation.*` and `logfire.scorer.*` namespaces and
             the `error.type` key.
+        include_content: When False, events leave out each result's reason and each
+            failure's error message, which can quote the evaluated inputs and output.
     """
     if not results and not failures:
         return
@@ -112,9 +115,9 @@ def emit_otel_events(
     # reserved-key filter. Clearing it keeps the parent span, so events stay nested under the call.
     record_context = baggage.clear()
     for result in results:
-        _emit_result(result, shared_attrs, record_context)
+        _emit_result(result, shared_attrs, record_context, include_content)
     for failure in failures:
-        _emit_failure(failure, shared_attrs, record_context)
+        _emit_failure(failure, shared_attrs, record_context, include_content)
 
 
 def _baggage_attrs() -> dict[str, Any]:
@@ -150,28 +153,32 @@ def build_parent_context(span_reference: SpanReference | None) -> Context | None
 # --- emission helpers ---------------------------------------------------------
 
 
-def _emit_result(result: EvaluationResult, shared_attrs: Mapping[str, Any], context: Context) -> None:
+def _emit_result(
+    result: EvaluationResult, shared_attrs: Mapping[str, Any], context: Context, include_content: bool
+) -> None:
     attrs = _base_attrs(shared_attrs, result.name, result.source, result.evaluator_version)
     _set_score_attrs(attrs, result.value)
-    if result.reason is not None:
+    if include_content and result.reason is not None:
         attrs[_ATTR_EXPLANATION] = result.reason
     _get_logger().emit(
         LogRecord(context=context, event_name=_EVENT_NAME, body=_format_result_body(result), attributes=attrs)
     )
 
 
-def _emit_failure(failure: EvaluatorFailure, shared_attrs: Mapping[str, Any], context: Context) -> None:
+def _emit_failure(
+    failure: EvaluatorFailure, shared_attrs: Mapping[str, Any], context: Context, include_content: bool
+) -> None:
     attrs = _base_attrs(shared_attrs, failure.name, failure.source, failure.evaluator_version)
     # Prefer the actual raising exception class when available; fall back to the
     # generic marker for legacy `EvaluatorFailure` instances constructed without it.
     attrs[_ATTR_ERROR_TYPE] = failure.error_type or 'pydantic_evals.EvaluatorFailure'
-    if failure.error_message:
+    if include_content and failure.error_message:
         attrs[_ATTR_EXPLANATION] = failure.error_message
     _get_logger().emit(
         LogRecord(
             context=context,
             event_name=_EVENT_NAME,
-            body=_format_failure_body(failure),
+            body=_format_failure_body(failure, include_content),
             attributes=attrs,
             severity_number=SeverityNumber.WARN,
         )
@@ -201,9 +208,9 @@ def _format_result_body(result: EvaluationResult) -> str:
     return f'evaluation: {result.name}={_format_score(result.value)}'
 
 
-def _format_failure_body(failure: EvaluatorFailure) -> str:
+def _format_failure_body(failure: EvaluatorFailure, include_content: bool) -> str:
     """Build the human-readable log body for an evaluator failure."""
-    if failure.error_message:
+    if include_content and failure.error_message:
         return f'evaluation: {failure.name} failed: {failure.error_message}'
     return f'evaluation: {failure.name} failed'
 

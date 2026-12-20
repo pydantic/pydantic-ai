@@ -3,7 +3,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0498264908/locations/global/publishers/google/models/gemini-3.7-flash:generateContent
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/publishers/google/models/gemini-3.7-flash:generateContent
     headers:
       accept:
       - "*/*"
@@ -86,7 +86,7 @@ interactions:
 - request:
     method: POST
     uri: >-
-      https://aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0498264908/locations/global/publishers/google/models/gemini-3.7-flash:generateContent
+      https://aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/global/publishers/google/models/gemini-3.7-flash:generateContent
     headers:
       accept:
       - "*/*"

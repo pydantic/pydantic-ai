@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 from pydantic import SecretStr
@@ -20,6 +19,8 @@ except ImportError as _import_error:  # pragma: lax no cover
 
 class VoyageAIProvider(Provider[AsyncClient]):
     """Provider for VoyageAI API."""
+
+    credential_env_vars = ('VOYAGE_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -62,7 +63,7 @@ class VoyageAIProvider(Provider[AsyncClient]):
             assert base_url is None, 'Cannot provide both `voyageai_client` and `base_url`'
             self._client = voyageai_client
         else:
-            api_key = api_key or os.getenv('VOYAGE_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise UserError(
                     'Set the `VOYAGE_API_KEY` environment variable or pass it via `VoyageAIProvider(api_key=...)` '
