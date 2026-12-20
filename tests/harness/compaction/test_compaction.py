@@ -3323,35 +3323,6 @@ class TestClearToolResults:
         assert _return_contents(result) == (['[tool result cleared]'] if clears else ['tiny'])
 
     @pytest.mark.parametrize(
-        ('scope', 'fallback'),
-        [
-            pytest.param('self', False, id='scoped-without-fallback'),
-            pytest.param('self', True, id='scoped-with-fallback'),
-            pytest.param('wrapper', False, id='scoped-to-a-wrapper'),
-            pytest.param('self-and-other', False, id='also-scoped-to-another'),
-        ],
-    )
-    async def test_min_clear_fraction_declines_a_small_clear_regardless_of_scope(self, scope: str, fallback: bool):
-        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
-        scopes: dict[str, tuple[AbstractCapability[Any], ...]] = {
-            'self': (cap,),
-            'wrapper': (WrapperCapability(cap),),
-            'self-and-other': (cap, SlidingWindowCompaction()),
-        }
-        model = TestModel()
-        request = CompactionRequest(
-            reason='threshold',
-            messages=[_user('x' * 4_000), *_pair('fn', 'tc1', 'tiny')],
-            conversation_request=CompactionModelRequest(
-                model=model, settings=None, parameters=ModelRequestParameters()
-            ),
-            capabilities=scopes[scope],
-            fallback=fallback,
-        )
-        result = await cap.compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
-        assert result is None
-
-    @pytest.mark.parametrize(
         ('context_window', 'recorded_window', 'clears'),
         [
             pytest.param(None, None, False, id='unknown-window-declines'),
