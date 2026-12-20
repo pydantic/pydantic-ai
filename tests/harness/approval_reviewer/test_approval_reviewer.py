@@ -44,6 +44,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.realtime.openai import OpenAIRealtimeModel
 from pydantic_ai.settings import ModelSettings
@@ -256,6 +257,8 @@ class TestConfiguration:
             tools=['danger'],
             include_conversation=True,
             conversation_window=100,
+            on_unsure='approve',
+            model_settings=ModelSettings(thinking=False),
             timeout=2.5,
             id='gate',
         )
@@ -263,6 +266,8 @@ class TestConfiguration:
         assert reviewer.tools == ['danger']
         assert reviewer.include_conversation is True
         assert reviewer.conversation_window == 100
+        assert reviewer.on_unsure == 'approve'
+        assert reviewer.model_settings == {'thinking': False}
         assert reviewer.timeout == 2.5
         assert reviewer.id == 'gate'
 
@@ -277,6 +282,8 @@ class TestConfiguration:
             'tools',
             'include_conversation',
             'conversation_window',
+            'on_unsure',
+            'model_settings',
             'timeout',
             'id',
             'description',
@@ -332,6 +339,32 @@ class TestDecisions:
         assert [call.tool_call_id for call in result.output.approvals] == ['call-1']
         assert ran == []
         assert [(r.decision, r.answer) for r in reviews] == [('ask', answer)]
+
+    @pytest.mark.parametrize(
+        ('model', 'answer', 'decision'),
+        [
+            (_reviewer_model('yes'), 'yes', 'ask'),
+            (_reviewer_model('no'), 'no', 'approve'),
+            (_reviewer_model('unsure'), 'unsure', 'approve'),
+            (_error_model(), None, 'ask'),
+        ],
+        ids=['yes-asks', 'no-approves', 'unsure-approves', 'error-asks'],
+    )
+    async def test_on_unsure_approve_only_asks_on_yes_or_failure(
+        self, model: FunctionModel, answer: str | None, decision: str
+    ) -> None:
+        ran: list[str] = []
+        reviews: list[ApprovalReview] = []
+        reviewer = _reviewer(model, on_unsure='approve', on_review=reviews.append)
+        agent = _agent(reviewer, outer=_outer_model(_danger()), ran=ran)
+        result = await agent.run('go')
+        assert [(r.decision, r.answer) for r in reviews] == [(decision, answer)]
+        if decision == 'approve':
+            assert result.output == 'done'
+            assert ran == ['danger:1']
+        else:
+            assert isinstance(result.output, DeferredToolRequests)
+            assert ran == []
 
     async def test_the_person_decides_a_call_the_reviewer_left_and_is_not_second_guessed(self) -> None:
         ran: list[str] = []
@@ -1206,6 +1239,55 @@ class TestCheapModelDefault:
         result = await agent.run('go')
         assert result.output == 'done'
         assert reviews == ['reviewed']
+
+    @pytest.mark.parametrize('explicit', [False, True], ids=['default-model', 'explicit-model'])
+    @pytest.mark.parametrize(
+        ('supports_thinking', 'reviewer_settings', 'expected'),
+        [
+            pytest.param(True, ModelSettings(thinking=False), [False], id='thinking-off'),
+            pytest.param(True, None, [None], id='default-leaves-the-reviewer-setting'),
+            pytest.param(False, ModelSettings(thinking=False), [None], id='profile-drops-thinking'),
+            pytest.param(False, None, [None], id='profile-drops-default'),
+        ],
+    )
+    async def test_the_review_leaves_thinking_to_the_reviewer_settings(
+        self,
+        explicit: bool,
+        supports_thinking: bool,
+        reviewer_settings: ModelSettings | None,
+        expected: list[object],
+    ) -> None:
+        thinking: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                thinking.append(info.model_request_parameters.thinking)
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(
+                isinstance(m, ModelRequest) and any(isinstance(p, ToolReturnPart) for p in m.parts) for m in messages
+            ):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        model = FunctionModel(respond, profile=ModelProfile(supports_thinking=supports_thinking))
+        reviewer = ApprovalReviewer(
+            model if explicit else None,
+            question='Could this cause harm?',
+            model_settings=reviewer_settings,
+        )
+        agent = Agent(
+            model,
+            capabilities=[reviewer],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        result = await agent.run('go', model_settings=ModelSettings(thinking=True))
+        assert result.output == 'done'
+        assert thinking == expected
 
     async def test_no_model_under_durable_execution_asks_for_an_explicit_model_before_any_request(self) -> None:
         requests: list[str] = []

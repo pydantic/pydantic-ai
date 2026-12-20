@@ -23,14 +23,18 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
 from pydantic_ai_pax.runtime.processes import bare_program_name, program_executable, working_directory_program
+from pydantic_ai_pax.ui.telemetry_log import detach_fastmcp_logger
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
-# FastMCP logs the OAuth URL and callback server at INFO through its own handler, over the prompt.
-# The browser opening is the signal; an explicit `FASTMCP_LOG_LEVEL` still wins for debugging. (FastMCP sets
-# its logger's level as it's imported, which is why it's imported above: imported later, it would undo this.)
+# FastMCP logs the OAuth URL and callback server at INFO through its own stderr RichHandlers, over the prompt.
+# The browser opening is the signal; an explicit `FASTMCP_LOG_LEVEL` still wins for debugging. (FastMCP configures
+# its logger as it's imported, which is why it's imported above: imported later, it would undo this.)
+# While an interactive `runtime_log` session is active, detach FastMCP's stderr handlers for that session so
+# WARNING+ records route to `pax.log` instead of the terminal without changing headless or library callers.
 if 'FASTMCP_LOG_LEVEL' not in os.environ:  # pragma: no branch
     logging.getLogger(fastmcp.__name__).setLevel(logging.WARNING)
+    detach_fastmcp_logger()
 
 
 def http_client(

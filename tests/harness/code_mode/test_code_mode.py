@@ -15,7 +15,7 @@ import threading
 import warnings as _warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace as dc_replace
+from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -46,6 +46,7 @@ from pydantic_ai import (
     AbstractToolset,
     Agent,
     ExternalToolset,
+    ModelRequestContext,
     RunContext,
     TextContent,
     Tool,
@@ -57,6 +58,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CapabilityOrdering,
     CombinedCapability,
     Instrumentation,
     PrefixTools,
@@ -5379,6 +5381,18 @@ class TestToolSearchIntegration:
         assert modified_desc.startswith(original_desc)
         assert modified_desc.endswith(_SEARCH_TOOLS_MODIFIER)
 
+    async def test_from_run_context_is_none_when_run_code_is_renamed(self) -> None:
+        """A wrapper outside CodeMode that renames `run_code` leaves the stream watchers no CodeMode toolset.
+
+        Not a VCR test: it pins the toolset lookup, with no provider exchange to record.
+        """
+        wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(add))
+        assert isinstance(wrapper, CodeModeToolset)
+        ctx = await build_ctx(None, wrapper)
+        ctx.tool_manager = await ToolManager(toolset=wrapper.prefixed('p')).for_run_step(ctx)
+
+        assert CodeModeToolset.from_run_context(ctx) is None
+
     async def test_run_code_description_includes_search_note(self) -> None:
         """run_code description includes tool search addendum when search_tools present."""
         toolset = _StaticToolset([_search_tool_def()])
@@ -7468,3 +7482,35 @@ async def test_run_code_result_passes_files_kept_across_calls() -> None:
     # The file compares equal only as the `ImageUrl` it is, not as the mapping it dumps as.
     assert returns == ['kept', [_PICTURE, data]]
     assert _files_seen(seen) == [_PICTURE]
+
+
+@dataclass
+class _PrefixOutsideCodeMode(AbstractCapability[None]):
+    """Prefixes the run's tools from outside `CodeMode`, and records what `from_run_context` finds after each request."""
+
+    found: list[tuple[set[str], CodeModeToolset[None] | None]] = field(
+        default_factory=list[tuple[set[str], CodeModeToolset[None] | None]]
+    )
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return toolset.prefixed('x')
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        assert ctx.tool_manager is not None and ctx.tool_manager.tools is not None
+        self.found.append((set(ctx.tool_manager.tools), CodeModeToolset[None].from_run_context(ctx)))
+        return response
+
+
+async def test_from_run_context_finds_no_toolset_when_a_wrapper_outside_renames_run_code() -> None:
+    """A prefix outside `CodeMode` renames `run_code`, so the stream watchers have no `run_code` call to act on."""
+    prefix = _PrefixOutsideCodeMode()
+    agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[prefix, CodeMode()])
+    await agent.run('hi')
+    [(names, toolset)] = prefix.found
+    assert 'x_run_code' in names and 'run_code' not in names
+    assert toolset is None

@@ -30,13 +30,14 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspacePaths,
     WorkspaceReadOnlyError,
     WorkspaceRef,
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
-from pydantic_ai.workspaces._authority_paths import authority_layer
+from pydantic_ai.workspaces._authority_paths import authority_layer, is_within
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._private_dir import restrict_private_dir
 
@@ -296,6 +297,13 @@ def in_working_dir(path: str) -> bool:
     """
     normalized = posixpath.normpath(path)
     return not posixpath.isabs(normalized) and normalized.split('/', 1)[0] != '..'
+
+
+def is_inside_dir(paths: WorkspacePaths, path: str, directory: str) -> bool:
+    """Whether `path` is strictly inside `directory` under `paths` semantics."""
+    norm_path = paths.normcase(paths.normpath(path))
+    norm_dir = paths.normcase(paths.normpath(directory))
+    return norm_path != norm_dir and is_within(norm_path, norm_dir, sep=paths.sep)
 
 
 METADATA_DIR = '.pydantic-ai-harness'
