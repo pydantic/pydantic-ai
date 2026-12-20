@@ -1115,8 +1115,8 @@ settings remain editable. Pax checks activity again before the rename transactio
 If work has started, the rename is refused without changing saved data or live model
 selections. Project files and historical messages keep their original IDs. A project file that
 pins `model` to the old ID refuses the change before saving anything; update the project file
-first, then `/reload`. Explicit plugin pins in `coder.delegate_models[*].model` or
-`compaction.summarization_model` refuse an ID change before saving anything. Update those plugin
+first, then `/reload`. Explicit plugin pins in `coder.delegate_models[*].model`, `coder.sub_agent_models[*].model`,
+`advisor.model`, or `compaction.summarization_model` refuse an ID change before saving anything. Update those plugin
 settings with `/plugins configure NAME`. If the plugin has no settings menu, remove
 its saved declaration with `/plugins remove NAME`, then add the revised declaration
 with `/plugins add NAME MODULE JSON`. For project pins, edit the named fields under

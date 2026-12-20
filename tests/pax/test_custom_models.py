@@ -340,7 +340,15 @@ async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_pat
 
 @pytest.mark.parametrize(
     ('name', 'expected'),
-    [('openai:taken', 'already has a saved entry or settings'), ('chain:team', 'not a fallback chain')],
+    [
+        ('openai:taken', 'already has a saved entry or settings'),
+        ('chain:team', 'not a fallback chain'),
+        ('openai@Invalid:copy', 'must be 1 to 32 lowercase'),
+        ('barename', 'full provider model ID'),
+        ('openai:', 'full provider model ID'),
+        (':copy', 'full provider model ID'),
+        ('chain@work:copy', 'not a fallback chain'),
+    ],
 )
 async def test_duplicate_model_refuses_taken_names_and_creates_nothing(
     tmp_path: Path, name: str, expected: str
@@ -359,7 +367,8 @@ async def test_duplicate_model_refuses_taken_names_and_creates_nothing(
     assert 'chain:team' not in context.store.models()
 
 
-async def test_duplicate_model_cancel_creates_nothing(tmp_path: Path) -> None:
+@pytest.mark.parametrize('answer', [TextInputResult(cancelled=True), typed('')])
+async def test_duplicate_model_cancel_creates_nothing(tmp_path: Path, answer: TextInputResult) -> None:
     context, _ = make_context(tmp_path)
     context.set_setting(['model', 'openai:source'])
     context.store.save_model_settings('openai:source', {'max_tokens': 64})
@@ -367,7 +376,7 @@ async def test_duplicate_model_cancel_creates_nothing(tmp_path: Path) -> None:
     script = Script(
         lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
         choices=[],
-        texts=[TextInputResult(cancelled=True)],
+        texts=[answer],
     )
     assert await model_command(context, [], console=QUIET, runners=script.runners) == 'No changes.'
     assert context.store.models() == before
@@ -601,6 +610,8 @@ def test_plugin_pins_refuse_id_changes_atomically(
     'plugin_id,settings,location',
     [
         ('coder', {'delegate_models': {'worker': {'model': 'openai:old'}}}, 'coder.delegate_models[worker].model'),
+        ('coder', {'sub_agent_models': {'worker': {'model': 'openai:old'}}}, 'coder.sub_agent_models[worker].model'),
+        ('advisor', {'model': 'openai:old'}, 'advisor.model'),
         ('compaction', {'summarization_model': 'openai:old'}, 'compaction.summarization_model'),
     ],
 )

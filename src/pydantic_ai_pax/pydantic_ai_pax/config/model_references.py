@@ -37,16 +37,19 @@ def plugin_model_references(settings: JsonValue) -> dict[str, str]:
     if not isinstance(settings, dict):
         return {}
     models: dict[str, str] = {}
+    if isinstance(model := settings.get('model'), str):
+        models['model'] = model
     if isinstance(summary := settings.get('summarization_model'), str):
         models['summarization_model'] = summary
-    if isinstance(delegates := settings.get('delegate_models'), dict):
-        models.update(
-            {
-                f'delegate_models[{name}].model': model
-                for name, option in delegates.items()
-                if isinstance(option, dict) and isinstance(model := option.get('model'), str)
-            }
-        )
+    for field in ('delegate_models', 'sub_agent_models'):
+        if isinstance(delegates := settings.get(field), dict):
+            models.update(
+                {
+                    f'{field}[{name}].model': model
+                    for name, option in delegates.items()
+                    if isinstance(option, dict) and isinstance(model := option.get('model'), str)
+                }
+            )
     return models
 
 

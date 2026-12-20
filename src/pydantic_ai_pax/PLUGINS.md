@@ -3664,9 +3664,9 @@ without overwriting an existing entry. Saved defaults, decision and naming model
 and live sessions in the same process follow the new ID. Provider-ID edits wait for every live turn,
 fork and delegated task in this Pax to finish; labels and request settings remain editable. Project
 files and historical messages keep their IDs. A project file pinning `model` to the
-old ID refuses the change before saving anything. Explicit plugin pins in
-`coder.delegate_models[*].model` or `compaction.summarization_model` refuse an ID change before
-saving anything. Update those plugin settings with `/plugins configure NAME`. If the plugin has no settings menu, remove
+old ID refuses the change before saving anything. Explicit plugin pins in `coder.delegate_models[*].model`,
+`coder.sub_agent_models[*].model`, `advisor.model`, or `compaction.summarization_model`
+refuse an ID change before saving anything. Update those plugin settings with `/plugins configure NAME`. If the plugin has no settings menu, remove
 its saved declaration with `/plugins remove NAME`, then add the revised declaration
 with `/plugins add NAME MODULE JSON`. For project pins, edit the named fields under
 `plugins[].settings` in the named project file, then run `/reload`. The refusal lists

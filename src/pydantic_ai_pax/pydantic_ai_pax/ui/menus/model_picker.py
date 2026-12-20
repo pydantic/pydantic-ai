@@ -15,6 +15,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config.settings_store import MODEL_PREFERENCES
 from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
@@ -365,8 +366,14 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
     from pydantic_ai_pax.ui.menus.model_menu import edit_model_settings
 
     def problem(text: str) -> str | None:
-        if chain_name(text) is not None:
+        try:
+            ref = parse_model(text)
+        except ValueError as exc:
+            return str(exc)
+        if ref.provider == 'chain':
             return 'Name the copy as a model, not a fallback chain.'
+        if not ref.provider or not ref.name:
+            return 'Enter the full provider model ID, such as openai:my-deployment.'
         if text in context.models():
             return f'{text} already has a saved entry or settings. Edit it with /model settings.'
         return model_id_problem(context.store, text, text, validate=partial(context.validate, 'model'))
@@ -377,13 +384,13 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
         check=problem,
         description='The copy gets every saved setting of the source model, then opens for editing.',
     )
-    if name is None:
+    if not name:
         return request.name, []
-    if error := problem(name):
+    if error := await to_thread.run_sync(problem, name):
         return request.name, [error]
-    settings = deepcopy(context.store.model_settings(request.name))
+    settings = deepcopy(await to_thread.run_sync(context.store.model_settings, request.name))
     try:
-        context.store.add_model(name=name, settings=settings)
+        await to_thread.run_sync(partial(context.store.add_model, name=name, settings=settings))
     except ValueError as exc:
         return request.name, [str(exc)]
     focus, edited = await edit_model_settings(context, name, runners)
