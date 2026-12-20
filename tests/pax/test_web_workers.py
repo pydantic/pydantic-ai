@@ -37,6 +37,7 @@ from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress
 from pydantic_ai_pax.runtime.tasks import resume_prompt
 from tests.harness.sub_agents._sent import sent_texts, sent_voices
+from tests.pax.function_models import without_working_directory
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, Web, make_web, receive_until
 
 __all__ = ['make_web']
@@ -49,7 +50,7 @@ ORIGIN = {'origin': 'http://testserver'}
 
 def prompts(messages: list[ModelMessage]) -> list[str]:
     """What a task was sent: its task from the delegating agent, and what the user sent it since."""
-    return sent_texts(messages)
+    return sent_texts(without_working_directory(messages))
 
 
 def delegate(task: str, *, background: bool = False) -> DeltaToolCalls:
@@ -176,9 +177,11 @@ def test_workers_stream_steer_and_control(make_web: MakeWeb) -> None:
         assert (restarted.status, restarted.prompt, restarted.background) == ('running', 'and the docs?', False)
         assert (again.id, again.outcome) == (task_id, 'ok')
         [history] = continued
-        assert sent_voices(history) == [('agent', 'child'), ('user', 'focus on tests'), ('user', 'and the docs?')], (
-            "the model sees what it did before, and the user's messages as the user's"
-        )
+        assert sent_voices(without_working_directory(history)) == [
+            ('agent', 'child'),
+            ('user', 'focus on tests'),
+            ('user', 'and the docs?'),
+        ], "the model sees what it did before, and the user's messages as the user's"
         live = [
             message.item.text
             for task_items in messages

@@ -3098,6 +3098,7 @@ def test_model_json_schema_with_capabilities():
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'replace_existing': {'title': 'Replace Existing', 'type': 'boolean'},
+                        'forward_foreign_prompts': {'title': 'Forward Foreign Prompts', 'type': 'boolean'},
                     },
                     'title': 'spec_params_ReinjectSystemPrompt',
                     'type': 'object',
@@ -3137,7 +3138,16 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Working Dir',
                         },
                         'read_only': {'title': 'Read Only', 'type': 'boolean'},
-                        'authority': {'enum': ['operator', 'user', 'none'], 'title': 'Authority', 'type': 'string'},
+                        'authority': {
+                            'anyOf': [
+                                {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                {
+                                    'additionalProperties': {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                    'type': 'object',
+                                },
+                            ],
+                            'title': 'Authority',
+                        },
                         'path_authority': {
                             'anyOf': [
                                 {
@@ -3721,7 +3731,16 @@ def test_model_json_schema_with_capabilities():
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                         'read_only': {'title': 'Read Only', 'type': 'boolean'},
-                        'authority': {'enum': ['operator', 'user', 'none'], 'title': 'Authority', 'type': 'string'},
+                        'authority': {
+                            'anyOf': [
+                                {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                {
+                                    'additionalProperties': {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                    'type': 'object',
+                                },
+                            ],
+                            'title': 'Authority',
+                        },
                         'path_authority': {
                             'anyOf': [
                                 {

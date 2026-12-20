@@ -24,6 +24,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentSpec,
+    CompactionSurvival,
     DeferredToolRequests,
     DeferredToolResults,
     ModelRetry,
@@ -31,7 +32,14 @@ from pydantic_ai import (
     ToolReturn,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, LocalWorkspace, ToolSearch
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    LocalWorkspace,
+    ToolSearch,
+)
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -2745,6 +2753,98 @@ class TestInjection:
         contexts = _memory_contexts(second.all_messages())
         assert not any('- likes tea' in context for context in contexts)
         assert contexts[-1] == '<pyai:data kind="memory.snapshot">[memory is empty]</pyai:data>'
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('compaction', ['core', 'summarizing'])
+    async def test_every_compacted_request_carries_the_latest_snapshot(self, compaction: str) -> None:
+        """The snapshot survives every compaction, so each request has it, once, whichever capability compacted."""
+        store = InMemoryMemoryStore()
+        await _seed(store, 'main/MEMORY.md', '- likes tea')
+        sent: list[list[ModelMessage]] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(messages)
+            if len(sent) < 5:
+                return ModelResponse(parts=[ToolCallPart('lookup', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        @dataclass
+        class KeepLastTwo(AbstractCapability[None]):
+            """A compaction handler outside the harness, which knows nothing about the snapshot."""
+
+            async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult:
+                part = CompactionPart(content='Earlier turns.')
+                return CompactionResult(
+                    messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep_last_two'
+                )
+
+        compactor: AbstractCapability[None] = (
+            KeepLastTwo()
+            if compaction == 'core'
+            else SummarizingCompaction(model=TestModel(custom_output_text='Earlier turns.'), keep_messages=2)
+        )
+        agent = Agent(
+            FunctionModel(model),
+            deps_type=type(None),
+            capabilities=[CompactionThreshold(tokens=1), compactor, Memory(store=store)],
+        )
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'found'
+
+        result = await agent.run('what do I like?')
+
+        assert len(result.compactions) >= 3
+        assert [len(_memory_contexts(messages)) for messages in sent] == [1, 1, 1, 1, 1]
+        assert all('- likes tea' in _memory_contexts(messages)[0] for messages in sent)
+        # Each memory scope and capability keeps its own latest snapshot, not just the single latest one.
+        assert {part.compaction_survival for part in _snapshot_parts(result.all_messages())} == {
+            CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id'))
+        }
+
+    async def test_a_snapshot_stored_before_it_could_survive_compaction_loads_as_stored(self) -> None:
+        """A snapshot stored by an earlier release has no survival policy, and loading it doesn't add one.
+
+        So the stored history round-trips byte for byte, and a compaction that drops the snapshot doesn't add it again.
+        """
+        stored = (
+            b'[{"parts":[{"content":"hi","timestamp":"2026-01-01T00:00:00Z","part_kind":"user-prompt"},'
+            b'{"source":{"author":"agent in an earlier run","source_kind":"model"},"scope":"conversation",'
+            b'"capability_id":null,"metadata":null,"timestamp":"2026-01-01T00:00:00Z",'
+            b'"record_id":"0194c7a0-0000-7000-8000-000000000001",'
+            b'"rendering":{"voice":"data","tag":"memory","note":null,"attributes":[]},"kind":"memory.snapshot",'
+            b'"part_kind":"capability","content":"- likes tea","scope_hash":"a","memory_id":""}],'
+            b'"timestamp":"2026-01-01T00:00:00Z","instructions":null,"kind":"request","run_id":null,'
+            b'"conversation_id":null,"metadata":null,"state":"complete"}]'
+        )
+        history = ModelMessagesTypeAdapter.validate_json(stored)
+        snapshot_part = history[0].parts[1]
+        assert isinstance(snapshot_part, MemorySnapshotPart)
+        assert snapshot_part.compaction_survival is None
+        assert ModelMessagesTypeAdapter.dump_json(history) == stored
+
+        @dataclass
+        class KeepTheLastRequest(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                ctx.request_compaction()
+                return request_context
+
+            async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult:
+                part = CompactionPart(content='Earlier turns.')
+                return CompactionResult(
+                    messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='keep_last'
+                )
+
+        history = [*history, ModelResponse(parts=[TextPart('Hello!')])]
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=[KeepTheLastRequest()]).run(
+            'what do I like?', message_history=history
+        )
+
+        assert result.compactions
+        assert not _memory_contexts(result.all_messages())
 
     async def test_deferred_approval_resume_restores_a_snapshot_compaction_drops(self) -> None:
         store = InMemoryMemoryStore()

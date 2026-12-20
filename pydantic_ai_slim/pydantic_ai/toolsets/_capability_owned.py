@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Self
 
@@ -9,9 +9,12 @@ import anyio
 
 from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
+from ._definition_authority import DefinitionAuthorityToolset
+from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
 from ._instruction_collection import InstructionContribution
 from .abstract import AbstractToolset, ToolsetTool
 from .combined import CombinedToolset
+from .external import TOOL_SCHEMA_VALIDATOR
 from .wrapper import WrapperToolset
 
 if TYPE_CHECKING:
@@ -27,6 +30,7 @@ class _ActivationGate(Generic[AgentDepsT]):
     never loses track of what was entered.
     """
 
+    tool_names: list[str] = field(default_factory=list[str])
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     entered: AbstractToolset[AgentDepsT] | None = None
     """The toolset that was entered, which is what exits."""
@@ -49,6 +53,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     _telemetry_internal = True
 
     capability: AbstractCapability[AgentDepsT]
+    member_index: int = field(default=0, repr=False)
 
     _gate: _ActivationGate[AgentDepsT] | None = field(default=None, repr=False, compare=False)
     """The run's state for a deferred capability's toolset, set by `for_run`."""
@@ -129,9 +134,44 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         if self._gate is not None:
             if not self._is_active(ctx):
-                return {}
+                # Reconstruct the last offered definitions without activating an unloaded capability.
+                if not self._was_unloaded(ctx):
+                    return {}
+                if self._gate.toolset is None and not self._lists_without_entering_any():
+                    return self._stored_tools(ctx)
+                return await self.list_tools(ctx)
             await self._activate(ctx)
         return await self.list_tools(ctx)
+
+    def _stored_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        """The definitions the unload stored for a toolset that has to be entered to list them, which it isn't.
+
+        Calls to them are refused before they reach the toolset, so they only need a definition.
+        """
+        from .._deferred_capabilities import code_unloaded_prepared_tools, stored_tool_definitions
+
+        record = code_unloaded_prepared_tools(ctx.messages).get(resolve_capability_id(ctx, self.capability))
+        if record is None:
+            return {}
+        tool_defs = stored_tool_definitions(record)
+        if record.member_tools:
+            names = record.member_tools[self.member_index : self.member_index + 1]
+            tool_defs = [tool for tool in tool_defs or () if names and tool.name in names[0]]
+        return {
+            tool_def.name: ToolsetTool(
+                toolset=self,
+                tool_def=tool_def,
+                # The run's tool-retry default, which a refusal of the tool counts against like a refusal of an unknown one.
+                max_retries=ctx.max_retries,
+                args_validator=TOOL_SCHEMA_VALIDATOR,
+            )
+            for tool_def in tool_defs or ()
+        }
+
+    def _was_unloaded(self, ctx: RunContext[AgentDepsT]) -> bool:
+        from .._deferred_capabilities import context_code_unloaded_capability_ids
+
+        return resolve_capability_id(ctx, self.capability) in context_code_unloaded_capability_ids(ctx)
 
     async def _unloaded_tool_kinds(self, ctx: RunContext[AgentDepsT]) -> list[str]:
         """The kinds of the tools this deferred capability will offer once loaded, if they're known without entering.
@@ -140,13 +180,38 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         isn't offered meanwhile. They aren't tools: nothing is listed, revealed or callable before the load.
         An MCP server or dynamic toolset can't list without being entered, so it contributes none.
         """
-        if self._gate is None or self._is_active(ctx) or not self._lists_without_entering():
+        # After a code unload, get_tools already supplies the kinds alongside the frozen definitions.
+        if (
+            self._gate is None
+            or self._is_active(ctx)
+            or self._was_unloaded(ctx)
+            or not self._leaves_list_without_entering()
+        ):
             return []
         tools = await self.list_tools(ctx)
         return [tool.tool_def.tool_kind for tool in tools.values() if tool.tool_def.tool_kind is not None]
 
-    def _lists_without_entering(self) -> bool:
-        """Whether every toolset beneath this one lists its tools without being entered, like a `FunctionToolset`."""
+    async def _unloaded_tools_get_gate(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether this deferred capability, not yet loaded, will offer tools through a gate tool once loaded.
+
+        Known without entering, as `_unloaded_tool_kinds` knows kinds: from the definitions of a toolset that lists
+        without entering, so a lowered capability with no tools gets no gate, else from a `DefinitionAuthorityToolset`
+        below `'operator'` beneath it, as a lowered `MCP` has. Definitions only a `prepare_tools` hook or a wrapper
+        toolset outside the capability lowers, or that a toolset which needs entering lowers itself, aren't known until
+        the load.
+        """
+        if self._gate is None or self._is_active(ctx):
+            return False
+        if not self._leaves_list_without_entering():
+            return _lowered_beneath(self.wrapped)
+        tools = await self.list_tools(ctx)
+        return any(_gets_gate(tool.tool_def) for tool in tools.values())
+
+    def _leaves_list_without_entering(self) -> bool:
+        """Whether every leaf toolset beneath this one lists its tools without being entered, like a `FunctionToolset`.
+
+        Wrappers and combinations are looked through, whatever their own `__aenter__` does.
+        """
         needs_entering = False
 
         def visit(toolset: AbstractToolset[AgentDepsT]) -> None:
@@ -158,6 +223,22 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
 
         self.wrapped.apply(visit)
         return not needs_entering
+
+    def _lists_without_entering_any(self) -> bool:
+        """Whether no toolset beneath this one, a wrapper or combination included, has to be entered to list its tools.
+
+        Stricter than `_leaves_list_without_entering`, for the tools of a capability unloaded from code, which are
+        offered again without the capability being active: a toolset with its own `__aenter__` is never entered then.
+        """
+
+        def can_list(toolset: AbstractToolset[AgentDepsT]) -> bool:
+            if isinstance(toolset, WrapperToolset):
+                return type(toolset).__aenter__ is WrapperToolset.__aenter__ and can_list(toolset.wrapped)
+            if isinstance(toolset, CombinedToolset):
+                return type(toolset).__aenter__ is CombinedToolset.__aenter__ and all(map(can_list, toolset.toolsets))
+            return type(toolset).__aenter__ is AbstractToolset.__aenter__
+
+        return can_list(self.wrapped)
 
     async def activate_and_list_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Enter the toolset if the capability hasn't been active yet, and list its tools: what a load does first.
@@ -171,6 +252,8 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         tools = await self.live.get_tools(ctx._attributed_to(self.capability))  # pyright: ignore[reportPrivateUsage]
         capability_id = resolve_capability_id(ctx, self.capability)
         defer_loading = self.capability.defer_loading is True
+        if self._gate is not None:
+            self._gate.tool_names = list(tools)
         result: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in tools.items():
             tool_def = tool.tool_def
@@ -245,6 +328,20 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
         return await super()._collect_child_instruction_contributions(self._context(ctx))
 
 
+def _lowered_beneath(toolset: AbstractToolset[AgentDepsT]) -> bool:
+    """Whether a `DefinitionAuthorityToolset` below `'operator'` is in `toolset`'s tree.
+
+    Walked by hand: `apply` only visits the leaves, and this one is a wrapper.
+    """
+    if isinstance(toolset, DefinitionAuthorityToolset) and toolset.authority != 'operator':
+        return True
+    if isinstance(toolset, WrapperToolset):
+        return _lowered_beneath(toolset.wrapped)
+    if isinstance(toolset, CombinedToolset):
+        return any(_lowered_beneath(member) for member in toolset.toolsets)
+    return False
+
+
 def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> str:
     """Recover the id a capability was registered under in `ctx.capabilities` for the current run.
 
@@ -260,6 +357,31 @@ def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     raise RuntimeError(  # pragma: no cover
         f'Capability {capability!r} is not registered in this run; this is an internal error in Pydantic AI.'
     )
+
+
+def stored_tool_members(
+    toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT], capability_ids: Collection[str]
+) -> list[list[str]]:
+    """Names by toolset, or an empty list if none needs to be entered to list its tools.
+
+    The unload of one stores the definitions the model was last given, which a later run offers without entering it.
+    """
+    found = False
+    members: list[list[str]] = []
+
+    def visit(owned: AbstractToolset[AgentDepsT]) -> None:
+        nonlocal found
+        if (
+            isinstance(owned, CapabilityOwnedToolset)
+            and owned._gate is not None  # pyright: ignore[reportPrivateUsage]
+            and resolve_capability_id(ctx, owned.capability) in capability_ids
+        ):
+            members.append(owned._gate.tool_names)  # pyright: ignore[reportPrivateUsage]
+            if not owned._lists_without_entering_any():  # pyright: ignore[reportPrivateUsage]
+                found = True
+
+    toolset.apply(visit)
+    return members if found else []
 
 
 def is_gated_by_deferred_capability(ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:

@@ -417,6 +417,11 @@ class _CreatedSubAgent(SubAgent[AgentDepsT]):
     or `None` when its agent has them as its own (`DynamicAgents.instructions_authority='operator'`)."""
 
 
+@dataclass(frozen=True)
+class UserSubAgent(SubAgent[AgentDepsT]):
+    """A sub-agent a definition at `'user'` authority defines: its name is the user's file content."""
+
+
 @dataclass
 class RecordedDelegation:
     """A delegation's result as a durable engine records it, with a `ModelRetry` carried as data."""
@@ -1603,7 +1608,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
     def _telemetry(self, ctx: RunContext[AgentDepsT]) -> TaskTelemetry:
         # Decided by name, not by this run's created agents: a task outlives the run that created its agent.
-        configured = {*self._agents, *self._remote, *([SELF_AGENT_NAME] if self._include_self else [])}
+        # A user definition's name came from a file the user controls, so it is content like a created agent's.
+        configured = {
+            *(name for name, sub_agent in self._agents.items() if not isinstance(sub_agent, UserSubAgent)),
+            *self._remote,
+            *([SELF_AGENT_NAME] if self._include_self else []),
+        }
         if (owner := DelegationTasks.current()) is not None:
             # The application gave a bound owner its agents, which resolve before this toolset's.
             configured.update(owner.agents)
@@ -2477,7 +2487,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
 
     - the lowest level the parent gives any path at or under `directory`, as
       [`lowest_authority_under`][pydantic_ai.workspaces.lowest_authority_under] finds it: a directory outside the
-      parent's working directory is at `'none'`, as the parent gives it, unless a `path_authority` entry contains it;
+      parent's working directory is at `'none'`, as the parent gives it, unless an `authority` mapping entry contains it;
     - the parent's own level, which a capability reading above the delegate's directory, such as `RepoContext`'s
       walk-up, gives the ancestors the parent doesn't list.
 
@@ -2488,7 +2498,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
         # A parent without a workspace has no files whose levels the delegate could raise.
         return workspace
     levels = {await lowest_authority_under(parent, directory), parent.authority}
-    # Both are needed: a `path_authority` entry can give `directory` more than the workspace's own level. The order
+    # Both are needed: an `authority` mapping entry can give `directory` more than the workspace's own level. The order
     # is core's (`'none'` < `'user'` < `'operator'`, as `lowest_authority` in
     # `pydantic_ai.workspaces._authority_paths` keeps it).
     lowest: Authority = 'none' if 'none' in levels else 'user' if 'user' in levels else 'operator'

@@ -1,4 +1,4 @@
-"""`Coder` and `Shell` on a real `WindowsWorkspace`, which the `test-windows-workspace` CI job runs."""
+"""`Coder`, `Shell`, and `ToolOutputLimits` on a real `WindowsWorkspace`, which the `test-windows-workspace` CI job runs."""
 
 from __future__ import annotations
 
@@ -6,14 +6,16 @@ import ctypes
 import json
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import anyio
 import pytest
 
-from pydantic_ai import RunContext
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import WindowsWorkspace
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import Workspace
@@ -22,6 +24,7 @@ from pydantic_ai_harness import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell, ShellToolset
 from pydantic_ai_harness.shell._jobs import JobClaimedError
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, WorkspaceOverflowStore
 
 from .._tool_calls import call_tool, call_tools
 
@@ -307,3 +310,53 @@ class TestShellOnWindows:
         assert '[stdout]\nstarted' in checked and '[status: running]' in checked
         stopped = await call_tool([shell, workspace], 'stop_command', check)
         assert '[stdout]\nstarted' in stopped and '[stopped]' in stopped and '[exit code: 1]' in stopped
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='runs against WindowsWorkspaceBackend')
+class TestToolOutputLimitsOnWindows:
+    @staticmethod
+    def _tool_returns(messages: Sequence[ModelMessage], tool_name: str) -> list[ToolReturnPart]:
+        return [
+            part
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == tool_name
+        ]
+
+    async def test_real_windows_workspace_spill_and_read_back_with_filesystem(self, tmp_path: Path) -> None:
+        work = tmp_path / 'work'
+        work.mkdir()
+        payload = '\n'.join(f'line {i}' for i in range(500))
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if read := self._tool_returns(messages, 'read_file'):
+                return ModelResponse(parts=[TextPart(str(read[0].content))])
+            if spilled := self._tool_returns(messages, 'big_tool'):
+                assert spilled[0].metadata is not None
+                handle = spilled[0].metadata['overflow_handle']
+                return ModelResponse(parts=[ToolCallPart('read_file', {'path': handle})])
+            return ModelResponse(parts=[ToolCallPart('big_tool', {})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[
+                ToolOutputLimits(bands=[Band(over=100, action=Spill())]),
+                FileSystem(),
+                WindowsWorkspace(work),
+            ],
+        )
+
+        @agent.tool_plain
+        def big_tool() -> str:
+            return payload
+
+        result = await agent.run('go')
+
+        [spilled] = self._tool_returns(result.all_messages(), 'big_tool')
+        assert spilled.metadata is not None
+        handle = spilled.metadata['overflow_handle']
+        assert handle.startswith(f'{work.resolve()}\\.pydantic-ai-harness\\tool-output\\')
+        assert Path(handle).read_text(encoding='utf-8') == payload
+        assert 'line 100' in result.output
+        assert 'Tool output too large' not in result.output
+        assert await WorkspaceOverflowStore().read(Workspace(WindowsWorkspaceBackend(work)), handle) == payload.encode()

@@ -384,8 +384,11 @@ Gotchas:
   A run that never had a listed name ends with a
   `UserWarning` naming it, and every run with a `tool_call_judge coverage` span carrying
   `pydantic_ai.tool_call_judge.matched_calls`.
-- The default sends only the tool name and validated arguments. `include_conversation=True` adds a
-  recent transcript but widens the judge's prompt-injection surface.
+- The default sends only the tool name and validated arguments. `include_conversation=True` adds the
+  conversation as one `<conversation_entry>` element per part, with its `role` and `authority`
+  (`render_history_as_data`): the request that started the run kept whole, then the newest elements
+  within `conversation_window`, with `role="elided"` markers where elements were left out. It still
+  widens the judge's prompt-injection surface.
 - Selected calls and their arguments leave the process for the judge provider, including calls the
   judge blocks. Do not select tools whose arguments the provider must not receive.
 - `on_uncertain='ask'` needs `DeferredToolRequests` in the outer agent's output type. A tool with
@@ -404,8 +407,10 @@ Gotchas:
 
 Answers approval requests before a person sees them. For each call to a selected tool that needs
 approval (`requires_approval=True` or a raised `ApprovalRequired`), a second model answers one yes/no
-risk question: `no` approves the call and it runs in the same run step; `yes`, `unsure`, a model
-failure, or a budget that cannot fit the review leaves the call for the person.
+risk question: `no` approves the call and it runs in the same run step, and `yes` leaves the call for
+the person. By default `unsure`, a model failure, or a budget that cannot fit the review also leaves
+the call for the person; `on_unsure='approve'` makes `unsure` approve, while a failed review still
+asks.
 
 Without a `model`, the reviewer runs on a small model of the run's provider (Anthropic Haiku, OpenAI
 `gpt-6-luna`, Google `gemini-3.1-flash-lite`), on the same provider instance and gateway route, keeping the run's data-handling settings only;
@@ -432,9 +437,11 @@ agent = Agent(
 
 Parameters: the reviewer `model` is positional; `question` is required; `tools='all'` accepts the
 standard `ToolSelector` forms; `include_conversation=False`; `conversation_window=4_000`;
-`timeout=None` (seconds for the whole review, retries included; a passed timeout leaves the call for the
-person, and a model-settings request timeout bounds each request instead); `on_review` receives an
-`ApprovalReview`. The review type is in `pydantic_ai_harness.approval_reviewer`.
+`on_unsure='ask'` (or `'approve'`); `model_settings=None` is merged over the inherited review
+settings (for example `{'thinking': False}`); `timeout=None` (seconds for the whole review, retries
+included; a passed timeout leaves the call for the person, and a model-settings request timeout
+bounds each request instead); `on_review` receives an `ApprovalReview`. The review type is in
+`pydantic_ai_harness.approval_reviewer`.
 
 Gotchas:
 

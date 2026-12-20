@@ -185,8 +185,10 @@ The first time you start Pax in a folder, it asks whether you trust the files in
 the instruction files, skills, and agent folders it found there. Answer **Yes** for your own
 projects. **No**, the default, keeps the folder untrusted: the agent still reads, edits, and runs
 code there, and instruction files and skills reach the model as the repository's, not yours
-(agent folders are not loaded at all). Pax remembers the answer for the
-whole repository, and `/trust` shows or changes it. The status row says `trusted` or `untrusted`. See
+(your own files in your home, such as `~/AGENTS.md`, `~/AGENTS.override.md` and your
+`~/.agents/skills`, stay yours; the folder's own agent folders are not loaded at all). Pax remembers
+the answer for the whole repository, and `/trust` shows or changes it. The status row says `trusted`
+or `untrusted`. See
 [folder trust](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#folder-trust)
 in the reference. Even in a trusted folder, Pax gives dependency folders such as `node_modules` and `vendor`, and git
 submodules, no authority; `workspace.untrusted_paths` adds your own
@@ -229,7 +231,7 @@ Turn on more when you need them, such as `planning` (a todo list the model keeps
 conversation), `memory` (notes the model keeps for later sessions in the
 same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
-`browser` (a headless Chromium the model drives; it needs the `playwright` extra),
+`browser` (drives your installed Chrome or Chromium via Chrome DevTools Protocol),
 `macroscope` (local Macroscope code review with `/review`), `spend_limits`, which caps what
 a run or a conversation spends, `advisor`, which lets the model consult a second model you
 choose, and `pydantic_ai_docs` (Pydantic AI's docs on demand, from your checkout's `docs/` when
@@ -416,8 +418,8 @@ prefixes and folder names without opening a session or starting a turn.
 `pax sessions send TARGET TEXT` messages one as a peer, never as you.
 `pax sessions prune --older-than DAYS` deletes the step data of runs that finished more than DAYS ago,
 keeping every saved conversation resumable; conversation search then no longer finds messages compaction
-dropped from those runs. `pax sessions compact` stores the checkpoints saved before 0.58 once, as newer
-ones are. See
+dropped from those runs. `pax sessions compact` stores the repeated parts of checkpoints saved before 0.81 once, as
+newer ones do. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
 ### Forking a conversation: `/fork`
