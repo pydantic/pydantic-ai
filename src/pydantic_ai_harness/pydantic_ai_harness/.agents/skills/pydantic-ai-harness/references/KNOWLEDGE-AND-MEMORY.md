@@ -259,7 +259,11 @@ To search a whole history without loading it, pass a `SearchableHistorySource`: 
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
 own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
 (FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
-`media_store`, or SQLite without FTS5. A source you write must enforce `conversation_id` and `run_id` itself, and
+`media_store`, or SQLite without FTS5. Its `search` also takes `conversation_ids=[...]` in place of
+`conversation_id`, to search several conversations without losing history a fork shares with one left out (passing
+both raises `UserError`). On a large existing database the first search indexes every stale run and can take many
+minutes, so build the index in the background first (see the docs' Indexed search section). A source you write must
+enforce `conversation_id` and `run_id` itself, and
 a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
 scanning, ranking and tokenizing apply to a `HistorySource`.
 

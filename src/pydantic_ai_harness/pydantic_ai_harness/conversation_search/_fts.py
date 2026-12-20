@@ -324,7 +324,7 @@ class _IndexedMessage:
     """One message as the index stores it."""
 
     hash: str
-    """The message's `part_hashes`, space separated, for the inherited-history dedup."""
+    """The message's `part_hashes`, each cut to `_PART_KEY_CHARS`, space separated, for the inherited-history dedup."""
     deltas: str
     """The message's `delta_keys`, space separated."""
     words: str | None
@@ -340,7 +340,7 @@ class _Keys:
     hash: str
     """A key equal for two messages exactly when their `message_hash` is, but not that value itself; see `_keys`."""
     parts: tuple[str, ...]
-    """Its `part_hashes`."""
+    """Its `part_hashes`, each cut to `_PART_KEY_CHARS`."""
     deltas: tuple[str, ...]
     """Its `delta_keys`."""
     consumed: int
