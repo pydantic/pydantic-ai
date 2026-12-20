@@ -9,6 +9,7 @@ from functools import cached_property
 
 import anyio
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
@@ -295,7 +296,8 @@ class BubblewrapWorkspace(WrapperWorkspace):
             socket connection.
         bwrap_args: Extra `bwrap` arguments, placed after the defaults so they can override them,
             such as `['--bind', path, path]` for another writable directory or `['--tmpfs', secrets_dir]`
-            to hide one.
+            to hide one. A command's `env` reaches the sandbox through `bwrap`'s environment, so a command
+            run with `env` raises `UserError` when these include `--clearenv`.
     """
 
     def __init__(self, wrapped: Workspace, *, network: bool = False, bwrap_args: Sequence[str] = ()):
@@ -354,6 +356,12 @@ class BubblewrapWorkspace(WrapperWorkspace):
     ) -> CommandResult:
         check_timeout(timeout)
         names = _checked_env_names(env or {})
+        if names and '--clearenv' in self._bwrap_args:
+            # `--clearenv` would clear the variables `bwrap` passes on to the sandbox, which carry `env`.
+            raise UserError(
+                "`bwrap_args` includes '--clearenv', which would drop the command's `env`; "
+                'remove it or run the command without `env`'
+            )
         if isinstance(command, str):
             if not shell:
                 raise TypeError('a string command requires shell=True; pass an argv sequence otherwise')

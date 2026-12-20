@@ -189,6 +189,17 @@ async def test_the_call_env_reaches_only_the_sandboxed_command(tools: FakeRemote
     assert str(impostor) not in tools.bwrap_calls[0]
 
 
+async def test_clearenv_is_refused_with_a_call_env(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    """`--clearenv` would drop the call's `env`, which reaches the sandbox through `bwrap`'s environment."""
+    workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), bwrap_args=['--clearenv'])
+
+    with pytest.raises(UserError, match="`bwrap_args` includes '--clearenv'"):
+        await workspace.run(['true'], env={'TOKEN': 'x'})
+    assert tools.bwrap_calls == []
+
+    assert (await workspace.run(['true'])).exit_code == 0
+
+
 async def test_an_invalid_env_name_is_refused(tools: FakeRemoteTools, tmp_path: Path) -> None:
     workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
 

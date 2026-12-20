@@ -88,6 +88,8 @@ Add `bwrap` arguments with `bwrap_args=`. They come after the defaults, includin
 - `['--bind', path, path]` makes another directory writable.
 - `['--tmpfs', path]` hides one, such as `~/.ssh`.
 
+A command's `env` reaches the sandbox through `bwrap`'s environment, not its command line, so `--clearenv` can't be combined with it: a command run with `env` raises `UserError` when `bwrap_args` includes `--clearenv`.
+
 ### Network
 
 By default, a seccomp filter, a kernel-level list of blocked system calls, stops commands from:
