@@ -30,7 +30,7 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.auth import CodexAuth, CodexCredentials, login_command
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.api_keys import KeyReference, key_users, save_key, save_key_connection
+from pydantic_ai_pax.config.api_keys import KeyReference, key_users, load_keys, save_key, save_key_connection
 from pydantic_ai_pax.config.credential_store import (
     credentials_path,
     load_credentials,
@@ -48,6 +48,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginLogin
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, model_settings_summary
+from tests.pax.dialog_script import Answer, Back, Confirm, Pick, Type, script_command_dialogs
 from tests.pax.test_app_edges import inputs
 from tests.pax.test_auth import fake_browser, never_pasted
 
@@ -163,51 +164,44 @@ async def test_a_core_provider_profile_saves_a_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, store: SettingsStore
 ) -> None:
     save_key(name='OPENAI_WORK', value='sk-saved')
-    replies: dict[str, str | KeyReference | None] = {
-        'typed': '  sk-typed  ',
-        'saved': KeyReference(name='OPENAI_WORK'),
-        'cancel': None,
-        'empty': ' ',
+    replies: dict[str, list[Answer]] = {
+        'typed': [Pick(value='enter'), Type(text='  sk-typed  '), Confirm(yes=True)],
+        'saved': [Pick(value='OPENAI_WORK')],
+        'cancel': [Back()],
+        'empty': [Pick(value='enter'), Type(text=' ')],
     }
-    labels: list[str] = []
-
-    async def prompt_api_key(*, prompt: object, label: str) -> str | KeyReference | None:
-        labels.append(label)
-        return replies[answer]
-
-    monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
+    dialogs = script_command_dialogs(monkeypatch, replies[answer])
     codex = CodexAuth(Console(file=io.StringIO()))
     if answer == 'empty':
         with pytest.raises(ValueError, match='An API key is required for openai@work'):
             await login_command(['openai@work'], codex=codex)
+        assert load_credentials(account='openai@work') is None
         return
     message = await login_command(['openai@work'], codex=codex)
-    assert labels == ['openai API key for openai@work: ']
+    assert dialogs.asked[0].title == 'openai API key for openai@work'
     if answer == 'cancel':
         assert message == 'Sign-in cancelled.'
         assert isinstance(message, SignInCancelled)
         assert load_credentials(account='openai@work') is None
         return
-    assert message == 'openai@work connected, saved in the OS credential store. Use openai@work:MODEL.'
+    assert message == 'openai@work connected. Credentials saved in the OS credential store. Use openai@work:MODEL.'
     assert 'openai@work' in profile_accounts()
     model = key_profiles.model('openai@work:gpt-5')
     assert isinstance(model, OpenAIResponsesModel)
     assert model.model_name == 'gpt-5'
     assert model.client.api_key == ('sk-typed' if answer == 'typed' else 'sk-saved')
-    assert key_users(name='OPENAI_WORK', store=store) == ([] if answer == 'typed' else ['openai@work'])
+    assert key_users(name='OPENAI_WORK', store=store) == ['openai@work'], 'a typed key is saved in /keys'
 
 
 async def test_a_key_profile_for_a_provider_missing_other_settings_is_not_saved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def prompt_api_key(*, prompt: object, label: str) -> str:
-        return 'sk-typed'
-
-    monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
+    script_command_dialogs(monkeypatch, [Type(text='sk-typed'), Type(text='sk-typed')])
     monkeypatch.delenv('OLLAMA_BASE_URL', raising=False)
     with pytest.raises(UserError, match=r'ollama@work was not saved: Set the `OLLAMA_BASE_URL`'):
         await login_command(['ollama@work'], codex=CodexAuth(Console(file=io.StringIO())))
     assert load_credentials(account='ollama@work') is None
+    assert 'OLLAMA_WORK' not in load_keys(), 'a key the provider rejects is not saved in /keys'
     # With the server configured, the same sign-in is saved and runs.
     monkeypatch.setenv('OLLAMA_BASE_URL', 'http://localhost:11434/v1')
     assert (await login_command(['ollama@work'], codex=CodexAuth(Console(file=io.StringIO())))).startswith(
@@ -256,12 +250,14 @@ async def test_connection_profiles_reuse_the_connection_prompt(
 ) -> None:
     shell = Console(file=io.StringIO())
 
-    async def openrouter_prompt(*, console: Console) -> openrouter.Connection | None:
+    async def openrouter_prompt(*, console: Console, account: str) -> openrouter.Connection | None:
         assert console is shell, 'the sign-in prints through the shell console, into the transcript'
+        assert account == 'openrouter@lab'
         return None if cancel else openrouter.Connection(token=SecretStr('or-key'))
 
-    async def compatible_prompt(name: str) -> compatible.Connection | None:
+    async def compatible_prompt(name: str, *, account: str) -> compatible.Connection | None:
         assert name == ('anthropic-compatible' if provider == 'anthropic-compatible' else 'openai-compatible')
+        assert account == f'{provider}@lab', 'a typed token is saved under the profile key name'
         return None if cancel else compatible.Connection(url='http://lab:8000/v1', token=SecretStr('lab-key'))
 
     monkeypatch.setattr(openrouter, 'prompt_connection', openrouter_prompt)
@@ -279,6 +275,32 @@ async def test_connection_profiles_reuse_the_connection_prompt(
     assert built.model_name == 'openai/x'
     assert isinstance(built.client, AsyncAnthropic | AsyncOpenAI)
     assert built.client.api_key == ('or-key' if provider == 'openrouter' else 'lab-key')
+
+
+@pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible'])
+async def test_a_connection_profiles_typed_key_is_saved_under_its_own_name(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """A profile's typed key is saved as `PROVIDER_PROFILE`. Not a VCR test: no provider request runs; the claim is local key naming and storage."""
+    script_command_dialogs(monkeypatch, [Type(text='lab-key')])
+    if provider == 'openrouter':
+        method = iter(['down', 'enter'])
+        monkeypatch.setattr(openrouter, 'menu_key', lambda: next(method))
+    else:
+
+        class Prompt:
+            async def prompt_async(self, label: str) -> str:
+                return 'http://lab:8000/v1'
+
+        monkeypatch.setattr(compatible, 'PromptSession', Prompt)
+    message = await login_command([f'{provider}@lab'], codex=CodexAuth(Console(file=io.StringIO())))
+    assert message.startswith(f'{provider}@lab connected')
+    name = f'{provider.replace("-", "_").upper()}_LAB'
+    assert load_keys()[name].get_secret_value() == 'lab-key'
+    build = openrouter.model if provider == 'openrouter' else compatible.model
+    built = build(f'{provider}@lab:openai/x')
+    assert isinstance(built.client, AsyncAnthropic if provider == 'anthropic-compatible' else AsyncOpenAI)
+    assert built.client.api_key == 'lab-key'
 
 
 @pytest.mark.parametrize('provider', ['openrouter', 'openai-compatible', 'anthropic-compatible', 'vllm'])
