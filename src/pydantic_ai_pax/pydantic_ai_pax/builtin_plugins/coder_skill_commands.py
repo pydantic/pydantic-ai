@@ -20,7 +20,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import RunContext
-from pydantic_ai.workspaces import AuthorityWorkspace, Workspace
+from pydantic_ai.workspaces import AuthorityWorkspace, Workspace, host_realpath
 from pydantic_ai_harness.skills import SkillCatalog
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.runtime.session import (
@@ -143,9 +143,11 @@ class SkillCommands(AbstractCapability[DepsT]):
         if found.is_relative_to(self.repository):
             return path
         # An entry covers it as written or through links, on both sides.
-        resolved = Path(await anyio.Path(path).resolve())
+        resolved = Path(await anyio.to_thread.run_sync(host_realpath, path))
         for entry in folder_lowered_paths():
-            if found.is_relative_to(entry) or resolved.is_relative_to(await anyio.Path(entry).resolve()):
+            if found.is_relative_to(entry) or resolved.is_relative_to(
+                await anyio.to_thread.run_sync(host_realpath, entry)
+            ):
                 return path
         return str(resolved) if resolved.is_relative_to(self.repository) else None
 
