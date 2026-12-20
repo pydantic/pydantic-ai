@@ -748,27 +748,9 @@ async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
         await start
 
     assert_exited(pid_file)
+    # `/mcp start` only awaits `servers.start`, so this is what its dashboard shows: no live connection.
+    assert servers.state(servers.get('local')) == 'ready'
 
-
-@pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
-async def test_cancelling_a_running_mcp_start_command_leaves_no_live_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    script, pid_file = write_server(tmp_path)
-    store = MCPStore(tmp_path / 'config', workspace=tmp_path)
-    plugin = make_plugin({}, store)
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
-    list_tools_started = _stall_tool_listing(monkeypatch)
-
-    command = asyncio.create_task(plugin.commands.execute_async('/mcp start local'))
-    await list_tools_started.wait()
-    command.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await command
-
-    assert_exited(pid_file)
-    assert 'o local' in await plugin.commands.execute_async('/mcp')
-    await plugin.dispatch(SessionEnd(reason='exit'))
 
 
 async def test_removing_a_server_removes_its_log(tmp_path: Path) -> None:
