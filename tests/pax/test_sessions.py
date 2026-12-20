@@ -49,6 +49,8 @@ from pydantic_ai_harness.step_persistence import (
     SqliteStepStore,
     StepEvent,
     StepPersistence,
+    ToolEffectRecord,
+    ToolEffectStatus,
     conversations as conversations_store,
 )
 from pydantic_ai_harness.step_persistence.conversations import (
@@ -65,6 +67,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, PluginHost, load_plugin
 from pydantic_ai_pax.runtime.session import (
+    UNKNOWN_OUTCOME_TOOL_RETURN,
     Continuation,
     ConversationWorkspace,
     SelectionFallback,
@@ -184,9 +187,108 @@ async def test_recover_latest_frontier_without_replaying_tools(tmp_path: Path) -
     )
     second = saved_session(tmp_path)
     notice = await second.resume(head.id)
-    assert second.messages == [*frontier[:-1], replace(frontier[-1], state='interrupted')]
+    # The crash may have come while `dangerous` ran, so it gets a result saying its outcome is unknown.
+    assert second.messages[:-1] == frontier
+    assert unknown_results(second.messages[-1]) == [('dangerous', 't1', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]
     await second.prompt('continue without replaying tools')
     assert 'No tools were replayed' in notice
+    assert notice.endswith('Outcome unknown, not run again: dangerous. Check their effects before continuing.')
+
+
+def unknown_results(message: ModelMessage) -> list[tuple[str, str, object, str]]:
+    """The tool results of an `'interrupted'` request Pax closed a stopped turn's calls with."""
+    assert isinstance(message, ModelRequest) and message.state == 'interrupted'
+    return [
+        (part.tool_name, part.tool_call_id, part.content, part.outcome)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+@pytest.mark.parametrize('readable', [True, False])
+async def test_a_crashed_turn_resumes_with_its_recorded_tool_effects_and_never_runs_its_calls_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, readable: bool
+) -> None:
+    """A turn that crashed while its tools ran resumes with what their tool effects recorded, and runs none again.
+
+    A call whose effect was `started`, or that has none, has an unknown outcome; one the store can't read is unknown too.
+    """
+    calls: list[str] = []
+    seen: list[list[tuple[str, object, str]]] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(
+            [
+                (part.tool_name, part.content, part.outcome)
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            ]
+        )
+        yield 'done'
+
+    def make() -> Session[None, str]:
+        agent = Agent(FunctionModel(stream_function=model))
+
+        # No call ever runs again.
+        @agent.tool_plain
+        def tool(name: str) -> str:  # pragma: no cover
+            calls.append(name)
+            return name
+
+        return Session(
+            agent, deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'), workspace=tmp_path
+        )
+
+    first = make()
+    await first.prompt('first')
+    store, steps = first.conversations, first.step_store
+    assert store is not None and steps is not None
+    head = await store.save(
+        summary=replace(first.summary, outcome='running', run_id='crashed', owner_pid=None), messages=first.messages
+    )
+    names = ('push', 'send', 'post', 'idle')
+    frontier = [
+        *first.messages,
+        ModelResponse(parts=[ToolCallPart('tool', {'name': name}, tool_call_id=name) for name in names]),
+    ]
+    await steps.save_snapshot(
+        ContinuableSnapshot(
+            run_id='crashed', step_index=2, messages=frontier, state='interrupted', conversation_id=head.id
+        )
+    )
+    effects: list[tuple[str, ToolEffectStatus]] = [('push', 'completed'), ('send', 'started'), ('post', 'failed')]
+    for name, status in effects:
+        await steps.record_tool_effect(
+            ToolEffectRecord(tool_call_id=name, tool_name='tool', run_id='crashed', status=status)
+        )
+
+    second = make()
+    if not readable:
+
+        async def locked(*, run_id: str, tool_call_id: str) -> None:
+            raise sqlite3.OperationalError('database is locked')
+
+        assert second.step_store is not None
+        monkeypatch.setattr(second.step_store, 'get_tool_effect', locked)
+    notice = await second.resume(head.id)
+    count = 2 if readable else 4
+    assert notice.endswith(
+        f'Outcome unknown, not run again: tool ({count} calls). Check their effects before continuing.'
+    )
+
+    # A wake-up turn with no prompt continues from the closed calls instead of running them.
+    result = await second.prompt(None)
+    assert result.output == 'done'
+    assert calls == []
+    completed = 'This tool call completed, but the turn stopped before its result was recorded. It was not run again.'
+    failed = 'This tool call failed, and the turn stopped before its error was recorded. It was not run again.'
+    unknown_result = ('tool', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')
+    assert seen[-1] == (
+        [('tool', completed, 'interrupted'), unknown_result, ('tool', failed, 'failed'), unknown_result]
+        if readable
+        else [unknown_result] * 4
+    )
 
 
 async def test_busy_session_resumes_as_a_fork_of_its_latest_step(tmp_path: Path) -> None:
@@ -213,7 +315,9 @@ async def test_busy_session_resumes_as_a_fork_of_its_latest_step(tmp_path: Path)
     )
     assert fork.id != head.id
     assert (fork.workspace, fork.outcome, fork.owner_pid, fork.run_id) == (head.workspace, 'ready', None, None)
-    assert second.messages == [*frontier[:-1], replace(frontier[-1], state='interrupted')]
+    # `slow` may still be running in the original, so the fork never runs it.
+    assert second.messages[:-1] == frontier
+    assert unknown_results(second.messages[-1]) == [('slow', 't1', UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted')]
     assert (await store.get(conversation_id=fork.id)).messages == second.messages
     await second.prompt('continue in the fork')
     original = await store.get(conversation_id=head.id)
