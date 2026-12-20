@@ -74,7 +74,7 @@ _KEY_EPOCH: Final = datetime(2000, 1, 1, tzinfo=UTC)
 _MESSAGE_ADAPTER: Final[TypeAdapter[ModelMessage]] = TypeAdapter(ModelMessage)
 _REQUEST_PART_ADAPTER: Final[TypeAdapter[ModelRequestPart]] = TypeAdapter(ModelRequestPart)
 _RESPONSE_PART_ADAPTER: Final[TypeAdapter[ModelResponsePart]] = TypeAdapter(ModelResponsePart)
-_JSON_BRACKET_RE: Final = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"|([\[\]{}])')
+_JSON_TOKEN_RE: Final = re.compile(r'\\.|"|[\[\]{}]')
 _MAX_EDITED_TRANSCRIPT_BYTES: Final = 16 * 1024 * 1024
 _MAX_EDITED_JSON_DEPTH: Final = 64
 _TRUSTED_ONLY_REQUEST_PART_TYPES = (
@@ -469,12 +469,15 @@ def _strip_response_part_metadata(part: ModelResponsePart) -> ModelResponsePart:
 
 def _exceeds_json_depth(raw: bytes, max_depth: int) -> bool:
     """Return `True` if JSON array/object nesting in `raw` exceeds `max_depth`."""
+    in_string = False
     depth = 0
-    for match in _JSON_BRACKET_RE.finditer(raw):
-        bracket = match.group(1)
-        if bracket is None:
+    for match in _JSON_TOKEN_RE.finditer(raw.decode('utf-8', errors='replace')):
+        token = match.group()
+        if token == '"':
+            in_string = not in_string
+        elif in_string:
             continue
-        if bracket in (b'[', b'{'):
+        elif token in ('[', '{'):
             depth += 1
             if depth > max_depth:
                 return True

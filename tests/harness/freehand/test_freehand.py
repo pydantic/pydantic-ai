@@ -1864,3 +1864,25 @@ class TestFreehandEditableTranscript:
         notes_deep = _note_texts(res_deep.all_messages())
         assert len(notes_deep) == 1
         assert 'maximum depth' in notes_deep[0]
+
+        # Brackets and escaped quotes inside string literals do not count toward JSON nesting depth.
+        step3 = 0
+
+        def respond_quoted_brackets(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step3
+            step3 += 1
+            if step3 == 1:
+                path = tmp_path / 'quoted.json'
+                data = json.loads(path.read_text(encoding='utf-8'))
+                data[0]['parts'][0]['content'] = 'quoted "' + '[' * 80 + ']' * 80 + '"'
+                path.write_text(json.dumps(data), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo quoted'})])
+            return ModelResponse(parts=[TextPart('accepted')])
+
+        agent_quoted = Agent(
+            FunctionModel(respond_quoted_brackets),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='quoted.json', meter=False)],
+        )
+        res_quoted = await agent_quoted.run('original')
+        assert res_quoted.output == 'accepted'
+        assert 'Loaded edited transcript' in _note_texts(res_quoted.all_messages())[0]
