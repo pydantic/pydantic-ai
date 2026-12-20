@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import ast
 import sys
+import textwrap
 from dataclasses import dataclass
 from functools import cache
 from importlib.metadata import PackageNotFoundError, distribution, packages_distributions, requires
 from pathlib import Path
 
+import pytest
 from packaging.requirements import Requirement
 from packaging.utils import NormalizedName, canonicalize_name
 
@@ -118,11 +120,13 @@ def _imports(statements: list[ast.stmt]) -> set[str]:
         elif isinstance(statement, ast.Try) and not any(map(_carries_on, statement.handlers)):
             imports |= _imports(statement.body + statement.orelse + statement.finalbody)
         elif isinstance(statement, ast.If):
-            runtime = (
-                statement.orelse
-                if 'TYPE_CHECKING' in ast.unparse(statement.test)
-                else statement.body + statement.orelse
-            )
+            test, negated = statement.test, False
+            if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                test, negated = test.operand, True
+            if ast.unparse(test) in {'TYPE_CHECKING', 'typing.TYPE_CHECKING'}:
+                runtime = statement.body if negated else statement.orelse
+            else:
+                runtime = statement.body + statement.orelse
             imports |= _imports(runtime)
     return imports
 
@@ -190,3 +194,23 @@ def test_each_module_imports_only_what_an_extra_installs():
         if module not in module_imports or (module in checked and not extras.missing(checked[module], frozenset()))
     ]
     assert stale == [], 'Remove these `INSTALLED_ALONGSIDE` entries: their modules import only what an extra installs.'
+
+
+@pytest.mark.parametrize(
+    'source, expected',
+    [
+        pytest.param('if TYPE_CHECKING:\n    import a\nelse:\n    import b', {'b'}, id='type-checking'),
+        pytest.param('if typing.TYPE_CHECKING:\n    import a', set[str](), id='typing-type-checking'),
+        pytest.param('if not TYPE_CHECKING:\n    import a\nelse:\n    import b', {'a'}, id='not-type-checking'),
+        pytest.param('if sys.version_info >= (3, 12):\n    import a\nelse:\n    import b', {'a', 'b'}, id='other-if'),
+        pytest.param('try:\n    import a\nexcept ImportError:\n    a = None', set[str](), id='optional'),
+        pytest.param(
+            'try:\n    import a\nexcept ImportError as e:\n    raise ImportError("install a") from e',
+            {'a'},
+            id='required',
+        ),
+    ],
+)
+def test_imports_reads_each_guard_as_it_runs(source: str, expected: set[str]):
+    """Which imports the gate counts as running when a module is imported, for each guard modules use."""
+    assert _imports(ast.parse(textwrap.dedent(source)).body) == expected
