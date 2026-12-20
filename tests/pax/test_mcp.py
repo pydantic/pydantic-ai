@@ -719,18 +719,6 @@ async def test_a_server_that_cannot_connect_does_not_fail_the_prompt(tmp_path: P
     assert '! broken' in await plugin.commands.execute_async('/mcp')
 
 
-def _stall_tool_listing(monkeypatch: pytest.MonkeyPatch) -> anyio.Event:
-    """Hold tools/list after the stdio toolset has been entered."""
-    started = anyio.Event()
-
-    async def stalled_list_tools(self: MCPToolset[None]) -> None:
-        started.set()
-        await anyio.sleep_forever()
-
-    monkeypatch.setattr(MCPToolset, 'list_tools', stalled_list_tools)
-    return started
-
-
 @pytest.mark.subprocess(reason='starts a real stdio MCP server written in Python')
 async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -739,7 +727,14 @@ async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     servers = MCPServers(store)
     store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
-    list_tools_started = _stall_tool_listing(monkeypatch)
+    # Hold tools/list after the stdio toolset has been entered.
+    list_tools_started = anyio.Event()
+
+    async def stalled_list_tools(self: MCPToolset[None]) -> None:
+        list_tools_started.set()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(MCPToolset, 'list_tools', stalled_list_tools)
 
     start = asyncio.create_task(servers.start('local'))
     await list_tools_started.wait()
@@ -750,7 +745,6 @@ async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
     assert_exited(pid_file)
     # `/mcp start` only awaits `servers.start`, so this is what its dashboard shows: no live connection.
     assert servers.state(servers.get('local')) == 'ready'
-
 
 
 async def test_removing_a_server_removes_its_log(tmp_path: Path) -> None:
