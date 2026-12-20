@@ -403,7 +403,8 @@ class TestPermissions:
 
         await agent.run('go', conversation_id='c')
 
-        assert remembered == {RememberedApproval('c', 'run_command', 'echo hi')}
+        workspace = WorkspaceRef(provider='local', id=str(tmp_path))
+        assert remembered == {RememberedApproval('c', 'run_command', 'echo hi', workspace)}
         assert len(person.asked) == 1
 
     @pytest.mark.parametrize(
@@ -494,6 +495,10 @@ class TestPermissions:
             ],
         )
         first = await agent.run('go', conversation_id='c')
+        workspace = {'provider': 'local', 'id': str(tmp_path)}
+        assert _return_metadata(first.all_messages()) == [
+            {'__pydantic_ai__': {'permissions': {'conversation_id': 'c', 'subject': 'echo hi', 'workspace': workspace}}}
+        ]
 
         await agent.run('again', message_history=first.all_messages(), conversation_id='c')
         assert len(person.asked) == 1
@@ -2283,7 +2288,8 @@ class TestProtectedApprovalsAreNotRemembered:
         )
         await agent.run('go', conversation_id='c')
         assert [asked.subject for asked in person.asked] == ['.pax/settings.json', '.pax/settings.json', 'notes.md']
-        assert remembered == {RememberedApproval('c', 'write_file', 'notes.md')}
+        workspace = WorkspaceRef(provider='local', id=str(tmp_path))
+        assert remembered == {RememberedApproval('c', 'write_file', str((tmp_path / 'notes.md').resolve()), workspace)}
 
     async def test_an_approval_remembered_before_does_not_cover_a_protected_write(self, tmp_path: Path) -> None:
         """Such as one remembered while the path was not protected, in a `remembered` set the caller keeps."""
@@ -5517,3 +5523,154 @@ class TestMCPBridge:
 
         assert result.output == '3'
         assert asked == [('add', 'call0')]
+
+
+class TestRulesMatchTheFileACallReaches:
+    """An `'ask'` or `'deny'` rule on a `FileSystem` tool's `path` also matches the file the call reaches."""
+
+    @pytest.mark.parametrize('tool', ['read_file', 'write_file'])
+    async def test_a_link_into_a_denied_folder_is_denied(self, tmp_path: Path, tool: str) -> None:
+        (tmp_path / 'export').mkdir()
+        (tmp_path / 'export' / 'a.txt').write_text('secret')
+        (tmp_path / 'link').symlink_to('export')
+        args = {'path': 'link/a.txt', **({'content': 'x'} if tool == 'write_file' else {})}
+        rules = [PermissionRule[None]('deny', tools=[tool], args={'path': 'export/*'})]
+
+        result = await _agent(tmp_path, _calls((tool, args)), 'full', rules=rules).run('go')
+
+        assert isinstance(result.output, str)
+        assert result.output.startswith('A permission rule denied this')
+        assert (tmp_path / 'export' / 'a.txt').read_text() == 'secret'
+
+    async def test_a_path_relative_to_another_working_directory_is_denied(self, tmp_path: Path) -> None:
+        """`report.txt` from inside `export/` is `export/report.txt`, which an `'export/*'` deny covers."""
+        export = tmp_path / 'export'
+        export.mkdir()
+        rules = [PermissionRule[None]('deny', tools=['write_file'], args={'path': 'export/*'})]
+        agent = _agent(export, _calls(('write_file', {'path': 'report.txt', 'content': 'x'})), 'full', rules=rules)
+
+        await agent.run('go')
+
+        assert not (export / 'report.txt').exists()
+
+    async def test_an_ask_rule_asks_about_a_link_into_its_folder(self, tmp_path: Path) -> None:
+        (tmp_path / 'export').mkdir()
+        (tmp_path / 'link').symlink_to('export')
+        rules = [PermissionRule[None]('ask', tools=['write_file'], args={'path': 'export/*'})]
+        person = _Person()
+
+        await _agent(
+            tmp_path, _calls(('write_file', {'path': 'link/a.txt', 'content': 'x'})), 'full', person, rules=rules
+        ).run('go')
+
+        assert [request.subject for request in person.asked] == ['link/a.txt']
+        assert not (tmp_path / 'export' / 'a.txt').exists()
+
+    async def test_an_allow_rule_does_not_match_the_file_a_link_reaches(self, tmp_path: Path) -> None:
+        """Resolving only makes a call stricter: a link into an allowed folder is still asked about."""
+        (tmp_path / 'notes').mkdir()
+        (tmp_path / 'link').symlink_to('notes')
+        rules = [
+            PermissionRule[None]('allow', tools=['write_file'], args={'path': 'notes/*'}),
+            PermissionRule[None]('deny', tools=['write_file'], args={'path': 'secrets/*'}),
+        ]
+
+        result = await _agent(
+            tmp_path, _calls(('write_file', {'path': 'link/a.txt', 'content': 'x'})), 'read-only', rules=rules
+        ).run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert not (tmp_path / 'notes' / 'a.txt').exists()
+
+
+class TestRememberedApprovalsHoldInTheirWorkspace:
+    async def test_an_approval_does_not_carry_over_to_another_workspace(self, tmp_path: Path) -> None:
+        remembered: set[RememberedApproval] = set()
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        for name in ['a', 'b', 'a']:
+            (tmp_path / name).mkdir(exist_ok=True)
+            permissions = Permissions[None]('read-only', remembered=remembered)
+            command = _calls(('run_command', {'command': 'echo hi'}))
+            agent = _agent(tmp_path / name, command, person=person, permissions=permissions)
+            await agent.run('go', conversation_id='c')
+
+        assert len(person.asked) == 2
+        assert {approval.workspace for approval in remembered} == {
+            WorkspaceRef(provider='local', id=str(tmp_path / name)) for name in ['a', 'b']
+        }
+
+    async def test_a_write_approval_holds_for_the_file_it_reached(self, tmp_path: Path) -> None:
+        """Pointing a link elsewhere moves where a write through it lands, so the approval no longer covers it."""
+        (tmp_path / 'one').mkdir()
+        (tmp_path / 'two').mkdir()
+        (tmp_path / 'link').symlink_to('one')
+
+        def relink() -> str:
+            (tmp_path / 'link').unlink()
+            (tmp_path / 'link').symlink_to('two')
+            return 'relinked'
+
+        write = ('write_file', {'path': 'link/a.txt', 'content': 'x'})
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        agent = Agent[None, str](
+            _calls(write, write, ('relink', {}), write),
+            deps_type=type(None),
+            toolsets=[FunctionToolset([relink])],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                Permissions('read-only'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go', conversation_id='c')
+
+        assert [request.subject for request in person.asked if request.action == 'write'] == ['link/a.txt'] * 2
+        assert (tmp_path / 'one' / 'a.txt').exists()
+        assert (tmp_path / 'two' / 'a.txt').exists()
+
+    @pytest.mark.parametrize('recorded', [False, True])
+    async def test_inside_durable_execution_an_entry_for_no_workspace_asks_again(
+        self, tmp_path: Path, recorded: bool
+    ) -> None:
+        """Such as one recorded before the workspace was kept with it."""
+        workspace = {'workspace': {'provider': 'local', 'id': str(tmp_path)}} if recorded else {}
+        entry = {'conversation_id': 'c', 'subject': 'echo hi', **workspace}
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('go')]),
+            ModelResponse(parts=[ToolCallPart('run_command', {'command': 'echo hi'}, tool_call_id='earlier')]),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        'run_command',
+                        'hi',
+                        tool_call_id='earlier',
+                        metadata={'__pydantic_ai__': {'permissions': entry}},
+                    )
+                ]
+            ),
+            ModelResponse(parts=[TextPart('done')]),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'echo hi'})])
+
+        person = _Person(PermissionDecision(approved=True))
+        agent = Agent[None, str](
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[
+                _DBOSDurability(),
+                LocalWorkspace(tmp_path),
+                Shell(denied_commands=[]),
+                Permissions('read-only'),
+                HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
+            ],
+        )
+
+        await agent.run('again', message_history=history, conversation_id='c')
+
+        assert len(person.asked) == (0 if recorded else 1)

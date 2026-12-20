@@ -94,6 +94,11 @@ class PermissionRule(Generic[AgentDepsT]):
 
     Each value is matched as given and as a normalized path: an `'allow'` rule needs both to match, others either,
     ignoring case, and also match the end of a longer path, so `'secrets/*'` covers `/project/SECRETS/key`.
+
+    On a `FileSystem` tool's `path`, an `'ask'` or `'deny'` rule also matches the file the call reaches: the path
+    resolved against the working directory, and where it leads with symlinks followed. So `'export/*'` also covers
+    `../project/export/a.txt` and a link into `export/`. An `'allow'` rule matches only the path as given, so
+    resolving never widens what it allows.
     """
 
     reason: str | None = None
@@ -579,14 +584,17 @@ def _arg_holds(
     *,
     args: Mapping[str, Any],
     sent: Mapping[str, Any],
+    resolved: Mapping[str, Sequence[str]],
     posix: bool,
     takes: Callable[[PermissionRule[Any], str], bool],
 ) -> bool:
-    """Whether a call's argument `name` matches `rule`'s `glob`; see `decide` for `sent` and `takes`."""
+    """Whether a call's argument `name` matches `rule`'s `glob`; see `decide` for `sent`, `resolved` and `takes`."""
     value = args.get(name)
     if rule.verdict == 'allow':
         return _arg_matches(rule, value, glob, posix=posix)
     if _arg_matches(rule, value, glob, posix=posix) or _arg_matches(rule, sent.get(name), glob, posix=posix):
+        return True
+    if any(_arg_matches(rule, location, glob, posix=posix) for location in resolved.get(name, ())):
         return True
     # No glob can match this argument, so the rule could never fire on this tool; a parameter left at `None` still can.
     unmatchable = name not in sent and _text(rule, value) is None and (name not in args or value is not None)
@@ -602,6 +610,7 @@ def decide(
     posix: bool,
     sent: Mapping[str, Any],
     takes: Callable[[PermissionRule[Any], str], bool],
+    resolved: Mapping[str, Sequence[str]] | None = None,
     strict: bool = False,
 ) -> PermissionRule[Any] | None:
     """The rule deciding a call to a tool `rules` all apply to, or `None` when no rule does.
@@ -613,15 +622,20 @@ def decide(
     matches on an argument no glob could match, missing or not text, that the model didn't send and that `takes`
     says no tool the rule names declares: a misspelled name, or an aliased parameter named by its Python name.
 
+    An ask or deny rule also globs each of the `resolved` locations of an argument, such as where a file tool's
+    `path` leads once resolved against the working directory and with symlinks followed. An allow rule doesn't, so
+    they can only make a call stricter.
+
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
     With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
     """
+    resolved = resolved or {}
     applicable = [
         rule
         for rule in rules
         if not (rule.verdict == 'allow' and command_arg in rule.args)
         and all(
-            _arg_holds(rule, name, glob, args=args, sent=sent, posix=posix, takes=takes)
+            _arg_holds(rule, name, glob, args=args, sent=sent, resolved=resolved, posix=posix, takes=takes)
             for name, glob in rule.args.items()
         )
     ]
