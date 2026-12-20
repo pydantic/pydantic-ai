@@ -349,7 +349,7 @@ def _replies_to(message: ModelMessage, call_ids: set[str]) -> bool:
     )
 
 
-def _ends_with_empty_request(messages: Sequence[ModelMessage]) -> bool:
+def _ends_with_next_turn_placeholder(messages: Sequence[ModelMessage]) -> bool:
     """Whether *messages* ends with the request core's `compact_history` adds for the next turn.
 
     It has no parts, or only the instruction deltas the next turn starts with, such as the withdrawal of a lowered
@@ -370,9 +370,9 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     The tail also reaches back to the latest response when it names a workspace, as the next run
     finds its workspace there.
     """
-    if _ends_with_empty_request(messages):
-        # Compacting between turns, core adds the request being answered with no parts: the newest message kept
-        # is the one before it, as in the run that continues the history.
+    if _ends_with_next_turn_placeholder(messages):
+        # Compacting between turns, core adds the request being answered, with no parts or only instruction deltas:
+        # the newest message kept is the one before it, as in the run that continues the history.
         return find_safe_cutoff(messages[:-1], keep)
     keep = max(keep, 1)
     if len(messages) <= keep:
@@ -473,7 +473,7 @@ def find_token_cutoff(
     target retains the legacy behavior below. Either way the suffix also reaches back to the latest
     response when it names a workspace, as the next run finds its workspace there.
     """
-    if _ends_with_empty_request(messages):
+    if _ends_with_next_turn_placeholder(messages):
         return find_token_cutoff(messages[:-1], target_tokens, tokenizer)
     if has_reported_usage(messages):
         counts = estimate_message_tokens(messages, tokenizer)
