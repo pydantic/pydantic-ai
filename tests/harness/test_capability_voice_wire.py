@@ -99,14 +99,14 @@ def voice_violations(captured: CapturedRequest, messages: Sequence[ModelMessage]
         for part in message.parts:
             if not isinstance(part, CapabilityPart):
                 continue
-            # Request-scoped parts on earlier requests are intentionally omitted from later requests on the wire.
-            if part.scope == 'request' and message is not last_request:
-                continue
             authority = effective_authority(part)
             frames = {tag for tag in (part.rendering.tag, part.kind.rsplit('.', 1)[-1]) if tag is not None}
             for marker in markers(part):
                 voices = captured.voices_of(marker, frames)
                 if not voices:
+                    # Request-scoped parts on earlier requests are intentionally omitted from later requests on the wire.
+                    if part.scope == 'request' and message is not last_request:
+                        continue
                     violations.append(f'{part.kind} ({authority}) reaches {captured.provider} in no voice: {marker!r}')
                 for voice in voices:
                     heard = voice_authority(voice)

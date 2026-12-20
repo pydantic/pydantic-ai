@@ -29,12 +29,10 @@ from pydantic_ai.messages import (
     OperatorText,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
-from pydantic_ai_harness.sub_agents import ParentMessagePart
 
 from .. import capability_cases as core
 from ..append_only import OneCallPerResponse, build_calls, discover_capabilities, drain_events
@@ -161,18 +159,8 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
     The history is read from the requests after the first response: a compaction or turn-1 `before_model_request`
     enqueue can put parts in an adjacent request beside the prompt, which continuing a history merges into one.
     """
-    first_response = next((i for i, message in enumerate(messages) if not isinstance(message, ModelRequest)), None)
-    if first_response is not None:
-        after_prompt = [message for message in messages[first_response + 1 :] if isinstance(message, ModelRequest)]
-    else:
-        requests = [message for message in messages if isinstance(message, ModelRequest)]
-        # A sub-agent's task reaches it as the delegating agent's message, not a user prompt.
-        prompt = next(
-            i
-            for i, request in enumerate(requests)
-            if any(isinstance(p, UserPromptPart | ParentMessagePart) for p in request.parts)
-        )
-        after_prompt = requests[prompt + 1 :]
+    first_response = next(i for i, message in enumerate(messages) if not isinstance(message, ModelRequest))
+    after_prompt = [message for message in messages[first_response + 1 :] if isinstance(message, ModelRequest)]
     return [
         seen_part(part, with_content=with_content)
         for request in after_prompt

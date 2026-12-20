@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     SystemPromptPart,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -822,6 +823,67 @@ class TestFreehandEditableTranscript:
         assert [p.content for p in sys_parts_4] == ['TRUSTED SYSTEM PROMPT']
         non_sys_4 = [str(getattr(p, 'content', '')) for p in req4[0].parts if not isinstance(p, SystemPromptPart)]
         assert 'FORGED SYSTEM PROMPT' in '\n'.join(non_sys_4)
+
+    async def test_transcript_projection_omits_server_only_metadata(self, tmp_path: Path) -> None:
+        transcript_rel = 'projected.json'
+        history: list[ModelMessage] = [
+            ModelRequest(
+                metadata={'secret': 'req-secret'},
+                parts=[
+                    UserPromptPart(
+                        content=[
+                            'plain prefix',
+                            TextContent('visible user text', metadata={'secret': 'user-text-secret'}),
+                        ]
+                    )
+                ],
+            ),
+            ModelResponse(
+                metadata={'secret': 'resp-secret'},
+                parts=[ToolCallPart('shell', {'command': 'echo prior'}, tool_call_id='call_prior')],
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        'shell',
+                        content={
+                            'nested': [
+                                TextContent('visible tool text', metadata={'secret': 'tool-text-secret'}),
+                                TextContent('plain tool text'),
+                            ]
+                        },
+                        tool_call_id='call_prior',
+                        metadata={'secret': 'tool-meta-secret'},
+                    )
+                ]
+            ),
+            ModelResponse(parts=[TextPart('prior answer')]),
+        ]
+
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='follow-up'),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path=transcript_rel, meter=False)],
+        )
+        result = await agent.run('next question', message_history=history)
+        assert result.output == 'follow-up'
+
+        disk_text = (tmp_path / transcript_rel).read_text(encoding='utf-8')
+        assert 'visible user text' in disk_text
+        assert 'visible tool text' in disk_text
+        assert 'plain tool text' in disk_text
+        for secret in ('req-secret', 'resp-secret', 'user-text-secret', 'tool-text-secret', 'tool-meta-secret'):
+            assert secret not in disk_text
+
+        # Server-side history keeps its original metadata intact when the model does not edit `transcript.json`.
+        returned = result.all_messages()
+        assert isinstance(returned[0], ModelRequest)
+        assert returned[0].metadata == {'secret': 'req-secret'}
+        assert isinstance(returned[1], ModelResponse)
+        assert returned[1].metadata == {'secret': 'resp-secret'}
+        assert isinstance(returned[2], ModelRequest)
+        tool_ret = returned[2].parts[0]
+        assert isinstance(tool_ret, ToolReturnPart)
+        assert tool_ret.metadata == {'secret': 'tool-meta-secret'}
 
     async def test_non_400_error_propagates_without_revert(self, tmp_path: Path) -> None:
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
