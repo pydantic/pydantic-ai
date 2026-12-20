@@ -21,6 +21,7 @@ from pydantic_ai import (
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
+    CompactionSurvival,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
@@ -45,9 +46,11 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
+    DataCapabilityPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
     InstructionId,
+    OperatorSource,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
@@ -677,3 +680,39 @@ async def test_run_stream_events_request_compaction():
     assert [focus for _, focus in model.compacted] == ['the name']
     assert events.result is not None
     assert len(events.result.compactions) == 1
+
+
+@dataclass(kw_only=True)
+class SessionPart(
+    DataCapabilityPart[str],
+    namespace='test_native_compaction',
+    tag='session',
+    compaction_survival=CompactionSurvival(keep_latest_by=()),
+):
+    pass
+
+
+async def test_native_compaction_keeps_the_latest_part_that_must_survive():
+    """A provider's compaction drops the whole history it was given; the latest surviving part is added after it."""
+    model = CompactingModel('primary')
+    agent = Agent(model, capabilities=[RequestOnce(), NativeCompaction()])
+    earlier = SessionPart(content='state v1', source=OperatorSource())
+    latest = SessionPart(content='state v2', source=OperatorSource())
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('My name is Bob.', timestamp=TIMESTAMP), earlier], timestamp=TIMESTAMP),
+        ModelResponse(parts=[TextPart('Hi Bob!')], timestamp=TIMESTAMP),
+        ModelRequest(parts=[latest], timestamp=TIMESTAMP),
+        ModelResponse(parts=[TextPart('Noted.')], timestamp=TIMESTAMP),
+    ]
+    result = await agent.run('What is my name?', message_history=history)
+
+    messages = result.all_messages()
+    assert [[type(part).__name__ for part in message.parts] for message in messages] == snapshot(
+        [['CompactionPart'], ['SessionPart'], ['UserPromptPart'], ['TextPart']]
+    )
+    assert messages[1].parts[0] is latest
+    # Sent to the model after the compaction response, rendered.
+    [seen] = model.seen
+    assert 'state v2' in repr(seen) and 'state v1' not in repr(seen)
+    [record] = result.compactions
+    assert (record.messages_before, record.messages_after, record.kept_from) == (5, 3, 2)
