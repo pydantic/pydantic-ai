@@ -17,8 +17,8 @@ from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
     AgentInstructionSource,
     BaseToolCallPart,
-    BinaryContent,
     BaseToolReturnPart,
+    BinaryContent,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
