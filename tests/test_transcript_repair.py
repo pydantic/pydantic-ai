@@ -18,7 +18,6 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -2102,14 +2101,14 @@ async def test_history_processor_output_repaired():
 
 
 @dataclass
-class _AppendsBeforeTool(AbstractCapability[Any]):
+class _AppendsBeforeTool(AbstractCapability[object]):
     """Appends a user request to the run's history, `ctx.messages`, before the first call of `tool_name` runs (#18841)."""
 
     tool_name: str
     appended: bool = False
 
     async def before_tool_execute(
-        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
         if call.tool_name == self.tool_name and not self.appended:
             self.appended = True
@@ -2137,7 +2136,7 @@ async def test_restarting_from_history_stored_after_a_tool_hook_appended_runs_th
             return ModelResponse(parts=[ToolCallPart('t', {}, tool_call_id='call_t')])
         return ModelResponse(parts=[TextPart('done')])
 
-    def make_agent(*capabilities: AbstractCapability[Any]) -> Agent:
+    def make_agent(*capabilities: AbstractCapability[object]) -> Agent:
         agent = Agent(FunctionModel(model_function), capabilities=list(capabilities))
 
         @agent.tool_plain
@@ -2235,7 +2234,7 @@ async def test_a_history_a_tool_rewrote_otherwise_is_not_marked():
     agent = Agent(_calls_once('appends_a_response'))
 
     @agent.tool
-    def appends_a_response(ctx: RunContext[None]) -> str:
+    def appends_a_response(ctx: RunContext[object]) -> str:
         ctx.messages.extend([after_a_response, ModelResponse(parts=[TextPart('Noted.')])])
         return 'ok'
 
@@ -2246,7 +2245,7 @@ async def test_a_history_a_tool_rewrote_otherwise_is_not_marked():
     agent = Agent(_calls_once('replaces_the_response'))
 
     @agent.tool
-    def replaces_the_response(ctx: RunContext[None]) -> str:
+    def replaces_the_response(ctx: RunContext[object]) -> str:
         response = ctx.messages[-1]
         assert isinstance(response, ModelResponse)
         ctx.messages[-1] = replace(response, parts=list(response.parts))
