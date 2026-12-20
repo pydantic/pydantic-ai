@@ -1570,9 +1570,10 @@ require one request per turn, such as Bedrock Converse and Gemini, never see tha
 
 With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of
 summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep
-still-true details, remove stale ones, merge in new facts, under a fixed structure. The user's
-requirements are carried over as they are, with their scope, until the user lifts or replaces one:
-restating a rule, not mentioning it again, or the work moving on doesn't drop it.
+still-true details, remove stale ones, merge in new facts, under a fixed structure. With a summary
+prompt that has a Requirements section, as the default one does, the user's requirements are
+carried over as they are, with their scope, until the user lifts or replaces one: restating a rule,
+not mentioning it again, or the work moving on doesn't drop it.
 `incremental_instruction` appends your own notes to that update instruction, leaving `summary_prompt`
 and `instructions` as they are. It also applies between chunks when a long history is summarized in
 chunks, even with `incremental=False`.

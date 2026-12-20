@@ -2860,7 +2860,22 @@ Oldest.\
             "moving on doesn't make it stale."
         )
         assert carry_over not in prompts[0]
-        assert f'merge in new facts.  {carry_over}  Keep the same section structure.' in prompts[1]
+        assert f'Keep the same section structure.\n\n{carry_over}\n\n<previous-summary>' in prompts[1]
+
+    async def test_a_summary_prompt_without_requirements_gets_the_plain_update_instruction(self):
+        """A custom `summary_prompt` with no Requirements section isn't asked to carry requirements over."""
+        model, prompts = _prompt_recorder('Extended summary.')
+        comp = SummarizingCompaction(model=model, keep_messages=1, summary_prompt='Summarize:\n{messages}')
+        messages: list[ModelMessage] = [
+            summary_request('Previous context here.'),
+            _user('new input 1'),
+            _assistant('response 1'),
+            _user('new input 2'),
+            _assistant('response 2'),
+        ]
+        await handled(comp, messages)
+        assert 'Keep the same section structure.\n\n<previous-summary>' in prompts[0]
+        assert 'Carry every item under Requirements' not in prompts[0]
 
     async def test_incremental_instruction_is_appended(self):
         notes = 'Keep the list of open PRs current.'

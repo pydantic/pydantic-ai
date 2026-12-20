@@ -180,11 +180,15 @@ _DEFAULT_INSTRUCTIONS = (
 _INCREMENTAL_UPDATE_INSTRUCTION = (
     'An anchored summary from earlier compaction is provided below in <previous-summary>. '
     'Update it using the conversation above: preserve still-true details, remove stale '
-    'details, and merge in new facts.  Carry every item under Requirements over as it is, '
-    'with its scope, unless the user lifted or replaced it in the conversation above: a rule '
-    "the user restated or didn't mention again still stands, and the work moving on doesn't "
-    'make it stale.  Keep the same section structure.'
+    'details, and merge in new facts.  Keep the same section structure.'
 )
+
+_REQUIREMENTS_UPDATE_INSTRUCTION = (
+    'Carry every item under Requirements over as it is, with its scope, unless the user lifted '
+    "or replaced it in the conversation above: a rule the user restated or didn't mention again "
+    "still stands, and the work moving on doesn't make it stale."
+)
+"""Added to the update instruction when the summary prompt has a `## Requirements` section, as the default one does."""
 
 _HARNESS_DATA_INSTRUCTION = (
     "A <harness_data> element is content the application added on the user's channel, such as a "
@@ -1422,8 +1426,11 @@ class _SummaryRequests(Generic[AgentDepsT]):
         if self.focus:
             prompt = f'{prompt}\n\nGive particular weight to: {_neutralize_transcript_tags(self.focus)}'
         if summary is not None:
+            requirements = (
+                _REQUIREMENTS_UPDATE_INSTRUCTION if '## Requirements' in self.summarizer.summary_prompt else None
+            )
             instruction = '\n\n'.join(
-                filter(None, [_INCREMENTAL_UPDATE_INSTRUCTION, self.summarizer.incremental_instruction])
+                filter(None, [_INCREMENTAL_UPDATE_INSTRUCTION, requirements, self.summarizer.incremental_instruction])
             )
             prompt = (
                 f'{prompt}\n\n{instruction}\n\n'
