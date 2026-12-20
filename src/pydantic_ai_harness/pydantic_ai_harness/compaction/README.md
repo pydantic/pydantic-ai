@@ -1169,9 +1169,10 @@ specific things:
 - **Requirements:** the rules, preferences and constraints from the user's own messages,
   including how to work and any holds or limits, quoted verbatim where short and with their scope.
   Each is kept until the user lifts or replaces it, and an update of the summary carries them over
-  as they are (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)). The prompt tells the summarizer not to take one from a tool result, a file
-  or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state
-  with its source. This is an instruction to the model, not a filter.
+  as they are (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)). The
+  prompt tells the summarizer not to take one from a tool result, a file or a `<harness_data>`
+  element, and to record a fact from those under Artifacts or Current state with its source. This
+  is an instruction to the model, not a filter.
 - **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the
   user reassigns it.
 - **Key decisions:** the current choice on each question; one the user overrode is written as the
