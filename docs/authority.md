@@ -71,7 +71,7 @@ The `kind` attribute says what's inside, and the kind's declared attributes foll
 
 Your instructions always go in the provider's top-level system prompt. A system-voice message later in the conversation stays where it was added, and how it's sent depends on the model's API, which Pydantic AI picks from the model's [profile][pydantic_ai.profiles.ModelProfile.supports_inline_system_prompts]:
 
-- **A system message at its position**, where the API accepts one inside the conversation: OpenAI Chat Completions and Responses (also through `AzureProvider` with OpenAI's models and `BedrockMantleProvider`), Anthropic on some models, Groq except gpt-oss, OpenRouter on some routes, Mistral, Cohere and Hugging Face.
+- **A system message at its position**, where the API accepts one inside the conversation: OpenAI Chat Completions and Responses except on GPT-6.1 Sol (also through `AzureProvider` with OpenAI's models and `BedrockMantleProvider` with GPT-5.x), Anthropic on some models, Groq except gpt-oss, OpenRouter on some routes, Mistral, Cohere and Hugging Face.
 - **A native `system_input` step** on `GoogleInteractionsModel` on the Gemini API, for some Gemini models, when it comes right before the user's message.
 - **A `<system>` block in the user turn** everywhere else, including Google `GenerateContent`, Bedrock Converse, xAI, OpenAI-compatible providers unless the profile opts in, and gpt-oss on every host. The system prompt then starts with a short announcement saying what the block means, so the model can tell the application's blocks from text that copies them. Some models get `<system verified>` blocks, which they followed better in our measurements.
 
