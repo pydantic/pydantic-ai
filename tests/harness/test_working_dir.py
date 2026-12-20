@@ -22,6 +22,8 @@ from pydantic_ai_harness import FileSystem, Freehand, Shell
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest, SubAgent, SubAgents
 
+from ..function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+
 CapabilityFactory = Callable[[str | Path], AbstractCapability[object]]
 ToolArgs = dict[str, object]
 
@@ -64,7 +66,17 @@ def _tool_output(messages: list[ModelMessage]) -> str:
     return next(str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart))
 
 
-@pytest.mark.parametrize(('owner', 'make', 'tool', 'args'), CASES, ids=[case[0] for case in CASES])
+@pytest.mark.parametrize(
+    ('owner', 'make', 'tool', 'args'),
+    [
+        pytest.param(
+            *case,
+            id=case[0],
+            marks=pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED) if case[0] == 'Freehand' else (),
+        )
+        for case in CASES
+    ],
+)
 class TestWorkingDir:
     async def test_works_in_the_directory_without_a_workspace_capability(
         self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs

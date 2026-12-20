@@ -1234,6 +1234,35 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('a packaged harness; composing two is composing their members'),
         build=_workspace(Freehand),
         calls=CALLS['Freehand'],
+        moves_cache_prefix=REQUEST_SCOPED_PROMPT_DROPPED,
+        durable_steps=DurableSteps(
+            dbos=_workspace_steps(19),
+            temporal=(
+                *('capability__workspace__call',) * 9,
+                'toolset__shell__call_tool',
+                *('capability__workspace__call',) * 3,
+            ),
+            prefect=(
+                *('Capability: workspace.call',) * 9,
+                'Call Tool: shell',
+                *('Capability: workspace.call',) * 3,
+            ),
+            aws_lambda=(
+                *('capability__workspace.call',) * 9,
+                'function_toolset__shell.call_tool:shell',
+                *('capability__workspace.call',) * 3,
+            ),
+            absurd=(
+                *('capability__workspace.call',) * 9,
+                'function_toolset__shell.call_tool:shell',
+                *('capability__workspace.call',) * 3,
+            ),
+            pgtask=(
+                *('capability__workspace.call',) * 9,
+                'function_toolset__shell.call_tool:shell',
+                *('capability__workspace.call',) * 3,
+            ),
+        ),
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
     'DockerContainer': CapabilityCase(Anonymous(_SANDBOX)),
