@@ -33,6 +33,8 @@ def doubleword_model_profile(model_name: str) -> ModelProfile:
         OpenAIProvider.model_profile(model_name),
         vendor_family_model_profile(model_name),
         special_token_route_profile('openai', model_name),
+        # No recording shows this host running hosted tool search, so it keeps main's `queries` key.
+        OpenAIModelProfile(openai_hosted_tool_search_replay_key='queries'),
     )
     if not profile.get('supports_thinking'):
         return profile

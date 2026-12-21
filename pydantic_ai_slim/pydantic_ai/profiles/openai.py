@@ -755,10 +755,10 @@ class OpenAIModelProfile(ModelProfile, total=False):
     """The argument key a server-executed `tool_search_call` is replayed under. Default: `'queries'`.
 
     Stored history keeps the searched names canonically as `queries`. `OpenAIProvider.model_profile`
-    sets `'paths'`, the key the OpenAI Responses hosted tool search contract takes
-    (https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search); the shared
-    `openai_model_profile` leaves the default, so the endpoints that share it keep `queries`, as does
-    the Codex backend, whose recording shows it accepting `queries` with `paths` unverified there.
+    sets `'paths'` for OpenAI's own API, the key its hosted tool search contract takes
+    (https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search); a provider
+    built on it for another host sets `'queries'` back, keeping main's key where no recording shows
+    the host running hosted tool search either way.
     """
 
     openai_supports_input_token_counting: bool

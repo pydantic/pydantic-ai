@@ -1430,7 +1430,7 @@ def test_gateway_gpt_oss_inline_defs():
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'tool_addition_mode': 'with_definitions',
             'tool_deferral_mode': 'with_tool_search',
-            'openai_hosted_tool_search_replay_key': 'paths',
+            'openai_hosted_tool_search_replay_key': 'queries',
             'supports_cache': False,
             'supported_cache_retentions': (),
             'supports_audio_file_input': False,
