@@ -361,48 +361,6 @@ class TestReplay:
         assert counter['calls'] == 1
         assert list(await checkpoints(pgtask_db, task_id)) == [('crash__model.request', 0)]
 
-    @pytest.mark.parametrize('version, status', [(5, StatusCode.UNSET), (2, StatusCode.ERROR)])
-    async def test_a_suspending_attempt_is_not_an_error(
-        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire, version: int, status: StatusCode
-    ) -> None:
-        """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
-
-        At instrumentation v5 neither span reports it; at v2 both keep the ERROR shape deferrals had.
-        """
-        engine = PGTaskDurability()
-        if version == 2:
-            with pytest.warns(
-                PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
-            ):
-                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=2))
-        else:
-            instrumentation = Instrumentation()
-        agent = Agent(TestModel(), name='a', capabilities=[engine, instrumentation])
-
-        @agent.tool_plain(durable=False)
-        async def wait_once() -> str:
-            await engine.durable_sleep(0.1)
-            return 'awake'
-
-        async def body(attempt: int) -> None:
-            with pytest.raises(TaskSuspended):
-                await agent.run('hi')
-
-        await run_in_task(pgtask_db, body)
-
-        spans = capfire.exporter.exported_spans
-        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
-        run_span_id = run_span.context.span_id if run_span.context is not None else None
-        tool_span = next(
-            s
-            for s in spans
-            if s.name.startswith(('execute_tool', 'running tool'))
-            and s.parent is not None
-            and s.parent.span_id == run_span_id
-        )
-        assert tool_span.status.status_code is status
-        assert run_span.status.status_code is status
-
     async def test_run_identity_is_stable_across_attempts(self, pgtask_db: PGTaskDatabase) -> None:
         seen: list[tuple[str | None, str | None]] = []
         crash = [True]
@@ -1466,6 +1424,57 @@ class TestCodeMode:
 
 
 class TestDurableSleep:
+    @pytest.mark.parametrize('version, status', [(5, StatusCode.UNSET), (2, StatusCode.ERROR)])
+    async def test_a_suspending_attempt_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire, version: int, status: StatusCode
+    ) -> None:
+        """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
+
+        At instrumentation v5 neither span reports it; at v2 both keep the ERROR shape deferrals had.
+        """
+        engine = PGTaskDurability()
+        if version == 2:
+            with pytest.warns(
+                PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
+            ):
+                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=2))
+        else:
+            instrumentation = Instrumentation()
+        agent = Agent(TestModel(), name='a', capabilities=[engine, instrumentation])
+
+        @agent.tool_plain(durable=False)
+        async def wait_once() -> str:
+            await engine.durable_sleep(0.1)
+            return 'awake'
+
+        suspended: list[tuple[StatusCode, StatusCode]] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 2:
+                await agent.run('hi')
+                return
+            try:
+                await agent.run('hi')
+            except TaskSuspended:
+                spans = capfire.exporter.exported_spans
+                run_span = next(
+                    s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None
+                )
+                run_span_id = run_span.context.span_id if run_span.context is not None else None
+                tool_span = next(
+                    s
+                    for s in spans
+                    if s.name.startswith(('execute_tool', 'running tool'))
+                    and s.parent is not None
+                    and s.parent.span_id == run_span_id
+                )
+                suspended.append((tool_span.status.status_code, run_span.status.status_code))
+                raise
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        assert suspended == [(status, status)]
+
     async def test_wait_suspends_the_task_and_recovery_does_not_wait_again(self, pgtask_db: PGTaskDatabase) -> None:
         """Each wait between polls of a background job is a pgtask sleep, which suspends the task and keeps the job.
 
