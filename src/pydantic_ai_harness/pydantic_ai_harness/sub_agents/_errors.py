@@ -79,7 +79,7 @@ def format_reset_duration(seconds: float) -> str:
 
 
 def _model_label(exc: BaseException, model_name: str | None) -> str:
-    name = (exc.model_name if isinstance(exc, ModelAPIError) and exc.model_name else None) or model_name
+    name = model_name or (exc.model_name if isinstance(exc, ModelAPIError) and exc.model_name else None)
     return name or 'the model'
 
 

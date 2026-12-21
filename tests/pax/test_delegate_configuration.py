@@ -697,6 +697,8 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
         'openai@work:gpt-keyed',
         'openrouter:keyed-conn',
         'openrouter@default:keyed-conn',
+        'openai-codex@backup:gpt-unavailable',
+        'openai-codex@signed-in:gpt-unavailable',
     ]
 
     # With `accounts.pool` enabled and 2+ signed-in named accounts, unprofiled `openai-codex:` becomes runnable,

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
@@ -32,6 +33,7 @@ from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     ContentFilterError,
+    ModelAPIError,
     ModelAuthenticationError,
     ModelConnectionError,
     ModelContextWindowExceededError,
@@ -4956,17 +4958,18 @@ async def test_failed_subagent_classifies_provider_errors_in_report_event_and_ch
                 await settled.wait()
             await Agent(FunctionModel(parent_check), capabilities=[cap]).run('check', conversation_id='session')
 
+    pattern = re.escape(expected_summary)
+    if isinstance(exc, ModelAPIError):
+        pattern = pattern.replace(re.escape(exc.model_name or 'the model'), '.+?')
     [record] = owner.records.values()
     assert record.outcome == 'failed'
-    assert record.error_summary is not None and record.error_summary.startswith(expected_summary)
-    assert expected_summary in record.output
+    assert record.error_summary is not None and re.match(pattern, record.error_summary)
+    assert re.search(pattern, record.output)
     assert 'Action:' in record.output and expected_action in record.output
     assert 'Details:' in record.output
     event_summaries = [e.error_summary for e in observed if e.outcome != 'ok']
-    assert len(event_summaries) == 1 and event_summaries[0] is not None
-    if 'on the model' not in expected_summary:
-        assert event_summaries == [record.error_summary]
-    assert seen_check and expected_summary in seen_check[0] and 'Details:' in seen_check[0]
+    assert len(event_summaries) == 1 and event_summaries[0] is not None and re.match(pattern, event_summaries[0])
+    assert seen_check and re.search(pattern, seen_check[0]) and 'Details:' in seen_check[0]
 
 
 async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> None:

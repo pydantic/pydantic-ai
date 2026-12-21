@@ -667,12 +667,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
         options = self._model_filter_options()
-        expanded = await anyio.to_thread.run_sync(lambda: _usable_saved_models(SettingsStore(database), *options))
         configured = self._host_setting('model')
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
-        if active and _is_clean_name(active) and active not in expanded:
-            expanded.append(active)
-        return tuple(expanded) if any(name != active for name in expanded) else ()
+        names = await anyio.to_thread.run_sync(lambda: _usable_saved_models(SettingsStore(database), active, *options))
+        return tuple(names) if any(name != active for name in names) else ()
 
     def _cooldowns(self) -> ModelCooldowns | None:
         return self.host.model_cooldowns
@@ -892,23 +890,26 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
 
 def _usable_saved_models(
     store: SettingsStore,
+    active: str | None,
     pool_accounts: bool,
     listed_accounts: list[AccountSettings],
     configured_chains: dict[str, list[str]],
 ) -> list[str]:
-    """Saved models with usable credentials, plus their variants on signed-in provider profiles."""
-    saved = store.models()
-    if not saved:
-        return []
+    """Saved models, their signed-in profile variants and the active model, kept only when their credentials work."""
     from pydantic_ai_pax.models.resolver import model_has_credentials, saved_key_names
 
+    profiles = [acct for acct in configured_accounts(store) if acct.profile and acct.signed_in]
+    candidates = _expand_profile_models([name for name in store.models() if _is_clean_name(name)], profiles)
+    if active and _is_clean_name(active) and active not in candidates:
+        candidates.append(active)
+    if not candidates:
+        return []
     all_chains = {**store.chains(), **configured_chains}
     keys = saved_key_names()
-    usable = [
+    return [
         name
-        for name in saved
-        if _is_clean_name(name)
-        and model_has_credentials(
+        for name in candidates
+        if model_has_credentials(
             store,
             name,
             pool_accounts=pool_accounts,
@@ -917,8 +918,6 @@ def _usable_saved_models(
             keys=keys,
         )
     ]
-    profiles = [acct for acct in configured_accounts(store) if acct.profile and acct.signed_in]
-    return _expand_profile_models(usable, profiles)
 
 
 def _expand_profile_models(names: Sequence[str], profiles: Sequence[Account]) -> list[str]:
@@ -929,7 +928,10 @@ def _expand_profile_models(names: Sequence[str], profiles: Sequence[Account]) ->
     for acct in profiles:
         by_provider.setdefault(acct.provider, []).append(acct)
     for name in names:
-        ref = parse_model(name)
+        try:
+            ref = parse_model(name)
+        except ValueError:
+            continue
         if not ref.provider or ref.profile is not None:
             continue
         for acct in by_provider.get(ref.provider, ()):

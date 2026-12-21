@@ -58,10 +58,8 @@ class ModelCooldowns:
 
     def clear(self, model_id: str | None) -> None:
         """Clear any recorded quota cooldown for `model_id` (e.g. after a successful response)."""
-        if model_id:
-            self._resets_at.pop(model_id, None)
-            if self._store is not None:
-                self._store.clear_model_cooldown(model_id)
+        if model_id and self._resets_at.pop(model_id, None) is not None and self._store is not None:
+            self._store.clear_model_cooldown(model_id)
 
     def remaining(self, model_id: str) -> float | None:
         """Seconds remaining in `model_id`'s quota cooldown, pruning expired entries."""
