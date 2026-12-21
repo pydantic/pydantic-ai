@@ -68,14 +68,16 @@ _CLOSED_SEARCH_LIMIT = 30
 _SETTLED_CLOSES = frozenset({'not_planned', 'duplicate'})
 _RESOLVE_LEG = 'latest-versions-canary-resolve'
 _LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})-([a-z0-9-]+)')
-_SUITES = frozenset({
-    'all-extras-1',
-    'all-extras-2',
-    'all-extras-3',
-    'all-extras-4',
-    'durable-exec',
-    'harness-temporal',
-})
+LEG_SUITES = frozenset(
+    {
+        'all-extras-1',
+        'all-extras-2',
+        'all-extras-3',
+        'all-extras-4',
+        'durable-exec',
+        'harness-temporal',
+    }
+)
 # pytest's traceback location lines: `path:line: ` closing a long entry's source, `path:line: in function`
 # opening a short one, and `path:line: ExceptionName` closing the last entry of each chained traceback.
 _LOCATION = re.compile(r'^(\S+\.py):\d+: (.*)$', re.MULTILINE)
@@ -219,12 +221,12 @@ class Tracked:
         return [*markers, (self.body, self.issue.created_at)]
 
 
-def _match_leg(name: str) -> tuple[str, str] | None:
+def match_leg(name: str) -> tuple[str, str] | None:
     """Return `(python, suite)` if `name` is a recognized canary leg directory."""
     if not (match := _LEG.fullmatch(name)):
         return None
     python, suite = match.group(1), match.group(2)
-    if suite not in _SUITES:
+    if suite not in LEG_SUITES:
         return None
     return python, suite
 
@@ -247,14 +249,14 @@ def collect(reports: Path, root: Path) -> Observation:
     """Reduce every leg's uploaded report to failure signatures."""
     children = _children(reports)
     failures: dict[str, Failure] = {}
-    resolve_leg = next((leg for leg in children if leg.name == _RESOLVE_LEG), None)
-    if resolve_leg is not None:
+    legs = [(parsed[0], parsed[1], leg) for leg in children if (parsed := match_leg(leg.name)) is not None]
+    # A rerun keeps the earlier attempt's resolve report, so it speaks only when no test leg reported.
+    if not legs and (resolve_leg := next((leg for leg in children if leg.name == _RESOLVE_LEG), None)):
         for signature, _, message in _resolve_failures(resolve_leg):
             failure = failures.setdefault(signature, Failure())
             if message and message not in failure.details:
                 failure.details.append(message)
         return Observation(failures=failures, complete=False, reported=[], expected=1)
-    legs = [(parsed[0], parsed[1], leg) for leg in children if (parsed := _match_leg(leg.name)) is not None]
     totals: set[int] = set()
     suites_by_python: dict[str, set[str]] = {}
     complete = bool(legs)
@@ -288,7 +290,9 @@ def collect(reports: Path, root: Path) -> Observation:
     )
     # Every Python version must report the full sharded suite set; a missing shard or an unexpected
     # directory cannot satisfy completeness.
-    all_sharded = bool(suites_by_python) and all(suites == _SUITES for suites in suites_by_python.values())
+    all_sharded = bool(suites_by_python) and all(
+        frozenset(suites) == LEG_SUITES for suites in suites_by_python.values()
+    )
     return Observation(
         failures={signature: failures[signature] for signature in ranked},
         complete=complete and totals == {len(legs)} and all_sharded,
@@ -301,7 +305,9 @@ def _children(directory: Path) -> list[Path]:
     return sorted(directory.iterdir()) if directory.is_dir() else []
 
 
-def _leg_failures(leg: Path, python: str, label: str, outcome: LegOutcome | None, root: Path) -> list[tuple[str, str, str]]:
+def _leg_failures(
+    leg: Path, python: str, label: str, outcome: LegOutcome | None, root: Path
+) -> list[tuple[str, str, str]]:
     if outcome is None:
         return [(f'canary job on Python {python} left no readable report', '', f'leg {label}')]
     for stage, result in (('resolve', outcome.resolve), ('install', outcome.install), ('test', outcome.test)):
@@ -323,7 +329,13 @@ def _leg_failures(leg: Path, python: str, label: str, outcome: LegOutcome | None
         except (OSError, ElementTree.ParseError) as error:
             reason = _first_line(str(error))
             if not tests:
-                return [(f'pytest fails on Python {python} and leaves no readable JUnit report', '', f'leg {label}: {reason}')]
+                return [
+                    (
+                        f'pytest fails on Python {python} and leaves no readable JUnit report',
+                        '',
+                        f'leg {label}: {reason}',
+                    )
+                ]
             # A report past the read limit, as one with every test failing can be, or broken partway still
             # names the failures before that point. Each of their issues says its count stops there.
             cut = f'Python {python} ({label}) JUnit report read only in part: {reason}'
@@ -453,7 +465,7 @@ def read_moved(reports: Path) -> dict[str, list[str]]:
     """Each Python version's report of the dependencies that moved past `uv.lock`."""
     moved: dict[str, list[str]] = {}
     for leg in _children(reports):
-        if (parsed := _match_leg(leg.name)) is None:
+        if (parsed := match_leg(leg.name)) is None:
             continue
         python = parsed[0]
         if python in moved:

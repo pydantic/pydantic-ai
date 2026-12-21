@@ -192,7 +192,7 @@ def case(file: str, name: str, text: str, *, tag: str = 'failure', message: str 
     return file, name, tag, message or 'junit message', text
 
 
-SUITES = tuple(sorted(report._SUITES))
+SUITES = tuple(sorted(report.LEG_SUITES))
 TOTAL_LEGS = len(SUITES) * 2
 
 
@@ -242,7 +242,9 @@ def write_python_legs(
     """Write all six suite legs for one Python version, putting `cases`/`test` on `suite` and passing the rest."""
     for name in SUITES:
         if name == suite:
-            write_leg(reports, python, suite=name, test=test, legs=legs, pytest_exit=pytest_exit, cases=cases, moved=moved)
+            write_leg(
+                reports, python, suite=name, test=test, legs=legs, pytest_exit=pytest_exit, cases=cases, moved=moved
+            )
         else:
             write_leg(reports, python, suite=name, test='success', legs=legs, moved=moved)
 
@@ -413,6 +415,14 @@ def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
     )
     assert list(report.collect(after_resolve, root).failures) == ['canary resolve job fails after its resolve step']
 
+    rerun = tmp_path / 'resolve-rerun'
+    shutil.copytree(reports / 'latest-versions-canary-resolve', rerun / 'latest-versions-canary-resolve')
+    write_python_legs(
+        rerun, '3.11', cases=[case('tests/models/test_model_settings_support.py', 'test_wire', assertion_text(1180))]
+    )
+    write_python_legs(rerun, '3.15', test='success')
+    assert list(report.collect(rerun, root).failures) == [SETTINGS]
+
     reports = tmp_path / 'more'
     write_leg(reports, '3.11', suite='all-extras-1', install='failure', test='skipped')
     write_leg(reports, '3.12', suite='all-extras-2', test='cancelled')
@@ -429,7 +439,9 @@ def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
         'pytest fails on Python 3.14 with no failing test reported',
         'test step times out or is cancelled on Python 3.12',
     ]
-    assert observation.failures['test step times out or is cancelled on Python 3.12'].details == ['leg 3.12-all-extras-2']
+    assert observation.failures['test step times out or is cancelled on Python 3.12'].details == [
+        'leg 3.12-all-extras-2'
+    ]
     assert observation.failures['install fails on Python 3.11'].details == ['leg 3.11-all-extras-1']
     assert not observation.complete
 
@@ -501,7 +513,9 @@ def test_a_report_cut_short_names_the_failures_before_the_cut(
         UNION: ['3.11', '3.15']
     }
     limit_reason, parse_reason = observation.failures[UNION].details
-    assert limit_reason == f'Python 3.11 (3.11-all-extras-1) JUnit report read only in part: junit.xml exceeds {cut} bytes'
+    assert (
+        limit_reason == f'Python 3.11 (3.11-all-extras-1) JUnit report read only in part: junit.xml exceeds {cut} bytes'
+    )
     assert parse_reason.startswith('Python 3.15 (3.15-all-extras-1) JUnit report read only in part: no element found')
     assert not observation.complete
 
@@ -542,6 +556,13 @@ class _Step(BaseModel):
     settings: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
 
 
+class _Matrix(BaseModel):
+    python_version: list[str] = Field(alias='python-version')
+    suite: list[str]
+    shard: list[str]
+    exclude: list[dict[str, str]] = Field(default_factory=list[dict[str, str]])
+
+
 class _Strategy(BaseModel):
     matrix: dict[str, object] = Field(default_factory=dict[str, object])
 
@@ -574,22 +595,15 @@ def _step(path: Path, job: str, action: str) -> tuple[_Job, _Step]:
 def _canary_matrix_entries(job: _Job) -> list[tuple[str, str, str]]:
     """Each `(python, suite, shard)` entry declared by `latest-versions-canary.yml`'s strategy matrix."""
     assert job.strategy is not None
-    matrix = job.strategy.matrix
-    pythons = matrix['python-version']
-    suites = matrix['suite']
-    shards = matrix['shard']
-    excludes = matrix.get('exclude', [])
-    assert isinstance(pythons, list) and isinstance(suites, list) and isinstance(shards, list)
-    assert isinstance(excludes, list)
-    excluded = {(entry.get('suite'), entry.get('shard')) for entry in excludes if isinstance(entry, dict)}
-    entries: list[tuple[str, str, str]] = []
-    for python in pythons:
-        for suite in suites:
-            for shard in shards:
-                if (suite, shard) in excluded:
-                    continue
-                entries.append((str(python), str(suite), str(shard)))
-    return entries
+    matrix = _Matrix.model_validate(job.strategy.matrix)
+    excluded = {(entry.get('suite'), entry.get('shard')) for entry in matrix.exclude}
+    return [
+        (python, suite, shard)
+        for python in matrix.python_version
+        for suite in matrix.suite
+        for shard in matrix.shard
+        if (suite, shard) not in excluded
+    ]
 
 
 def _render_report_name(template: str, python: str, suite: str, shard: str) -> str:
@@ -597,7 +611,9 @@ def _render_report_name(template: str, python: str, suite: str, shard: str) -> s
     rendered = template.strip()
     rendered = rendered.replace('${{ matrix.python-version }}', python)
     rendered = rendered.replace('${{ matrix.suite }}', suite)
-    shard_expr = re.compile(r"\$\{\{\s*matrix\.suite == 'all-extras' && format\('-\{0\}', matrix\.shard\) \|\| ''\s*\}\}")
+    shard_expr = re.compile(
+        r"\$\{\{\s*matrix\.suite == 'all-extras' && format\('-\{0\}', matrix\.shard\) \|\| ''\s*\}\}"
+    )
     rendered, count = shard_expr.subn(f'-{shard}' if suite == 'all-extras' else '', rendered)
     assert count == 1, f'unexpected REPORT_NAME template: {template!r}'
     assert '${{' not in rendered, f'unresolved expression in REPORT_NAME: {rendered!r}'
@@ -626,7 +642,7 @@ def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: 
         label = f'{len(subset)}-legs'
         reports = tmp_path / label / 'reports'
         for python, name in subset:
-            parsed = report._match_leg(name)
+            parsed = report.match_leg(name)
             assert parsed is not None
             _, suite = parsed
             # The leg's `canary-report/`.
@@ -663,7 +679,7 @@ def test_unexpected_leg_cannot_stand_in_for_a_missing_shard(tmp_path: Path, root
     for bogus_dir in ('latest-versions-canary-3.15-bogus', 'latest-versions-canary-3.15'):
         reports = tmp_path / bogus_dir
         for python, name in all_names[:-1]:
-            parsed = report._match_leg(name)
+            parsed = report.match_leg(name)
             assert parsed is not None
             write_leg(reports, python, suite=parsed[1], test='success', legs=len(all_names))
         bogus = reports / bogus_dir
@@ -689,14 +705,18 @@ def test_canary_resolves_once_and_splits_suites_and_shards_without_dropping_test
     assert workflow.permissions == {'contents': 'read'}
     resolve_job = workflow.jobs['resolve']
     lock_uploads = [
-        step for step in resolve_job.steps if step.uses.startswith('actions/upload-artifact@') and step.settings['name'] == 'canary-resolved-lock'
+        step
+        for step in resolve_job.steps
+        if step.uses.startswith('actions/upload-artifact@') and step.settings['name'] == 'canary-resolved-lock'
     ]
     assert len(lock_uploads) == 1
 
     job = workflow.jobs['latest-versions']
     assert job.needs == 'resolve'
     lock_downloads = [
-        step for step in job.steps if step.uses.startswith('actions/download-artifact@') and step.settings['name'] == 'canary-resolved-lock'
+        step
+        for step in job.steps
+        if step.uses.startswith('actions/download-artifact@') and step.settings['name'] == 'canary-resolved-lock'
     ]
     assert len(lock_downloads) == 1
     install_step = next(step for step in job.steps if 'uv sync' in step.run)

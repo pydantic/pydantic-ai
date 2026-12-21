@@ -284,7 +284,7 @@ jobs:
       # re-locking, and without the `pydantic-ai-harness` pin `make install` adds for pyright.
       - name: Install
         id: install
-        run: uv sync --frozen --all-extras --all-packages
+        run: uv sync --frozen --all-extras --all-packages ${{ matrix.suite != 'all-extras' && '--no-extra sentence-transformers' || '' }}
 
       # So a red run's log answers "which upgrade did this" without a bisect. The package list
       # is read off the installed metadata for `pydantic-ai-slim`, base requirements and extras
@@ -412,7 +412,8 @@ jobs:
             uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
               --junit-xml="$junit" -o junit_family=xunit1 -m temporal "${temporal_modules[@]}" || status=$?
           else
-            python3 .github/scripts/shard_durations.py select --durations "${RUNNER_TEMP}/no-durations.json" \
+            # No `actions: read` to fetch `ci.yml`'s durations baseline, so a missing file splits by module size.
+            python3 .github/scripts/shard_durations.py select --durations "${RUNNER_TEMP}/split-by-size.json" \
               --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "${RUNNER_TEMP}/shard-args.txt"
             mapfile -t shard_args < "${RUNNER_TEMP}/shard-args.txt"
             uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
