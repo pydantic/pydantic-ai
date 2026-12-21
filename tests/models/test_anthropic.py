@@ -7075,6 +7075,47 @@ async def test_anthropic_schema_enforcement_failed_maps_to_error_streaming(allow
     assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
 
 
+async def test_anthropic_schema_enforcement_failed_output_is_retried(allow_model_requests: None):
+    """A structured run whose first response ends `schema_enforcement_failed` retries and never returns the broken output.
+
+    The `error` finish still goes through the normal output validation, so the invalid JSON is a retry
+    prompt like any other invalid output, and the run only returns the second, valid response.
+    """
+
+    class Answer(BaseModel):
+        x: int
+
+    failed = BetaMessage.model_construct(
+        id='msg_schema_failed',
+        content=[BetaTextBlock(text='{"x": }', type='text')],
+        model='claude-opus-5-6',
+        role='assistant',
+        stop_reason='schema_enforcement_failed',
+        stop_sequence=None,
+        type='message',
+        usage=BetaUsage(input_tokens=8, output_tokens=0),
+    )
+    valid = completion_message(
+        [BetaTextBlock(text='{"x": 1}', type='text')], BetaUsage(input_tokens=8, output_tokens=10)
+    )
+    mock_client = MockAnthropic.create_mock([failed, valid])
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(m, output_type=Answer)
+
+    result = await agent.run('give me an x')
+
+    assert result.output == Answer(x=1)
+    assert [type(m).__name__ for m in result.all_messages()] == [
+        'ModelRequest',
+        'ModelResponse',
+        'ModelRequest',
+        'ModelResponse',
+    ]
+    first = message(result.all_messages(), ModelResponse, index=1)
+    assert first.finish_reason == 'error'
+    assert first.provider_details == {'finish_reason': 'schema_enforcement_failed'}
+
+
 @pytest.mark.parametrize(
     'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
 )

@@ -559,6 +559,8 @@ LatestAnthropicModelNames = Literal[
     'claude-sonnet-5-6',
     'claude-sonnet-5-5',
     'claude-haiku-5-5',
+    'claude-opus-4-8',
+    'claude-sonnet-4-6',
     'claude-haiku-4-5',
 ]
 """Latest Anthropic models: per line, the newest model of the newest generation and of the previous one."""
