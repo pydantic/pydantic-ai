@@ -2661,13 +2661,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self.turning = False
             self.live_session.changed()
-        # Messages or task reports that came too late for a completed run start the next; after a failed or
-        # interrupted one they wait.
-        if ended.outcome == 'completed':
-            if self.session.peer_input.pending and self.session.reads_peer_input:
-                self.wake()
-            elif self.session.delegations is not None:
-                self.tasks.wake_if_waiting()
+        # Messages that came too late for a completed run start the next; after a failed or interrupted one they wait.
+        if ended.outcome == 'completed' and self.session.peer_input.pending and self.session.reads_peer_input:
+            self.wake()
         return ended
 
     async def _run_turn(
