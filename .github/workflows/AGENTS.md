@@ -28,10 +28,13 @@ Reason about such a change by reading the diff.
 an onboarded workflow against it at job start, and runs the locked commit of each action. `v1`'s
 lockfile covers the `v1` copies that run, listed above. `main`'s lockfile covers the rest.
 
+Not to be confused with `.github/aw/actions-lock.json`, gh-aw's own pin store, a separate file that
+`gh aw compile` writes.
+
 - When a change adds, removes or re-pins an action, or adds or removes a workflow, run
   `gh actions-lock --no-narrow` in the same change. That includes a backport and a `gh aw compile`.
   Without `--no-narrow` the tool rewrites each SHA pin to a tag.
-- Run it through `gh` with the extension at `v0.5.1`, the version that wrote this lockfile.
+- Install it with `gh extension install github/gh-actions-lock --pin v0.5.1` and run it through `gh`.
 - Keep the SHA pins in the workflow files. The lockfile adds to them.
 
 # Naming
@@ -91,6 +94,9 @@ The `pydantic-ai-*` workflows in this directory are [agentic workflows](https://
   ```
   gh aw compile
   ```
+
+  When the compile changes an action pin, also run `gh actions-lock --no-narrow` in the same change:
+  see [`actions.lock`](#actionslock-pins-every-action-a-workflow-runs).
 
 - **Recompilation is required for anything the lock bakes in:** a source's frontmatter (`on:` triggers, `permissions`, `tools`, `safe-outputs`, jobs, path/`detect` filters) and its `imports:` shared fragments (`shared/*.md`) are inlined into the lock at compile time.
 - **Exception — runtime-resolved prompts need no recompile.** Agent prompts under `shared/prompts/` are fetched at run time (via the `fetch-dynamic-prompt` action / a Logfire-managed variable), not baked into the lock, so editing one takes effect on the next run without recompiling.
