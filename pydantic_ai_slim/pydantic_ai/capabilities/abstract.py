@@ -15,7 +15,7 @@ from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
-from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
+from pydantic_ai._held_edit import HeldEdit
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -399,9 +399,9 @@ async def _process_history_held(
     held = _held_to_ceiling(ctx, 'process_history')
     if held is None:
         return await capability.process_history(ctx, messages)
-    snapshot = snapshot_messages(messages)
+    edit = HeldEdit.of_messages(held, messages)
     processed = await capability.process_history(ctx, messages)
-    hold_added_messages(processed, snapshot, *held)
+    edit.commit(processed)
     return processed
 
 

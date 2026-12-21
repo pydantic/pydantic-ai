@@ -14,16 +14,9 @@ from pydantic import ValidationError
 from typing_extensions import TypeIs
 
 from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
-from pydantic_ai._enqueue import (
-    MessagesSnapshot,
-    PendingMessageQueue,
-    copy_said,
-    hold_added_messages,
-    hold_feedback,
-    says_the_same,
-    snapshot_messages,
-)
-from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring
+from pydantic_ai._enqueue import PendingMessageQueue, copy_said, hold_feedback, says_the_same
+from pydantic_ai._held_edit import HeldEdit, commit_edit, held_edit, open_edit
+from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
@@ -988,14 +981,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     continue
                 held = _held_to_ceiling(cap_ctx, 'on_node_run_error')
                 # What it appends to the run's history stays there, whether it recovers or raises.
-                history = _RunHistory.held_by(cap_ctx, held)
+                edit = open_edit(cap_ctx, held)
                 try:
                     recovered = await capability.on_node_run_error(cap_ctx, node=node, error=error)
                 except Exception as new_error:
-                    _hold_added_to(history)
+                    commit_edit(edit)
                     error = new_error
                     continue
-                _hold_added_to(history)
+                commit_edit(edit)
                 return recovered
             raise error
         finally:
@@ -1119,7 +1112,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 said = _what_it_says(error, copy=True) if held is not None else None
                 # What it appends to the run's history stays there when it raises: a retry starts from it, and a run
                 # driven by `iter` keeps it.
-                history = _RunHistory.held_by(cap_ctx, held)
+                edit = open_edit(cap_ctx, held)
                 try:
                     recovered = await capability.on_model_request_error(
                         cap_ctx, request_context=request_context, error=error
@@ -1128,14 +1121,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     # Control flow, not a replacement error: a capability asking for another attempt has
                     # answered for the whole chain. Handing it to the next capability as `error` would let
                     # an outer one recover from — or re-wrap — the request for another attempt.
-                    _hold_added_to(history)
+                    commit_edit(edit)
                     raise
                 except Exception as new_error:
-                    _hold_added_to(history)
+                    commit_edit(edit)
                     _hold_raised_from_error_hook(held, new_error, handed=error, said=said)
                     error = new_error
                     continue
-                _hold_added_to(history)
+                commit_edit(edit)
                 if held is not None:
                     raise _writes_model_turn(held, 'return a response from `on_model_request_error`')
                 return recovered
@@ -1502,12 +1495,12 @@ def _make_run_wrap(
 ) -> Callable[[], Awaitable[AgentRunResult[Any]]]:
     async def wrapped() -> AgentRunResult[Any]:
         cap_ctx = _ctx_for_cap(cap, ctx)
-        with _run_hook_held('wrap_run', cap, cap_ctx) as history:
-            if history is None:
+        with _run_hook_held('wrap_run', cap, cap_ctx) as edit:
+            if edit is None:
                 return await cap.wrap_run(cap_ctx, handler=inner)
 
             async def handler() -> AgentRunResult[Any]:
-                with history.handing_on_the_run():
+                with edit.handing_on_the_run():
                     return await inner()
 
             return await cap.wrap_run(cap_ctx, handler=handler)
@@ -1525,7 +1518,7 @@ def _make_model_request_wrap(
         held = _held_to_ceiling(cap_ctx, 'wrap_model_request')
         if held is None:
             return await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=inner)
-        handler = _HeldHandler(held, inner, request_context, _RunHistory.of(cap_ctx, held))
+        handler = _HeldHandler(held, inner, request_context, HeldEdit.of(cap_ctx, held, request_context.messages))
         try:
             response = await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=handler)
         except SkipModelRequest as e:
@@ -1568,17 +1561,16 @@ class _HeldHandler:
         held: tuple[str, Authority],
         inner: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
         request_context: ModelRequestContext,
-        history: _RunHistory,
+        edit: HeldEdit,
     ) -> None:
         self._held = held
         self._inner = inner
         self._received = request_context
-        # The run's history, `ctx.messages`, as it was before the capability ran, then after the handler last returned.
-        self._history = history
+        # What the request's messages and the run's history, `ctx.messages`, said before the capability ran, then after
+        # the handler last returned or raised.
+        self._edit = edit
         # The request context last handed to the handler, whose messages the run keeps.
         self._sent: ModelRequestContext | None = None
-        # What the messages said before the capability ran, then after the handler last returned or raised.
-        self._snapshot = snapshot_messages(request_context.messages)
         self._instructions = _InstructionsSaid.of(request_context)
         # Each response with a copy of it, so a change made to it in place isn't taken for the handler's.
         self.returned: list[tuple[ModelResponse, ModelResponse]] = []
@@ -1598,8 +1590,7 @@ class _HeldHandler:
             )
         # Set before anything can raise or wait, so a concurrent call, or one after an error, is refused too.
         self._called = True
-        hold_added_messages(request_context.messages, self._snapshot, *self._held)
-        self._history.hold_added(request_context.messages)
+        self._edit.commit(request_context.messages)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
         self._sent = request_context
         try:
@@ -1609,8 +1600,7 @@ class _HeldHandler:
             raise
         finally:
             # What the model, or an inner capability, did to the messages isn't this capability's.
-            self._snapshot = snapshot_messages(self._messages(request_context))
-            self._history.snapshot_again()
+            self._edit.reopen(self._messages(request_context))
         self.returned.append((response, copy_said(response)))
         return response
 
@@ -1628,13 +1618,10 @@ class _HeldHandler:
         Without a call to the handler, which a retry it raises skips, the request's instructions are checked too.
         """
         if self._sent is None:
-            hold_added_messages(request_context.messages, self._snapshot, *self._held)
-            self._history.hold_added(request_context.messages)
+            self._edit.commit(request_context.messages)
             _check_instructions_unchanged(self._held, self._instructions, request_context)
         else:
-            messages = self._messages(self._sent)
-            hold_added_messages(messages, self._snapshot, *self._held)
-            self._history.hold_added(messages)
+            self._edit.commit(self._messages(self._sent))
 
     def handed_on(self, error: BaseException) -> bool:
         """Whether `error` is one the handler raised, unchanged."""
@@ -1671,14 +1658,14 @@ def _make_node_run_wrap(
         node: _agent_graph.AgentNode[AgentDepsT, Any],
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         cap_ctx = _ctx_for_cap(cap, ctx)
-        with _run_hook_held('wrap_node_run', cap, cap_ctx) as history:
-            if history is None:
+        with _run_hook_held('wrap_node_run', cap, cap_ctx) as edit:
+            if edit is None:
                 return await cap.wrap_node_run(cap_ctx, node=node, handler=inner)
 
             async def handler(
                 node: _agent_graph.AgentNode[AgentDepsT, Any],
             ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
-                with history.handing_on():
+                with edit.handing_on():
                     return await inner(node)
 
             return await cap.wrap_node_run(cap_ctx, node=node, handler=handler)
@@ -2065,115 +2052,22 @@ def _capability_active(capability: AbstractCapability[AgentDepsT], ctx: RunConte
     return capability.id is not None and ctx._is_deferred_capability_dispatch_active(capability.id)  # pyright: ignore[reportPrivateUsage]
 
 
-@dataclass
-class _RunHistory:
-    """The run's history as it was before a capability below `'operator'` ran a hook, to hold what the hook added to it.
-
-    A hook's `ctx.messages` is the history list itself, as is the one `before_model_request`'s deprecated mirroring
-    appends to, so a message added there is stored with the run and sent from then on.
-    """
-
-    history: list[ModelMessage]
-    snapshot: MessagesSnapshot
-    # The capability that runs the hook, and its ceiling.
-    held: tuple[str, Authority]
-    # Set once `wrap_run`'s handler returns: its `ctx.messages` is then the history the run started from, which the run
-    # has replaced, so nothing appended there is stored or held.
-    closed: bool = False
-
-    @classmethod
-    def of(
-        cls,
-        cap_ctx: RunContext[Any],
-        held: tuple[str, Authority],
-        messages: list[ModelMessage] | None = None,
-        snapshot: MessagesSnapshot | None = None,
-    ) -> _RunHistory:
-        """The history `messages`, a `before_model_request` hook's, mirror their appends to, or else `cap_ctx`'s.
-
-        `snapshot`, of `messages` as they are now, is shared when the history holds the very same messages in the same
-        order: a snapshot only records what its messages say, so it's then the history's too.
-        """
-        history = messages.mirrored if isinstance(messages, HistoryMirroringMessages) else None
-        history = cap_ctx.messages if history is None else history
-        if snapshot is None or messages is None or not _holds_the_same(history, messages):
-            snapshot = snapshot_messages(history)
-        return cls(history, snapshot, held)
-
-    @classmethod
-    def held_by(cls, cap_ctx: RunContext[Any], held: tuple[str, Authority] | None) -> _RunHistory | None:
-        """`cap_ctx`'s history, for a hook of a capability `held` below `'operator'`, or `None` at `'operator'`."""
-        return None if held is None else cls.of(cap_ctx, held)
-
-    def hold_added(self, checked: Sequence[ModelMessage] = ()) -> None:
-        """Hold what the hook added to the history or changed in it in place, but in `checked`, the request's messages.
-
-        Those are held already, as the request's.
-        """
-        if self.closed:
-            return
-        in_checked = {id(message) for message in checked}
-        hold_added_messages(
-            [message for message in self.history if id(message) not in in_checked], self.snapshot, *self.held
-        )
-
-    def snapshot_again(self) -> None:
-        """Take the history as it stands now, so what a handler added to it isn't taken for the hook's."""
-        self.snapshot = snapshot_messages(self.history)
-
-    @contextmanager
-    def handing_on(self) -> Generator[None]:
-        """Around a wrap hook's handler: hold what the hook added before calling it, and not what the handler added."""
-        self.hold_added()
-        try:
-            yield
-        finally:
-            self.snapshot_again()
-
-    @contextmanager
-    def handing_on_the_run(self) -> Generator[None]:
-        """Around `wrap_run`'s handler: hold what the hook added before calling it, and nothing after it returns.
-
-        By then the hook's `ctx.messages` is the history the run started from, which the run has replaced, as at
-        `after_run`: a message added to it isn't stored or sent.
-        """
-        self.hold_added()
-        try:
-            yield
-        finally:
-            self.closed = True
-
-
-def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMessage]) -> bool:
-    """Whether `history` holds the very messages `messages` does, in the same order."""
-    return len(history) == len(messages) and all(a is b for a, b in zip(history, messages))
-
-
 @contextmanager
 def _run_hook_held(
     hook: _RunHook, capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT]
-) -> Generator[_RunHistory | None]:
+) -> Generator[HeldEdit | None]:
     """Around `capability`'s run or node `hook`: hold what it adds to the run's history when it's below `'operator'`.
 
     `ctx.messages` is the history list itself, so what the hook appends there is stored with the run and sent from then
     on. The whole history is compared, as for the model request hooks: these hooks run between the run's steps, where
-    the framework adds nothing to it but in a wrap hook's handler, which `_RunHistory.handing_on` leaves out. A tool
+    the framework adds nothing to it but in a wrap hook's handler, which `HeldEdit.handing_on` leaves out. A tool
     call `BackgroundTools` keeps running meanwhile hands its result to `ctx.enqueue`, which the run adds to the history
     itself; only a tool hook in that call that appends to `ctx.messages` would have its message taken for this hook's.
-    Yields the history, for the handler, or `None` when nothing is held.
+    Yields the edit, for the handler, or `None` when nothing is held.
     """
     held = _held_to_ceiling(cap_ctx, hook)
-    if held is None or not _overrides_hook(capability, hook):
-        yield None
-        return
-    history = _RunHistory.of(cap_ctx, held)
-    try:
-        yield history
-    except Exception:
-        # The run can recover from the error, and one driven by `iter` keeps the history the hook appended to.
-        history.hold_added()
-        raise
-    history.hold_added()
+    with held_edit(cap_ctx, held if held is not None and _overrides_hook(capability, hook) else None) as edit:
+        yield edit
 
 
 def _overrides_hook(capability: AbstractCapability[Any], hook: _HeldHook) -> bool:
@@ -2185,12 +2079,6 @@ def _overrides_hook(capability: AbstractCapability[Any], hook: _HeldHook) -> boo
         own = getattr(type(capability), hook) is not getattr(WrapperCapability, hook)
         return own or _overrides_hook(capability.wrapped, hook)
     return getattr(type(capability), hook) is not getattr(AbstractCapability, hook)
-
-
-def _hold_added_to(history: _RunHistory | None) -> None:
-    """Hold what an error hook added to the run's history, when it's held: `history` is `None` at `'operator'`."""
-    if history is not None:
-        history.hold_added()
 
 
 async def _request_hook_held(
@@ -2208,14 +2096,8 @@ async def _request_hook_held(
     run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
     if held is None or not _overrides_hook(capability, hook):
         return await run_hook(cap_ctx, request_context)
-    snapshot = snapshot_messages(request_context.messages)
-    history = _RunHistory.of(cap_ctx, held, request_context.messages, snapshot)
+    edit = HeldEdit.of(cap_ctx, held, request_context.messages)
     instructions = _InstructionsSaid.of(request_context)
-
-    def hold_added() -> None:
-        hold_added_messages(request_context.messages, snapshot, *held)
-        history.hold_added(request_context.messages)
-
     try:
         request_context = await run_hook(cap_ctx, request_context)
     except SkipModelRequest as e:
@@ -2223,20 +2105,20 @@ async def _request_hook_held(
     except RetryModelRequest:
         # The retry starts from the history the hook edited in place, so what it changed is checked as when it returns:
         # an edited `ModelResponse` can't be carried into the next attempt as the model's own turn.
-        hold_added()
+        edit.commit(request_context.messages)
         _check_instructions_unchanged(held, instructions, request_context)
         raise
     except ModelRetry as e:
         # What it added is already in the history the deprecated mirroring appends to, and the retry keeps it.
-        hold_added()
+        edit.commit(request_context.messages)
         _check_instructions_unchanged(held, instructions, request_context)
         hold_feedback(e, held)
         raise
     except Exception:
         # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
-        hold_added()
+        edit.commit(request_context.messages)
         raise
-    hold_added()
+    edit.commit(request_context.messages)
     _check_instructions_unchanged(held, instructions, request_context)
     return request_context
 
@@ -2449,32 +2331,26 @@ async def _after_model_request_held(
     if held is None or type(capability).after_model_request is AbstractCapability.after_model_request:
         return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     said = copy_said(response)
-    snapshot = snapshot_messages(request_context.messages)
-    history = _RunHistory.of(cap_ctx, held)
-
-    def hold_added() -> None:
-        hold_added_messages(request_context.messages, snapshot, *held)
-        history.hold_added(request_context.messages)
-
+    edit = HeldEdit.of(cap_ctx, held, request_context.messages)
     try:
         returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
     except RetryModelRequest:
         # The next attempt starts from the request's messages as the hook left them.
-        hold_added()
+        edit.commit(request_context.messages)
         raise
     except ModelRetry as e:
         # The retry keeps the request and the response in history, so it can't have changed either.
-        hold_added()
+        edit.commit(request_context.messages)
         _check_handler_responses_unchanged(held, [(response, said)], 'in `after_model_request`')
         hold_feedback(e, held)
         raise
     except Exception:
         # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
-        hold_added()
+        edit.commit(request_context.messages)
         raise
-    hold_added()
+    edit.commit(request_context.messages)
     # A durable hook's return comes back through its engine as a new object, so what the model reads is compared.
     if returned is not response and not says_the_same(returned, said):
         raise _writes_model_turn(held, 'return a different response from `after_model_request`')
