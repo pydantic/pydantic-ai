@@ -621,6 +621,8 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
     store.save_model_settings('openrouter:keyed-conn', {'api_key': 'OR_KEY'})
     store.save_model_settings('openai-compatible:keyed-no-conn', {'api_key': 'OR_KEY'})
     store.save_model_settings('openai-compatible:keyed-url', {'api_key': 'OR_KEY', 'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('openai-codex@*:gpt-pooled-keyed', {'api_key': 'WORK_KEY'})
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
     for name in (
         'fixture:active',
         'fixture:other',
@@ -631,6 +633,9 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
         'openai-codex@signed-out:gpt-nope',
         'openai-codex@signed-in:gpt-ok',
         'openai-codex@*:gpt-pooled-ok',
+        'openai-codex@*:gpt-pooled-keyed',
+        'claude-code@work:sonnet',
+        'claude-code@home:sonnet',
         'github-copilot:claude-sonnet-4',
         'github-copilot@*:claude-sonnet-4',
         'openrouter:missing-conn',
@@ -679,6 +684,7 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
     assert await offered_enum() == [
         'bare-alias',
         'chain:live',
+        'claude-code@work:sonnet',
         'fixture:active',
         'fixture:other',
         'openai-codex@*:gpt-pooled-ok',
@@ -733,6 +739,9 @@ def test_delegate_model_credentials_fail_closed(monkeypatch: pytest.MonkeyPatch,
     """
     store = SettingsStore(tmp_path / 'config.db')
     store.save_model_settings('openai@work:gpt-keyed', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'openai@work:gpt-keyed')
+    api_keys.save_key(name='WORK_KEY', value='work')
+    assert model_has_credentials(store, 'openai@work:gpt-keyed')
     assert not model_has_credentials(store, 'chain:empty', chains={'empty': []})
 
     chains = {'pair': ['fixture:a', 'fixture:b']}
