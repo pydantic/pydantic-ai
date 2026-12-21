@@ -333,7 +333,7 @@ _ACCEPTANCE_RECEIPT = re.compile(
 )
 
 
-def reject_acceptance_receipt(task: str, *, has_task_control: bool) -> None:
+def reject_acceptance_receipt(task: str, *, has_task_control: bool, owner: DelegationTasks | None = None) -> None:
     """Raise `ModelRetry` when `task` is, or consists mostly of, a background acceptance receipt."""
     matches = list(_ACCEPTANCE_RECEIPT.finditer(task))
     if not matches:
@@ -342,11 +342,22 @@ def reject_acceptance_receipt(task: str, *, has_task_control: bool) -> None:
     total = len(''.join(task.split()))
     if matched * 3 >= total * 2:
         receipt_id = matches[0].group('task_id')
-        inspect = ' inspect it with `check_task`,' if has_task_control else ''
+        record = owner.records.get(receipt_id) if owner is not None else None
+        resumable = record is not None and record.resumable
+        actions = [f'Wait for task {receipt_id!r} to report']
+        if has_task_control:
+            actions.append('inspect it with `check_task`')
+        if resumable:
+            actions.append(f'resume it with `resume={receipt_id!r}` and new instructions once it settles')
+        if len(actions) == 1:
+            next_steps = f'{actions[0]}.'
+        elif len(actions) == 2:
+            next_steps = f'{actions[0]}, or {actions[1]}.'
+        else:
+            next_steps = f'{actions[0]}, {actions[1]}, or {actions[2]}.'
         raise ModelRetry(
             f'Refused: `task` is an acceptance receipt for background task {receipt_id!r}, not its result or '
-            f'new task instructions. Wait for task {receipt_id!r} to report,{inspect} or '
-            f'resume it with `resume={receipt_id!r}` once it settles.'
+            f'new task instructions. {next_steps}'
         )
 
 
@@ -1208,11 +1219,13 @@ class DelegationTasks:
 
     @staticmethod
     def _receipt(record: DelegationTask) -> str:
-        return (
+        base = (
             f'Task {record.id} is running in the background. {_RECEIPT_NOT_A_RESULT} '
-            f'{_RECEIPT_NO_CLAIM} {_RECEIPT_DELIVERY} '
-            f'{_RECEIPT_RESUME_PREFIX}{record.id!r}{_RECEIPT_RESUME_SUFFIX}'
+            f'{_RECEIPT_NO_CLAIM} {_RECEIPT_DELIVERY}'
         )
+        if not record.resumable:
+            return base
+        return f'{base} {_RECEIPT_RESUME_PREFIX}{record.id!r}{_RECEIPT_RESUME_SUFFIX}'
 
     def background(self, task_id: str) -> None:
         """Release the foreground delegate tool while its child continues."""

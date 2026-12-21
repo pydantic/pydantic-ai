@@ -1126,8 +1126,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 On resume, omit it to keep the saved directory, or supply the same resolved directory.
         """
         self._check_child_workflow(ctx)
-        reject_acceptance_receipt(task, has_task_control=self._task_control is not None)
         owner = DelegationTasks.current()
+        reject_acceptance_receipt(task, has_task_control=self._task_control is not None, owner=owner)
         if owner is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         elif background or resume is not None:

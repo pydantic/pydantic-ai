@@ -2605,6 +2605,14 @@ async def test_delegating_an_acceptance_receipt_is_refused_without_starting_or_c
         task_control=TaskControl() if task_control else None,
     )
     async with owner.opened():
+        owner.records[prior_id] = DelegationTask(
+            id=prior_id,
+            agent_name='worker',
+            prompt='prior work',
+            conversation_id='parent',
+            background=True,
+            status='running',
+        )
         with owner.bind():
             agent: Agent[object, str] = Agent(FunctionModel(parent_fn), capabilities=[capability])
             result = await agent.run('go', conversation_id='parent')
@@ -2619,19 +2627,72 @@ async def test_delegating_an_acceptance_receipt_is_refused_without_starting_or_c
         False: snapshot(
             "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
             "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
-            "or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` once it settles."
+            "or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` and new instructions once it settles."
         ),
         True: snapshot(
             "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
             "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
-            "inspect it with `check_task`, or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` once it "
-            'settles.'
+            "inspect it with `check_task`, or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` and new "
+            'instructions once it settles.'
         ),
     }
     assert retries == [expected[task_control]]
     assert child_calls == 1
-    assert len(owner.records) == 1
-    assert next(iter(owner.records.values())).prompt == 'Inspect the module.'
+    assert len(owner.records) == 2
+    assert any(record.prompt == 'Inspect the module.' for record in owner.records.values())
+
+
+async def test_one_shot_background_receipt_and_refusal_omit_resume_hint() -> None:
+    """A non-resumable background task's receipt and receipt-as-prompt refusal omit `resume=...` guidance.
+
+    Not a VCR test: exercises local delegation receipt formatting and refusal with deterministic function models.
+    """
+    release = anyio.Event()
+    receipts: list[str] = []
+
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        await release.wait()
+        yield 'one-shot done'
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    step = 0
+
+    def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'Run once', 'background': True})]
+            )
+        if step == 2:
+            last = messages[-1]
+            assert isinstance(last, ModelRequest)
+            receipt = next(str(part.content) for part in last.parts if isinstance(part, ToolReturnPart))
+            receipts.append(receipt)
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': receipt})])
+        release.set()
+        return ModelResponse(parts=[TextPart('done')])
+
+    owner = DelegationTasks()
+    capability = SubAgents(agents=[SubAgent(child, resumable=False)], agent_folders=None)
+    async with owner.opened():
+        with owner.bind():
+            agent: Agent[object, str] = Agent(FunctionModel(parent_fn), capabilities=[capability])
+            result = await agent.run('go', conversation_id='parent')
+
+    assert len(receipts) == 1
+    assert 'This is an acceptance receipt, not a result.' in receipts[0]
+    assert 'resume=' not in receipts[0]
+    retries = [
+        str(part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    assert len(retries) == 1
+    assert 'resume=' not in retries[0]
+    assert 'check_task' not in retries[0]
+    assert 'Wait for task' in retries[0]
 
 
 async def test_delegating_a_real_instruction_that_quotes_a_receipt_still_runs() -> None:
