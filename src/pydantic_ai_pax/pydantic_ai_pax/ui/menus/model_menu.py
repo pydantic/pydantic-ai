@@ -39,7 +39,13 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_NAME, display_label_problem, model_label, request_overrides
+from pydantic_ai_pax.ui.menus.model_identity import (
+    DISPLAY_LABEL_ROW,
+    DISPLAY_NAME,
+    display_label_problem,
+    model_label,
+    request_overrides,
+)
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -84,14 +90,7 @@ class ModelSettingsSource:
         """Every form field with its description and any fixed choices."""
         rows: list[FieldRow] = []
         if chain_name(self.model) is None:
-            rows.append(
-                FieldRow(
-                    key=DISPLAY_NAME,
-                    label='Display label',
-                    description='A label in model menus. Requests still use the provider model ID. Leave empty to use the ID.',
-                    default='',
-                )
-            )
+            rows.append(DISPLAY_LABEL_ROW)
         options = self._options()
         saved = self._store.model_settings(self.model)
         for key, info in ModelSettingsForm.model_fields.items():

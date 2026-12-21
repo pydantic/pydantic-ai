@@ -21,7 +21,7 @@ from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_NAME, model_id_problem, model_label, request_overrides
+from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_LABEL_ROW, model_id_problem, model_label, request_overrides
 from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -343,16 +343,11 @@ async def _edit_model(context: CommandContext, request: EditModel, runners: Runn
     if not request.label_only:
         return request.name, await edit_model_settings(context, request.name, runners)
     source = ModelSettingsSource(context.store, request.name)
-    row = FieldRow(
-        key=DISPLAY_NAME,
-        label='Display label',
-        description='A label in model menus. Requests still use the provider model ID. Leave empty to use the ID.',
-        default='',
-    )
+    row = DISPLAY_LABEL_ROW
     label = await TerminalDialogs(runners).text(
         title=f'Display label - {request.name}',
         label='Display label',
-        initial=source.current(row),
+        initial=await to_thread.run_sync(source.current, row),
         check=lambda text: source.problem(row, text),
         description='Changes the label in menus. Requests still use the provider model ID. Leave empty to use the ID.',
     )

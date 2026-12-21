@@ -3539,7 +3539,6 @@ next prompt. `/model settings [NAME]` edits a model's settings. Tab suggests the
 `add` and `settings` subcommands and added models; model names normally start
 with a provider, so no real model is called `add` or `settings`. `/model add`
 and `/model settings` replace the deprecated `/add_model` and `/model_settings` spellings.
-Use a space in `/model settings`.
 Choose **Custom model...** to enter a provider, its model ID, and an optional
 display label without inline command syntax. The terminal opens the new model's
 settings for its endpoint, API key, and request parameters before selecting it.

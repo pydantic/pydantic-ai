@@ -1,7 +1,9 @@
 """The `/model` commands and menus, the catalog behind it, and per-model settings."""
 
+import sqlite3
 import sys
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -36,6 +38,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
+from pydantic_ai_pax.ui.menus.model_identity import model_label
 from pydantic_ai_pax.ui.menus.model_menu import (
     ModelMenu,
     ModelSettingsSource,
@@ -80,6 +83,58 @@ def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
     assert astra.provider == 'openai-codex' and astra.context_window is None and astra.prices is None
     sonnet = next(model for model in merged if model.name.startswith('anthropic:claude') and model.prices)
     assert sonnet.context_window and 'MTok' in (sonnet.prices or '')
+
+
+@pytest.mark.parametrize(
+    ('current', 'offered'), [('openai:active', False), ('chain:fast', False), ('openai:active', True)]
+)
+def test_saved_chains_stay_out_of_the_provider_catalog(tmp_path: Path, current: str, offered: bool) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='fast', models=['openai:deployment'])
+    context.set_setting(['model', current])
+    if offered:
+        context.plugin_models = lambda: ('chain:fast',)
+    assert 'chain' not in model_menu.ModelMenu(context).providers()
+    assert 'chain:fast' in context.models()
+    assert context.store.chains() == {'fast': ['openai:deployment']}
+
+
+@pytest.mark.parametrize('profile', ['default', 'work', '*'])
+def test_account_picks_do_not_add_duplicate_catalog_rows(tmp_path: Path, profile: str) -> None:
+    context, _ = make_context(tmp_path)
+    plain = model_menu.ModelMenu(context, provider='openai').models[0].name
+    pinned = plain.replace('openai:', f'openai@{profile}:', 1)
+    context.store.add_model(name=pinned)
+    context.store.add_model(name='openai@work:custom-deployment')
+    context.store.add_model(name='openai:plain-deployment')
+    menu = model_menu.ModelMenu(context, provider='openai')
+    names = {model.name for model in menu.models}
+    assert plain in names
+    assert pinned not in names
+    assert 'openai@work:custom-deployment' not in names
+    assert 'openai:plain-deployment' in names
+    assert pinned in context.models()
+    context.set_setting(['model', pinned])
+    assert pinned in {model.name for model in model_menu.ModelMenu(context, provider='openai').models}
+
+
+def test_add_model_defaults_to_a_provider_and_catalog_model(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = model_menu.ModelMenu(context, provider='openai')
+    highlighted = menu.build(menu.index_of(context.settings.model)).highlighted
+    assert highlighted is not None
+    assert highlighted.value == menu.models[0].name
+    default = menu.build().highlighted
+    assert default is not None
+    assert default.value == menu.models[0].name
+    provider = menu.build_providers().highlighted
+    assert provider is not None
+    assert provider.value == menu.providers()[0]
+    empty_menu = model_menu.ModelMenu(context, provider='not-a-provider')
+    assert empty_menu.index_of(None) == 0
+    empty = empty_menu.build().highlighted
+    assert empty is not None
+    assert empty.label == 'Custom model...'
 
 
 def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -783,6 +838,62 @@ def test_picker_duplicate_key_only_acts_on_ordinary_models(tmp_path: Path, monke
             assert result.cancelled
 
 
+async def test_ordinary_picker_actions_return_to_the_updated_model(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    old = 'openai:old'
+    context.set_setting(['model', old])
+    lists = [pick(EditModel(name=old, label_only=True)), CLOSE]
+    script = Script(lists=lists, choices=[], texts=[typed('Work')])
+    assert 'Saved' in await model_command(context, [], console=QUIET, runners=script.runners)
+    assert context.settings.model == old
+    assert model_label(context.store, context.settings.model).startswith('Work')
+
+
+async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:old'])
+    script = Script(
+        lists=[pick(EditModel(name='openai:old', label_only=True)), CLOSE],
+        choices=[],
+        texts=[TextInputResult(cancelled=True)],
+    )
+    assert await model_command(context, [], console=QUIET, runners=script.runners) == 'No changes.'
+    assert context.store.model_settings('openai:old') == {}
+    assert 'openai:old' in SettingsStore(context.store.path).models()
+
+
+def test_duplicate_model_store_refuses_a_taken_name_and_copies_settingless_models(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    store = context.store
+    store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
+    store.add_model(name='openai:taken')
+    with pytest.raises(ValueError, match='already has a saved entry or settings'):
+        store.duplicate_model(source='openai:src', name='openai:taken')
+    store.duplicate_model(source='openai:taken', name='openai:copy')
+    assert 'openai:copy' in store.models()
+    assert store.model_settings('openai:copy') == {}
+
+
+@pytest.mark.parametrize('shortcut', ['ctrl-e', 'ctrl-r'])
+def test_picker_keys_on_an_ordinary_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shortcut: str) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:deployment'])
+    pressed = iter([shortcut])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
+    result = build_model_picker(context).run()
+    assert result.item is not None
+    assert result.item.value == EditModel(name='openai:deployment', label_only=shortcut == 'ctrl-r')
+
+
+def test_duplicate_skips_unreadable_saved_chains_and_unparseable_live_models(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("INSERT INTO model_chains VALUES ('broken', 'not json')")
+    store.duplicate_model(source='openai:src', name='openai:copy', live_models=['openai@Invalid:copy'])
+    assert 'openai:copy' in store.models()
+
+
 @pytest.mark.parametrize('confirmation', [MenuResult(cancelled=True), MenuResult(), pick(False)])
 async def test_cancel_deleting_model(tmp_path: Path, confirmation: MenuResult) -> None:
     context, applied = make_context(tmp_path)
@@ -1063,7 +1174,7 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(
             await commands.execute_async('/model_settings unsaved:three')
     assert 'unsaved:three' not in store.models()
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.field_menu.menu_key', lambda: 'escape')
-    assert await commands.execute_async('/model_settings test') == ('Deprecated: use /model settings.\nNo changes.')
+    assert await commands.execute_async('/model_settings test') == 'No changes.'
 
 
 @pytest.mark.parametrize(

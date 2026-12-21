@@ -406,11 +406,6 @@ async def _trust_command(session: Session[DepsT, OutputT], process: PaxProcess[D
     return await process.run_trust_command(session.trust, folder, args)
 
 
-async def _deprecated_model_settings(args: list[str], *, context: CommandContext, console: Console) -> str:
-    result = await model_command(context, ['settings', *args], console=console)
-    return f'Deprecated: use /model settings.\n{result}'
-
-
 async def _delete_conversation_files(event: ConversationDeleted, *, settings_database: Path, workspace: Path) -> None:
     """Delete a conversation's work logs and `/diffs` checkpoint ref, whether or not their plugins are loaded."""
     await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
@@ -880,7 +875,7 @@ def _register_builtin_commands(
         Command(
             name='model_settings',
             description='Deprecated: use /model settings',
-            handler=partial(_deprecated_model_settings, context=context, console=console),
+            handler=lambda args: model_command(context, ['settings', *args], console=console),
             complete=lambda args: model_completions(context, ['settings', *args]),
             during_turn=True,
         )

@@ -5,10 +5,19 @@ from collections.abc import Callable, Mapping
 from pydantic import JsonValue
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins.menus import FieldRow
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DISPLAY_NAME = 'display_name'
 """The `model_settings` row key holding a model's cosmetic label, which request settings never carry."""
+
+DISPLAY_LABEL_ROW = FieldRow(
+    key=DISPLAY_NAME,
+    label='Display label',
+    description='A label in model menus. Requests still use the provider model ID. Leave empty to use the ID.',
+    default='',
+)
+"""The one editable row for a model's cosmetic label."""
 
 
 def model_label(store: SettingsStore, model: str) -> str:
