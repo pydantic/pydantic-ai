@@ -46,7 +46,6 @@ from pydantic_ai import (
     UserError,
     capture_run_messages,
 )
-from pydantic_ai._agent_graph import _cancel_stopped_request  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._cancel import RunCancellation, claim_run_work, claim_run_work_task
 from pydantic_ai._utils import BaseExceptionGroup, get_event_loop
 from pydantic_ai.capabilities import (
@@ -4055,34 +4054,66 @@ async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_s
     assert calls == [1]
 
 
-async def test_cancel_stopped_request_does_not_cancel_an_already_cancelled_wrap_task():
-    """`_cancel_stopped_request` with the handler in another task doesn't cancel `wrap_task` again when a hook's
-    own `ctx.cancel()` already did, so the cleanup it started finishes (#16497)."""
-    cleanup_gate = anyio.Event()
-    cleanup_done: list[str] = []
-    handler_done: list[str] = []
-    stream_done = anyio.Event()
+@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
+async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_consumer_unwind(surface: str):
+    """A `wrap_model_request` that runs its handler in a task of its own, then cancels from the wrapper task after
+    the stream reached the consumer: the claimed cancel lands in the wrapper, and teardown doesn't cancel the
+    `wrap` task again while the consumer unwinds, so the wrapper's cleanup finishes (#16497)."""
+    log: list[str] = []
+    handed_over, cleanup_started, cleanup_gate = anyio.Event(), anyio.Event(), anyio.Event()
+    consumer_gate = anyio.Event()
+    calls: list[int] = []
 
-    async def wrap_body() -> None:
-        await cleanup_gate.wait()
-        cleanup_done.append('cleanup done')
+    class Wrapper(AbstractCapability[None]):
+        async def wrap_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            handler_task = asyncio.ensure_future(handler(request_context))
+            try:
+                await handed_over.wait()
+                ctx.cancel()
+                await handler_task
+            finally:
+                cleanup_started.set()
+                try:
+                    await cleanup_gate.wait()
+                except asyncio.CancelledError:
+                    log.append('cleanup cut')  # pragma: no cover
+                    raise
+                log.append('cleanup done')
+            return handler_task.result()  # pragma: no cover
 
-    async def handler_body() -> None:
-        await stream_done.wait()
-        handler_done.append('handler released')
+    agent = _streamed_agent(Wrapper(), calls)
 
-    wrap_task = asyncio.create_task(wrap_body())
-    handler_task = asyncio.create_task(handler_body())
-    stopper = asyncio.create_task(
-        _cancel_stopped_request(wrap_task, handler_task, anyio.Event(), stream_done, already_cancelled={wrap_task})
-    )
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+    async def orchestrate() -> None:
+        await cleanup_started.wait()
+        consumer_gate.set()
         for _ in range(20):
             await anyio.lowlevel.checkpoint()
         cleanup_gate.set()
-        await stopper
-        await handler_task
 
-    assert cleanup_done == ['cleanup done']
-    assert handler_done == ['handler released']
-    assert not wrap_task.cancelled()
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        try:
+            async for _ in events:
+                handed_over.set()
+        finally:
+            await consumer_gate.wait()
+
+    orchestrator = asyncio.create_task(orchestrate())
+    with pytest.raises(RunCancelled):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            if surface == 'run_stream':
+                async with agent.run_stream('go') as result:
+                    try:
+                        await result.get_output()
+                        handed_over.set()
+                        await consumer_gate.wait()
+                    finally:
+                        await consumer_gate.wait()
+            else:
+                await agent.run('go', event_stream_handler=handler)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await orchestrator
+
+    assert log == ['cleanup done']
+    assert calls == [1]
