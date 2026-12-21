@@ -686,7 +686,61 @@ async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_
         conversation_id=lambda: 'conv-now',
     )
     after_vanish = await fresh_source.list_runs()
-    assert 'session:conv-imported' not in {run.run_id for run in after_vanish}
+    assert 'session:conv-imported' in {run.run_id for run in after_vanish}
+    assert await fresh_source.run_history(run_id='session:conv-imported') == []
+
+
+async def test_list_runs_loads_saved_sessions_lazily_when_saved_hangs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A saved session whose load never finishes must not stall `list_runs()` or hide newer step runs."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = InMemoryStepStore()
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    await store.save(
+        summary=ConversationSummary(
+            id='conv-old-imported',
+            workspace=str(repo),
+            created_at=t0,
+            updated_at=t0,
+            outcome='completed',
+        ),
+        messages=_exchange('old-imported-detail', 'ok'),
+    )
+    await _record_step_run(
+        steps,
+        run_id='run-newest',
+        conversation_id='conv-now',
+        messages=_exchange('newest-step-detail', 'ok'),
+        started_at=t0 + timedelta(minutes=5),
+    )
+
+    never = anyio.Event()
+    saved_called = False
+
+    async def hanging_saved(conversation_id: str) -> SavedConversation:
+        nonlocal saved_called
+        saved_called = True
+        await never.wait()
+        raise AssertionError('unreachable')
+
+    monkeypatch.setattr(catalog, 'saved', hanging_saved)
+    source = RepoHistorySource(
+        step_store=steps,
+        sessions=catalog,
+        workspace=lambda: repo,
+        conversation_id=lambda: 'conv-now',
+    )
+
+    with anyio.fail_after(2):
+        runs = await source.list_runs()
+        assert not saved_called
+        assert [run.run_id for run in runs] == ['session:conv-old-imported', 'run-newest']
+        assert 'newest-step-detail' in str(await source.run_history(run_id='run-newest'))
+        assert not saved_called
 
 
 async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes_active_runs(
