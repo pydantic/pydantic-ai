@@ -399,10 +399,14 @@ async def test_one_line_at_a_time_has_the_terminal(tmp_path: Path) -> None:
         assert entered == ['second True']
 
 
+@pytest.mark.parametrize('save_fails', [False, True])
 async def test_a_finished_background_line_is_saved_however_the_session_ends(
-    tmp_path: Path, shown: dict[str, anyio.Event]
+    tmp_path: Path, shown: dict[str, anyio.Event], monkeypatch: pytest.MonkeyPatch, save_fails: bool
 ) -> None:
-    """The session's own loop saves a line that finished while idle, even when input ends without another line."""
+    """The session's own loop saves a line that finished while idle, even when input ends without another line.
+
+    A save that fails then is reported, and the rest of the teardown still runs.
+    """
     release = tmp_path / 'release'
     shell = create_shell(
         Agent(TestModel(), deps_type=type(None)),
@@ -436,9 +440,19 @@ async def test_a_finished_background_line_is_saved_however_the_session_ends(
             release.write_text('go')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await line.done.wait()
+            if save_fails:
+
+                async def locked(messages: object) -> None:
+                    raise OSError('database is locked')
+
+                monkeypatch.setattr(shell.session, 'commit_messages', locked)
             editor.feed('ctrl-d')
         assert ended == ['eof']
-    assert 'kept' in str(shell.session.messages)
+    if save_fails:
+        assert isinstance(output := shell.console.file, io.StringIO)
+        assert '`!` output not saved: database is locked' in output.getvalue()
+    else:
+        assert 'kept' in str(shell.session.messages)
     await shell.close('exit')
 
 

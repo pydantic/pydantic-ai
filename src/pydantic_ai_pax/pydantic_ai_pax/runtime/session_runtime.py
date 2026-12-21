@@ -1985,7 +1985,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.session.shell_jobs = None
             with CancelScope(shield=True):
                 # However the session ends, a finished line's output stays saved, as its footer said.
-                await self._save_shell_parts()
+                try:
+                    await self._save_shell_parts()
+                except Exception as exc:  # noqa: BLE001 -- a failed save must not stop the teardown.
+                    self.console.print(f'`!` output not saved: {exc}', style=theme.color(theme.WARNING), markup=False)
                 await self._close_tools()
             await self.forks.close()
             if self.terminal is not None:
