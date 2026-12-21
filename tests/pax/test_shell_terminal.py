@@ -317,7 +317,9 @@ async def test_a_line_whose_session_left_the_terminal_drops_its_screen(user: int
         assert b'FULL' not in os.read(user, 65536)
 
 
-async def test_a_line_that_ends_before_its_screen_is_taken_still_shows_it(user: int) -> None:
+async def test_a_line_that_ends_before_its_screen_is_taken_still_shows_it(
+    user: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A full-screen program that exits before the line takes the terminal is still shown on it."""
     events: list[str] = []
     ended = anyio.Event()
@@ -338,8 +340,8 @@ async def test_a_line_that_ends_before_its_screen_is_taken_still_shows_it(user: 
         await drain(self)
         ended.set()
 
-    with _recorded_hold(events), pytest.MonkeyPatch.context() as patch:
-        patch.setattr(PtyRun, 'drain', drained)
+    monkeypatch.setattr(PtyRun, 'drain', drained)
+    with _recorded_hold(events), anyio.fail_after(READINESS_WAIT_TIMEOUT):
         parts = await run_shell_command(
             command,
             console=Console(file=io.StringIO()),
