@@ -23,6 +23,7 @@ from opentelemetry import baggage, trace
 from opentelemetry.context import Context
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
+# The lock holds an `opentelemetry-api` below 1.46, which has no `opentelemetry.logs` for the type checker to read.
 if TYPE_CHECKING:
     from opentelemetry._logs import LogRecord, SeverityNumber, get_logger
 else:
