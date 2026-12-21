@@ -95,7 +95,7 @@ The `pydantic-ai-*` workflows in this directory are [agentic workflows](https://
   gh aw compile
   ```
 
-  When the compile changes an action pin, also run `gh actions-lock --no-narrow` in the same change:
+  When the compile adds, removes or re-pins an action, also run `gh actions-lock --no-narrow` in the same change:
   see [`actions.lock`](#actionslock-pins-every-action-a-workflow-runs).
 
 - **Recompilation is required for anything the lock bakes in:** a source's frontmatter (`on:` triggers, `permissions`, `tools`, `safe-outputs`, jobs, path/`detect` filters) and its `imports:` shared fragments (`shared/*.md`) are inlined into the lock at compile time.
