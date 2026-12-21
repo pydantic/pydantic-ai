@@ -119,36 +119,16 @@ def _capture_converse_kwargs(mocker: MockerFixture, model: BedrockConverseModel)
     return captured
 
 
-@pytest.mark.parametrize(
-    ('model_name', 'model_settings', 'run_twice'),
-    [
-        pytest.param(
-            'global.amazon.ergo-1.0',
-            BedrockModelSettings(bedrock_cache_instructions=True, bedrock_cache_tool_definitions=True),
-            True,
-            id='legacy-instructions',
-        ),
-        pytest.param('us.amazon.ergo-1.0', ModelSettings(cache=True), False, id='unified-true'),
-        pytest.param('us.amazon.ergo-1.0', ModelSettings(cache='1h'), False, id='unified-1h'),
-        pytest.param('us.amazon.ergo-1.0', ModelSettings(cache='5m'), False, id='unified-5m'),
-    ],
-)
-async def test_bedrock_ergo_cache_instruction_point(
-    allow_model_requests: None,
-    bedrock_provider: BedrockProvider,
-    mocker: MockerFixture,
-    model_name: BedrockModelName,
-    model_settings: ModelSettings,
-    run_twice: bool,
+async def test_bedrock_ergo_cache_instructions_only(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
 ):
-    """Ergo places only an instruction cache point; tool definitions and messages stay without one.
+    """Ergo places an instruction cache point from the legacy setting; the tool-definition setting stays inert.
 
     Offline on purpose: this pins the suppression side of the wire shape through the public run path. The accepted
     system checkpoint was verified by a live probe; a combined system+tools request was rejected by Bedrock, so
-    tool caching stays off pending a tools-only probe. The unified setting reaches only the instruction checkpoint,
-    without a `ttl` even when `'1h'` is requested.
+    tool caching stays off pending a tools-only probe.
     """
-    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+    model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
     agent = Agent(model, instructions='System instructions.')
 
     @agent.tool_plain
@@ -156,17 +136,41 @@ async def test_bedrock_ergo_cache_instruction_point(
         return f'Sunny in {city}'
 
     sent_requests = _capture_converse_kwargs(mocker, model)
-    result = await agent.run('Hi!', model_settings=model_settings)
-    if run_twice:
-        await agent.run('Again?', message_history=result.all_messages(), model_settings=model_settings)
+    settings = BedrockModelSettings(bedrock_cache_instructions=True, bedrock_cache_tool_definitions=True)
+    result = await agent.run('Hi!', model_settings=settings)
+    await agent.run('Again?', message_history=result.all_messages(), model_settings=settings)
 
-    first = sent_requests[0]
+    first, second = sent_requests
     assert [block for block in first['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
     assert first['toolConfig']['tools']
     assert all('cachePoint' not in tool for tool in first['toolConfig']['tools'])
     assert all('cachePoint' not in block for message in first['messages'] for block in message['content'])
-    if run_twice:
-        assert sent_requests[1]['system'] == first['system']
+    assert second['system'] == first['system']
+
+
+@pytest.mark.parametrize('cache', [True, '1h', '5m'], ids=['true', '1h', '5m'])
+async def test_bedrock_ergo_cache_unified_setting(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+    mocker: MockerFixture,
+    cache: Literal[True, '1h', '5m'],
+):
+    """The unified `cache` reaches only Ergo's instruction checkpoint, without a `ttl` even when `'1h'` is requested."""
+    model = BedrockConverseModel('us.amazon.ergo-1.0', provider=bedrock_provider)
+    agent = Agent(model, instructions='System instructions.')
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        return f'Sunny in {city}'
+
+    sent_requests = _capture_converse_kwargs(mocker, model)
+    await agent.run('Hi!', model_settings=ModelSettings(cache=cache))
+
+    [sent] = sent_requests
+    assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
+    assert sent['toolConfig']['tools']
+    assert all('cachePoint' not in tool for tool in sent['toolConfig']['tools'])
+    assert all('cachePoint' not in block for message in sent['messages'] for block in message['content'])
 
 
 async def test_bedrock_ergo_cache_messages_and_markers_stay_inert(
@@ -174,7 +178,7 @@ async def test_bedrock_ergo_cache_messages_and_markers_stay_inert(
 ):
     """Message checkpoints and user `CachePoint` markers stay inert for Ergo; the instruction checkpoint still sends.
 
-    Offline on purpose, as in `test_bedrock_ergo_cache_instruction_point`: this pins suppression through the public
+    Offline on purpose, as in `test_bedrock_ergo_cache_instructions_only`: this pins suppression through the public
     run path rather than the live API.
     """
     model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
