@@ -43,7 +43,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE, InterruptNotePart
 from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
-from pydantic_ai_pax.runtime.session import Session
+from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -2370,3 +2370,46 @@ async def test_interrupt_note_survives_a_shell_line_before_the_next_prompt(tmp_p
 
     sent = [p for m in seen[1] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)]
     assert sum('Stopped on purpose.' in str(p.content) for p in sent) == 1
+
+
+async def test_resuming_a_turn_cut_off_while_a_tool_call_streamed_reports_no_unknown_outcome(tmp_path: Path) -> None:
+    """A call that never started gets core's neutral return after a restart, not an unknown outcome, beside the note."""
+    streaming = anyio.Event()
+    seen: list[list[ModelMessage]] = []
+
+    async def hang(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='write_file', json_args='{"path": "a.txt", ')}
+        streaming.set()
+        await anyio.sleep_forever()
+
+    async def answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        yield 'ok'
+
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    first = Session(Agent(FunctionModel(stream_function=hang)), deps=None, conversations=store, workspace=tmp_path)
+    interrupts = Interrupts(signals=False)
+
+    async def start() -> None:
+        await first.prompt('start')
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(interrupts.run, start())
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await streaming.wait()
+        assert interrupts.cancel(exit_on_repeat=False)
+
+    second = Session(Agent(FunctionModel(stream_function=answer)), deps=None, conversations=store, workspace=tmp_path)
+    await second.resume(first.summary.id, unattended=True)
+    await second.prompt('next')
+
+    assert second.unknown_outcome_calls == ()
+    results = [
+        str(part.content)
+        for message in seen[0]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert results and not any(UNKNOWN_OUTCOME_TOOL_RETURN in result for result in results)
+    assert len(_notes(seen[0])) == 1

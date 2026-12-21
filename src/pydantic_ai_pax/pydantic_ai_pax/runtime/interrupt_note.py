@@ -4,7 +4,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
-from pydantic_ai.messages import InstructionCapabilityPart, ModelMessage, ModelRequest, OperatorSource, OperatorText
+from pydantic_ai.messages import (
+    InstructionCapabilityPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    OperatorSource,
+    OperatorText,
+    repair_messages,
+)
 
 INTERRUPT_NOTE = (
     'The user interrupted the turn above before it finished. Do not continue that work unless they ask you to. Tool '
@@ -21,11 +29,15 @@ class InterruptNotePart(InstructionCapabilityPart, namespace='pax', name='interr
 def with_interrupt_note(messages: Sequence[ModelMessage], note: str) -> list[ModelMessage]:
     """`messages` ending with `note`, or Pax's own when empty, in the application's voice.
 
-    It joins a trailing request, else a new one marked interrupted, so core still closes the stopped turn's calls.
+    It joins a trailing request. A history cut off mid-response first gets core's neutral result for each call the
+    response left unanswered, as a resumed run would, so those calls, which never started, are not read as
+    having run.
     """
     part = InterruptNotePart(
         content=OperatorText(note or INTERRUPT_NOTE), source=OperatorSource(), timestamp=datetime.now(UTC)
     )
+    if messages and isinstance(last := messages[-1], ModelResponse) and last.tool_calls:
+        messages = repair_messages(messages)
     if messages and isinstance(last := messages[-1], ModelRequest):
         return [*messages[:-1], replace(last, parts=[*last.parts, part])]
     return [*messages, ModelRequest(parts=[part], state='interrupted')]
