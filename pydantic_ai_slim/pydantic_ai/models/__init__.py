@@ -119,7 +119,7 @@ from .._json_schema import (
     JsonSchemaTransformer,
     JsonSchemaTransformerWithOutputOverride,
 )
-from .._native_tool_frames import NativeToolPart, frame_native_tool_parts
+from .._native_tool_frames import NativeToolPart, frame_native_tool_parts, native_tool_frame_body
 from .._output import StructuredTextOutputSchema
 from .._parts_manager import ModelResponsePartsManager
 from .._removed_names import removed_names_getattr
@@ -181,6 +181,7 @@ from ..messages import (
     ModelSource,
     MultiModalContent,
     NativeToolCallPart,
+    NativeToolReturnPart,
     NativeToolSearchReturnPart as NativeToolSearchReturnPart,
     PartEndEvent,
     PartStartEvent,
@@ -3035,16 +3036,22 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if _is_frame_to_announce(original, part, inline_system=inline_system):
                 framed.append(part)
             after = self._lookalike_notes_follow_item(parts, first_request=first_request)
-            notes = self._item_lookalike_notes(
-                request,
-                sources,
-                preceding=after,
-                has_genuine=has_genuine,
-                genuine_change=genuine_change,
-                naming=part.naming if isinstance(part, _RenderedCapabilityBody) else LookalikeNaming(),
-                request_scoped=isinstance(part, _RenderedCapabilityBody) and part.request_scoped,
-                about_state=isinstance(part, _RenderedCapabilityBody) and part.about_state,
-                framed_kinds=framed_kinds,
+            notes = (
+                self._carried_frame_lookalike_notes(
+                    request, part, preceding=after, genuine_change=genuine_change, framed_kinds=framed_kinds
+                )
+                if isinstance(part, _CarriedNativeToolFrames)
+                else self._item_lookalike_notes(
+                    request,
+                    sources,
+                    preceding=after,
+                    has_genuine=has_genuine,
+                    genuine_change=genuine_change,
+                    naming=part.naming if isinstance(part, _RenderedCapabilityBody) else LookalikeNaming(),
+                    request_scoped=isinstance(part, _RenderedCapabilityBody) and part.request_scoped,
+                    about_state=isinstance(part, _RenderedCapabilityBody) and part.about_state,
+                    framed_kinds=framed_kinds,
+                )
             )
             framed.extend(notes)
             parts.extend([part, *notes] if after else [*notes, part])
@@ -3104,6 +3111,37 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 tool_name=part.tool_name,
             )
             for _, found in sources
+        ]
+
+    def _carried_frame_lookalike_notes(
+        self,
+        request: ModelRequest,
+        part: _CarriedNativeToolFrames,
+        *,
+        preceding: bool,
+        genuine_change: bool,
+        framed_kinds: FramedKinds,
+    ) -> list[_FrameworkNote]:
+        """The notes for lookalikes in the bodies of native tool frames carried in a user turn, one per tool.
+
+        A body is what the provider's tool returned, like a search result's title, so it gets the note a tool result
+        would, naming the tool. The framework's own frame tags around it are never checked.
+        """
+        found: dict[str, Lookalikes] = {}
+        for tool_name, body in part.bodies:
+            found.setdefault(tool_name, Lookalikes()).add(body)
+        return [
+            self._lookalike_note(
+                request,
+                'tool',
+                lookalikes,
+                preceding=preceding,
+                genuine_change=genuine_change,
+                framed_kinds=framed_kinds,
+                tool_name=tool_name,
+            )
+            for tool_name, lookalikes in found.items()
+            if lookalikes.tags
         ]
 
     def _item_lookalike_notes(
@@ -3794,8 +3832,12 @@ class _CarriedNativeToolFrames(UserPromptPart):
     """A response's native tool frames, carried in a user turn ahead of it (`_native_tool_frames_in_user_turns`).
 
     A private subclass made fresh on every request and never stored, which lowers exactly like its base type. It tells
-    the lookalike pass the frames are the framework's own rendering of the reply's parts, not text the user wrote.
+    the lookalike pass the frames are the framework's own rendering of the reply's parts, not text the user wrote: the
+    pass reads only their bodies, each as the result of the tool it names.
     """
+
+    bodies: Sequence[tuple[str, str]] = ()
+    """Each frame's tool name and body (`native_tool_frame_body`), which the provider's tool or the model wrote."""
 
 
 def _native_tool_frames_in_user_turns(
@@ -3822,13 +3864,19 @@ def _native_tool_frames_in_user_turns(
             result.append(message)
             continue
         assert isinstance(message, ModelResponse) and isinstance(original, ModelResponse)
-        frames = [
-            new.content
+        replaced = [
+            (new, old)
             for new, old in zip(message.parts, original.parts)
-            if new is not old and isinstance(new, TextPart)
+            if new is not old
+            and isinstance(new, TextPart)
+            and isinstance(old, NativeToolCallPart | NativeToolReturnPart)
         ]
         carried: list[ModelRequestPart] = [
-            _CarriedNativeToolFrames(content='\n\n'.join(frames), timestamp=message.timestamp)
+            _CarriedNativeToolFrames(
+                content='\n\n'.join(new.content for new, _ in replaced),
+                timestamp=message.timestamp,
+                bodies=[(old.tool_name, native_tool_frame_body(old)) for _, old in replaced],
+            )
         ]
         if message is noted and note is not None:
             carried.append(note)
@@ -6520,7 +6568,8 @@ def _lookalike_texts(
 ) -> Iterator[tuple[LookalikeSource, str | None]]:
     """The texts in `part` to check for lookalike frames, each with its author, in the order their notes go."""
     if isinstance(part, _CarriedNativeToolFrames):
-        # The framework's frames of a reply's native tool parts, whose bodies escape every `<` and `>`.
+        # The framework's frames of a reply's native tool parts: only their bodies are checked, each as its tool's
+        # result (`Model._carried_frame_lookalike_notes`).
         return
     if isinstance(part, UserPromptPart):
         yield from _user_prompt_lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts)

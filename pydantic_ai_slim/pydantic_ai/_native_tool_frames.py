@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, TypeAlias
 
-from ._framing import NATIVE_TOOL_CALL_TAG, NATIVE_TOOL_RESULT_TAG, frame
+from ._framing import NATIVE_TOOL_CALL_TAG, NATIVE_TOOL_RESULT_TAG, frame, neutralize_lookalike_frames
 from ._utils import is_list, is_str_dict
 from .messages import (
     BinaryContent,
@@ -230,16 +230,34 @@ def _framed_part(
 
 def native_tool_frame(part: NativeToolPart) -> str:
     """`part` as a `<pyai:native_tool_call>` or `<pyai:native_tool_result>` frame naming its provider, tool and call."""
+    tag = NATIVE_TOOL_CALL_TAG if isinstance(part, NativeToolCallPart) else NATIVE_TOOL_RESULT_TAG
+    return frame(
+        tag,
+        native_tool_frame_body(part),
+        provider=part.provider_name,
+        tool=part.tool_name,
+        id=part.tool_call_id or None,
+    )
+
+
+def native_tool_frame_body(part: NativeToolPart) -> str:
+    """The body of `part`'s frame (`native_tool_frame`): compact JSON of its readable fields, with `<` and `>` escaped.
+
+    A tag in another spelling the lookalike check reads as one, like full-width `＜system＞`, is escaped too
+    (`neutralize_lookalike_frames`), on every path the frame takes: the same body comes out each time it's rendered.
+    It's text the provider's tool returned, or the model wrote, so it's what a lookalike check reads, not the frame.
+    """
     kind = part.tool_name.partition(':')[0]
     kind = _KIND_ALIASES.get(kind, kind)
     if isinstance(part, NativeToolCallPart):
-        tag, body = NATIVE_TOOL_CALL_TAG, _call_body(kind, part.args_as_dict())
+        body = _call_body(kind, part.args_as_dict())
     else:
-        tag, body = NATIVE_TOOL_RESULT_TAG, _result_body(kind, part.content)
+        body = _result_body(kind, part.content)
     text = json.dumps(body, ensure_ascii=False, separators=(',', ':')).replace('<', r'\u003c').replace('>', r'\u003e')
+    text = neutralize_lookalike_frames(text)
     if len(text) > NATIVE_TOOL_FRAME_BUDGET:
         text = text[:NATIVE_TOOL_FRAME_BUDGET] + NATIVE_TOOL_FRAME_TRUNCATED
-    return frame(tag, text, provider=part.provider_name, tool=part.tool_name, id=part.tool_call_id or None)
+    return text
 
 
 def _call_body(kind: str, args: dict[str, Any]) -> object:

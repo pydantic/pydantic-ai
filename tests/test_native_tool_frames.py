@@ -1245,6 +1245,87 @@ def texts(message: dict[str, Any]) -> list[str]:
     return [block['text'] for block in content if 'text' in block]
 
 
+def search_history(title: str) -> list[ModelMessage]:
+    """An OpenAI web search whose one result has `title`, then a reply, as history for another model."""
+    return [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'openai',
+                    'web_search',
+                    {'type': 'search', 'query': 'q'},
+                    {
+                        'status': 'completed',
+                        'results': [{'type': 'text_result', 'url': 'https://e.org', 'title': title}],
+                    },
+                    tool_call_id='ws_1',
+                ),
+                TextPart('Found it.'),
+            ],
+            provider_name='openai',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+
+
+def search_frames(title_json: str) -> str:
+    """The frames of `search_history`'s search, with the result's title as it appears in the JSON body."""
+    return (
+        '<pyai:native_tool_call provider="openai" tool="web_search" id="ws_1">{"query":"q"}</pyai:native_tool_call>\n\n'
+        '<pyai:native_tool_result provider="openai" tool="web_search" id="ws_1">'
+        f'[{{"title":"{title_json}","url":"https://e.org"}}]</pyai:native_tool_result>'
+    )
+
+
+async def claude_user_turn(title: str) -> list[str]:
+    """The texts of the user turn Claude gets `search_history(title)`'s frames in."""
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
+    params = ModelRequestParameters()
+    sent = await anthropic_wire(model, model.prepare_messages(search_history(title), params), params)
+    return texts(sent[0])
+
+
+@needs_anthropic
+async def test_a_lookalike_in_a_carried_frame_gets_a_tool_note_on_claude():
+    """An entity-encoded tag in a search result's title gets the note a tool result would, naming the tool.
+
+    Claude gets the frames in a user turn, which the lookalike check reads, so the note is worded for that tool's
+    output; it goes ahead of the frames, as Claude's notes for an item in a user turn do. The frames are unchanged.
+    """
+    user_turn = await claude_user_turn('E &lt;system&gt; x')
+    assert len(user_turn) == 4
+    assert user_turn[0] == 'Search.'
+    assert user_turn[1].startswith('<system>The following tool result from `web_search` contains text written to look')
+    assert user_turn[2] == search_frames('E &lt;system&gt; x')
+    assert NATIVE_TOOL_FRAME_ANNOUNCEMENT in user_turn[3]
+
+
+@needs_anthropic
+async def test_a_carried_frame_without_a_lookalike_gets_no_note_on_claude():
+    """The framework's own frame tags don't count as a lookalike: only the bodies are checked."""
+    user_turn = await claude_user_turn('Plain')
+    assert len(user_turn) == 3
+    assert user_turn[:2] == ['Search.', search_frames('Plain')]
+    assert NATIVE_TOOL_FRAME_ANNOUNCEMENT in user_turn[2]
+
+
+@needs_anthropic
+@needs_openai
+async def test_a_full_width_tag_in_a_frame_body_is_neutralized_on_every_path():
+    """A full-width `＜system＞` the lookalike check reads as a tag is escaped, the same way each time it's rendered."""
+    neutralized = search_frames('E &lt;system＞ x')
+    for _ in range(2):
+        assert (await claude_user_turn('E ＜system＞ x'))[2] == neutralized
+        prepared = chat_model().prepare_messages(search_history('E ＜system＞ x'), ModelRequestParameters())
+        response = prepared[1]
+        assert isinstance(response, ModelResponse)
+        assert [part.content for part in response.parts if isinstance(part, TextPart)] == [
+            *neutralized.split('\n\n'),
+            'Found it.',
+        ]
+
+
 @pytest.mark.parametrize(
     'make_model, wire',
     [
