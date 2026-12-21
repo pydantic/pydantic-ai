@@ -8,7 +8,7 @@ from pydantic import JsonValue
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
-from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_id_problem
+from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_NAME, display_label_problem, model_id_problem
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
@@ -72,7 +72,7 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         if label is None:
             return None
         name = f'{provider}:{model_id}'
-        settings: dict[str, JsonValue] = {'display_name': label} if label else {}
+        settings: dict[str, JsonValue] = {DISPLAY_NAME: label} if label else {}
         try:
             await to_thread.run_sync(partial(context.store.add_model, name=name, settings=settings))
         except ValueError:

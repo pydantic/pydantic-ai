@@ -1,15 +1,25 @@
 """Cosmetic model labels and validation for the model menus."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+
+from pydantic import JsonValue
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
+DISPLAY_NAME = 'display_name'
+"""The `model_settings` row key holding a model's cosmetic label, which request settings never carry."""
+
 
 def model_label(store: SettingsStore, model: str) -> str:
     """A cosmetic label alongside its unambiguous provider ID, or the ID alone."""
-    label = store.model_settings(model).get('display_name')
+    label = store.model_settings(model).get(DISPLAY_NAME)
     return f'{label} ({model})' if isinstance(label, str) and label else model
+
+
+def request_overrides(saved: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    """Saved settings without the cosmetic label: the overrides a request-settings reader may list."""
+    return {key: value for key, value in saved.items() if key != DISPLAY_NAME}
 
 
 def display_label_problem(text: str) -> str | None:

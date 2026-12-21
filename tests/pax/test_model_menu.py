@@ -1063,9 +1063,7 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(
             await commands.execute_async('/model_settings unsaved:three')
     assert 'unsaved:three' not in store.models()
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.field_menu.menu_key', lambda: 'escape')
-    assert await commands.execute_async('/model_settings test') == (
-        'Use `/model settings` (model, space, settings).\nNo changes.'
-    )
+    assert await commands.execute_async('/model_settings test') == ('Deprecated: use /model settings.\nNo changes.')
 
 
 @pytest.mark.parametrize(

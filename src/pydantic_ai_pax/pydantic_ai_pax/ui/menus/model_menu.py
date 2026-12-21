@@ -39,7 +39,7 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_label
+from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_NAME, display_label_problem, model_label, request_overrides
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -86,7 +86,7 @@ class ModelSettingsSource:
         if chain_name(self.model) is None:
             rows.append(
                 FieldRow(
-                    key='display_name',
+                    key=DISPLAY_NAME,
                     label='Display label',
                     description='A label in model menus. Requests still use the provider model ID. Leave empty to use the ID.',
                     default='',
@@ -142,14 +142,14 @@ class ModelSettingsSource:
     def current(self, row: FieldRow) -> str:
         """The effective value, without persisting inherited defaults."""
         saved = self._store.model_settings(self.model)
-        if row.key == 'display_name':
-            return str(saved.get('display_name', ''))
+        if row.key == DISPLAY_NAME:
+            return str(saved.get(DISPLAY_NAME, ''))
         values = {**model_defaults(model=self._settings_as, saved=saved), **chosen_codex_speed(saved)}
         return shown(values.get(row.key))
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Why `text` is not valid for the row, or `None` if it is."""
-        if row.key == 'display_name':
+        if row.key == DISPLAY_NAME:
             return display_label_problem(text)
         try:
             self._validated(row, text)
@@ -159,7 +159,7 @@ class ModelSettingsSource:
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Validate the whole form with this change, then save it."""
-        if row.key == 'display_name':
+        if row.key == DISPLAY_NAME:
             return self._apply_identity(row, raw)
         try:
             form = self._validated(row, raw)
@@ -184,9 +184,9 @@ class ModelSettingsSource:
             return problem
         saved = self._store.model_settings(self.model)
         if raw.strip():
-            saved['display_name'] = raw.strip()
+            saved[DISPLAY_NAME] = raw.strip()
         else:
-            saved.pop('display_name', None)
+            saved.pop(DISPLAY_NAME, None)
         self._store.save_model_settings(self.model, saved)
         return f'Saved display label for {self.model}.'
 
@@ -315,9 +315,7 @@ class ModelMenu:
         model = self.model_for(item.value)
         if model is None:
             return ''
-        overrides: dict[str, JsonValue] = {
-            key: value for key, value in self.context.store.model_settings(model.name).items() if key != 'display_name'
-        }
+        overrides = request_overrides(self.context.store.model_settings(model.name))
         window = saved_context_window(self.context.store, model.name) or model.context_window
         lines = [
             model.label,
@@ -334,7 +332,7 @@ class ModelMenu:
         builder = (
             MenuBuilder('Models')
             .style(markdown_style())
-            .items(self.items() or [MenuItem('No models for this provider.', disabled=True)])
+            .items(self.items())
             .initial_index(min(initial, len(self.models)))
             .preview(self.details)
         )
@@ -638,15 +636,7 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
         ):
             return 'No changes.'
         await to_thread.run_sync(partial(context.store.add_model, name=name))
-    messages = await run_settings_menu(
-        model_settings_menu(
-            context.store,
-            name,
-            settings_as=context.settings_model(name),
-        ),
-        runners,
-    )
-    return '\n'.join(messages) or 'No changes.'
+    return '\n'.join(await edit_model_settings(context, name, runners)) or 'No changes.'
 
 
 def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | None = None) -> SettingsMenu:
@@ -715,7 +705,7 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
     names = configurable_models(context)
 
     builder = (
-        MenuBuilder('Model Settings - /model settings - Select a Model')
+        MenuBuilder('Model Settings - Select a Model')
         .style(markdown_style())
         .items(
             [MenuItem(model_label(context.store, name), value=name) for name in names]
@@ -742,7 +732,7 @@ def model_settings_summary(*, store: SettingsStore, model: str, settings_as: str
     values = {**model_defaults(model=settings_as or model, saved=saved), **chosen_codex_speed(saved)}
     # Never empty: every model has at least Pax's prompt caching default.
     lines = [model_label(store, model), '', 'Configured settings:']
-    lines.extend(f'{setting_label(key)}: {shown(value)}' for key, value in values.items() if key != 'display_name')
+    lines.extend(f'{setting_label(key)}: {shown(value)}' for key, value in request_overrides(values).items())
     return '\n'.join(lines)
 
 

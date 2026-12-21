@@ -21,7 +21,7 @@ from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import model_id_problem, model_label
+from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_NAME, model_id_problem, model_label, request_overrides
 from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -343,7 +343,12 @@ async def _edit_model(context: CommandContext, request: EditModel, runners: Runn
     if not request.label_only:
         return request.name, await edit_model_settings(context, request.name, runners)
     source = ModelSettingsSource(context.store, request.name)
-    row = next(row for row in source.rows() if row.key == 'display_name')
+    row = FieldRow(
+        key=DISPLAY_NAME,
+        label='Display label',
+        description='A label in model menus. Requests still use the provider model ID. Leave empty to use the ID.',
+        default='',
+    )
     label = await TerminalDialogs(runners).text(
         title=f'Display label - {request.name}',
         label='Display label',
@@ -371,8 +376,6 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
             return 'Name the copy as a model, not a fallback chain.'
         if not ref.provider or not ref.name:
             return 'Enter the full provider model ID, such as openai:my-deployment.'
-        if text in context.models():
-            return f'{text} already has a saved entry or settings. Edit it with /model settings.'
         return model_id_problem(context.store, text, text, validate=partial(context.validate, 'model'))
 
     name = await TerminalDialogs(runners).text(
@@ -482,8 +485,8 @@ class ModelsSource:
             return shown(self._context.settings.model)
         if row.key in (_ADD, _REMOVE):
             return ''
-        overrides = self._context.store.model_settings(row.key)
-        return ', '.join(setting_label(key) for key in overrides if key != 'display_name') or 'Defaults'
+        overrides = request_overrides(self._context.store.model_settings(row.key))
+        return ', '.join(setting_label(key) for key in overrides) or 'Defaults'
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Why `/model TEXT` would be refused, or `None`; the add and remove rows take no text."""

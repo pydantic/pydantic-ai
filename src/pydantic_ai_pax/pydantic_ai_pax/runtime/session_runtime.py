@@ -408,7 +408,7 @@ async def _trust_command(session: Session[DepsT, OutputT], process: PaxProcess[D
 
 async def _deprecated_model_settings(args: list[str], *, context: CommandContext, console: Console) -> str:
     result = await model_command(context, ['settings', *args], console=console)
-    return f'Use `/model settings` (model, space, settings).\n{result}'
+    return f'Deprecated: use /model settings.\n{result}'
 
 
 async def _delete_conversation_files(event: ConversationDeleted, *, settings_database: Path, workspace: Path) -> None:
@@ -879,7 +879,7 @@ def _register_builtin_commands(
     commands.register(
         Command(
             name='model_settings',
-            description='Deprecated: use /model settings (model, space, settings)',
+            description='Deprecated: use /model settings',
             handler=partial(_deprecated_model_settings, context=context, console=console),
             complete=lambda args: model_completions(context, ['settings', *args]),
             during_turn=True,

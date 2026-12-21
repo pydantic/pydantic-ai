@@ -1067,8 +1067,7 @@ The currently configured model is kept in the list when upgrading.
 | `/model chains` | Open the picker on its fallback chains |
 
 `/add_model`, `/model_settings`, and `/chain` still work as deprecated spellings of
-`/model add`, `/model settings`, and `/model chains`. The replacement for
-`/model_settings` is `/model settings`: `model`, a space, then `settings`.
+`/model add`, `/model settings`, and `/model chains`.
 
 Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
 provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
