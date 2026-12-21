@@ -123,6 +123,7 @@ async def test_background_empty_reasoning_with_tool_vcr(
     bodies = request_capture.bodies('/responses')
     assert len(bodies) == 2
     second_input = bodies[1]['input']
+    assert isinstance(second_input, list)
     assert _reasoning_inputs(second_input) == snapshot(
         [
             {
@@ -158,17 +159,15 @@ def _background_completed(output_items: Sequence[resp.ResponseOutputItem]) -> re
     return r
 
 
-def _is_json_dict(item: Any) -> TypeGuard[dict[str, JsonValue]]:
+def _is_json_dict(item: object) -> TypeGuard[dict[str, JsonValue]]:
     return isinstance(item, dict)
 
 
-def _input_dicts(input_items: object) -> list[dict[str, JsonValue]]:
-    if not isinstance(input_items, list):
-        return []
-    return [item for item in cast(list[Any], input_items) if _is_json_dict(item)]
+def _input_dicts(input_items: Sequence[object]) -> list[dict[str, JsonValue]]:
+    return [item for item in input_items if _is_json_dict(item)]
 
 
-def _reasoning_inputs(input_items: object) -> list[dict[str, JsonValue]]:
+def _reasoning_inputs(input_items: Sequence[object]) -> list[dict[str, JsonValue]]:
     return [item for item in _input_dicts(input_items) if item.get('type') == 'reasoning']
 
 
@@ -1145,6 +1144,7 @@ async def test_background_expired_web_search_and_code_interpreter_vcr(
     bodies = request_capture.bodies('/responses')
     assert len(bodies) == 2
     follow_up_input = bodies[1]['input']
+    assert isinstance(follow_up_input, list)
     assert _reasoning_inputs(follow_up_input) == snapshot([])
     input_items = _input_dicts(follow_up_input)
     types = [item.get('type') for item in input_items]
