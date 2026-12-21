@@ -205,6 +205,7 @@ UNDER_FREEHAND = {
 
 
 async def test_freehand_holds_off_every_plugin_that_shapes_context_and_restores_them(tmp_path: Path) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     store = SettingsStore(tmp_path / 'settings.db')
     loader = _loader(store)
     await loader.load_all()
@@ -222,6 +223,7 @@ async def test_freehand_holds_off_every_plugin_that_shapes_context_and_restores_
 
 
 async def test_changes_under_freehand_are_kept_or_refused(tmp_path: Path) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     loader = _loader(SettingsStore(tmp_path / 'settings.db'))
     await loader.load_all()
     await loader.enable('freehand')
@@ -235,6 +237,7 @@ async def test_changes_under_freehand_are_kept_or_refused(tmp_path: Path) -> Non
 
 
 async def test_a_kept_plugin_stays_on_under_freehand(tmp_path: Path) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     store = SettingsStore(tmp_path / 'settings.db')
     store.save_plugin(LOUD.model_copy(update={'id': 'loud_alias', 'enabled': False}))
     loader = _loader(store, kept=frozenset({'loud'}))
@@ -244,6 +247,7 @@ async def test_a_kept_plugin_stays_on_under_freehand(tmp_path: Path) -> None:
 
 
 def test_builtins_left_on_under_freehand() -> None:
+    """Not a VCR test: it reads each built-in's declared `shapes_context`, which no model request shows."""
     left_on = {
         plugin.id
         for plugin in DEFAULT_PLUGINS
@@ -278,6 +282,7 @@ class Includer(Plugin):
 async def test_turning_freehand_off_restores_past_a_plugin_that_includes_the_next(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     includer = PluginSettings(id='includer', factory='tests.pax.test_freehand_plugin:Includer')
     other = PluginSettings(id='other', factory='tests.pax.test_freehand_plugin:Other')
     monkeypatch.setattr(loader_module, 'INCLUDED', {includer.factory: {LOUD.factory: Toolset}})
@@ -298,6 +303,7 @@ async def test_turning_freehand_off_restores_past_a_plugin_that_includes_the_nex
 
 
 async def test_a_declaration_that_cannot_be_read_is_held_off(tmp_path: Path) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     ambiguous = PluginSettings(id='ambiguous', factory='tests.pax.test_freehand_plugin', enabled=False)
     freehand = next(p for p in DEFAULT_PLUGINS if p.id == 'freehand')
     loader: PluginLoader[None] = PluginLoader(
@@ -315,6 +321,7 @@ async def test_a_declaration_that_cannot_be_read_is_held_off(tmp_path: Path) -> 
 
 
 async def test_a_drop_in_is_held_off_whatever_it_declares(tmp_path: Path) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     store = SettingsStore(tmp_path / 'settings.db')
     store.plugins_dir.mkdir()
     (store.plugins_dir / 'dropped.py').write_text(
@@ -340,6 +347,7 @@ FREEHAND = next(p for p in DEFAULT_PLUGINS if p.id == 'freehand')
 
 
 async def test_a_project_declaration_is_held_off_whatever_it_declares(tmp_path: Path) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     loader: PluginLoader[None] = PluginLoader(
         store=SettingsStore(tmp_path / 'settings.db'),
         console=Console(file=io.StringIO()),
@@ -355,6 +363,7 @@ async def test_a_project_declaration_is_held_off_whatever_it_declares(tmp_path: 
 
 
 async def test_an_alias_cannot_hold_off_a_trusted_plugin_that_shapes_nothing(tmp_path: Path) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     loader: PluginLoader[None] = PluginLoader(
         store=SettingsStore(tmp_path / 'settings.db'),
         console=Console(file=io.StringIO()),
@@ -379,6 +388,7 @@ class Hub(Plugin):
 
 
 async def test_a_shared_plugin_another_session_keeps_stays_there(tmp_path: Path) -> None:
+    """Not a VCR test: loading, enabling and disabling plugins makes no model request."""
     hub = PluginSettings(id='hub', factory='tests.pax.test_freehand_plugin:Hub')
     process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'settings.db'), builtin=(FREEHAND, hub))
 
