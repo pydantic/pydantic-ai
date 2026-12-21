@@ -25,6 +25,8 @@ These tools are passed to the agent's `capabilities` list, wrapped in [`NativeTo
 
 The calls and results show up in the model's response as [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart] and [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]. Text the model writes before a native tool call is treated as commentary rather than output, unless no text follows the last native tool call: some providers, like Google GenerateContent with Gemini 2.5, report the searches that grounded a response after its text.
 
+When a conversation continues on a model that can't send another provider's native tool calls back as they are, such as Claude's web searches on an OpenAI model, they go to it as text in the assistant turn, so it still sees what the tools found: see [Native tool calls from another provider](message-history.md#native-tool-calls-from-another-provider).
+
 !!! warning "Provider Support"
     Not all model providers support native tools. If you use a native tool with an unsupported provider, Pydantic AI will raise a [`UserError`][pydantic_ai.exceptions.UserError] when you try to run the agent.
 
