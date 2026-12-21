@@ -5075,6 +5075,67 @@ def test_tool_return_json_dump_forwards_dump_settings():
     assert content_of(serialize_as_any=True)['pet'] == {'name': 'Tom', 'lives': 9}
 
 
+def test_tool_return_json_dump_forwards_false_and_empty_leaves():
+    """`False` and empty nested leaves in the caller's `include`/`exclude` reach the stored
+    content unchanged: `False` keeps its meaning in each, and an empty nested selection stays
+    empty instead of becoming the whole subtree.
+    """
+    from pydantic import BaseModel, ConfigDict
+    from pydantic.alias_generators import to_camel
+
+    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
+
+    class Pet(BaseModel):
+        name: str
+        lives: int = 9
+
+    class Owner(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        customer_name: str
+        pet: Pet
+
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='get_owner', content=Owner(customer_name='Ann', pet=Pet(name='Tom')), tool_call_id='c1'
+                )
+            ]
+        )
+    ]
+
+    def content_of(**kwargs: Any) -> Any:
+        dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json', **kwargs)
+        return dumped[0]['parts'][0]['content']
+
+    def pet_spec(spec: Any) -> dict[str, Any]:
+        return {'__all__': {'parts': {'__all__': {'content': {'pet': spec}}}}}
+
+    assert content_of(include=pet_spec({'name'}))['pet'] == {'name': 'Tom'}
+    assert 'pet' not in content_of(include=pet_spec(False))
+    assert content_of(exclude=pet_spec(False))['pet'] == {'name': 'Tom', 'lives': 9}
+    assert content_of(include=pet_spec(set()))['pet'] == {}
+    assert content_of(exclude=pet_spec(set()))['pet'] == {'name': 'Tom', 'lives': 9}
+
+
+def test_forward_selection_converter_leaves():
+    """Unit test: the selection converter keeps `False` and empty leaves, and mixed int/str
+    keys survive a level.
+    """
+    from pydantic_core.core_schema import IncExCall
+
+    from pydantic_ai.messages import _forward_selection  # pyright: ignore[reportPrivateUsage]
+
+    mixed: Any = {'a': False, 0: {'x'}}
+    # `dump_python` rejects a `False` leaf, so the converter drops it: same selection.
+    assert _forward_selection(mixed) == {0: {'x'}}
+    empty: dict[int | str, IncExCall] = {'a': set()}
+    assert _forward_selection(empty) == {'a': set()}
+    mixed_set: Any = {'a': {0, 'x'}}
+    assert _forward_selection(mixed_set) == {'a': {0: True, 'x': True}}
+    assert _forward_selection(None) is None
+
+
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
 REDACTED_URL = 'https://proxy.example/v1/?key=REDACTED-839e15dc'
 
