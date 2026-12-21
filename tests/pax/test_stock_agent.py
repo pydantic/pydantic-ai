@@ -450,7 +450,7 @@ async def test_instructions_say_where_the_project_is_and_that_its_instruction_fi
     assert 'Project rules.' in instructions
     assert instructions.count(_FILES_SENTENCE) == 1
     assert instructions.count(_NESTED_SENTENCE) == 1
-    assert instructions.count(f'The working directory is `{tmp_path}`.') == 1
+    assert instructions.count(f'The working directory is "{tmp_path}".') == 1
 
 
 async def test_instruction_file_sentences_follow_the_repo_context_plugin(tmp_path: Path) -> None:

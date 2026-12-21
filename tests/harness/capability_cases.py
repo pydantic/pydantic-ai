@@ -60,6 +60,7 @@ from pydantic_ai_harness import (
     FallbackCompaction,
     FileSystem,
     FirecrawlSearch,
+    Freehand,
     Goal,
     Grain,
     InContextCompaction,
@@ -79,6 +80,7 @@ from pydantic_ai_harness import (
     Pylon,
     RelevanceCompaction,
     RepoContext,
+    ReportRemainingBudget,
     RequireVerification,
     Researcher,
     ResetCompaction,
@@ -115,6 +117,7 @@ from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
+from pydantic_ai_harness.spend_limits import Budget
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
 from pydantic_ai_harness.sub_agents import DelegatedTask, DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
@@ -131,6 +134,7 @@ from ..capability_cases import (
     DurableSteps,
     Narrows,
     Rejected,
+    Stream,
     Unbuildable,
 )
 from ..function_model_prefix import COMPACTION_REWRITES_HISTORY, REQUEST_SCOPED_PROMPT_DROPPED
@@ -188,6 +192,9 @@ def _mcp_steps(toolset_id: str, *, instructions: bool = True) -> DurableSteps:
         ),
         dbos=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
         temporal=tuple(f'mcp_server__{toolset_id}__{operation}' for operation in operations),
+        aws_lambda=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
+        absurd=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
+        pgtask=tuple(f'mcp_server__{toolset_id}.{operation}' for operation in operations),
     )
 
 
@@ -196,8 +203,22 @@ def _hosted_calls(cls: Callable[..., AbstractCapability[None]], tool: str) -> Ca
     return Calls(((tool, {}),), build=lambda _: [cls(client=hosted_server())])
 
 
+_NESTED_AUTHORITY_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_nested_file_authority'
+"""The DBOS patch step that gates `RepoContext`'s nested-file authority, which a durable run records."""
+
+_NESTED_AUTHORITY_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_nested_file_authority'
+"""The step AWS Lambda, Absurd and pgtask record the same patch as."""
+
+
 COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
 """The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
+SKILLS_NAME_CLASH_STEP = 'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash'
+"""Every `Skills` asks its name clash rule's replay patch, which DBOS records as a step, before its workspace calls."""
+
+LAMBDA_COMPACTED_SIZE_STEP = 'pydantic_ai:patch:pydantic_ai:compacted_size'
+"""The same marker as AWS Lambda and Absurd record it, as a step."""
+LAMBDA_SKILLS_NAME_CLASH_STEP = 'pydantic_ai:patch:pydantic_ai_harness.skills.operator_wins_name_clash'
+"""`SKILLS_NAME_CLASH_STEP` as AWS Lambda, Absurd and pgtask record it."""
 
 
 def _workspace_steps(calls: int) -> tuple[str, ...]:
@@ -377,6 +398,12 @@ def _check_reset(merged: ResetCompaction[None]) -> None:
     assert merged.keep_messages == 7
 
 
+def _report_remaining_budget(_: Path) -> list[AbstractCapability[None]]:
+    # A daily budget gives it a figure to report, as it reports nothing while there is no limit to count down.
+    spend = SpendLimits[None](budgets=[Budget(tokens=100_000, window='day')])
+    return [spend, ReportRemainingBudget[None](spend_limits=spend)]
+
+
 def _reset_compaction(_: Path) -> list[AbstractCapability[None]]:
     # The reset requires the `WorkLog` it points the model at to be registered on the agent.
     work_log = WorkLog[None](InMemoryWorkLogStore())
@@ -487,10 +514,28 @@ CASES: dict[str, CapabilityCase] = {
         build=_skills,
         calls=CALLS['Skills'],
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(22),
+            dbos=(SKILLS_NAME_CLASH_STEP, *_workspace_steps(22)),
             # Under Temporal, the tools' own workspace reads run inside their `call_tool` activities.
             temporal=(*('capability__workspace__call',) * 8, *('toolset__skills_lowered__call_tool',) * 2),
             prefect=(*('Capability: workspace.call',) * 8, 'Call Tool: list_skills', 'Call Tool: load_skill'),
+            aws_lambda=(
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
+                *('capability__workspace.call',) * 8,
+                'function_toolset__skills_lowered.call_tool:list_skills',
+                'function_toolset__skills_lowered.call_tool:load_skill',
+            ),
+            absurd=(
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
+                *('capability__workspace.call',) * 8,
+                'function_toolset__skills_lowered.call_tool:list_skills',
+                'function_toolset__skills_lowered.call_tool:load_skill',
+            ),
+            pgtask=(
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
+                *('capability__workspace.call',) * 8,
+                'function_toolset__skills_lowered.call_tool:list_skills',
+                'function_toolset__skills_lowered.call_tool:load_skill',
+            ),
         ),
     ),
     'Memory': CapabilityCase(
@@ -515,6 +560,49 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: read_memory',
                 'Call Tool: search_memory',
                 'Call Tool: delete_memory',
+            ),
+            aws_lambda=(
+                'capability__memory.load_snapshot',
+                'function_toolset__memory.call_tool:write_memory',
+                'function_toolset__memory.call_tool:read_memory',
+                'function_toolset__memory.call_tool:search_memory',
+                'function_toolset__memory.call_tool:delete_memory',
+            ),
+            absurd=(
+                'capability__memory.load_snapshot',
+                'function_toolset__memory.call_tool:write_memory',
+                'function_toolset__memory.call_tool:read_memory',
+                'function_toolset__memory.call_tool:search_memory',
+                'function_toolset__memory.call_tool:delete_memory',
+            ),
+            pgtask=(
+                'capability__memory.load_snapshot',
+                'function_toolset__memory.call_tool:write_memory',
+                'function_toolset__memory.call_tool:read_memory',
+                'function_toolset__memory.call_tool:search_memory',
+                'function_toolset__memory.call_tool:delete_memory',
+            ),
+        ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # The snapshot of what an earlier run wrote, enqueued at the start of a run.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent="the public calls' store starts empty, and an empty store's snapshot is skipped",
+            ),
+            # The same snapshot from a `FileMemoryStore` whose `MEMORY.md` is below 'operator' authority in its
+            # workspace, attributed to that file's author.
+            Stream(
+                'capability_parts',
+                'workspace',
+                'none',
+                None,
+                unsent="the calls' store is in memory, so only a `FileMemoryStore` in a workspace below 'operator' sends it",
             ),
         ),
     ),
@@ -574,6 +662,40 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: add_task',
                 'Capability: planning.read_plan',
             ),
+            aws_lambda=(
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool:write_plan',
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool:add_task',
+                'capability__planning.read_plan',
+            ),
+            absurd=(
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool:write_plan',
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool:add_task',
+                'capability__planning.read_plan',
+            ),
+            pgtask=(
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool:write_plan',
+                'capability__planning.read_plan',
+                'function_toolset__planning.call_tool:add_task',
+                'capability__planning.read_plan',
+            ),
+        ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # The plan the model wrote, put back in front of it.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the plan tools return the plan, so the reminder is only sent once compaction or an outside write hides it',
+            ),
         ),
     ),
     'SpendLimits': CapabilityCase(
@@ -596,6 +718,21 @@ CASES: dict[str, CapabilityCase] = {
                 *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
                 'Call Tool: get_spend',
                 *(f'Capability: spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
+            aws_lambda=(
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'function_toolset__spend.call_tool:get_spend',
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
+            absurd=(
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'function_toolset__spend.call_tool:get_spend',
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+            ),
+            pgtask=(
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
+                'function_toolset__spend.call_tool:get_spend',
+                *(f'capability__spend_limits.{operation}' for operation in _SPEND_REQUEST),
             ),
             requests=('spend.accrue',) * 2,
         ),
@@ -667,6 +804,51 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: step_persistence.save_snapshot',
                 'Capability: step_persistence.append_event',
             ),
+            aws_lambda=(
+                'capability__step_persistence.registration_id',
+                'capability__step_persistence.register_run',
+                *('capability__step_persistence.append_event',) * 3,
+                'capability__step_persistence.record_tool_effect',
+                'capability__step_persistence.append_event',
+                'function_toolset__echo.call_tool:echo',
+                'capability__step_persistence.finish_tool_effect',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+            ),
+            absurd=(
+                'capability__step_persistence.registration_id',
+                'capability__step_persistence.register_run',
+                *('capability__step_persistence.append_event',) * 3,
+                'capability__step_persistence.record_tool_effect',
+                'capability__step_persistence.append_event',
+                'function_toolset__echo.call_tool:echo',
+                'capability__step_persistence.finish_tool_effect',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+            ),
+            pgtask=(
+                'capability__step_persistence.registration_id',
+                'capability__step_persistence.register_run',
+                *('capability__step_persistence.append_event',) * 3,
+                'capability__step_persistence.record_tool_effect',
+                'capability__step_persistence.append_event',
+                'function_toolset__echo.call_tool:echo',
+                'capability__step_persistence.finish_tool_effect',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.append_event',
+                'capability__step_persistence.save_snapshot',
+                'capability__step_persistence.append_event',
+            ),
         ),
     ),
     'RelevanceCompaction': CapabilityCase(
@@ -697,6 +879,9 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__echo__call_tool', 'capability__summarizing_compaction__summarize'),
             requests=('model.unprompted_request',),
             prefect=('Call Tool: echo', 'Capability: summarizing_compaction.summarize'),
+            aws_lambda=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
+            absurd=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
+            pgtask=('function_toolset__echo.call_tool:echo', 'capability__summarizing_compaction.summarize'),
         ),
     ),
     'InContextCompaction': CapabilityCase(
@@ -738,6 +923,21 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: computer_use.display_size',
                 'Capability: computer_use.call',
             ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'capability__computer_use.display_size',
+                'capability__computer_use.call',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'capability__computer_use.display_size',
+                'capability__computer_use.call',
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'capability__computer_use.display_size',
+                'capability__computer_use.call',
+            ),
             requests=('display.act',),
         ),
     ),
@@ -751,6 +951,17 @@ CASES: dict[str, CapabilityCase] = {
             _check_system_reminders,
         ),
         build=lambda _: SystemReminders(dynamic_reminders=[_time_reminder]),
+        streams=(
+            Stream('capability_parts', 'operator', 'operator', None),
+            # An `LLMReminder`'s text, which a model wrote.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the public calls build a plain `Reminder`, and nothing here builds an `LLMReminder` yet',
+            ),
+        ),
         calls=CALLS['SystemReminders'],
         durable_steps=ECHO_STEPS,
         # A route that makes a request past the reminder's drops it from that request.
@@ -769,6 +980,18 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__summarizing_compaction.summarize',),
             temporal=('toolset__compact_on_request__call_tool', 'capability__summarizing_compaction__summarize'),
             prefect=('Call Tool: compact_context', 'Capability: summarizing_compaction.summarize'),
+            aws_lambda=(
+                'function_toolset__compact_on_request.call_tool:compact_context',
+                'capability__summarizing_compaction.summarize',
+            ),
+            absurd=(
+                'function_toolset__compact_on_request.call_tool:compact_context',
+                'capability__summarizing_compaction.summarize',
+            ),
+            pgtask=(
+                'function_toolset__compact_on_request.call_tool:compact_context',
+                'capability__summarizing_compaction.summarize',
+            ),
         ),
     ),
     'PruneToolResults': CapabilityCase(
@@ -781,7 +1004,20 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['PruneToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         durable_steps=DurableSteps(
-            temporal=('toolset__prune_tool_results__call_tool',) * 2, prefect=('Call Tool: prune_tool_result',) * 2
+            temporal=('toolset__prune_tool_results__call_tool',) * 2,
+            prefect=('Call Tool: prune_tool_result',) * 2,
+            aws_lambda=(
+                'function_toolset__prune_tool_results.call_tool:prune_tool_result',
+                'function_toolset__prune_tool_results.call_tool:prune_tool_result',
+            ),
+            absurd=(
+                'function_toolset__prune_tool_results.call_tool:prune_tool_result',
+                'function_toolset__prune_tool_results.call_tool:prune_tool_result',
+            ),
+            pgtask=(
+                'function_toolset__prune_tool_results.call_tool:prune_tool_result',
+                'function_toolset__prune_tool_results.call_tool:prune_tool_result',
+            ),
         ),
     ),
     'ToolOutputLimits': CapabilityCase(
@@ -811,11 +1047,16 @@ CASES: dict[str, CapabilityCase] = {
             _check_sub_agents,
         ),
         calls=CALLS['SubAgents'],
-        # Under DBOS the delegation runs inline in the workflow, so recovery sends the helper's request again: its
-        # cell in DBOS's support table is `broken`, matching exactly that repeat (#16919).
         durable_steps=DurableSteps(
             temporal=('toolset__sub_agents__call_tool',),
+            dbos=(
+                'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+                'capability__sub_agents.delegate',
+            ),
             prefect=('Call Tool: delegate_task',),
+            aws_lambda=('function_toolset__sub_agents.call_tool:delegate_task',),
+            absurd=('function_toolset__sub_agents.call_tool:delegate_task',),
+            pgtask=('function_toolset__sub_agents.call_tool:delegate_task',),
             requests=('sub_agents.helper',),
         ),
     ),
@@ -824,7 +1065,9 @@ CASES: dict[str, CapabilityCase] = {
             'one effort policy per agent; each sets the same `thinking` setting',
             lambda: (AdaptiveReasoning[None](deliberate='xhigh'), AdaptiveReasoning[None](routine='low')),
             _check_adaptive_reasoning,
-        )
+        ),
+        # Only a `thinking` model setting.
+        streams=(),
     ),
     'Advisor': CapabilityCase(
         Combines(
@@ -839,8 +1082,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('advisor', {'prompt': 'q'}),),
             build=lambda _: [
+                # `max_uses` gives each run its own copy of the capability, which must keep the registered `advisor` tool.
                 Advisor(
-                    counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])), native=False
+                    counting_model('advisor.model', lambda _: ModelResponse(parts=[TextPart('advice')])),
+                    native=False,
+                    max_uses=1,
                 )
             ],
         ),
@@ -849,6 +1095,9 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__advisor.consult',),
             temporal=('toolset__advisor__call_tool',),
             prefect=('Call Tool: advisor',),
+            aws_lambda=('function_toolset__advisor.call_tool:advisor',),
+            absurd=('function_toolset__advisor.call_tool:advisor',),
+            pgtask=('function_toolset__advisor.call_tool:advisor',),
         ),
     ),
     'SSHWorkspace': CapabilityCase(
@@ -873,7 +1122,7 @@ CASES: dict[str, CapabilityCase] = {
         # The engines whose support table runs `BackgroundTools.runs_in_background` in the foreground (`limited`)
         # and run the suite. Not read from the tables, as importing one imports its engine's SDK;
         # `test_foreground_under_agrees_with_the_tables` checks it against them.
-        foreground_under=('dbos',),
+        foreground_under=('dbos', 'aws_lambda', 'absurd', 'pgtask'),
     ),
     'BenchmarkInstructions': CapabilityCase(
         Combines(
@@ -918,6 +1167,9 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__convert_files.convert',),
             temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
             prefect=('Call Tool: snapshot', 'Capability: convert_files.convert'),
+            aws_lambda=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
+            absurd=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
+            pgtask=('function_toolset__snapshot.call_tool:snapshot', 'capability__convert_files.convert'),
         ),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
@@ -948,9 +1200,11 @@ CASES: dict[str, CapabilityCase] = {
             'than merging'
         )
     ),
-    '_DefaultCaching': CapabilityCase(Anonymous('Coder-local caching default; it yields to any `cache` already set')),
+    '_DefaultCaching': CapabilityCase(
+        Anonymous('Coding-harness caching default; it yields to any `cache` already set')
+    ),
     '_SetToolStrict': CapabilityCase(
-        Anonymous('Coder-local strict default; it only fills a `strict` still unset, so the first wins')
+        Anonymous('Coding-harness strict default; it only fills a `strict` still unset, so the first wins')
     ),
     '_ReportExhaustedRetries': CapabilityCase(
         Anonymous(
@@ -964,13 +1218,23 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Coder'],
         durable_steps=DurableSteps(
             streams=True,
-            # The bundled `Skills` asks its replay patch, which DBOS records as a step, before its workspace calls.
-            dbos=('DBOS.patch-pydantic_ai_harness.coder.bundled_skills', *_workspace_steps(37)),
+            # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls,
+            # and `RepoContext` asks its own after the first three workspace calls.
+            # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
+            # the launcher, which would record a timing-dependent number of steps (#18452).
+            dbos=(
+                'DBOS.patch-pydantic_ai_harness.coder.bundled_skills',
+                SKILLS_NAME_CLASH_STEP,
+                *_workspace_steps(3),
+                _NESTED_AUTHORITY_PATCH_STEP,
+                *_workspace_steps(52),
+            ),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
             temporal=(
                 *('capability__workspace__call',) * 30,
                 'toolset__file_system__call_tool',
                 *('capability__workspace__call',) * 4,
+                'toolset__shell__call_tool',
             ),
             prefect=(
                 *('Capability: workspace.call',) * 9,
@@ -980,6 +1244,139 @@ CASES: dict[str, CapabilityCase] = {
                 *('Capability: workspace.call',) * 4,
                 'Call Tool: read_file',
                 *('Capability: workspace.call',) * 4,
+                'Call Tool: shell',
+            ),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
+                *('capability__workspace.call',) * 3,
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 6,
+                'function_toolset__file_system.call_tool:write_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__file_system.call_tool:edit_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__shell.call_tool:shell',
+            ),
+            absurd=(
+                'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
+                *('capability__workspace.call',) * 3,
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 6,
+                'function_toolset__file_system.call_tool:write_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__file_system.call_tool:edit_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__shell.call_tool:shell',
+            ),
+            pgtask=(
+                'pydantic_ai:patch:pydantic_ai_harness.coder.bundled_skills',
+                LAMBDA_SKILLS_NAME_CLASH_STEP,
+                *('capability__workspace.call',) * 3,
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 6,
+                'function_toolset__file_system.call_tool:write_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__file_system.call_tool:edit_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 4,
+                'function_toolset__shell.call_tool:shell',
+            ),
+        ),
+    ),
+    '_FreehandToolOutputs': CapabilityCase(
+        Anonymous('Freehand-local spill policy composes with standalone output policies')
+    ),
+    '_FreehandGuidance': CapabilityCase(
+        Rejected(
+            'Freehand-local guidance; its `freehand_instructions` id is set per instance, so a second copy raises '
+            'rather than merging'
+        )
+    ),
+    '_EditableTranscript': CapabilityCase(
+        Anonymous('Freehand-local workspace transcript sync; each Freehand instance manages its own path')
+    ),
+    '_TurnMeter': CapabilityCase(Anonymous('Freehand-local per-turn status meter; a hook that composes')),
+    'Freehand': CapabilityCase(
+        Anonymous('a packaged harness; composing two is composing their members'),
+        build=_workspace(Freehand),
+        calls=CALLS['Freehand'],
+        moves_cache_prefix=REQUEST_SCOPED_PROMPT_DROPPED,
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+            # Per-turn `FreehandMeterPart` and `FreehandTranscriptNotePart` status notices.
+            Stream('capability_parts', 'operator', 'operator', None),
+            # New or modified user-turn entries adopted from a workspace-edited `transcript.json`.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the public calls run a shell command without editing `transcript.json`',
+            ),
+        ),
+        durable_steps=DurableSteps(
+            dbos=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                *_workspace_steps(16),
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            temporal=(
+                'capability__workspace__call',
+                'capability__freehand_transcript__write_transcript',
+                'toolset__shell__call_tool',
+                'capability__freehand_transcript__read_transcript',
+                'capability__freehand_transcript__write_transcript',
+                'capability__freehand_transcript__read_transcript',
+                'capability__freehand_transcript__write_transcript',
+            ),
+            prefect=(
+                'Capability: workspace.call',
+                'Capability: freehand_transcript.write_transcript',
+                'Call Tool: shell',
+                'Capability: freehand_transcript.read_transcript',
+                'Capability: freehand_transcript.write_transcript',
+                'Capability: freehand_transcript.read_transcript',
+                'Capability: freehand_transcript.write_transcript',
+            ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'capability__freehand_transcript.write_transcript',
+                'function_toolset__shell.call_tool:shell',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
+                'capability__freehand_transcript.write_transcript',
             ),
         ),
     ),
@@ -993,6 +1390,7 @@ CASES: dict[str, CapabilityCase] = {
         )
     ),
     'DockerSandbox': CapabilityCase(Anonymous('deprecated alias of `DockerContainer`, and combines the same way')),
+    'Agent37Sandbox': CapabilityCase(Anonymous(_SANDBOX), streams=()),
     'E2BSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='e2b'),
     'KubernetesSandbox': CapabilityCase(
         Anonymous(_SANDBOX),
@@ -1003,7 +1401,8 @@ CASES: dict[str, CapabilityCase] = {
     'SpritesSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='sprites'),
     'DaytonaSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='daytona'),
     'BoxdSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxd'),
-    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3'),
+    # Supplies the run's workspace backend; the tools and instructions over it come from the capabilities that use it.
+    'BedrockAgentCoreSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boto3', streams=()),
     'SmolSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='smol'),
     'BoxLiteSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='boxlite'),
     'BubblewrappedWorkspace': CapabilityCase(
@@ -1043,12 +1442,25 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('`SubAgents(task_control=TaskControl())` attaches one to each task run it starts')
     ),
     '_WorkerLink': CapabilityCase(Anonymous('`SubAgentWorker` attaches one to each task run it serves')),
+    '_UserDefinition': CapabilityCase(
+        Anonymous('`SubAgents` attaches one to the agent it builds from a disk definition at `user` authority')
+    ),
     '_ForwardingWorkerLink': CapabilityCase(
         Anonymous('`SubAgentWorker` attaches one to each task run that forwards its events')
     ),
     '_StandaloneSubAgents': CapabilityCase(
         Anonymous(
             'the hookless stand-in a directly registered `SubAgentToolset` records its spans for; never configured'
+        )
+    ),
+    '_StandaloneCDPBrowser': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `CDPBrowserToolset` records its drive span for; never configured'
+        )
+    ),
+    '_StandaloneSmartSearch': CapabilityCase(
+        Anonymous(
+            'the hookless stand-in a directly registered `SmartSearchToolset` records its span for; never configured'
         )
     ),
     '_CompleteSummary': CapabilityCase(
@@ -1059,7 +1471,13 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: ClearToolResults(keep_pairs=1),
         calls=CALLS['ClearToolResults'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        durable_steps=replace(ECHO_STEPS, dbos=(COMPACTED_SIZE_STEP,)),
+        durable_steps=replace(
+            ECHO_STEPS,
+            dbos=(COMPACTED_SIZE_STEP,),
+            aws_lambda=(*ECHO_STEPS.aws_lambda, LAMBDA_COMPACTED_SIZE_STEP),
+            absurd=(*ECHO_STEPS.absurd, LAMBDA_COMPACTED_SIZE_STEP),
+            pgtask=(*ECHO_STEPS.pgtask, LAMBDA_COMPACTED_SIZE_STEP),
+        ),
     ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
@@ -1071,13 +1489,31 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(*_workspace_steps(8), COMPACTED_SIZE_STEP),
             temporal=('capability__workspace__call', *('toolset__file_system__call_tool',) * 2),
             prefect=('Capability: workspace.call', 'Call Tool: read_file', 'Call Tool: read_file'),
+            aws_lambda=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:read_file',
+                'function_toolset__file_system.call_tool:read_file',
+                LAMBDA_COMPACTED_SIZE_STEP,
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:read_file',
+                'function_toolset__file_system.call_tool:read_file',
+                LAMBDA_COMPACTED_SIZE_STEP,
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:read_file',
+                'function_toolset__file_system.call_tool:read_file',
+                LAMBDA_COMPACTED_SIZE_STEP,
+            ),
         ),
     ),
     'DynamicWorkflow': CapabilityCase(
         Anonymous('one per workflow definition'),
         build=Unbuildable('Runs sub-agents a caller supplies, whose requests are their own conversations.'),
     ),
-    'FallbackWindowThreshold': CapabilityCase(
+    '_FallbackWindowThreshold': CapabilityCase(
         Anonymous(
             'Coder and Pax add one; no default `id`, so each next to a `CompactionThreshold` requests past its own '
             'threshold and core merges the requests'
@@ -1129,6 +1565,21 @@ CASES: dict[str, CapabilityCase] = {
             dbos=_workspace_steps(9),
             temporal=(*('capability__workspace__call',) * 8, 'toolset__shell__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: write_file', 'Call Tool: run_command'),
+            aws_lambda=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:write_file',
+                'function_toolset__shell.call_tool:run_command',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:write_file',
+                'function_toolset__shell.call_tool:run_command',
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:write_file',
+                'function_toolset__shell.call_tool:run_command',
+            ),
         ),
     ),
     'PlanModeGuard': CapabilityCase(
@@ -1139,14 +1590,24 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['PlanModeGuard'],
         durable_steps=DurableSteps(
-            dbos=(), temporal=('toolset__plan_mode__call_tool',), prefect=('Call Tool: exit_plan_mode',)
+            dbos=(),
+            temporal=('toolset__plan_mode__call_tool',),
+            prefect=('Call Tool: exit_plan_mode',),
+            aws_lambda=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
+            absurd=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
+            pgtask=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
         ),
     ),
     'PlanMode': CapabilityCase(
         Anonymous('a packaged harness; composing two is composing their members'),
         calls=CALLS['PlanMode'],
         durable_steps=DurableSteps(
-            dbos=(), temporal=('toolset__plan_mode__call_tool',), prefect=('Call Tool: exit_plan_mode',)
+            dbos=(),
+            temporal=('toolset__plan_mode__call_tool',),
+            prefect=('Call Tool: exit_plan_mode',),
+            aws_lambda=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
+            absurd=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
+            pgtask=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
         ),
     ),
     '_InheritedPermissions': CapabilityCase(
@@ -1173,28 +1634,63 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per workspace root'),
         build=_repo_context,
         calls=CALLS['RepoContext'],
-        # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files.
+        # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The
+        # nested file costs a `realpath` of itself, the authority of the file it resolves to, and a `stat` of
+        # `src/.git` to tell a submodule or clone apart.
         durable_steps=DurableSteps(
             streams=True,
-            dbos=_workspace_steps(27),
+            dbos=('capability__workspace.call', _NESTED_AUTHORITY_PATCH_STEP, *_workspace_steps(29)),
             temporal=(
                 *('capability__workspace__call',) * 16,
                 'toolset__file_system__call_tool',
-                *('capability__workspace__call',) * 7,
+                *('capability__workspace__call',) * 10,
             ),
             prefect=(
                 *('Capability: workspace.call',) * 16,
                 'Call Tool: read_file',
-                *('Capability: workspace.call',) * 7,
+                *('Capability: workspace.call',) * 10,
+            ),
+            aws_lambda=(
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 15,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 10,
+            ),
+            absurd=(
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 15,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 10,
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                _NESTED_AUTHORITY_PATCH_UNIT,
+                *('capability__workspace.call',) * 15,
+                'function_toolset__file_system.call_tool:read_file',
+                *('capability__workspace.call',) * 10,
             ),
         ),
     ),
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
     'ReportRemainingBudget': CapabilityCase(
-        Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
+        Anonymous('only a hook; each reports the run limits and its own `SpendLimits`'),
+        build=_report_remaining_budget,
+        streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'RestateChangedInstructions': CapabilityCase(
-        Anonymous('only a request hook; two would each enqueue the same restatement')
+        Anonymous('only a request hook; two would each enqueue the same restatement'),
+        # The operator's own agent and run instructions, repeated as a request-scoped reminder.
+        streams=(
+            Stream(
+                'capability_parts',
+                'operator',
+                'operator',
+                None,
+                unsent='it repeats an instruction only once the history shows it changed, which a plain run never does',
+            ),
+        ),
     ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
@@ -1242,6 +1738,9 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__echo__call_tool', 'capability__trajectory_judge__evaluate'),
             requests=('trajectory_judge.evaluate',),
             prefect=('Call Tool: echo', 'Capability: trajectory_judge.evaluate'),
+            aws_lambda=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
+            absurd=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
+            pgtask=('function_toolset__echo.call_tool:echo', 'capability__trajectory_judge.evaluate'),
         ),
     ),
     'DetectLoops': CapabilityCase(
@@ -1258,7 +1757,8 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=ECHO_STEPS,
     ),
     'RefineOutput': CapabilityCase(
-        Anonymous('only a hook; each counts its own rounds and adds its instructions to a round')
+        Anonymous('only a hook; each counts its own rounds and adds its instructions to a round'),
+        streams=(Stream('capability_parts', 'operator', 'operator', None),),
     ),
     'RequireVerification': CapabilityCase(
         Anonymous('only hooks; each keeps its own record of edits, checks, and attempts'),
@@ -1307,6 +1807,24 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: edit_file',
                 'Call Tool: read_file',
             ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:write_file',
+                'function_toolset__file_system.call_tool:edit_file',
+                'function_toolset__file_system.call_tool:read_file',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:write_file',
+                'function_toolset__file_system.call_tool:edit_file',
+                'function_toolset__file_system.call_tool:read_file',
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'function_toolset__file_system.call_tool:write_file',
+                'function_toolset__file_system.call_tool:edit_file',
+                'function_toolset__file_system.call_tool:read_file',
+            ),
         ),
     ),
     'Goal': CapabilityCase(
@@ -1329,6 +1847,20 @@ CASES: dict[str, CapabilityCase] = {
             temporal=('toolset__ask_user__call_tool', 'capability__ask_user__ask'),
             prefect=(
                 'Call Tool: ask_user_question',
+                'external_event.ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
+            aws_lambda=(
+                'function_toolset__ask_user.call_tool:ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
+            absurd=(
+                'function_toolset__ask_user.call_tool:ask_user_question',
+                'external_event.ask_user_question',
+                'external_event.ask_user_question.ask',
+            ),
+            pgtask=(
+                'function_toolset__ask_user.call_tool:ask_user_question',
                 'external_event.ask_user_question',
                 'external_event.ask_user_question.ask',
             ),
@@ -1364,6 +1896,9 @@ CASES: dict[str, CapabilityCase] = {
             dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__shell__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: run_command'),
+            aws_lambda=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
+            absurd=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
+            pgtask=('capability__workspace.call', 'function_toolset__shell.call_tool:run_command'),
         ),
     ),
     'CapabilityCreation': CapabilityCase(
@@ -1429,6 +1964,60 @@ CASES: dict[str, CapabilityCase] = {
                 'Capability: workspace.call',
                 'Capability: workspace.call',
                 'Call Tool: disable_authored_capability',
+            ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:author_capability',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:list_authored_capabilities',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:disable_authored_capability',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:author_capability',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:list_authored_capabilities',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:disable_authored_capability',
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:author_capability',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:list_authored_capabilities',
+                'capability__capability_creation.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__capability_creation.call_tool:disable_authored_capability',
             ),
         ),
     ),
@@ -1500,6 +2089,66 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: deactivate_output_schema',
                 'Capability: dynamic_output.deactivate',
             ),
+            aws_lambda=(
+                'capability__workspace.call',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__dynamic_output.active_record',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:author_output_schema',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:list_output_schemas',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:deactivate_output_schema',
+                'capability__dynamic_output.deactivate',
+            ),
+            absurd=(
+                'capability__workspace.call',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__dynamic_output.active_record',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:author_output_schema',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:list_output_schemas',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:deactivate_output_schema',
+                'capability__dynamic_output.deactivate',
+            ),
+            pgtask=(
+                'capability__workspace.call',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__dynamic_output.active_record',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:author_output_schema',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:list_output_schemas',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'function_toolset__dynamic_output.call_tool:deactivate_output_schema',
+                'capability__dynamic_output.deactivate',
+            ),
             requests=('output_store.author', 'output_store.list_all', 'output_store.deactivate'),
         ),
     ),
@@ -1509,11 +2158,15 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(), cls(cache=False)),
         ),
         calls=CALLS['PydanticAIDocs'],
-        # Temporal and Prefect refused it before its run copies shared one toolset, so no earlier history records these names.
+        # The engines other than DBOS refused it before its run copies shared one toolset, so no earlier history records
+        # these names.
         durable_steps=DurableSteps(
             dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
+            aws_lambda=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
+            absurd=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
+            pgtask=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
         ),
     ),
     'Notion': CapabilityCase(
@@ -1542,6 +2195,9 @@ CASES: dict[str, CapabilityCase] = {
             dbos=_workspace_steps(2),
             temporal=('capability__workspace__call', 'toolset__macroscope__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: run_macroscope_review'),
+            aws_lambda=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
+            absurd=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
+            pgtask=('capability__workspace.call', 'function_toolset__macroscope.call_tool:run_macroscope_review'),
         ),
     ),
     'LocalStack': CapabilityCase(
@@ -1558,6 +2214,9 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__localstack.aws_cli',),
             temporal=('toolset__localstack__call_tool',),
             prefect=('Call Tool: aws_cli',),
+            aws_lambda=('function_toolset__localstack.call_tool:aws_cli',),
+            absurd=('function_toolset__localstack.call_tool:aws_cli',),
+            pgtask=('function_toolset__localstack.call_tool:aws_cli',),
         ),
     ),
     'Linear': CapabilityCase(
@@ -1642,12 +2301,17 @@ CASES: dict[str, CapabilityCase] = {
         # Only the browser-use CI job installs `browser_use`, so only that job runs the durable suites for this case.
         # Under DBOS its first run must make the `requests` below, and recovering it makes both again (its DBOS cell
         # is `broken`, matching the repeat). Temporal refuses it without `llm` (its cell is `refused`), so it records
-        # nothing there. Prefect runs `browse_web` in its task, whose cached result a retry returns.
+        # nothing there. Prefect runs `browse_web` in its task, whose cached result a retry returns, and AWS Lambda
+        # and Absurd in their step, whose checkpoint a recovery returns.
         calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
         # Its stand-in browser agent's two requests, one per step: the suite counts a capability's own run on the
         # run's model as `model.unprompted_request`, numbering each one after the first.
         durable_steps=DurableSteps(
-            prefect=('Call Tool: browse_web',), requests=('model.unprompted_request', 'model.unprompted_request.2')
+            prefect=('Call Tool: browse_web',),
+            aws_lambda=('function_toolset__browser_use.call_tool:browse_web',),
+            absurd=('function_toolset__browser_use.call_tool:browse_web',),
+            pgtask=('function_toolset__browser_use.call_tool:browse_web',),
+            requests=('model.unprompted_request', 'model.unprompted_request.2'),
         ),
     ),
     'SmartSearch': CapabilityCase(
@@ -1662,6 +2326,9 @@ CASES: dict[str, CapabilityCase] = {
             dbos=(*_workspace_steps(6), 'capability__smart_search.judge'),
             temporal=('capability__workspace__call', 'toolset__smart_search__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: smart_search'),
+            aws_lambda=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
+            absurd=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
+            pgtask=('capability__workspace.call', 'function_toolset__smart_search.call_tool:smart_search'),
         ),
     ),
     'PlaywrightBrowser': CapabilityCase(
@@ -1692,6 +2359,21 @@ CASES: dict[str, CapabilityCase] = {
             temporal=(*('toolset__work_log__call_tool',) * 2, 'capability__work_log__append'),
             requests=('work_log.read[1:]', 'work_log.read[1:2]'),
             prefect=('Call Tool: search_work_log', 'Call Tool: read_work_log', 'Capability: work_log.append'),
+            aws_lambda=(
+                'function_toolset__work_log.call_tool:search_work_log',
+                'function_toolset__work_log.call_tool:read_work_log',
+                'capability__work_log.append',
+            ),
+            absurd=(
+                'function_toolset__work_log.call_tool:search_work_log',
+                'function_toolset__work_log.call_tool:read_work_log',
+                'capability__work_log.append',
+            ),
+            pgtask=(
+                'function_toolset__work_log.call_tool:search_work_log',
+                'function_toolset__work_log.call_tool:read_work_log',
+                'capability__work_log.append',
+            ),
         ),
     ),
     'ConversationSearch': CapabilityCase(
@@ -1709,6 +2391,9 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__conversation_search.search',),
             temporal=('toolset__conversation-search__call_tool',),
             prefect=('Call Tool: search_conversation_history',),
+            aws_lambda=('function_toolset__conversation-search.call_tool:search_conversation_history',),
+            absurd=('function_toolset__conversation-search.call_tool:search_conversation_history',),
+            pgtask=('function_toolset__conversation-search.call_tool:search_conversation_history',),
         ),
     ),
     'ExaAgent': CapabilityCase(
@@ -1726,6 +2411,9 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__exa_agent.create_run', 'capability__exa_agent.resolve_run'),
             temporal=('toolset__exa_agent__call_tool', 'capability__exa_agent__resolve_run'),
             prefect=('Call Tool: exa_agent', 'Capability: exa_agent.resolve_run'),
+            aws_lambda=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
+            absurd=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
+            pgtask=('function_toolset__exa_agent.call_tool:exa_agent', 'capability__exa_agent.resolve_run'),
         ),
     ),
     'Pixeltable': CapabilityCase(
@@ -1762,6 +2450,21 @@ CASES: dict[str, CapabilityCase] = {
             ),
             temporal=('toolset__exa_search__call_tool',) * 3,
             prefect=('Call Tool: web_search', 'Call Tool: get_page', 'Call Tool: deep_search'),
+            aws_lambda=(
+                'function_toolset__exa_search.call_tool:web_search',
+                'function_toolset__exa_search.call_tool:get_page',
+                'function_toolset__exa_search.call_tool:deep_search',
+            ),
+            absurd=(
+                'function_toolset__exa_search.call_tool:web_search',
+                'function_toolset__exa_search.call_tool:get_page',
+                'function_toolset__exa_search.call_tool:deep_search',
+            ),
+            pgtask=(
+                'function_toolset__exa_search.call_tool:web_search',
+                'function_toolset__exa_search.call_tool:get_page',
+                'function_toolset__exa_search.call_tool:deep_search',
+            ),
         ),
     ),
     'GitHub': CapabilityCase(
@@ -1793,6 +2496,21 @@ CASES: dict[str, CapabilityCase] = {
             ),
             temporal=('toolset__you_research__call_tool',) * 3,
             prefect=('Call Tool: answer', 'Call Tool: research', 'Call Tool: finance_research'),
+            aws_lambda=(
+                'function_toolset__you_research.call_tool:answer',
+                'function_toolset__you_research.call_tool:research',
+                'function_toolset__you_research.call_tool:finance_research',
+            ),
+            absurd=(
+                'function_toolset__you_research.call_tool:answer',
+                'function_toolset__you_research.call_tool:research',
+                'function_toolset__you_research.call_tool:finance_research',
+            ),
+            pgtask=(
+                'function_toolset__you_research.call_tool:answer',
+                'function_toolset__you_research.call_tool:research',
+                'function_toolset__you_research.call_tool:finance_research',
+            ),
         ),
     ),
     'YouSearch': CapabilityCase(
@@ -1811,6 +2529,18 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__you_search.web_search', 'capability__you_search.get_page'),
             temporal=('toolset__you_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
+            aws_lambda=(
+                'function_toolset__you_search.call_tool:web_search',
+                'function_toolset__you_search.call_tool:get_page',
+            ),
+            absurd=(
+                'function_toolset__you_search.call_tool:web_search',
+                'function_toolset__you_search.call_tool:get_page',
+            ),
+            pgtask=(
+                'function_toolset__you_search.call_tool:web_search',
+                'function_toolset__you_search.call_tool:get_page',
+            ),
         ),
     ),
     'FirecrawlSearch': CapabilityCase(
@@ -1826,7 +2556,25 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__firecrawl_search.web_search', 'capability__firecrawl_search.get_page'),
             temporal=('toolset__firecrawl_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
+            aws_lambda=(
+                'function_toolset__firecrawl_search.call_tool:web_search',
+                'function_toolset__firecrawl_search.call_tool:get_page',
+            ),
+            absurd=(
+                'function_toolset__firecrawl_search.call_tool:web_search',
+                'function_toolset__firecrawl_search.call_tool:get_page',
+            ),
+            pgtask=(
+                'function_toolset__firecrawl_search.call_tool:web_search',
+                'function_toolset__firecrawl_search.call_tool:get_page',
+            ),
             requests=('firecrawl.search', 'firecrawl.scrape'),
+        ),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            # Pages and search results from the web.
+            Stream('tool_returns', 'tool-result', 'none', None),
         ),
     ),
     'KeenableSearch': CapabilityCase(
@@ -1843,6 +2591,18 @@ CASES: dict[str, CapabilityCase] = {
             dbos=('capability__keenable_search.web_search', 'capability__keenable_search.get_page'),
             temporal=('toolset__keenable_search__call_tool',) * 2,
             prefect=('Call Tool: web_search', 'Call Tool: get_page'),
+            aws_lambda=(
+                'function_toolset__keenable_search.call_tool:web_search',
+                'function_toolset__keenable_search.call_tool:get_page',
+            ),
+            absurd=(
+                'function_toolset__keenable_search.call_tool:web_search',
+                'function_toolset__keenable_search.call_tool:get_page',
+            ),
+            pgtask=(
+                'function_toolset__keenable_search.call_tool:web_search',
+                'function_toolset__keenable_search.call_tool:get_page',
+            ),
         ),
     ),
     'Slack': CapabilityCase(

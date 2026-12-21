@@ -221,9 +221,7 @@ async def test_coder_reads_skills_from_the_working_directory_only(tmp_path: Path
 async def test_coder_offers_a_skill_below_operator_authority_as_data(tmp_path: Path) -> None:
     _write_skill(tmp_path / '.agents' / 'skills', 'review', 'Project review.')
     _write_skill(tmp_path / '.claude' / 'skills', 'release', 'Project release.')
-    workspace = AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(tmp_path)), authority='operator', path_authority={'.claude': 'none'}
-    )
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.claude': 'none'})
 
     instructions, tools = await _first_request(workspace)
 
@@ -670,7 +668,7 @@ def test_coder_members_and_parameters() -> None:
         'RepoContext',
         'Skills',
         'SubAgents',
-        'FallbackWindowThreshold',
+        '_FallbackWindowThreshold',
         'ClearToolResults',
         '_BoundToolOutputs',
         'RepairToolArguments',

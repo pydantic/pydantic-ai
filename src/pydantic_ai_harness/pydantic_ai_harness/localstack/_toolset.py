@@ -24,6 +24,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness._output import truncate_tail
+from pydantic_ai_harness._plan_mode_markers import DENIED_IN_PLAN_MODE_METADATA_KEY
 from pydantic_ai_harness.localstack._container import (
     HEALTH_PATH,
     LocalStackContainer,
@@ -180,7 +181,7 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
         self._entered_count = 0
         self._operations = operations
 
-        self.add_function(self.aws_cli, name='aws_cli')
+        self.add_function(self.aws_cli, name='aws_cli', metadata={DENIED_IN_PLAN_MODE_METADATA_KEY: 'AWS CLI commands'})
         self.add_function(self.localstack_health, name='localstack_health')
 
     @cached_property

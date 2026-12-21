@@ -29,8 +29,10 @@ the app the saved entries' ids without adding them to its messages, and its retr
 `test_conversation_store_regenerate_after_reload` retries from a client hydrated with `dump_messages()`, as after a
 page reload, and checks that the retry still replaces the stored turn.
 
-Properties 1 and 2 compare histories after the adapter's `sanitize_messages()`, so parts the server owns and
-never trusts from a client (its system prompt, by default) count as kept. The projection drops only part fields
+Properties 1 and 2 compare histories after the adapter's `sanitize_messages()`. A server-owned system prompt that a
+client sends back is lowered to framed user-level data there, and a stream doesn't return it to the client at all, so
+those two cases are listed as known gaps (`_SERVER_OWN_SYSTEM_PROMPT`, `_SERVER_ENQUEUED_PROMPT_LOWERED`) rather than
+counted as kept. The projection drops only part fields
 that never reach the model, `timestamp` and `metadata`, and the message-level ids and timestamps a reload re-mints.
 
 Python ports of the client reducers are no substitute: one ignored an event the real AG-UI client handles,
@@ -141,9 +143,10 @@ with try_import() as imports_successful:
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='UI, OpenAI or Anthropic extras not installed'),
     pytest.mark.ui_roundtrip,
-    # A hydrated client sends back the system prompt `dump_messages()` wrote; the adapter strips it, says so,
-    # and reinjects the agent's own.
+    # A hydrated client sends back the system prompt `dump_messages()` wrote; the adapter lowers it, says so,
+    # and the reinjector replaces it with the agent's own.
     pytest.mark.filterwarnings('ignore:Parts carrying the system voice were stripped:UserWarning'),
+    pytest.mark.filterwarnings('ignore:System prompts in the client-submitted messages were lowered:UserWarning'),
 ]
 
 Protocol = Literal['vercel', 'agui']
@@ -155,8 +158,9 @@ PATHS: tuple[Path, ...] = ('dump', 'stream')
 
 # --- Projection: what the model can see ---------------------------------------------------------------------------
 
-# Never sent to the model: `metadata` is application data, and timestamps are re-minted on load.
-_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind'})
+# Never sent to the model: `metadata` is application data, timestamps are re-minted on load, and a capability
+# part's `record_id` only names it, which the id of a lowered system prompt, derived from its timestamp, follows.
+_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id'})
 
 
 def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:
@@ -797,9 +801,19 @@ _NO_OUTPUT_DEMOTED = (
     'user-voice feedback and renders differently; no issue yet'
 )
 _SERVER_SYSTEM_PROMPT = (
-    "in `manage_system_prompt='server'` a system prompt enqueued in an earlier run doesn't come back with "
-    'client-held history: the stream never sends it to the client, and a dumped copy is stripped with the '
-    "client's other system prompts; server-held history keeps it"
+    "in `manage_system_prompt='server'` a system prompt enqueued in an earlier run doesn't come back as one with "
+    'client-held history: the stream never sends it to the client, and a dumped copy is lowered to framed '
+    "user-level data with the client's other system prompts; server-held history keeps it"
+)
+_SERVER_ENQUEUED_PROMPT_LOWERED = (
+    "in `manage_system_prompt='server'` the stream never sends the enqueued system prompt to the client, so "
+    'client-held history lacks the copy of it that sanitizing the server-held history lowers; this scenario has no '
+    "agent prompt, so the reinjector doesn't add it back and the enqueued text is lost from client-held history"
+)
+_SERVER_OWN_SYSTEM_PROMPT = (
+    "in `manage_system_prompt='server'` the stream never sends the server's own system prompt to the client, so "
+    'client-held history lacks the copy of it that sanitizing the server-held history lowers; the reinjector adds the '
+    "agent's prompt on the next turn either way"
 )
 
 
@@ -824,6 +838,7 @@ SCENARIOS = [
         id='system_prompt_and_text_deltas',
         script=_text_script,
         agent_kwargs={'system_prompt': 'You are terse.', 'instructions': 'Answer in English.'},
+        gaps=_gaps(_SERVER_OWN_SYSTEM_PROMPT, ('load', 'stream', 'vercel'), ('load', 'stream', 'agui')),
     ),
     Scenario(
         id='client_owned_system_prompt',
@@ -845,6 +860,7 @@ SCENARIOS = [
         setup=_enqueue_system_prompt,
         gaps={
             **_gaps(_SERVER_SYSTEM_PROMPT, *_ALL_WIRE),
+            **_gaps(_SERVER_ENQUEUED_PROMPT_LOWERED, ('load', 'stream', 'vercel'), ('load', 'stream', 'agui')),
         },
     ),
     Scenario(id='tool_call', script=_tool_call_script, setup=_get_weather),
@@ -856,6 +872,33 @@ SCENARIOS = [
         id='interleaved_signature_only_thinking',
         script=_interleaved_signature_only_thinking_script,
         setup=_get_weather,
+    ),
+    Scenario(
+        id='part_provider_details',
+        script=_tool_call_script,
+        setup=_get_weather,
+        # Gemini's thought signatures, which only provider models put on text and tool calls.
+        seed=[
+            ModelRequest(parts=[UserPromptPart('Question 0')]),
+            ModelResponse(
+                parts=[
+                    TextPart(
+                        'Let me check.', provider_name='google', provider_details={'thought_signature': 'dGV4dA=='}
+                    ),
+                    ToolCallPart(
+                        'get_weather',
+                        {'city': 'Paris'},
+                        tool_call_id='call-0',
+                        provider_name='google',
+                        provider_details={'thought_signature': 'Y2FsbA=='},
+                    ),
+                ],
+                provider_name='google',
+                canonical_system='google',
+            ),
+            ModelRequest(parts=[ToolReturnPart('get_weather', 'Sunny in Paris', tool_call_id='call-0')]),
+            ModelResponse(parts=[TextPart('It is sunny in Paris.')]),
+        ],
     ),
     Scenario(
         id='canonical_system',
@@ -1177,6 +1220,9 @@ class Client(ABC):
     def sanitize(self, adapter: UIAdapter[Any, Any, Any, Any, Any], messages: list[ModelMessage]) -> list[ModelMessage]:
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', 'Parts carrying the system voice were stripped', UserWarning)
+            warnings.filterwarnings(
+                'ignore', 'System prompts in the client-submitted messages were lowered', UserWarning
+            )
             # The server's own history has capability parts, which `dump_messages()` never sends to a client.
             warnings.filterwarnings('ignore', 'Capability parts were dropped', UserWarning)
             return adapter.sanitize_messages(messages)

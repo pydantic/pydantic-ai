@@ -58,7 +58,7 @@ from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key  # pyright: ignore[reportDeprecated]
     from pydantic_ai_pax.mcp.tokens import OAuthSignIn
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
     from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key
@@ -513,7 +513,8 @@ class QueuedInput:
 
 
 MessageDelivery = Literal['started', 'queued', 'steered']
-"""How `LiveSession.send_message` delivered a message: it started a turn, waits for the run to end, or steers it."""
+"""How `LiveSession.send_message` delivered a message: it started a turn, steers the run, or waits for the run to end
+or, after an interrupt, for the user to resume."""
 
 
 SendInput = Callable[[str, Sequence[BinaryContent]], None]
@@ -579,7 +580,7 @@ class LiveSession(Protocol):
 
     @property
     def idle(self) -> bool:
-        """Whether nothing runs or waits in the session, background `/fork` runs and delegated tasks included."""
+        """Whether nothing runs or waits in the session: background `/fork` runs, delegated tasks, held peer messages."""
         ...
 
     @property
@@ -649,15 +650,20 @@ class LiveSession(Protocol):
     def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
         """Deliver `text` from the peer `sender` as that peer's words with no authority, never as typed input.
 
-        An idle session starts a turn on it; a running one reads it when the run would end, or at its next model
-        request with `steer`. It never answers an open question or approval. Raises `RuntimeError` where the session
+        An idle session starts a turn on it, unless the user just interrupted it: then it waits for the next prompt
+        (`'queued'`). A running one reads it when the run would end, or at its next model request with `steer`.
+        It never answers an open question or approval. Raises `RuntimeError` where the session
         takes no messages: a line-mode or headless prompt, or `sessions.accept_messages` off; and `ValueError` for
         blank or oversized text, or a full queue.
         """
         ...
 
     def interrupt(self) -> bool:
-        """Cancel the session's running turn or command; `False` when nothing was running."""
+        """Cancel the session's running turn or command; `False` when nothing was running.
+
+        As after Esc, automated wake-ups and peer messages then wait for the next prompt: redirect the session with
+        `send_input`, not `send_message`.
+        """
         ...
 
     async def complete(self, text: str, /) -> list[Completion]:
@@ -1101,10 +1107,15 @@ class SessionEnd:
 
 @dataclass(kw_only=True)
 class TurnStart:
-    """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it.
+    r"""A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it.
 
     After `on_turn_start`, `$MODEL[+EFFORT]`/`+EFFORT` words the prompt still holds are applied
-    for that turn and removed before the model sees the prompt; `TurnEnd.text` is this prompt.
+    for that turn and removed before the model sees the prompt. For a single-prompt turn,
+    `TurnEnd.text` is this prompt. For a batched post-interrupt turn, `on_turn_start` fires once
+    per entry (primary prompt plus each batched follow-up) while `on_turn_end` fires once with
+    all accepted entries joined by `'\n'`; an extra entry excluded from the batch (cancelled,
+    failed, blank, overridden, or edited/removed while hooks awaited) gets a matching
+    `TurnEnd(outcome='cancelled')` and, if still queued, runs on its own turn later.
     """
 
     text: str
@@ -1121,7 +1132,12 @@ class TurnStart:
 
 @dataclass(frozen=True, kw_only=True)
 class TurnEnd:
-    """The turn finished. `result` is set when it completed, `error` when it failed."""
+    r"""The turn finished. `result` is set when it completed, `error` when it failed.
+
+    For a batched post-interrupt turn, `on_turn_end` fires once after the turn ends with `text`
+    set to the accepted entries joined by `'\n'`; any extra entry whose `TurnStart` fired but
+    that did not join the batch gets a matching `TurnEnd(outcome='cancelled')`.
+    """
 
     text: str
     outcome: TurnOutcome
@@ -1538,7 +1554,7 @@ class PluginHost(Generic[DepsT]):
 
     @property
     def idle(self) -> bool:
-        """Whether nothing runs or waits: no turn, command, queued input, background `/fork`, or delegated task.
+        """Whether nothing runs or waits: no turn, command, queued input, background `/fork`, delegated task, or peer message held after an interrupt.
 
         When it is `True`, restarting the session loses nothing. A host built outside the shell is always idle.
         """

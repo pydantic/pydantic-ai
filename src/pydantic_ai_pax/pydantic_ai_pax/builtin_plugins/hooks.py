@@ -312,7 +312,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         On Windows, a `.bat` or `.cmd` program, or `cmd` itself, takes only filled values that `_BATCH_VALUE`
         matches whole. A project file the command runs, by `command_files`, runs only with the bytes
         `/plugins enable` approved. The approval is read each time, so `/plugins enable` takes effect at once.
-        An argv's project program or script runs from a private copy of the bytes checked, made in `copies`.
+        An argv's project program or script runs from a copy of the bytes checked, made in `copies`.
         Like an argument the OS cannot take, a refusal stops a `before_tool` call, so editing a guard does not skip it.
         """
         refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'

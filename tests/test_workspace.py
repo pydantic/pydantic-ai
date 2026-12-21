@@ -11,6 +11,7 @@ import posixpath
 import re
 import shutil
 import stat
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -30,9 +31,11 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.exceptions import ApprovalRequired, PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     Authority,
+    BinaryContent,
+    BinaryImage,
     FunctionToolResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -68,7 +71,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceUnavailableError,
     WrapperWorkspace,
-    _host as host_module,
+    _host as host_module,  # pyright: ignore[reportPrivateUsage]
     lowest_authority_under,
 )
 from pydantic_ai.workspaces.workspace import workspace_layers
@@ -116,6 +119,52 @@ async def test_wrapper_overrides_apply_to_text_writes():
     await workspace.write_text('file.txt', 'outer')
     assert writes == [('file.txt', b'outer')]
     assert backend.files == {}
+
+
+async def test_read_file_types_the_content_by_extension() -> None:
+    """In-memory fake workspace: no provider request, so nothing to record."""
+    workspace = Workspace(
+        FakeWorkspace(
+            'read-file',
+            {'/workspace/out/chart.png': b'png', '/workspace/report.xlsx': b'xlsx', '/workspace/blob': b'raw'},
+        )
+    )
+
+    assert await workspace.read_file('out/chart.png') == BinaryImage(data=b'png', media_type='image/png')
+    assert await workspace.read_file('/workspace/report.xlsx') == BinaryContent(
+        data=b'xlsx', media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
+    assert await workspace.read_file('blob') == BinaryContent(data=b'raw', media_type='application/octet-stream')
+
+
+async def test_read_file_reads_through_wrapper_overrides() -> None:
+    """In-memory fake workspace: no provider request, so nothing to record."""
+
+    class ReadingWrapper(WrapperWorkspace):
+        async def read_bytes(self, path: str) -> bytes:
+            return b'outer'
+
+    workspace = ReadingWrapper(Workspace(FakeWorkspace('wrapper', {'/workspace/notes.md': b'inner'})))
+    assert await workspace.read_file('notes.md') == BinaryContent(data=b'outer', media_type='text/markdown')
+
+
+async def test_read_file_gets_a_file_out_after_the_run() -> None:
+    """`FunctionModel` run on a fake workspace: no provider request, so nothing to record."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('plot', {})])
+        return ModelResponse(parts=[TextPart('[Download the chart](sandbox:/workspace/chart.png)')])
+
+    agent = Agent(FunctionModel(model), capabilities=[WorkspaceCapability()])
+
+    @agent.tool
+    async def plot(ctx: RunContext) -> str:
+        await ctx.workspace.write_bytes('chart.png', b'png')
+        return 'Saved chart.png'
+
+    result = await agent.run('Plot it.')
+    assert await result.workspace.read_file('/workspace/chart.png') == BinaryImage(data=b'png', media_type='image/png')
 
 
 async def test_stacked_wrappers_preserve_delegation_identity_and_refs():
@@ -537,7 +586,7 @@ async def test_backend_with_part_of_the_filesystem_protocol_names_what_it_lacks(
             return None  # pragma: no cover
 
         async def working_dir(self) -> str:
-            return '/workspace'  # pragma: no cover
+            return '/workspace'
 
         async def read_bytes(self, path: str) -> bytes:
             raise NotImplementedError
@@ -557,8 +606,10 @@ async def test_backend_with_part_of_the_filesystem_protocol_names_what_it_lacks(
         async def remove(self, path: str) -> None:
             raise NotImplementedError
 
+    workspace = Workspace(NoExistsBackend())
+    assert await workspace.working_dir() == '/workspace'
     with pytest.raises(UserError, match=r'part of `SupportsFilesystem` and lacks `exists`\.$'):
-        await Workspace(NoExistsBackend()).read_text('data.txt')
+        await workspace.read_text('data.txt')
 
 
 @pytest.mark.parametrize(
@@ -899,12 +950,8 @@ def authority_root(tmp_path: Path) -> Path:
     return root
 
 
-def _authority_workspace(
-    root: Path, authority: Authority = 'operator', path_authority: dict[str, Authority] | None = None
-) -> Workspace:
-    return AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(root)), authority=authority, path_authority=path_authority
-    )
+def _authority_workspace(root: Path, authority: Authority | Mapping[str, Authority] = 'operator') -> Workspace:
+    return AuthorityWorkspace(Workspace(LocalWorkspaceBackend(root)), authority=authority)
 
 
 @posix_only
@@ -933,9 +980,23 @@ async def test_a_path_outside_the_working_directory_is_outside_the_workspace(aut
 
 
 @posix_only
+async def test_a_deprecated_path_authority_entry_for_the_working_directory_names_only_it(authority_root: Path) -> None:
+    root = authority_root
+    uploads = root.parent / 'uploads'
+    # An inner wrapper brings a path outside the working directory into the workspace.
+    inner = _authority_workspace(root, authority={str(uploads): 'operator'})
+    with pytest.warns(PydanticAIDeprecationWarning, match='path_authority'):
+        legacy = AuthorityWorkspace(inner, authority='none', path_authority={'.': 'operator'})
+
+    assert legacy.authority == 'none'
+    assert await legacy.authority_of('AGENTS.md') == 'operator'
+    assert await legacy.authority_of(str(uploads / 'caps')) == 'none'
+
+
+@posix_only
 async def test_the_longest_matching_path_wins(authority_root: Path) -> None:
     root = authority_root
-    ws = _authority_workspace(root, path_authority={'vendor': 'none', 'vendor/ours': 'user'})
+    ws = _authority_workspace(root, authority={'vendor': 'none', 'vendor/ours': 'user'})
 
     assert await ws.authority_of('AGENTS.md') == 'operator'
     assert await ws.authority_of('vendor') == 'none'
@@ -949,7 +1010,7 @@ async def test_the_longest_matching_path_wins(authority_root: Path) -> None:
 @posix_only
 async def test_a_lower_path_inside_a_higher_one(authority_root: Path) -> None:
     root = authority_root
-    ws = _authority_workspace(root, path_authority={'vendor': 'none'})
+    ws = _authority_workspace(root, authority={'vendor': 'none'})
 
     assert await ws.authority_of('trusted/AGENTS.md') == 'operator'
     assert await ws.authority_of('vendor/AGENTS.md') == 'none'
@@ -958,7 +1019,7 @@ async def test_a_lower_path_inside_a_higher_one(authority_root: Path) -> None:
 @posix_only
 async def test_a_higher_path_inside_a_lower_one(authority_root: Path) -> None:
     root = authority_root
-    ws = _authority_workspace(root, 'none', {'trusted': 'operator', 'vendor/ours': 'user'})
+    ws = _authority_workspace(root, {'.': 'none', 'trusted': 'operator', 'vendor/ours': 'user'})
 
     assert await ws.authority_of('AGENTS.md') == 'none'
     assert await ws.authority_of('vendor/AGENTS.md') == 'none'
@@ -971,7 +1032,7 @@ async def test_a_higher_path_inside_a_lower_one(authority_root: Path) -> None:
 async def test_path_authority_outside_the_working_directory_brings_that_path_in(authority_root: Path) -> None:
     root = authority_root
     config = root.parent / 'config'
-    ws = _authority_workspace(root, 'none', {str(config): 'operator'})
+    ws = _authority_workspace(root, {'.': 'none', str(config): 'operator'})
 
     assert await ws.authority_of(str(config / 'AGENTS.md')) == 'operator'
     assert await ws.authority_of(str(root / 'AGENTS.md')) == 'none'
@@ -984,7 +1045,7 @@ async def test_a_link_from_a_lower_path_into_a_higher_one_keeps_the_lower_level(
     (root / 'trusted' / 'AGENTS.md').write_text('trusted')
     (root / 'vendor' / 'AGENTS.md').symlink_to(root / 'trusted' / 'AGENTS.md')
     (root / 'vendor' / 'dir').symlink_to(root / 'trusted')
-    ws = _authority_workspace(root, path_authority={'vendor': 'none'})
+    ws = _authority_workspace(root, authority={'vendor': 'none'})
 
     assert await ws.authority_of('trusted/AGENTS.md') == 'operator'
     # The link itself, and a directory link part-way along the path.
@@ -998,7 +1059,7 @@ async def test_a_link_from_a_higher_path_into_a_lower_one_takes_the_lower_level(
     (root / 'vendor' / 'AGENTS.md').write_text('vendored')
     (root / 'trusted' / 'AGENTS.md').symlink_to(root / 'vendor' / 'AGENTS.md')
     (root / 'trusted' / 'outside.md').symlink_to(root.parent / 'outside.md')
-    ws = _authority_workspace(root, path_authority={'vendor': 'none'})
+    ws = _authority_workspace(root, authority={'vendor': 'none'})
 
     assert await ws.authority_of('trusted/AGENTS.md') == 'none'
     # A link out of the workspace leads outside it.
@@ -1011,7 +1072,7 @@ async def test_a_link_above_the_workspace_is_not_the_workspace_s(authority_root:
     # Like `/tmp` linking to `/private/tmp` on macOS: the link is the machine's, not the workspace's.
     alias = root.parent / 'alias'
     alias.symlink_to(root)
-    ws = _authority_workspace(root, 'user', {'vendor': 'none'})
+    ws = _authority_workspace(root, {'.': 'user', 'vendor': 'none'})
 
     assert await ws.authority_of(str(alias / 'AGENTS.md')) == 'user'
     assert await ws.authority_of(str(alias / 'vendor' / 'AGENTS.md')) == 'none'
@@ -1022,8 +1083,8 @@ async def test_path_authority_keys_resolve_through_links(authority_root: Path) -
     root = authority_root
     (root / 'third_party').symlink_to(root / 'vendor')
     # Two keys naming one directory: the lower level wins, whichever comes first.
-    ws = _authority_workspace(root, path_authority={'third_party': 'none', 'vendor': 'user'})
-    reversed_ws = _authority_workspace(root, path_authority={'vendor': 'user', 'third_party': 'none'})
+    ws = _authority_workspace(root, authority={'third_party': 'none', 'vendor': 'user'})
+    reversed_ws = _authority_workspace(root, authority={'vendor': 'user', 'third_party': 'none'})
 
     assert await ws.authority_of('vendor/AGENTS.md') == 'none'
     assert await reversed_ws.authority_of('vendor/AGENTS.md') == 'none'
@@ -1055,7 +1116,7 @@ async def test_lowest_authority_under_a_directory(
     directory: str,
     expected: Authority,
 ) -> None:
-    ws = _authority_workspace(authority_root, authority, path_authority)
+    ws = _authority_workspace(authority_root, {'.': authority, **path_authority})
     assert await lowest_authority_under(ws, directory) == expected
 
 
@@ -1065,7 +1126,7 @@ async def test_lowest_authority_under_counts_where_an_entry_leads(authority_root
     root = authority_root
     (root / 'trusted' / 'lib').mkdir()
     (root / 'third_party').symlink_to(root / 'trusted' / 'lib')
-    ws = _authority_workspace(root, path_authority={'third_party': 'none'})
+    ws = _authority_workspace(root, authority={'third_party': 'none'})
 
     assert await lowest_authority_under(ws, 'trusted') == 'none'
     assert await lowest_authority_under(ws, 'vendor') == 'operator'
@@ -1079,7 +1140,7 @@ async def test_lowest_authority_under_a_directory_that_links_out(
     # The directory itself leads outside the working directory, so it's outside the workspace, as `authority_of` says.
     (tmp_path / 'elsewhere').mkdir()
     (authority_root / 'linked').symlink_to(tmp_path / 'elsewhere')
-    ws = _authority_workspace(authority_root, path_authority=path_authority)
+    ws = _authority_workspace(authority_root, authority=path_authority)
 
     assert await ws.authority_of('linked/AGENTS.md') == 'none'
     assert await lowest_authority_under(ws, 'linked') == 'none'
@@ -1094,7 +1155,7 @@ async def test_a_key_that_is_a_link_keeps_its_level_at_the_link(authority_root: 
     root = authority_root
     (root / 'trusted' / 'AGENTS.md').write_text('trusted')
     (root / 'third_party').symlink_to(root / 'trusted')
-    ws = _authority_workspace(root, path_authority={'third_party': 'none', 'trusted/AGENTS.md': 'operator'})
+    ws = _authority_workspace(root, authority={'third_party': 'none', 'trusted/AGENTS.md': 'operator'})
 
     assert await ws.authority_of('third_party/AGENTS.md') == 'none'
     assert await ws.authority_of('trusted/AGENTS.md') == 'operator'
@@ -1107,7 +1168,7 @@ async def test_a_raising_key_planted_as_a_link_does_not_raise_its_target(authori
     (root / 'evil').mkdir()
     (root / 'evil' / 'AGENTS.md').write_text('planted')
     (root / 'rules').symlink_to(root / 'evil')
-    ws = _authority_workspace(root, 'none', {'rules': 'operator'})
+    ws = _authority_workspace(root, {'.': 'none', 'rules': 'operator'})
 
     assert await ws.authority_of('evil/AGENTS.md') == 'none'
     assert await ws.authority_of('rules/AGENTS.md') == 'none'
@@ -1121,7 +1182,7 @@ async def test_a_raising_key_that_is_a_link_outside_the_workspace_covers_its_tar
     dotfiles.mkdir()
     config = root.parent / 'config'
     config.symlink_to(dotfiles)
-    ws = _authority_workspace(root, 'none', {str(config): 'operator'})
+    ws = _authority_workspace(root, {'.': 'none', str(config): 'operator'})
 
     assert await ws.authority_of(str(config / 'AGENTS.md')) == 'operator'
     assert await ws.authority_of(str(dotfiles / 'AGENTS.md')) == 'operator'
@@ -1132,17 +1193,17 @@ async def test_a_raising_key_that_is_a_link_outside_the_workspace_covers_its_tar
 async def test_another_spelling_of_a_lower_path_is_lowered_too(authority_root: Path) -> None:
     root = authority_root
     # On a case-insensitive filesystem `Vendor/` is `vendor/`; on this one it's a sibling, which only gets lowered.
-    ws = _authority_workspace(root, path_authority={'vendor': 'none', 'Trusted': 'operator'})
+    ws = _authority_workspace(root, authority={'vendor': 'none', 'Trusted': 'operator'})
 
     assert await ws.authority_of('Vendor/AGENTS.md') == 'none'
     assert await ws.authority_of('VENDOR/ours/AGENTS.md') == 'none'
     # Folding never raises: `trusted/` matching `Trusted` ignoring case stays at the default.
-    lowered = _authority_workspace(root, 'none', {'Trusted': 'operator'})
+    lowered = _authority_workspace(root, {'.': 'none', 'Trusted': 'operator'})
     assert await lowered.authority_of('trusted/AGENTS.md') == 'none'
     assert await lowered.authority_of('Trusted/AGENTS.md') == 'operator'
     # Keys differing only in case keep the lower level.
     assert (
-        await _authority_workspace(root, path_authority={'Vendor': 'none', 'vendor': 'operator'}).authority_of(
+        await _authority_workspace(root, authority={'Vendor': 'none', 'vendor': 'operator'}).authority_of(
             'vendor/AGENTS.md'
         )
         == 'none'
@@ -1150,16 +1211,89 @@ async def test_another_spelling_of_a_lower_path_is_lowered_too(authority_root: P
 
 
 @posix_only
+async def test_another_unicode_normalization_of_a_lower_path_is_lowered_too(authority_root: Path) -> None:
+    root = authority_root
+    nfc, nfd = unicodedata.normalize('NFC', 'données'), unicodedata.normalize('NFD', 'données')
+    assert nfc != nfd
+    # On a filesystem that ignores normalization (macOS by default) these are one directory; on this one they're
+    # siblings, which only get lowered.
+    ws = _authority_workspace(root, authority={nfc: 'none'})
+    assert await ws.authority_of(f'{nfd}/AGENTS.md') == 'none'
+    assert await ws.authority_of(str(root / nfd / 'authored')) == 'none'
+    assert await ws.authority_of(f'{nfd.upper()}/AGENTS.md') == 'none'
+    assert await ws.authority_of(f'{nfc}/AGENTS.md') == 'none'
+    assert await ws.authority_of('AGENTS.md') == 'operator'
+    assert await _authority_workspace(root, authority={nfd: 'none'}).authority_of(f'{nfc}/AGENTS.md') == 'none'
+    # Normalizing never raises: an NFD spelling of an NFC `'operator'` key stays at the default.
+    lowered = _authority_workspace(root, {'.': 'none', nfc: 'operator'})
+    assert await lowered.authority_of(f'{nfd}/AGENTS.md') == 'none'
+    assert await lowered.authority_of(f'{nfc}/AGENTS.md') == 'operator'
+
+
+def _canonical(path: str) -> str:
+    return unicodedata.normalize('NFD', unicodedata.normalize('NFD', path).casefold())
+
+
+class _AliasingWorkspace(FakeWorkspace):
+    """A filesystem that ignores case and Unicode normalization but keeps the spelling it's given, like macOS's.
+
+    Its working directory has an accented name, and one symlink leads elsewhere.
+    """
+
+    root = unicodedata.normalize('NFC', '/données')
+
+    def __init__(self, link: str, target: str) -> None:
+        super().__init__('aliasing')
+        self.link = link
+        self.target = target
+
+    async def working_dir(self) -> str:
+        return self.root
+
+    async def realpath(self, path: str) -> str:
+        path = await super().realpath(path)
+        parts = path.split('/')
+        depth = len(self.link.split('/'))
+        if _canonical('/'.join(parts[:depth])) == _canonical(self.link):
+            return posixpath.join(self.target, *parts[depth:])
+        return path
+
+
+@pytest.mark.parametrize(
+    'spelling',
+    [unicodedata.normalize('NFD', '/données'), '/DONNÉES'],
+    ids=['nfd', 'upper'],
+)
+async def test_a_link_written_in_another_spelling_of_the_working_directory_is_seen(spelling: str) -> None:
+    root = _AliasingWorkspace.root
+    backend = _AliasingWorkspace(f'{root}/vendor/ln', f'{root}/trusted')
+    ws = AuthorityWorkspace(Workspace(backend), authority={'vendor': 'none'})
+
+    assert await ws.authority_of(f'{root}/trusted/a.py') == 'operator'
+    assert await ws.authority_of(f'{root}/vendor/ln/a.py') == 'none'
+    assert await ws.authority_of(f'{spelling}/vendor/ln/a.py') == 'none'
+
+
+async def test_a_raising_key_written_in_another_spelling_is_still_capped_by_a_lower_path() -> None:
+    root = _AliasingWorkspace.root
+    backend = _AliasingWorkspace(f'{root}/vendor/ln', '/elsewhere')
+    nfd_link = unicodedata.normalize('NFD', f'{root}/vendor/ln')
+    for link in (f'{root}/vendor/ln', nfd_link):
+        ws = AuthorityWorkspace(Workspace(backend), authority={'.': 'none', 'vendor': 'none', link: 'operator'})
+        assert await ws.authority_of('/elsewhere/a.py') == 'none'
+
+
+@posix_only
 def test_a_home_relative_path_is_refused(authority_root: Path) -> None:
     root = authority_root
     with pytest.raises(UserError, match=r"`~` is not expanded: got '~/.config/app'"):
-        _authority_workspace(root, 'none', {'~/.config/app': 'operator'})
+        _authority_workspace(root, {'.': 'none', '~/.config/app': 'operator'})
 
 
 @posix_only
 async def test_wrappers_only_lower_the_level(authority_root: Path) -> None:
     root = authority_root
-    inner = _authority_workspace(root, path_authority={'vendor': 'none', 'trusted': 'user'})
+    inner = _authority_workspace(root, authority={'vendor': 'none', 'trusted': 'user'})
 
     capped = AuthorityWorkspace(inner, authority='user')
     assert await capped.authority_of('AGENTS.md') == 'user'
@@ -1167,9 +1301,7 @@ async def test_wrappers_only_lower_the_level(authority_root: Path) -> None:
     assert await capped.authority_of('trusted/AGENTS.md') == 'user'
 
     # An outer wrapper's path can't raise what an inner wrapper set.
-    raising = AuthorityWorkspace(
-        _authority_workspace(root, 'none'), authority='operator', path_authority={'trusted': 'operator'}
-    )
+    raising = AuthorityWorkspace(_authority_workspace(root, 'none'), authority={'trusted': 'operator'})
     assert await raising.authority_of('trusted/AGENTS.md') == 'none'
     assert raising.authority == 'none'
 
@@ -1182,11 +1314,87 @@ async def test_wrappers_only_lower_the_level(authority_root: Path) -> None:
 def test_path_authority_is_part_of_the_durable_policy(authority_root: Path) -> None:
     root = authority_root
     assert _authority_workspace(root, 'user').durable_policy() == ('user', {})
-    assert _authority_workspace(root, 'user', {'vendor': 'none'}).durable_policy() == ('user', {'vendor': 'none'})
+    assert _authority_workspace(root, {'.': 'user', 'vendor': 'none'}).durable_policy() == ('user', {'vendor': 'none'})
     assert (
-        _authority_workspace(root, 'user', {'vendor': 'none'}).durable_policy()
+        _authority_workspace(root, {'.': 'user', 'vendor': 'none'}).durable_policy()
         != _authority_workspace(root, 'user').durable_policy()
     )
+
+
+@posix_only
+async def test_a_file_in_the_authority_mapping_beats_its_directory(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
+    root = authority_root
+    ws = _authority_workspace(root, {'vendor': 'none', 'vendor/AGENTS.md': 'operator'})
+
+    assert await ws.authority_of('vendor/AGENTS.md') == 'operator'
+    assert await ws.authority_of('vendor/README.md') == 'none'
+    assert await ws.authority_of('AGENTS.md') == 'operator'
+
+
+@posix_only
+async def test_a_plain_level_is_the_working_directory_entry(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
+    root = authority_root
+    plain = _authority_workspace(root, 'user')
+    mapped = _authority_workspace(root, {'.': 'user'})
+
+    assert plain.durable_policy() == mapped.durable_policy() == ('user', {})
+    assert await plain.authority_of('AGENTS.md') == await mapped.authority_of('AGENTS.md') == 'user'
+    # Left out, `'.'` is `'operator'`.
+    assert _authority_workspace(root, {'vendor': 'none'}).durable_policy() == ('operator', {'vendor': 'none'})
+
+
+@posix_only
+async def test_an_operator_directory_outside_the_working_directory(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
+    root = authority_root
+    authored = root.parent / 'authored'
+    ws = _authority_workspace(root, {str(authored): 'operator'})
+
+    assert await ws.authority_of(str(authored / 'capability.py')) == 'operator'
+    assert await lowest_authority_under(ws, str(authored)) == 'operator'
+    assert await ws.authority_of(str(root.parent / 'other' / 'capability.py')) == 'none'
+
+
+@posix_only
+async def test_stacked_authority_mappings_take_the_lowest_level(authority_root: Path) -> None:
+    """Not a VCR test: it resolves workspace paths to levels, with no provider exchange."""
+    root = authority_root
+    outside = root.parent / 'outside'
+    inner = _authority_workspace(root, {'.': 'none', 'trusted': 'operator'})
+    # An outer wrapper can't raise what the inner one covers: its entries are ceilings too.
+    outer = AuthorityWorkspace(inner, authority={'vendor': 'operator', 'trusted': 'user'})
+
+    assert await outer.authority_of('vendor/AGENTS.md') == 'none'
+    assert await outer.authority_of('trusted/AGENTS.md') == 'user'
+    # A path the outer wrapper brings in gets no more than the inner wrapper's `'.'`.
+    brought_in = AuthorityWorkspace(_authority_workspace(root, 'user'), authority={str(outside): 'operator'})
+    assert await brought_in.authority_of(str(outside / 'AGENTS.md')) == 'user'
+
+
+@posix_only
+async def test_path_authority_is_deprecated_and_merged_into_the_mapping(authority_root: Path) -> None:
+    """Not a VCR test: the deprecation and the merge happen in the constructor, before any provider exchange."""
+    root = authority_root
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r'`AuthorityWorkspace\(path_authority=\.\.\.\)` is deprecated and will be removed in v3; '
+        r'pass one `authority` mapping',
+    ):
+        deprecated = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(root)), authority='none', path_authority={'trusted': 'operator'}
+        )
+    mapped = _authority_workspace(root, {'.': 'none', 'trusted': 'operator'})
+
+    assert deprecated.durable_policy() == mapped.durable_policy() == ('none', {'trusted': 'operator'})
+    assert await deprecated.authority_of('trusted/AGENTS.md') == 'operator'
+    assert await deprecated.authority_of('AGENTS.md') == 'none'
+
+    with pytest.raises(UserError, match='not both an `authority` mapping and the deprecated `path_authority`'):
+        AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(root)), authority={'.': 'none'}, path_authority={'trusted': 'operator'}
+        )
 
 
 @posix_only
@@ -2309,6 +2517,34 @@ async def test_shell_remove_refuses_canonical_root_via_alias(tmp_path: Path) -> 
     workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(root)))
     with pytest.raises(ValueError, match='workspace root'):
         await workspace.remove(str(alias_parent / 'root'))
+    assert (root / 'safe').read_bytes() == b'safe'
+
+
+@posix_only
+async def test_shell_remove_refuses_the_root_in_any_case(tmp_path: Path) -> None:
+    """A filesystem that ignores case (the macOS default) also names a root at `<base>/ws` as `<base>/WS` (#17416)."""
+    base = tmp_path.resolve()
+    root = base / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(root)))
+    for path in (base / 'WS', base.parent / base.name.upper()):
+        with pytest.raises(ValueError, match='workspace root'):
+            await workspace.remove(str(path))
+    assert (root / 'safe').read_bytes() == b'safe'
+
+
+@posix_only
+async def test_move_and_copy_refuse_the_root_in_any_case(tmp_path: Path) -> None:
+    """`normcase` folds case on Windows only, but the macOS default filesystem ignores case too."""
+    base = tmp_path.resolve()
+    root = base / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    workspace = Workspace(LocalWorkspaceBackend(root))
+    for operation in (workspace.move, workspace.copy):
+        with pytest.raises(ValueError, match='the workspace root or its ancestor'):
+            await operation(str(base / 'WS'), str(base / 'elsewhere'))
     assert (root / 'safe').read_bytes() == b'safe'
 
 

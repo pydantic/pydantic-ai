@@ -115,19 +115,21 @@ History sends the original image on every turn, so converted images are kept in 
 
 ## Telemetry
 
-Each conversion emits a `convert_file` span through `ctx.tracer` with these attributes:
+Each conversion emits a `convert_file` span with these attributes:
 
-- `convert_files.source_media_type` and `convert_files.target_media_type`
-- `convert_files.source_bytes` and `convert_files.target_bytes`
-- `convert_files.cache_hit`: `True` when the converted image came from the cache
+- `pydantic_ai.convert_files.source_media_type` and `pydantic_ai.convert_files.target_media_type`
+- `pydantic_ai.convert_files.source_bytes` and `pydantic_ai.convert_files.target_bytes`
+- `pydantic_ai.convert_files.cache_hit`: `True` when the converted image came from the cache
+- `pydantic_ai.convert_files.outcome`: `converted`, or `failed` when the image could not be converted
+- `pydantic_ai.convert_files.error`: why a conversion failed, only when `trace_include_content` is enabled
 
-A failed conversion records the exception on the span and sends the original. The span holds no image content, including when `trace_include_content` is enabled. An image that needs no conversion emits no span.
+A failed conversion sends the original, so its span is not marked as an error. The span holds no image content, including when `trace_include_content` is enabled. An image that needs no conversion emits no span.
 
 ## Durable execution
 
 Under a durable execution engine, each conversion runs as a durable operation named `convert`, under the capability's `id` (`convert_files` by default). The conversions of one request are scheduled together. The engine records each result once and does not compute it again on replay, so a replay does not depend on the Pillow or codec build, and the work runs in an activity or step rather than in workflow code, so Temporal's workflow task deadline does not apply to it. A recorded operation is part of the run's history, so `id` must stay the same for a run to replay.
 
-The image goes through the engine's payloads as base64, into the operation and back out as the converted image. On [Temporal](../durable_execution/temporal.md), the [payload size limit](../durable_execution/temporal.md#large-payloads) applies, so an image larger than about 1.5 MB, or one whose converted copy is, fails the operation. History sends the original each turn, so the operation runs again on every request that carries the image, and the instance cache described above is not used: whether an operation is scheduled depends only on the messages, so a replay on another worker makes the same calls.
+The image goes through the engine's payloads as base64, into the operation and back out as the converted image. On [Temporal](temporal.md), the [payload size limit](temporal.md#large-payloads) applies, so an image larger than about 1.5 MB, or one whose converted copy is, fails the operation. History sends the original each turn, so the operation runs again on every request that carries the image, and the instance cache described above is not used: whether an operation is scheduled depends only on the messages, so a replay on another worker makes the same calls.
 
 Outside a durable engine, the conversion runs in a worker thread, so it does not block the event loop.
 

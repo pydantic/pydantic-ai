@@ -15,8 +15,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
+from pydantic_ai._capability_loads import surviving_parts
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
+    CapabilityPart,
     CompactionPart,
     DataCapabilityPart,
     ModelMessage,
@@ -46,7 +48,7 @@ _PINNED_TAG = register_tag('pinned')
 class PinnedPart(DataCapabilityPart[str], namespace='compaction', name='pinned', tag='pinned'):
     """A tool- or model-sourced pin, preserved verbatim across compaction.
 
-    Reaches the model as `<pinned>` data on the user channel with a note in the application's
+    Reaches the model as `<pyai:data kind="compaction.pinned">` data on the user channel with a note in the application's
     voice naming who wrote it (`ToolResultSource` or `ModelSource`), never attributed to the user.
     Find pins in history with [`is_pinned`][pydantic_ai_harness.compaction.is_pinned] or this type.
     """
@@ -74,12 +76,13 @@ def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart | PinnedP
 
 
 def is_pinned(part: object) -> bool:
-    """Return True if *part* is a `PinnedPart`, carries the pin metadata marker, or is a `Memory` snapshot.
+    """Return True if *part* is a `PinnedPart`, carries the pin metadata marker, or is a capability part that survives compaction.
 
-    A snapshot is what the run's `Memory` reads its memory from, so the harness strategies keep it as they keep a pin.
-    Interim: a provider's native compaction still drops it, until core lets a capability's parts survive compaction.
+    That's a part whose kind declares `compaction_survival`, such as a `Memory` snapshot: the harness strategies keep
+    the latest one of each key as they keep a pin, where core would add it again after any other compaction that drops
+    it. A `Memory` snapshot an earlier release stored has no such policy, and is still kept.
     """
-    if isinstance(part, PinnedPart | MemorySnapshotPart):
+    if isinstance(part, PinnedPart | MemorySnapshotPart) or _keeps_latest(part):
         return True
     return (
         isinstance(part, UserPromptPart)
@@ -95,24 +98,40 @@ def is_pinned(part: object) -> bool:
 def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
     """Return every pinned part found across *messages*, in order.
 
-    Of the `Memory` snapshots, only the latest of each scope and capability since the latest compaction, the one
-    `Memory` reads its memory from: it supersedes the earlier ones, an empty one included, and one before a
-    compaction is no longer seen by the model.
+    Of the capability parts that survive compaction, only the latest of each key since the latest compaction, the one
+    core would add again: it supersedes the earlier ones, and one before a compaction is no longer seen by the model.
+    For each `Memory` scope and capability without a policy-bearing snapshot in that window, keep the last snapshot
+    stored by an earlier release.
     """
     parts = [
         part for message in messages if isinstance(message, ModelRequest) for part in message.parts if is_pinned(part)
     ]
-    window = {id(part) for message in post_compaction_window(messages) for part in message.parts}
-    latest = {
-        (part.scope_hash, part.memory_id): part
-        for part in parts
-        if isinstance(part, MemorySnapshotPart) and id(part) in window
-    }
+    survivors = surviving_parts(messages)
+    latest = {id(part) for part in survivors}
+    latest.update(_legacy_snapshot_ids(messages, survivors))
     return [
         part
         for part in parts
-        if not isinstance(part, MemorySnapshotPart) or latest.get((part.scope_hash, part.memory_id)) is part
+        if id(part) in latest or not (_keeps_latest(part) or isinstance(part, MemorySnapshotPart))
     ]
+
+
+def _legacy_snapshot_ids(messages: Sequence[ModelMessage], survivors: Sequence[CapabilityPart]) -> set[int]:
+    """Fall back to the last stored snapshot only for keys core didn't already select."""
+    current = {(part.scope_hash, part.memory_id) for part in survivors if isinstance(part, MemorySnapshotPart)}
+    # Core can restore a current snapshot ahead of a legacy one, so position alone cannot decide between them.
+    stored = {
+        (part.scope_hash, part.memory_id): id(part)
+        for message in post_compaction_window(messages)
+        for part in message.parts
+        if isinstance(part, MemorySnapshotPart) and not _keeps_latest(part)
+    }
+    return {stored[key] for key in stored.keys() - current}
+
+
+def _keeps_latest(part: object) -> bool:
+    """Whether *part* is a capability part whose stored `compaction_survival` keeps the latest part of its key."""
+    return isinstance(part, CapabilityPart) and part.compaction_survival is not None
 
 
 def _leading_context_len(messages: Sequence[ModelMessage]) -> int:

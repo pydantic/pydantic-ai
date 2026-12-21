@@ -39,7 +39,8 @@ from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
-from pydantic_ai._run_context import get_current_run_context, set_current_run_context
+from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
+from pydantic_ai._run_context import get_current_run_context, set_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -91,6 +92,7 @@ from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import run_tool_calls_sequentially
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
@@ -120,8 +122,6 @@ from ._capability_operation import (
     call_declaration,
     capability_operation_result_type,
     collect_capability_operations,
-    dispatches_history_processed,
-    history_processed_scope,
     operation_capability,
     recover_capability,
 )
@@ -406,10 +406,27 @@ handler's, tool call's or next model request's. Engines with a patch primitive (
 only where it is set.
 """
 
+REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH = 'pydantic_ai:refuse_calls_to_withdrawn_tools'
+"""Patch ID marking durable histories in which a call to a still-defined tool that history records as withdrawn is refused.
+
+A history recorded before ran that call, like one to a tool a `before_model_request` hook left out of the request,
+so its next recorded unit is the tool's. Engines with a patch primitive (Temporal, DBOS) refuse only where it is
+set. Probed only when the refusal would apply to a tool that's still defined.
+"""
+
 COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
 """Patch ID marking durable histories in which a compaction records the size of the history it left.
 
 The record changes the token estimate of a history reloaded after it, so a run recorded before it replays without one.
+"""
+
+DEFERRED_WRAPPER_GATE_PATCH = 'pydantic_ai:deferred_wrapper_gate'
+"""Patch ID marking durable histories in which a deferred capability's wrapper toolset is gated on its load.
+
+A history recorded before offered the tools such a wrapper adds before the load, and applied a wrapper that only
+relocates the agent's tools (code mode, a tool bridge), so its recorded tool calls and model requests follow from
+those tools. A run recorded before replays with the wrapper applied as is. Asked once a run's capabilities are
+resolved, and only when one of them is a deferred capability that can wrap the toolset.
 """
 
 REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
@@ -503,11 +520,17 @@ class _ResolvedRequestModel(NamedTuple):
 
 class _ModelRequestCacheIdentity(CacheIdentity[ModelRequestParams]):
     def project(self, params: ModelRequestParams) -> tuple[object, ...]:
+        # A same-model retry changes none of the other projected values: the rejected response never enters
+        # the history. Key a later attempt on its attempt number too, ahead of the run context, so a
+        # hash-keyed engine doesn't replay the rejected response and the run context stays last, as the
+        # compaction projection keeps it. The first attempt keeps its key, so a recorded first attempt
+        # still replays.
         return (
             params.model_id,
             params.messages,
             params.model_settings,
             params.model_request_parameters,
+            *((params.attempt,) if params.attempt > 1 else ()),
             params.run_context,
         )
 
@@ -1205,7 +1228,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
-                            with recording_unit_side_effects() as effects, history_processed_scope(params):
+                            with recording_unit_side_effects() as effects:
                                 result = await call_declaration(
                                     declaration,
                                     recovered,
@@ -1344,12 +1367,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             result = cast(
                 CapabilityOperationResult[Any],
                 await self._bound_capability_operations[key](
-                    CapabilityOperationParams(
-                        run_context=ctx,
-                        arguments=arguments,
-                        model_id=model_id,
-                        history_processed=dispatches_history_processed(declaration, capability),
-                    )
+                    CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
                 ),
             )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
@@ -1593,7 +1611,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         """Validate what `override(capabilities=...)` keeps of the agent's own capabilities.
 
-        `capabilities` are the leaves of the list's items taken unchanged from `root_capability.capabilities`.
+        `capabilities` are the leaves of the list's items taken unchanged from `effective_root_capability.capabilities`.
         A durability capability refuses a list that doesn't pass its bound copy through: dropping it would run
         the agent without durability, and reaching it any other way, as a copy you constructed or inside
         another capability, would bind it again and register this engine's durable units a second time.
@@ -1608,10 +1626,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         name = type(self).__name__
         raise UserError(
             "`override(capabilities=...)` replaces the agent's capabilities, so the list must keep, unchanged, "
-            f'the item of `agent.root_capability.capabilities` that holds the bound `{name}` the agent registered '
+            f'the item of `agent.effective_root_capability.capabilities` that holds the bound `{name}` the agent registered '
             f'its durable {self.durable_unit_plural} with. A `{name}` you construct, or the bound one inside '
-            'another capability, would be bound again. Build the list from `agent.root_capability.capabilities`, '
-            'for example `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.'
+            'another capability, would be bound again. Build the list from `agent.effective_root_capability.capabilities`, '
+            'for example `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.'
         )
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -2317,7 +2335,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
         """Install the durable run-context policy used by common tool handlers."""
-        with self._durable_run_context_scope(ctx) as durable_ctx:
+        with self._durable_run_context_scope(ctx) as durable_ctx, tool_function_scope():
             yield durable_ctx
 
     def _bind_validate_tool_arguments_operation(
@@ -2869,29 +2887,31 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # recorded input doesn't keep growing with it (see `Model._durable_unit_messages`).
         async def request_segment(request: ModelRequestContext) -> ModelResponse:
             await _await_pending_event_dispatch(ctx.run_id)
-            return await operations.request(
-                ModelRequestParams(
-                    model_id,
-                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
-                    model_settings=request.model_settings,
-                    model_request_parameters=request.model_request_parameters,
-                    run_context=ctx,
-                    attempt=request.attempt,
+            async with self._model_request_dispatch_scope(ctx, request.model):
+                return await operations.request(
+                    ModelRequestParams(
+                        model_id,
+                        messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
+                        model_settings=request.model_settings,
+                        model_request_parameters=request.model_request_parameters,
+                        run_context=ctx,
+                        attempt=request.attempt,
+                    )
                 )
-            )
 
         async def request_stream_segment(request: ModelRequestContext) -> StreamedModelRequestResult:
             await _await_pending_event_dispatch(ctx.run_id)
-            return await operations.request_stream(
-                ModelRequestParams(
-                    model_id,
-                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
-                    model_settings=request.model_settings,
-                    model_request_parameters=request.model_request_parameters,
-                    run_context=ctx,
-                    attempt=request.attempt,
+            async with self._model_request_dispatch_scope(ctx, request.model):
+                return await operations.request_stream(
+                    ModelRequestParams(
+                        model_id,
+                        messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
+                        model_settings=request.model_settings,
+                        model_request_parameters=request.model_request_parameters,
+                        run_context=ctx,
+                        attempt=request.attempt,
+                    )
                 )
-            )
 
         async def cancel_suspended_response_segment(response: ModelResponse) -> None:
             await operations.cancel_suspended_response(
@@ -3016,12 +3036,32 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             count_tokens_operation,
         )
 
+    @asynccontextmanager
+    async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncGenerator[None]:
+        """Entered on the workflow side around dispatching a model request's unit.
+
+        An engine whose cache key is computed before its unit runs, like Prefect's, resolves the request's
+        `resolve_model_settings` settings here, for the key and for the unit to read back.
+        """
+        yield
+
+    async def _unit_request_settings(self, ctx: RunContext[AgentDepsT], model: Model) -> ModelSettings | None:
+        """The settings capabilities add with `resolve_model_settings` to the request this unit sends."""
+        return await resolve_request_settings(ctx, model)
+
     async def _model_request_operation(self, params: ModelRequestParams) -> ModelResponse:
         response: ModelResponse | None = None
         start = AttemptStart()
         try:
-            async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
-                response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+            async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (
+                model,
+                durable_ctx,
+            ):
+                # Added here, where the request is sent, so they're never part of the unit's recorded input.
+                model_settings = merge_request_settings(
+                    params.model_settings, await self._unit_request_settings(durable_ctx, model)
+                )
+                response = await model.request(params.messages, model_settings, params.model_request_parameters)
                 mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
@@ -3065,8 +3105,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 model,
                 durable_ctx,
             ):
+                model_settings = merge_request_settings(
+                    params.model_settings, await self._unit_request_settings(durable_ctx, model)
+                )
                 async with open_durable_unit_stream(
-                    model, params.messages, params.model_settings, params.model_request_parameters, durable_ctx
+                    model, params.messages, model_settings, params.model_request_parameters, durable_ctx
                 ) as streamed:
                     await consume_event_stream(
                         run_context=durable_ctx,

@@ -183,6 +183,7 @@ LatestGoogleModelNames = Literal[
     'gemini-4-argon',
     'gemini-4-hydrogen',
     'gemini-4-neon',
+    'gemini-helium',
     'gemini-3.1-pro-preview',
     'gemini-3.8-flash',
     'gemini-3.5-flash-lite',
@@ -1971,14 +1972,7 @@ class GeminiStreamedResponse(StreamedResponse):
         elif part.function_call and (computer_call := _map_computer_call(part, self._computer, self.provider_name)):
             yield self._parts_manager.handle_part(vendor_part_id=uuid4(), part=computer_call)
         elif part.function_call:
-            yield from self._parts_manager.handle_tool_call_delta_events(
-                vendor_part_id=uuid4(),
-                tool_name=part.function_call.name,
-                args=part.function_call.args,
-                tool_call_id=part.function_call.id,
-                provider_name=self.provider_name if provider_details else None,
-                provider_details=provider_details,
-            )
+            yield from self._map_function_call(part, provider_details)
         elif part.inline_data is not None:
             yield from self._map_inline_data(part.inline_data, part.thought, provider_details)
         elif part.tool_call:
@@ -1997,15 +1991,30 @@ class GeminiStreamedResponse(StreamedResponse):
             # See the signature-only media-processing comment in `_map_response_part`.
             pass
         else:
-            assert part.function_response is not None, f'Unexpected part: {part}'
+            raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
+
+    def _map_function_call(
+        self, part: Part, provider_details: dict[str, Any] | None
+    ) -> Iterator[ModelResponseStreamEvent]:
+        assert part.function_call is not None
+        if part.function_call.name is None:
+            raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
+        yield from self._parts_manager.handle_tool_call_delta_events(
+            vendor_part_id=uuid4(),
+            tool_name=part.function_call.name,
+            args=part.function_call.args,
+            tool_call_id=part.function_call.id,
+            provider_name=self.provider_name if provider_details else None,
+            provider_details=provider_details,
+        )
 
     def _track_text_run(self, part: Part) -> None:
         # A new request's first text starts a new part, like any text after a non-text part.
         is_text = part.text is not None and not part.thought
         if is_text and (not self._continue_text_run or self._new_request_vendor_part_id is not None):
             self._text_runs.append(_GoogleStreamTextRun(part_id=uuid4()))
-        # Parts that make no part of their own, such as function responses, leave the text run going.
-        if is_text or not (_is_signature_only_part(part) or part.function_response is not None):
+        # Signature-only parts make no part of their own, so they leave the text run going.
+        if is_text or not _is_signature_only_part(part):
             self._continue_text_run = is_text
 
     def _map_text(
@@ -2555,8 +2564,7 @@ def _map_response_part(part: Part, provider_name: str) -> ModelResponsePart | No
         if part.thought:
             return ThinkingPart(content=part.text)
         return TextPart(content=part.text)
-    if part.function_call:
-        assert part.function_call.name is not None
+    if part.function_call and part.function_call.name is not None:
         item = ToolCallPart(tool_name=part.function_call.name, args=part.function_call.args)
         if part.function_call.id is not None:
             item.tool_call_id = part.function_call.id
