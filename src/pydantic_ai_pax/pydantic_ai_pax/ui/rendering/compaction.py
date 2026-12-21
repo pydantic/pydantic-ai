@@ -83,7 +83,7 @@ def compaction_part_label(part: CompactionPart) -> str:
 
 def compaction_summary(part: CompactionPart) -> str:
     """Readable summary text carried by `part`, or an empty string when opaque or absent."""
-    return part.content.strip() if part.has_content() and part.content else ''
+    return part.content.strip() if part.content else ''
 
 
 @dataclass
@@ -114,12 +114,11 @@ def _render_compaction(
     width: int,
     state: _CompactionState,
     colors: ColorSystemName | None,
-    interactive: bool,
     expanded: bool,
     render_markdown: _RenderMarkdown,
 ) -> str:
     del source
-    header = _header_line(state, width=width, interactive=interactive, expanded=expanded)
+    header = _header_line(state, width=width, interactive=True, expanded=expanded)
     output = io.StringIO()
 
     def draw_header(console: Console) -> None:
@@ -132,6 +131,22 @@ def _render_compaction(
         output.write(render_markdown(source=state.summary, width=width, thinking=False, colors=colors))
         output.write('\n')
     return output.getvalue()
+
+
+def _block_render(
+    state: _CompactionState,
+    *,
+    colors: ColorSystemName | None,
+    expanded: bool,
+    render_markdown: _RenderMarkdown,
+) -> partial[str]:
+    return partial(
+        _render_compaction,
+        state=state,
+        colors=colors,
+        expanded=expanded,
+        render_markdown=render_markdown,
+    )
 
 
 class CompactionNotice:
@@ -148,14 +163,7 @@ class CompactionNotice:
         if console.is_terminal and isinstance(surface, PromptSurface):
             colors = color_system(console)
             block = surface.markdown(
-                render=partial(
-                    _render_compaction,
-                    state=state,
-                    colors=colors,
-                    interactive=True,
-                    expanded=False,
-                    render_markdown=render_markdown,
-                ),
+                render=_block_render(state, colors=colors, expanded=False, render_markdown=render_markdown),
                 width=console.width,
             )
             block.extend('\n')
@@ -180,26 +188,12 @@ class CompactionNotice:
                 self.cancel()
                 state = _CompactionState(label=label, summary=summary, in_progress=False)
                 block = surface.markdown(
-                    render=partial(
-                        _render_compaction,
-                        state=state,
-                        colors=colors,
-                        interactive=True,
-                        expanded=False,
-                        render_markdown=render_markdown,
-                    ),
+                    render=_block_render(state, colors=colors, expanded=False, render_markdown=render_markdown),
                     width=console.width,
                 )
                 block.extend('\n')
             if summary:
-                block.expanded = partial(
-                    _render_compaction,
-                    state=state,
-                    colors=colors,
-                    interactive=True,
-                    expanded=True,
-                    render_markdown=render_markdown,
-                )
+                block.expanded = _block_render(state, colors=colors, expanded=True, render_markdown=render_markdown)
             block.invalidate(extra_chars=len(summary))
         else:
             self.cancel()

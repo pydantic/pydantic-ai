@@ -47,7 +47,7 @@ class SessionUsage:
 
 
 _CONTINUATION_PARTS = (ToolReturnPart, RetryFeedbackPart)
-_COMPACTION_BOOKKEEPING_PARTS = (
+_CORE_BOOKKEEPING_PARTS = (
     CompactionPart,
     CapabilityLoadDeltaPart,
     ToolAvailabilityDeltaPart,
@@ -57,18 +57,18 @@ _COMPACTION_BOOKKEEPING_PARTS = (
 )
 
 
-def _is_compaction_bookkeeping(part: ModelRequestPart) -> bool:
-    return isinstance(part, _COMPACTION_BOOKKEEPING_PARTS) or (
+def _is_core_bookkeeping(part: ModelRequestPart) -> bool:
+    return isinstance(part, _CORE_BOOKKEEPING_PARTS) or (
         isinstance(part, CapabilityPart) and part.compaction_survival is not None
     )
 
 
 def starts_turn(request: ModelRequest) -> bool:
-    """Whether `request` starts a turn: no tool return or retry, and not purely compaction/core bookkeeping."""
+    """Whether `request` starts a turn: no tool return or retry, and not purely core bookkeeping."""
     if any(isinstance(part, _CONTINUATION_PARTS) for part in request.parts):
         return False
-    if any(_is_compaction_bookkeeping(part) for part in request.parts) and all(
-        isinstance(part, SystemPromptPart) or _is_compaction_bookkeeping(part) for part in request.parts
+    if any(_is_core_bookkeeping(part) for part in request.parts) and all(
+        isinstance(part, SystemPromptPart) or _is_core_bookkeeping(part) for part in request.parts
     ):
         return False
     return True

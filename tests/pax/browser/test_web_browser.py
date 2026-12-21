@@ -16,6 +16,7 @@ from playwright.async_api import Browser, Dialog, Error as PlaywrightError, Page
 
 from pydantic_ai import Agent, ModelRetry, models
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -2778,3 +2779,33 @@ async def test_deleting_a_session_drops_its_unsent_draft_and_images(page: Page, 
     await open_session(page, 'Browser Moved')
     await expect(composer).to_have_value('')
     await expect(page.get_by_role('button', name=re.compile(r'^Remove red-'))).to_have_count(0)
+
+
+async def test_compaction_row_folds_its_summary(page: Page, web_ui: WebUI) -> None:
+    """Saved compaction markers start collapsed in the web UI and expand their summary on click."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content='Summary of earlier auth work.'), UserPromptPart('continue')]),
+        ModelResponse(
+            parts=[
+                CompactionPart(encrypted_content='opaque-blob', provider_name='openai'),
+                TextPart('Continuing now.'),
+            ]
+        ),
+    ]
+    summary = ConversationSummary(workspace=str(web_ui.fleet.folder('gamma')), title='Browser Compaction')
+    web_ui.fleet.portal.call(lambda: web_ui.fleet.launch.process.conversations.save(summary=summary, messages=history))
+    await list_gamma_folder_as_openable(page, web_ui)
+    await page.locator('.sidebar').get_by_text('Browser Compaction', exact=True).click()
+    await expect(page.locator('.session.current .session-title')).to_have_text('Browser Compaction')
+
+    toggle = page.locator('.compaction button.row-toggle')
+    await expect(toggle).to_have_count(1)
+    await expect(toggle).to_contain_text('Compacted history (summary)')
+    await expect(toggle).to_have_attribute('aria-expanded', 'false')
+    await expect(page.locator('.compaction-body')).to_have_count(0)
+
+    await toggle.click()
+    await expect(toggle).to_have_attribute('aria-expanded', 'true')
+    await expect(page.locator('.compaction-body')).to_contain_text('Summary of earlier auth work.')
+
+    await expect(page.locator('.compaction-row')).to_contain_text('Compacted history (native, openai)')

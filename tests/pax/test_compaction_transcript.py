@@ -1,5 +1,6 @@
-"""Compaction events and saved `CompactionPart` summaries in terminal, compact transcript, and web UI.
+"""Compaction events and saved `CompactionPart` summaries in terminal, compact transcript, `/resume`, and web protocol.
 
+Browser click-to-expand coverage for the web UI `Compaction` component lives in `tests/pax/browser/test_web_browser.py`.
 Not VCR tests: these tests drive the terminal renderers and web event translator with synthetic events
 and `TestModel`, making no provider requests.
 """
