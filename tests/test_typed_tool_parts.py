@@ -13,7 +13,7 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import KW_ONLY, dataclass, replace
 from datetime import date
-from typing import Any, ClassVar, Generic, Literal, NamedTuple, NotRequired, TypeVar, cast
+from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, NotRequired, TypeVar, cast
 
 import pytest
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter
@@ -790,6 +790,14 @@ class _AliasedWrapTD(TypedDict):
     inner: _DataclassAliasedInner
 
 
+class _OwnSerOnlyTD(TypedDict, total=False):
+    inner_id: Annotated[int, Field(serialization_alias='innerId')]
+
+
+class _OwnAliasedTD(TypedDict, total=False):
+    inner_id: Annotated[int, Field(serialization_alias='innerId', validation_alias='innerId')]
+
+
 class _SerOnlyWrapNT(NamedTuple):
     inner: _DataclassSerOnlyInner
 
@@ -924,6 +932,36 @@ def test_typeddict_wrapped_aliased_content_reloads_stored_values() -> None:
     )
     assert isinstance(part, TDPart)
     assert part.typed_content == {'inner': _DataclassAliasedInner(inner_id=2)}
+
+
+def test_typeddict_own_seronly_field_reloads_untyped() -> None:
+    """A TypedDict's own `serialization_alias`-only field contributes detection pairs: stored
+    alias-keyed content for it reloads untyped instead of a typed TypedDict missing the field.
+    """
+    kind = ToolKind('test', 'typeddict-own-seronly', content=_OwnSerOnlyTD)
+
+    class TDPart(ToolReturnPart[_OwnSerOnlyTD], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart('get_outer', {'innerId': 2}, tool_call_id='c1', tool_kind='test.typeddict-own-seronly')
+    )
+    assert not isinstance(part, TDPart)
+    assert part.typed_content == {'innerId': 2}
+
+
+def test_typeddict_own_aliased_field_reloads_stored_values() -> None:
+    """Alias-keyed content for a TypedDict's own aliased field reloads with the stored value."""
+    kind = ToolKind('test', 'typeddict-own-aliased', content=_OwnAliasedTD)
+
+    class TDPart(ToolReturnPart[_OwnAliasedTD], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart('get_outer', {'innerId': 2}, tool_call_id='c1', tool_kind='test.typeddict-own-aliased')
+    )
+    assert isinstance(part, TDPart)
+    assert part.typed_content == {'inner_id': 2}
 
 
 def test_namedtuple_wrapped_seronly_content_reloads_untyped() -> None:

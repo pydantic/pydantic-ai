@@ -115,7 +115,7 @@ def tool_return_output(part: BaseToolReturnPart) -> Any:
     # Deliberately not dumped by alias: this feeds the live event stream, whose wire keys are
     # established behavior for clients that never resume a history. A part reloaded from a
     # JSON history carries alias keys in its stored mapping instead, so live and reloaded
-    # `output` can differ. TODO: decide the live wire spelling (#19081).
+    # `output` can differ. TODO: decide the live wire spelling (https://github.com/pydantic/pydantic-ai/issues/19081).
     return tool_return_ta.dump_python(without_internal_text_metadata(part.content), mode='json')
 
 
