@@ -1611,18 +1611,22 @@ async def test_batched_entry_mutated_while_turn_start_awaits_emits_cancelled_tur
         ]
 
 
-async def test_user_interrupt_tells_the_model_on_the_next_request(tmp_path: Path) -> None:
+@pytest.mark.parametrize('tool_call', [False, True])
+async def test_user_interrupt_tells_the_model_on_the_next_request(tmp_path: Path, tool_call: bool) -> None:
     """After Esc, the next request carries one note that the user stopped the turn, and the store keeps it."""
     streaming = anyio.Event()
     done = anyio.Event()
     seen: list[list[ModelMessage]] = []
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         seen.append(list(messages))
         if len(seen) == 1:
             yield 'working '
             streaming.set()
             await anyio.sleep_forever()
+        if tool_call and len(seen) == 2:
+            yield {0: DeltaToolCall(name='missing_tool', json_args='{}')}
+            return
         yield 'ok'
         done.set()
 
@@ -1643,8 +1647,9 @@ async def test_user_interrupt_tells_the_model_on_the_next_request(tmp_path: Path
             live.submit(EOFError())
     await shell.close('eof')
 
-    sent = [part for part in parts(seen[1]) if isinstance(part, UserPromptPart) and not _typed(part)]
+    sent = [part for part in parts(seen[-1]) if isinstance(part, UserPromptPart) and not _typed(part)]
     assert len(sent) == 1
+    assert len(seen) == (3 if tool_call else 2)
     assert _last_user_parts(seen[1])[0].content == 'next'
     assert shell.session.conversations is not None
     reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)

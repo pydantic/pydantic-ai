@@ -1849,8 +1849,8 @@ class Session(Generic[DepsT, OutputT]):
 
         Their calls got a result saying so, and never run again."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
-        self._interrupted: str | None = None
-        """The conversation the user last interrupted, until its next run tells the model."""
+        self._interrupted: set[str] = set()
+        """Conversations the user interrupted whose next run has not told the model yet."""
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.typed_prompt: str | Sequence[UserContent] | None = None
         """What the user typed for the running prompt and steered it with, nothing Pax added; `None` outside one."""
@@ -3065,10 +3065,12 @@ class Session(Generic[DepsT, OutputT]):
 
     def note_user_interrupt(self) -> None:
         """Tell the model, before this conversation's next prompt, that the user stopped the turn."""
-        self._interrupted = self.summary.id
+        self._interrupted.add(self.summary.id)
 
     def _take_interrupt_note(self) -> list[InterruptNotePart]:
-        self._interrupted = None
+        if self.summary.id not in self._interrupted:
+            return []
+        self._interrupted.discard(self.summary.id)
         return [interrupt_note(datetime.now(UTC))]
 
     def _take_monty_notes(self) -> list[MontyCellPart]:
@@ -3328,7 +3330,7 @@ class Session(Generic[DepsT, OutputT]):
                     if content is not None and self._monty_notes:
                         # Monty holds what the user's cells did; tell the model before this prompt.
                         capabilities.append(PromptNotes(self._take_monty_notes))
-                    if self._interrupted == self.summary.id:
+                    if self.summary.id in self._interrupted:
                         capabilities.append(PromptNotes(self._take_interrupt_note, placement='append'))
                     self._checkpoint.tracking = True
                     result = await self._run_prompt_turn(
