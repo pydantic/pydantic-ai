@@ -948,9 +948,9 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
             return 'the bubblewrap wrapper' if self.wrapped else None
 
     class RemoteSSH(AbstractCapability[None]):
-        def get_workspace(
-            self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None
-        ) -> WorkspaceBackend:  # pragma: no cover -- never called during label lookup.
+        # Never called: label lookup does no I/O.
+        # pragma: no cover
+        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None) -> WorkspaceBackend:
             del ctx, ref
             return LocalWorkspaceBackend(working_dir=tmp_path)
 
@@ -958,6 +958,10 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
         def supplies(self, messages: Sequence[ModelMessage]) -> bool:
             del messages
             return True
+
+    class UnnamedWrapper(ConversationWorkspace[None]):
+        def local_wrapper(self) -> LocalWrapper[None] | None:
+            return lambda cap: cap
 
     base_cw = ConversationWorkspace[None]()
     assert base_cw.shell_line_workspace_name([]) is None
@@ -967,6 +971,7 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
     assert shell_line_workspace_name([SandboxWorkspace(active=True)], [], folder=tmp_path) == 'the Fake sandbox'
     assert shell_line_workspace_name([UnnamedSandbox()], [], folder=tmp_path) == 'UnnamedSandbox'
     assert shell_line_workspace_name([SandboxWorkspace(wrapped=True)], [], folder=tmp_path) == 'the bubblewrap wrapper'
+    assert shell_line_workspace_name([UnnamedWrapper()], [], folder=tmp_path) == 'UnnamedWrapper'
     # Under `--agent` (`attaches=False`) with no promotable LocalWorkspace, a wrapper does not wrap the `!` line.
     assert shell_line_workspace_name([SandboxWorkspace(wrapped=True)], [], folder=tmp_path, attaches=False) is None
     assert (

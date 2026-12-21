@@ -848,6 +848,25 @@ async def test_shell_draft_shows_bang_prompt_marker() -> None:
         live.feed('down')
         assert live.buffer.cursor == len('!xecho a\n') + 2
 
+        # A leading newline before `!` still keeps Home and Up at or after the hidden `!` prefix.
+        live.buffer.replace('\n!abc\nxyz')
+        live.feed('home')
+        assert live.buffer.cursor == len('\n!abc\n')
+        live.feed('up')
+        assert live.buffer.cursor == 2
+        live.feed('right')
+        live.feed('home')
+        assert live.buffer.cursor == 2
+        live.feed('x')
+        assert live.buffer.text == '\n!xabc\nxyz'
+
+        # A folded paste that ends at or before `skip` is not emitted as a phantom paste label.
+        live.buffer.replace('')
+        live.feed('paste', '\n\n\n\n\n!')
+        live.feed('l')
+        live.feed('s')
+        assert Text.from_ansi(live.frame()[1]).plain == '! ls '
+
         # Ctrl+W deletes words inside shell mode without stripping the `!` prefix.
         live.buffer.replace('!git status')
         live.feed('ctrl-w')

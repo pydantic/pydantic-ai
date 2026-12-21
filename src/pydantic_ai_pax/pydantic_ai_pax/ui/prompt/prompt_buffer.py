@@ -164,18 +164,25 @@ class PromptBuffer:
             group='recall',
         )
 
+    def _floor_position(self, floor: int) -> tuple[int, int]:
+        """The `(row, column)` where `floor` sits within `self.text`."""
+        prefix = self.text[:floor]
+        return prefix.count('\n'), len(prefix.rsplit('\n', 1)[-1])
+
     def vertical(
         self, *, backwards: bool, queued: tuple[str, ...] = (), recorded: tuple[str, ...] = (), floor: int = 0
     ) -> None:
-        """Move within multiline text before falling back to history recall, keeping row 0 at or after `floor`."""
+        """Move within multiline text before falling back to history recall, keeping the cursor at or after `floor`."""
         lines = self.text.split('\n')
         before = self.text[: self.cursor]
         row, column = before.count('\n'), len(before.rsplit('\n', 1)[-1])
+        floor_row, floor_col = self._floor_position(floor)
         target = row + (-1 if backwards else 1)
-        if len(lines) > 1 and 0 <= target < len(lines):
+        if len(lines) > 1 and floor_row <= target < len(lines):
             self._group = None
-            visual_col = max(0, column - floor) if row == 0 else column
-            target_col = min(len(lines[0]), floor + visual_col) if target == 0 else min(visual_col, len(lines[target]))
+            visual_col = max(0, column - floor_col) if row == floor_row else column
+            minimum_col = floor_col if target == floor_row else 0
+            target_col = min(len(lines[target]), minimum_col + visual_col)
             self.cursor = sum(len(line) + 1 for line in lines[:target]) + target_col
         else:
             self.recall(backwards=backwards, queued=queued, recorded=recorded)
@@ -241,7 +248,7 @@ class PromptBuffer:
             self.cursor = min(len(self.text), self.cursor + 1)
         elif key in ('home', 'ctrl-a'):
             line_start = before.rfind('\n') + 1
-            self.cursor = max(floor, line_start) if line_start == 0 else line_start
+            self.cursor = max(floor, line_start) if self.cursor >= floor and line_start <= floor else line_start
         elif key in ('end', 'ctrl-e'):
             self.cursor += after.find('\n') if '\n' in after else len(after)
         elif key in ('alt-b', 'ctrl-left'):
@@ -266,6 +273,8 @@ class PromptBuffer:
         parts: list[str] = []
         previous, cursor = skip, self.cursor
         for start, end in self._pastes:
+            if end <= skip:
+                continue
             folded_start = max(start, skip)
             lines = max(1, len(self.text[folded_start:end].splitlines()))
             label = f'[paste {lines} lines]'

@@ -1840,11 +1840,12 @@ model | context: ... | running: shell
 ```
 
 The prompt sits above the footer with one editable line when empty, after a `❯ `
-marker in the theme's accent colour; typing `!` at the start switches the composer into a
-visible shell mode with a warm amber `! ` (or `!! ` for terminal commands) marker, matching
-rules around the draft, a bottom-rule hint naming the workspace where it will run, and
-Backspace on an empty shell draft to exit (while Enter on a bare `!` or `!!` still sends it
-as a prompt); wrapped and multiline text is indented to match. It grows
+marker in the theme's accent colour, and wrapped or multiline text is indented to
+match. Typing `!` at the start switches the composer into shell mode. The marker
+becomes `!` (`!!` for a command that takes the terminal), and the marker and the
+rules around the draft take the theme's shell colour. The rule below the draft
+says where the line runs. Backspace at the start of the draft leaves shell mode,
+and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
 for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
 lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
 is still submitted and saved in input history. Move the cursor inside a folded
