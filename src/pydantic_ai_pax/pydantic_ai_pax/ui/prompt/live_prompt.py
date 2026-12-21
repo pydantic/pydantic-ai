@@ -748,18 +748,22 @@ class LivePrompt:
         """Expand or collapse the output of every finished command in the transcript, for Ctrl+O."""
         return 'Showing command output.' if self.output.toggle_details() else 'Hiding command output.'
 
+    def _interrupt_from_escape(self) -> None:
+        """Cancel the active operation; a repeat press on a visible one says cleanup is still running."""
+        already = self.interrupts.interrupting and self.interrupts.visible
+        cancelled = self.interrupts.cancel(exit_on_repeat=False)
+        telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
+        if already:
+            stage = self.interrupts.stage
+            self.notice = f'Still interrupting ({stage})...' if stage else 'Still interrupting...'
+
     def escape(self) -> None:
         """Stop editing a queued prompt, then cancel or dismiss; only consecutive idle presses request a rewind."""
         previous, self._last_escape = self._last_escape, None
         if self._editing is not None:
             self.stop_editing()
-        elif self.interrupts.visible:
-            already = self.interrupts.interrupting
-            cancelled = self.interrupts.cancel(exit_on_repeat=False)
-            telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
-            if already:
-                stage = self.interrupts.stage
-                self.notice = f'Still interrupting ({stage})...' if stage else 'Still interrupting...'
+        elif self.interrupts.active:
+            self._interrupt_from_escape()
         elif self.buffer.search is not None:
             self.search('escape')
         elif self._completions or self._completion_pending:

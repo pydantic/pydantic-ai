@@ -2583,19 +2583,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is not None:
             self.editor.paint()
 
-    async def _cancel_foreground_tasks(self, previous_tasks: set[tuple[str, int]]) -> None:
-        to_cancel = [
-            record.id
-            for record in self.tasks.records()
-            if (record.id, record.generation) not in previous_tasks
-            and not record.background
-            and record.outcome == 'cancelled'
-        ]
-        if to_cancel:
-            async with create_task_group() as cancel_tasks:
-                for task_id in to_cancel:
-                    cancel_tasks.start_soon(self.tasks.owner.cancel, task_id)
-
     async def _turn(
         self,
         text: str | None,
@@ -2622,7 +2609,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if not completed:
             # An interrupt is the final answer to a waiting approval or question; closing the session is not.
             await self.session.settle_pending_checkpoint()
-            await self._cancel_foreground_tasks(previous_tasks)
+            for record in self.tasks.records():
+                if (
+                    (record.id, record.generation) not in previous_tasks
+                    and not record.background
+                    and record.outcome == 'cancelled'
+                ):
+                    await self.tasks.owner.cancel(record.id)
         self.sessions.namer.submit(self.session.summary.id, client=self.sessions.naming)
         if self.editor is not None:
             await self.editor.output.drain()

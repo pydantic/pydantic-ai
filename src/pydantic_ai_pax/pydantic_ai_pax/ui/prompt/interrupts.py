@@ -17,12 +17,7 @@ import anyio
 class Interrupts:
     """Cancel one operation, or request exit on a second press within two seconds."""
 
-    def __init__(
-        self,
-        *,
-        signals: bool = True,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
+    def __init__(self, *, signals: bool = True, clock: Callable[[], float] = time.monotonic) -> None:
         """Use a monotonic clock so wall-clock changes cannot alter the window.
 
         With `signals`, as for the session the terminal shows, Ctrl+C cancels the operation `run` awaits.
@@ -32,6 +27,7 @@ class Interrupts:
         self.signals = signals
         self._clock = clock
         self.on_change: Callable[[], None] | None = None
+        """Called when the newest operation's interrupting state or cleanup stage changes."""
         self._last: float | None = None
         self.exit_requested = False
         self._runs: list[_Run] = []

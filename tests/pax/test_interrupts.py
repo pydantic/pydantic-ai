@@ -17,7 +17,16 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, ModelMessage, PartStartEvent, TextPart
+from pydantic_ai import (
+    Agent,
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    ModelMessage,
+    PartStartEvent,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -607,7 +616,15 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
     assert shell.status.activity == 'ready'
 
 
-def test_status_observe_preserves_interrupting_activity() -> None:
-    status = Status(activity='interrupting')
-    status.observe(PartStartEvent(index=0, part=TextPart('chunk')))
-    assert status.activity == 'interrupting'
+@pytest.mark.parametrize('activity', ['interrupting', 'interrupting: saving turn'])
+def test_status_observe_preserves_interrupting_activity(activity: str) -> None:
+    status = Status(activity=activity)
+    call = ToolCallPart('shell', {}, tool_call_id='c')
+    for event in (
+        PartStartEvent(index=0, part=TextPart('chunk')),
+        PartStartEvent(index=1, part=call),
+        FunctionToolCallEvent(part=call),
+        FunctionToolResultEvent(part=ToolReturnPart('shell', 'ok', tool_call_id='c')),
+    ):
+        status.observe(event)
+        assert status.activity == activity

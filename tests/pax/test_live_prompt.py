@@ -1850,6 +1850,9 @@ async def test_escape_switches_working_rule_to_interrupting_and_second_escape_re
             assert live.notice == 'Still interrupting...'
 
             live.interrupts.set_stage('saving turn')
+            now[0] = 105.5
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'saving turn' not in rule
             now[0] = 106.5
             rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
             assert 'saving turn' in rule
@@ -1870,20 +1873,19 @@ async def test_escape_switches_working_rule_to_interrupting_and_second_escape_re
             release_cleanup.set()
             await done.wait()
 
-        # Invisible runs (such as TurnEnd hooks) do not render the Working rule, and Esc falls through to overlays.
-        hidden_started, hidden_done = anyio.Event(), anyio.Event()
+        # Hidden runs (such as TurnEnd hooks) draw no Working rule; Esc still cancels them, without a notice.
+        hidden_started = anyio.Event()
 
         async def hidden() -> None:
             hidden_started.set()
-            await hidden_done.wait()
+            await anyio.sleep_forever()
 
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(lambda: live.interrupts.run(hidden(), visible=False))
             await hidden_started.wait()
             assert not any('Working' in Text.from_ansi(row).plain for row in live.frame())
-            live.feed('ctrl-r')
-            assert live.buffer.search is not None
+            live.notice = ''
             live.feed('escape')
-            assert live.buffer.search is None
-            assert not live.interrupts.interrupting
-            hidden_done.set()
+            live.feed('escape')
+            assert live.notice == ''
+        assert not live.interrupts.active
