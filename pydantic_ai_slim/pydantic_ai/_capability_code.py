@@ -31,7 +31,7 @@ def running_capability() -> tuple[str, Authority] | None:
 
 @contextmanager
 def capability_code(running: tuple[str, Authority] | None) -> Iterator[None]:
-    """Run what's inside as the code of `running`, a capability's id and authority below `'operator'`, or the operator's.
+    """Run what's inside as the code of `running`: a capability's id and authority below `'operator'`, or the operator.
 
     Restored by setting the value that was current before rather than with a `reset` token: a tool coroutine that's
     abandoned is closed in whatever `Context` collects it, where a token from the call's own `Context` raises.

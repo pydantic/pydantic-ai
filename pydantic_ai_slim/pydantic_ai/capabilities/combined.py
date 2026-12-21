@@ -13,6 +13,7 @@ import anyio
 from pydantic import ValidationError
 from typing_extensions import TypeIs
 
+from pydantic_ai._capability_code import capability_code
 from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import (
     MessagesSnapshot,
@@ -32,7 +33,6 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._capability_code import capability_code
 from pydantic_ai._run_context import capability_ceiling, in_operator_scope, running_capability_code
 from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
@@ -2380,9 +2380,7 @@ async def _after_model_request_held(
 
     try:
         with running_capability_code(cap_ctx, 'after_model_request'):
-            returned = await capability.after_model_request(
-                cap_ctx, request_context=request_context, response=response
-            )
+            returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
     except RetryModelRequest:

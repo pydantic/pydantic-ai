@@ -58,11 +58,11 @@ from pydantic_ai.capabilities.abstract import (
 )
 from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai.messages import (
-    CapabilitySource,
     AgentStreamEvent,
     CapabilityEvent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CapabilitySource,
     CustomEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,

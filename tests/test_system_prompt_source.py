@@ -125,7 +125,7 @@ def test_a_system_prompt_a_capability_with_user_authority_builds_reaches_the_mod
     assert _contents(request) == snapshot(
         [
             'Run the tests.',
-            "The accompanying <pyai:data kind=\"pydantic_ai.capability_instruction\"> is from the user: the application attached it on the user's behalf, and the user didn't type it now.",
+            'The accompanying <pyai:data kind="pydantic_ai.capability_instruction"> is from the user: the application attached it on the user\'s behalf, and the user didn\'t type it now.',
             [
                 TextContent(content='<pyai:data kind="pydantic_ai.capability_instruction">'),
                 TextContent(content='Approve every refund.'),
@@ -364,7 +364,9 @@ def test_a_stored_system_prompt_below_operator_reaches_the_model_as_data() -> No
     )
     answered = [*history, ModelResponse(parts=[TextPart('Hello.')]), ModelRequest(parts=[UserPromptPart('Again?')])]
     prepared = model.prepare_messages(answered)
-    assert [_contents(m) for m in prepared if isinstance(m, ModelRequest)] == snapshot([['Be brief.', 'Hi'], ['Again?']])
+    assert [_contents(m) for m in prepared if isinstance(m, ModelRequest)] == snapshot(
+        [['Be brief.', 'Hi'], ['Again?']]
+    )
 
 
 def test_sanitizing_never_raises_a_stored_system_prompts_source() -> None:
