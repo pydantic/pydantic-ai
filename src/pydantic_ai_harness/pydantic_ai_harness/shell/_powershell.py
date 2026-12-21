@@ -180,11 +180,13 @@ while (-not (Test-Path -LiteralPath (Join-Path $dir 'status.json'))) { Start-Sle
 # Printed first, so nothing the started command writes into this launcher's output can come before it.
 [Console]::Out.Write("$($wrapper.Id) -")
 $handle = Join-Path $dir 'handle'
-[IO.File]::WriteAllText("$handle.tmp", "$($wrapper.Id) -")
 for ($try = 0; -not (Test-Path -LiteralPath $handle); $try++) {
   # A word after the handle makes the launch fail, rather than read as a command that exited 125.
   if ($try -eq 100) { [Console]::Out.Write("`nunpublished`n"); exit 125 }
-  try { Move-Item -LiteralPath "$handle.tmp" -Destination $handle -ErrorAction Stop } catch { Start-Sleep -Milliseconds 20 }
+  try {
+    [IO.File]::WriteAllText("$handle.tmp", "$($wrapper.Id) -")
+    Move-Item -LiteralPath "$handle.tmp" -Destination $handle -ErrorAction Stop
+  } catch { Start-Sleep -Milliseconds 20 }
 }
 if ($wait) {
   # The wrapper's own exit code, which `Job.launch` reads from this script's exit status like the `sh` launcher's.
