@@ -3575,7 +3575,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         replays_inline_state = from_same_provider or self.accepts_stateless_artifacts(response_context.message, item)
         if replays_inline_state and item.tool_name == ToolSearchTool.kind and item.tool_call_id:
             call_id, status, _ = tool_search_replay_details(item)
-            # Hosted tool search takes `paths`; stored history keeps them canonically as `queries`.
+            # Hosted tool search takes `paths`: https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search — stored history keeps them canonically as `queries`.
             search_args = {'paths' if k == 'queries' else k: v for k, v in (item.args_as_dict() or {}).items()}
             tool_search_call = responses.response_input_item_param.ToolSearchCall(
                 call_id=call_id,

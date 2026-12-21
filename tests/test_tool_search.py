@@ -4599,9 +4599,9 @@ async def test_openai_hosted_tool_search_stateless_continuation(
 ) -> None:
     """A tool loaded without being called remains callable through stateless history replay.
 
-    The captured second request pins the replayed hosted search on the wire: cassette
-    matching does not compare request bodies, so the recording alone cannot catch the
-    server-executed arguments drifting from `paths` back to `queries`.
+    The captured second request pins the replayed hosted search on the wire, so the
+    server-executed arguments drifting from `paths` back to `queries` is caught here
+    rather than only in a recording.
     """
     model = OpenAIResponsesModel(
         'gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
