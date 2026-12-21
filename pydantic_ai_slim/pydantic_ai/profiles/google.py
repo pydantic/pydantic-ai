@@ -396,7 +396,7 @@ _OFFICE_DOCUMENT_MEDIA_TYPES: frozenset[DocumentMediaType] = frozenset(
 _GOOGLE_CLOUD_OFFICE_DOCUMENT_REJECTING_MODELS = ('gemini-3', 'gemini-4-argon')
 
 
-def _google_cloud_rejects_office_documents(model_name: str) -> bool:
+def _google_cloud_rejects_office_documents(model_name: str) -> bool:  # pyright: ignore[reportUnusedFunction]
     """Whether Google Cloud rejects the Word and Excel documents that the Gemini API reads for the model.
 
     Vertex AI answered Word and Excel files with a 400 for `gemini-3-flash-preview` through `GoogleModel`, and Word
