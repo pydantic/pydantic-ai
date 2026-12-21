@@ -59,6 +59,6 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         try:
             await to_thread.run_sync(partial(context.store.add_model, name=name, settings=settings))
         except ValueError:
-            note = f' `{name}` was saved elsewhere meanwhile; choose another ID.'
+            note = f' {name!r} was saved elsewhere meanwhile; choose another ID.'
             continue
         return name

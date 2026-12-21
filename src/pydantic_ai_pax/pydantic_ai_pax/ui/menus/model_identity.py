@@ -40,24 +40,6 @@ def provider_problem(provider: str) -> str | None:
     return 'Use /model chains to create a fallback chain.' if ref.provider == PREFIX else None
 
 
-def _model_id_problem(
-    store: SettingsStore,
-    model: str,
-    *,
-    validate: Callable[[str], object] = lambda model: None,
-) -> str | None:
-    """Validate a request ID and its destination before the authoritative transaction checks."""
-    if not _bare_identity(model):
-        return 'Enter the provider model ID without spaces or control characters.'
-    if store.name_taken(model):
-        return f'{model!r} already has a saved entry or settings. Edit it with /model settings.'
-    try:
-        validate(model)
-    except ValueError as exc:
-        return str(exc)
-    return None
-
-
 def new_model_id_problem(
     store: SettingsStore,
     model_id: str,
@@ -73,7 +55,15 @@ def new_model_id_problem(
         return 'Enter a model ID, not a fallback chain.'
     if not ref.provider or not ref.name:
         return 'Enter the full provider model ID, such as openai:my-deployment.'
-    return _model_id_problem(store, model_id, validate=validate)
+    if not _bare_identity(model_id):
+        return 'Enter the provider model ID without spaces or control characters.'
+    if store.name_taken(model_id):
+        return f'{model_id!r} already has a saved entry or settings. Edit it with /model settings.'
+    try:
+        validate(model_id)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def _bare_identity(text: str) -> bool:

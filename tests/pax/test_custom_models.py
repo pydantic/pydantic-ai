@@ -84,7 +84,7 @@ async def test_custom_model_wizard_reasks_the_id_when_the_name_is_taken_at_save(
     assert await create_custom_model(context, dialogs, provider='openai') == 'openai:free'
     assert not dialogs.unused
     retry = dialogs.asked[2]
-    assert retry.kind == 'text' and '`openai:taken` was saved elsewhere meanwhile' in retry.description
+    assert retry.kind == 'text' and "'openai:taken' was saved elsewhere meanwhile" in retry.description
     assert context.store.model_settings('openai:free') == {'display_name': 'Work'}
     assert context.store.model_settings('openai:taken') == {}
 

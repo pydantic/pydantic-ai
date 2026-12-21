@@ -888,6 +888,7 @@ async def test_live_runtimes_wire_each_contexts_model_contexts_to_the_others(tmp
     assert first.context.model_contexts() == [second.context]
     assert second.context.model_contexts() == [first.context]
     await first.close('exit')
+    assert second.context.model_contexts() == []
     await second.close('exit')
 
 
