@@ -98,10 +98,10 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
     A function is called when the result is cleared, and its return value is stored as the result's
     content; an already-cleared result is not passed to it again. With `min_clear_tokens` or
     `min_clear_fraction`, it's called before the reclaim is measured, so a clear that reclaims too
-    little is dropped and the function is called for the same results again on a later request.
-    It must be deterministic: the same result has to produce the same text on every run, or a history cleared again from its
-    original (a resumed or replayed run) is sent with different content and the provider's prompt
-    cache misses from that point on. A result whose `metadata` is something other than `None` or a
+    little is dropped and the function is called for the same results again on a later request. It
+    must be deterministic: the same result has to produce the same text on every run, or a history
+    cleared again from its original (a resumed or replayed run) is sent with different content and
+    the provider's prompt cache misses from that point on. A result whose `metadata` is something other than `None` or a
     `dict` is not cleared with a function, because the mark that records the clear can't be stored.
 
     A function can't be expressed in an agent spec, so a spec only accepts a string here."""
