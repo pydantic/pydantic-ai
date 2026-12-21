@@ -163,6 +163,11 @@ class PromptQuestions:
             return True
         if not (self.focused or self.routing):
             return False
+        if self.routing and key == 'paste' and data:
+            # Text another tool types in while the choice is shown queues the draft and starts a new one.
+            self.routing = False
+            queue()
+            return False
         if not self._armed:
             if key == 'paste':
                 draft.insert(data, paste=True)
@@ -200,11 +205,10 @@ class PromptQuestions:
     def route_key(self, key: str, *, draft: PromptBuffer, queue: Callable[[], None]) -> bool:
         """Explicit answer/follow-up choice. Enter has no default action here.
 
-        A paste, such as a message another tool types in, queues the draft as a follow-up and starts a new draft.
+        A paste with no text, such as an image, closes the choice and reaches the composer.
         """
         if key == 'paste':
             self.routing = False
-            queue()
             return False
         if key in ('escape', 'ctrl-c'):
             self.routing = False

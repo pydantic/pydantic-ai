@@ -1841,7 +1841,8 @@ async def test_routing_keys_wait_below_six_rows() -> None:
         assert responses[0].cancelled
 
 
-async def test_paste_while_choosing_answer_or_follow_up_queues_the_draft_and_starts_a_new_one() -> None:
+@pytest.mark.parametrize('armed', [True, False])
+async def test_paste_while_choosing_answer_or_follow_up_queues_the_draft_and_starts_a_new_one(armed: bool) -> None:
     """A paste, such as a message another tool types into the terminal, queues the draft rather than joining it.
 
     Not a VCR test: drives the local composer with key events and no model.
@@ -1857,7 +1858,8 @@ async def test_paste_while_choosing_answer_or_follow_up_queues_the_draft_and_sta
             await anyio.wait_all_tasks_blocked()
             live.buffer.replace('first')
             live.feed('enter')
-            await anyio.lowlevel.checkpoint()
+            if armed:
+                await anyio.lowlevel.checkpoint()
             assert live.questions.routing
             live.feed('paste', 'second')
             assert not live.questions.routing
