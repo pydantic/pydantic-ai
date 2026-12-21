@@ -718,13 +718,28 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
 
 
 def test_delegate_model_credentials_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """An empty chain, or a `/keys` entry behind an unreadable key store, is not offered.
+    """A model the resolver refuses before building is not offered, nor is one behind an unreadable key store.
 
-    Not a VCR test: checks the local credential predicate without provider requests.
+    That is an empty chain, a chain or `@*` name with a saved `api_key` or chain `base_url`, and a key saved
+    for a provider that takes none. Not a VCR test: checks the local credential predicate without provider
+    requests.
     """
     store = SettingsStore(tmp_path / 'config.db')
     store.save_model_settings('openai@work:gpt-keyed', {'api_key': 'WORK_KEY'})
     assert not model_has_credentials(store, 'chain:empty', chains={'empty': []})
+
+    chains = {'pair': ['fixture:a', 'fixture:b']}
+    assert model_has_credentials(store, 'chain:pair', chains=chains)
+    store.save_model_settings('chain:pair', {'base_url': 'https://llm.test/v1'})
+    assert not model_has_credentials(store, 'chain:pair', chains=chains)
+
+    credential_store.save_credentials(account='openai-codex@one', value='tok')
+    assert model_has_credentials(store, 'openai-codex@*:gpt-x')
+    store.save_model_settings('openai-codex@*:gpt-x', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'openai-codex@*:gpt-x')
+
+    store.save_model_settings('openai-codex@one:gpt-x', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'openai-codex@one:gpt-x')
 
     def locked() -> dict[str, object]:
         raise UserError('Cannot lock API keys.')

@@ -57,6 +57,20 @@ def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> No
             raise no_api_key(provider)
 
 
+def _check_saved(store: SettingsStore, name: str) -> None:
+    """Fail as resolving `name` does when `/model settings` saved a `base_url` or `api_key` it can't run with."""
+    from pydantic_ai_pax.models.chains import chain_name
+
+    saved = store.model_settings(name)
+    if chain_name(name) is not None:
+        if isinstance(saved.get('base_url'), str):
+            raise no_endpoint(name)
+        if isinstance(saved.get('api_key'), str):
+            raise no_api_key(name)
+    elif _parse(name).profile == ALL and isinstance(saved.get('api_key'), str):
+        raise no_api_key(name)  # Each pooled account keeps its own key.
+
+
 def _saved_api_key(store: SettingsStore, name: str) -> str | None:
     """The `/keys` entry saved for `name`, or for its plain `PROVIDER:NAME` on the default account it replaces."""
     value = store.model_settings(name).get('api_key')
@@ -153,11 +167,15 @@ def model_has_credentials(
 ) -> bool:
     """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
 
-    Shares `ModelResolver`'s account pooling and saved-setting lookups, without importing provider SDKs.
+    Shares `ModelResolver`'s account pooling, saved-setting lookups and refusals, without building a model.
     """
     from pydantic_ai_pax.models.chains import chain_name
 
     all_chains = store.chains() if chains is None else chains
+    try:
+        _check_saved(store, name)
+    except (UserError, ValueError):
+        return False
     if (chain := chain_name(name)) is not None:
         # Resolving a chain builds every member, so one unusable member fails it.
         members = all_chains.get(chain)
@@ -173,6 +191,11 @@ def model_has_credentials(
         return False
     if not ref.provider:
         return True
+    if _saved_api_key(store, name) is not None:
+        try:
+            _check_built(ref.provider, {'api_key': ''}, plugin=False)
+        except UserError:
+            return False
     if (
         pooled := _pool_has_credentials(store, ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
     ) is not None:
@@ -317,15 +340,11 @@ class ModelResolver:
         """`expand`, keeping in `probed` the plugin account models built to check they can run."""
         from pydantic_ai_pax.models.chains import chain_name
 
+        if (store := self.store) is not None:
+            await to_thread.run_sync(partial(_check_saved, store, name), abandon_on_cancel=True)
         if (chain := chain_name(name)) is not None:
-            if await self._saved(name, 'base_url') is not None:
-                raise no_endpoint(name)
-            if await self._saved(name, 'api_key') is not None:
-                raise no_api_key(name)
             return [member for model in self._chain(chain) for member in await self._expand(model, probed)]
         ref = _parse(name)
-        if ref.profile == ALL and await self._saved(name, 'api_key') is not None:
-            raise no_api_key(name)  # Each pooled account keeps its own key.
         members = await self._accounts(ref, probed)
         return [member.pinned(ref.name) for member in members] if members else [name]
 
@@ -410,13 +429,6 @@ class ModelResolver:
         if (store := self.store) is None:
             return None
         return await to_thread.run_sync(partial(read, store, name), abandon_on_cancel=True)
-
-    async def _saved(self, name: str, setting: str) -> str | None:
-        """A setting `/model settings` saved for `name` itself."""
-        if (store := self.store) is None:
-            return None
-        value = await to_thread.run_sync(lambda: store.model_settings(name).get(setting), abandon_on_cancel=True)
-        return value if isinstance(value, str) else None
 
     async def _pool(self, provider: str) -> 'list[Account]':
         """The provider's signed-in accounts, in `/accounts` order; none without a settings store."""
