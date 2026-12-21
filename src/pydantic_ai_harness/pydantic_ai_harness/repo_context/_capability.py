@@ -507,15 +507,21 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._lowered = ctx.workspace.authority != 'operator'
         return run
 
+    async def _start_nested_traversal(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Ask the replay patches nested traversal follows, and read the submodules `.gitmodules` records.
+
+        Asked once, at the same point of every run, before any traversal reads a nested file.
+        """
+        self._by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
+        if self._by_authority and await replay_patched(ctx, _GITMODULES_PATCH):
+            working_dir = await self._working_dir(ctx.workspace)
+            self._recorded_submodules = await _read_gitmodules(ctx.workspace, working_dir)
+
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
-            # Asked once, at the same point of every run, before any traversal reads a nested file.
-            self._by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
-            if self._by_authority and await replay_patched(ctx, _GITMODULES_PATCH):
-                working_dir = await self._working_dir(ctx.workspace)
-                self._recorded_submodules = await _read_gitmodules(ctx.workspace, working_dir)
+            await self._start_nested_traversal(ctx)
         workspace = ctx.workspace
         self._excluded_files = await self._resolve_excluded_files(workspace)
         if self.nested_traversal and not self._lowered:
@@ -1197,17 +1203,25 @@ async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset
 
 
 def _config_value(raw: str) -> str:
-    """A Git config value, with its double quotes removed and a `#` or `;` comment outside them cut off."""
-    value: list[str] = []
+    """A Git config value, with its double quotes removed and a `#` or `;` comment outside them cut off.
+
+    Whitespace outside the quotes is trimmed; inside them it is kept, as Git keeps it.
+    """
+    chars: list[tuple[str, bool]] = []
     quoted = False
-    for char in raw.strip():
+    for char in raw:
         if char == '"':
             quoted = not quoted
         elif char in '#;' and not quoted:
             break
         else:
-            value.append(char)
-    return ''.join(value).strip()
+            chars.append((char, quoted))
+    start, end = 0, len(chars)
+    while start < end and not chars[start][1] and chars[start][0].isspace():
+        start += 1
+    while end > start and not chars[end - 1][1] and chars[end - 1][0].isspace():
+        end -= 1
+    return ''.join(char for char, _ in chars[start:end])
 
 
 async def _lower_source(workspace: Workspace, context_file: ContextFile) -> WorkspaceSource:

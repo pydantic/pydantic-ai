@@ -2588,6 +2588,14 @@ NESTED BODY
             'also_commented',
         ]
 
+    async def test_whitespace_inside_a_quoted_gitmodules_path_is_kept(self, tmp_path: Path) -> None:
+        """Git keeps whitespace inside quotes, so `" dep"` names a different directory than `dep`."""
+        _write(tmp_path / '.gitmodules', '[submodule "dep"]\n\tpath = " dep"\n')
+        _write(tmp_path / 'dep' / 'AGENTS.md', 'DEP BODY')
+        _write(tmp_path / 'dep' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['dep/one.py'])
+        assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == ['dep']
+
     async def test_an_unreadable_gitmodules_records_no_submodules(self, tmp_path: Path) -> None:
         (tmp_path / '.gitmodules').mkdir()
         _write(tmp_path / 'pkg' / 'AGENTS.md', 'PKG BODY')
