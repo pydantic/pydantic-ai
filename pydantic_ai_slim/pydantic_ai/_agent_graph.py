@@ -257,7 +257,7 @@ from .toolsets._deferred_capability_loader import (
     resolve_capability_block_instructions,
     resolve_loaded_capability_instructions,
 )
-from .toolsets._definition_gate import gate_catalogs
+from .toolsets._definition_gate import gate_catalogs, gate_group_of
 from .toolsets._instruction_collection import collect_toolset_instructions
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .toolsets.combined import CombinedToolset
@@ -339,13 +339,16 @@ _AGENT_GRAPH_SLEEP: ContextVar[AgentGraphSleepFunc | None] = ContextVar(
 
 
 @contextmanager
-def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
+def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc, *, replace: bool = True) -> Generator[None]:
     """Set a custom async sleep function for agent graph delays.
 
     By default, the agent graph uses `anyio.sleep` when it needs to wait during
     a run. A durability capability registers its engine's durable sleep here for
     its runs, from `BaseDurabilityCapability.durable_sleep`, so that delays survive
     workflow replays and don't waste activity time.
+
+    With `replace=False`, a sleeper already registered for this context, for example with
+    `Agent.using_sleep`, is left in place.
 
     Example:
     ```python
@@ -359,6 +362,9 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         ...
     ```
     """
+    if not replace and _AGENT_GRAPH_SLEEP.get() is not None:
+        yield
+        return
     token = _AGENT_GRAPH_SLEEP.set(sleep_func)
     try:
         yield
@@ -366,13 +372,18 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         _AGENT_GRAPH_SLEEP.reset(token)
 
 
-async def _agent_graph_sleep(delay: float) -> None:
-    """Sleep using the registered agent graph sleep function, or anyio.sleep."""
+async def _agent_graph_sleep(delay: float, *, skip_unrecorded_default: bool = False) -> None:
+    """Use the registered sleeper, or use AnyIO unless an unrecorded default wait can be skipped."""
     sleep_func = _AGENT_GRAPH_SLEEP.get()
     if sleep_func is not None:
         await sleep_func(delay)
-    else:
-        await anyio.sleep(max(delay, 0))
+        return
+    if skip_unrecorded_default:
+        from .durable_exec._patches import default_sleep_records_timer
+
+        if not default_sleep_records_timer():
+            return
+    await anyio.sleep(max(delay, 0))
 
 
 DepsT = TypeVar('DepsT')
@@ -8980,7 +8991,28 @@ class OutputToolsFirstToolset(CombinedToolset[DepsT]):
         # Only a `RunContext` built outside an agent run has no submitter.
         if (submitter := ctx._live_output_submitter) is not None:  # pyright: ignore[reportPrivateUsage]  # pragma: no branch
             submitter.record_prepared_tool_defs([tool.tool_def for tool in output_tools.values()])
-        return self._merge_tools([output_tools, await toolset.get_tools(ctx)])
+        tools = await toolset.get_tools(ctx)
+        _refuse_gated_output_tool_names(output_tools, tools, toolset)
+        return self._merge_tools([output_tools, tools])
+
+
+def _refuse_gated_output_tool_names(
+    output_tools: dict[str, ToolsetTool[DepsT]], tools: dict[str, ToolsetTool[DepsT]], toolset: AbstractToolset[DepsT]
+) -> None:
+    """Refuse a tool offered through a definition gate that is named like an output tool, as a native one is refused.
+
+    The gate offers its tools under the gate tool's name, so merging the output tools with `tools` doesn't see theirs,
+    while every policy keyed on a tool's name would match both.
+    """
+    for tool in tools.values():
+        if (group := gate_group_of(tool)) is None:
+            continue
+        if clash := next((name for name in group.tools if name in output_tools), None):
+            label = group.tools[clash].toolset.label
+            raise exceptions.UserError(
+                f'{label[0].upper()}{label[1:]} defines a tool whose name conflicts with existing tool from '
+                f'{output_tools[clash].toolset.label}: {clash!r}. {toolset.tool_name_conflict_hint}'
+            )
 
 
 @dataclasses.dataclass

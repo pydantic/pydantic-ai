@@ -440,7 +440,7 @@ When a Google error carries no `retry-after-ms` or `Retry-After` header, [`Model
 
 `GoogleModel` supports multi-modal input, including documents, images, audio, and video.
 
-Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. It also reads TIFF on Google Cloud and, for Gemini 3 models, on the Gemini API; Gemini 2.5 rejects TIFF there, and older models weren't checked. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do. A file of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
+Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF and BMP images. It also reads TIFF on Google Cloud and, for Gemini 3 models, on the Gemini API; Gemini 2.5 rejects TIFF there, and older models weren't checked. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do on the Gemini API. On Google Cloud, Gemini 3 and Gemini 4 Argon don't read Word or Excel documents. Gemini 4 Carbon, Hydrogen and Neon and Gemini Helium do, as Google [documents](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/document-understanding). Over the [Interactions API](#interactions-api), Google Cloud reads PDF and CSV among the document types Pydantic AI judges, plus Word and Excel for the models that read them there. A file of a type the model doesn't read that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). Pydantic AI can't judge PowerPoint files, as `DocumentMediaType` doesn't list them, so they are sent as they are.
 
 YouTube video URLs can be passed directly to Google models:
 
