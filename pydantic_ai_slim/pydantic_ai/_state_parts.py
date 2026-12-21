@@ -439,8 +439,8 @@ def record_state(
     """Record on `targets` what the model needs to be told about its state keys, for the request being sent.
 
     `statements` are the keys the capabilities state this request and `producers` every capability that states state,
-    by id, and `owners` the ids of every capability the agent has, loaded or not, or `None` to take every capability a
-    statement names as still there. Besides those, a `StatePart` enqueued during the step and already in `targets` is a
+    or that defers loading and isn't loaded, by id, and `owners` the ids of every capability the agent has, loaded or
+    not, or `None` to take every capability a statement names as still there. Besides those, a `StatePart` enqueued during the step and already in `targets` is a
     statement too, unless its capability states the key itself: the capability's value is current.
 
     Per key, a statement whose text and authority are what the model last received, in `messages`' post-compaction
