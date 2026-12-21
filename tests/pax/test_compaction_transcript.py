@@ -1,4 +1,8 @@
-"""Compaction events and saved `CompactionPart` summaries in terminal, compact transcript, and web UI."""
+"""Compaction events and saved `CompactionPart` summaries in terminal, compact transcript, and web UI.
+
+Not VCR tests: these tests drive the terminal renderers and web event translator with synthetic events
+and `TestModel`, making no provider requests.
+"""
 
 import io
 from collections.abc import AsyncIterable
@@ -26,6 +30,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     CompactionDone,
+    CompactionSkipped,
     EventTranslator,
     Item,
     ItemAdded,
@@ -93,11 +98,11 @@ def test_compaction_labels_cover_reasons_handlers_and_part_kinds() -> None:
     assert compaction_reason_label('threshold') == 'threshold'
     assert compaction_reason_label('context_overflow') == 'context overflow'
     assert compaction_reason_label('model_requested') == 'model requested'
-    assert compaction_reason_label('custom_reason') == 'custom_reason'
+    assert compaction_reason_label('custom_reason') == 'custom reason'
     assert compaction_handler_label('native') == 'native'
     assert compaction_handler_label('summarizing') == 'summary'
     assert compaction_handler_label('sliding_window') == 'sliding window'
-    assert compaction_handler_label('my_handler') == 'my_handler'
+    assert compaction_handler_label('my_handler') == 'my handler'
 
     assert compaction_start_label(_start_event('threshold')) == 'Compacting history (threshold)...'
     assert compaction_start_label(_start_event('')) == 'Compacting history...'
@@ -279,39 +284,44 @@ def test_web_event_translator_and_item_log_handle_compaction_lifecycle() -> None
     assert end_msgs == [
         CompactionDone(
             id='live1',
-            name='Compacted 12 messages down to 4 (summary, threshold)',
+            name='Compacted history (summary)',
             text='## Summary\n- Kept key decisions',
-            state='done',
         )
     ]
     for msg in end_msgs:
         log.apply(msg)
-    assert log.items['live1'].name == 'Compacted 12 messages down to 4 (summary, threshold)'
+    assert log.items['live1'].name == 'Compacted history (summary)'
     assert log.items['live1'].text == '## Summary\n- Kept key decisions'
     assert log.items['live1'].state == 'done'
 
-    # Skipped start followed by normal text removes the temporary item from ItemLog.
+    # Skipped start followed by normal text emits CompactionSkipped and removes the temporary item from ItemLog.
     skipped_start = translator.translate(_start_event('threshold'))
     assert len(skipped_start) == 1 and isinstance(skipped_start[0], ItemAdded)
     skipped_id = skipped_start[0].item.id
     log.apply(skipped_start[0])
     follow_up = translator.translate(PartStartEvent(index=0, part=TextPart('Hi')))
-    assert follow_up[0] == CompactionDone(id=skipped_id, name='', text='', state='done')
+    assert follow_up[0] == CompactionSkipped(id=skipped_id)
     for msg in follow_up:
         log.apply(msg)
     assert skipped_id not in log.items
 
-    # Skipped start followed by a tool call also clears the temporary item.
+    # Skipped start followed by a tool call also emits CompactionSkipped.
     skipped_start_2 = translator.translate(_start_event('threshold'))
     assert isinstance(skipped_start_2[0], ItemAdded)
     skipped_id_2 = skipped_start_2[0].item.id
     tool_follow = translator.translate(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'ls'}, 't1')))
-    assert tool_follow[0] == CompactionDone(id=skipped_id_2, name='', text='', state='done')
+    assert tool_follow[0] == CompactionSkipped(id=skipped_id_2)
 
     # Standalone CompactionEndEvent without start and provider-streamed PartEndEvent(CompactionPart).
-    standalone = translator.translate(_end_event(handler='native', reason='manual'))
+    standalone = translator.translate(
+        _end_event(
+            handler='native',
+            reason='manual',
+            part=CompactionPart(content='Native summary', provider_name='anthropic'),
+        )
+    )
     assert len(standalone) == 1 and isinstance(standalone[0], ItemAdded)
-    assert standalone[0].item.name == 'Compacted 12 messages down to 4 (native, manual)'
+    assert standalone[0].item.name == 'Compacted history (native, anthropic)'
 
     assert translator.translate(PartEndEvent(index=0, part=CompactionPart())) == []
     streamed = translator.translate(
@@ -363,5 +373,5 @@ async def test_auto_compaction_end_to_end_renders_in_terminal_and_web() -> None:
     assert any('(summary, threshold) · ctrl+o to expand' in row for row in rows)
     compactions = [item for item in web_log.items.values() if item.kind == 'compaction']
     assert len(compactions) == 1
-    assert '(summary, threshold)' in compactions[0].name
+    assert compactions[0].name == 'Compacted history (summary)'
     assert 'Auto summary of turns 1 and 2' in compactions[0].text

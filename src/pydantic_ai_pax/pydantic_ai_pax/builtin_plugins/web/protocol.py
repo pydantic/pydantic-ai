@@ -71,7 +71,6 @@ from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
 from pydantic_ai_pax.ui.rendering.compaction import (
-    compaction_end_label,
     compaction_part_label,
     compaction_start_label,
     compaction_summary,
@@ -541,13 +540,20 @@ class DiffAdded:
 
 @dataclass(kw_only=True)
 class CompactionDone:
-    """An automatic compaction finished (or was skipped when `name` is empty)."""
+    """An automatic compaction finished and replaced its running placeholder."""
 
     type: Literal['compaction_done'] = 'compaction_done'
     id: str
     name: str
     text: str
-    state: ToolState = 'done'
+
+
+@dataclass(kw_only=True)
+class CompactionSkipped:
+    """A requested compaction did not run, so its running placeholder is removed."""
+
+    type: Literal['compaction_skipped'] = 'compaction_skipped'
+    id: str
 
 
 @dataclass(kw_only=True)
@@ -802,6 +808,7 @@ ItemMessage = (
     | ShellDone
     | DiffAdded
     | CompactionDone
+    | CompactionSkipped
     | SubCallAdded
     | SubCallOutput
     | SubCallDone
@@ -1450,16 +1457,16 @@ class EventTranslator:
         ]
 
     def _clear_pending_compaction(self) -> list[ItemMessage]:
-        """Hide an unfinished compaction marker if compaction was skipped or declined."""
+        """Remove an unfinished compaction placeholder when compaction was skipped or declined."""
         if self._compaction_id is None:
             return []
         item_id, self._compaction_id = self._compaction_id, None
-        return [CompactionDone(id=item_id, name='', text='', state='done')]
+        return [CompactionSkipped(id=item_id)]
 
     def _finish_compaction(self, *, label: str, summary: str) -> list[ItemMessage]:
         if self._compaction_id is not None:
             item_id, self._compaction_id = self._compaction_id, None
-            return [CompactionDone(id=item_id, name=label, text=summary, state='done')]
+            return [CompactionDone(id=item_id, name=label, text=summary)]
         self._count += 1
         return [
             ItemAdded(item=Item(id=f'live{self._count}', kind='compaction', name=label, text=summary, state='done'))
@@ -1482,7 +1489,7 @@ class EventTranslator:
             ]
         if isinstance(event, CompactionEndEvent):
             return self._finish_compaction(
-                label=compaction_end_label(event), summary=compaction_summary(event.record.part)
+                label=compaction_part_label(event.record.part), summary=compaction_summary(event.record.part)
             )
         if isinstance(event, PartEndEvent) and isinstance(event.part, CompactionPart):
             if not is_effective_compaction(event.part):
@@ -1622,17 +1629,13 @@ class ItemLog:
             case DiffAdded():
                 item.diffs.append(message.diff)
             case CompactionDone():
-                self._apply_compaction_done(item, message)
+                item.name, item.text, item.state = message.name, message.text, 'done'
+            case CompactionSkipped():
+                self.items.pop(message.id, None)
             case SubCallAdded() | SubCallOutput() | SubCallDone():
                 self._apply_sub_call(item, message)
             case _:
                 assert_never(message)
-
-    def _apply_compaction_done(self, item: Item, message: CompactionDone) -> None:
-        if not message.name:
-            self.items.pop(message.id, None)
-        else:
-            item.name, item.text, item.state = message.name, message.text, message.state
 
     @staticmethod
     def _apply_sub_call(item: Item, message: SubCallAdded | SubCallOutput | SubCallDone) -> None:

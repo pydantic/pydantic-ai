@@ -15,8 +15,18 @@ from typing import get_args, get_type_hints
 import pytest
 from pydantic import JsonValue
 
-from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, ToolReturn, UserPromptPart
+from pydantic_ai import Agent, ModelRequestContext, ModelRetry, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    ToolReturn,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import (
     AgentInfo,
     BuiltinToolCallsReturns,
@@ -31,6 +41,8 @@ from pydantic_ai_harness.shell import Shell
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     ArgsDelta,
+    CompactionDone,
+    CompactionSkipped,
     Diff,
     DiffAdded,
     Item,
@@ -112,6 +124,8 @@ SCRIPTED: dict[type, Scripted] = {
     ToolOutput: Scripted('the `shell` command prints'),
     ShellDone: Scripted('the `shell` commands exit, one of them with a failure'),
     DiffAdded: Scripted('the edits and the write'),
+    CompactionDone: Scripted('the scripted compaction finishes and replaces its running marker'),
+    CompactionSkipped: Scripted('the first scripted compaction declines and clears its running marker'),
     ToolDone: Scripted('every tool returns or fails'),
     SubCallAdded: Scripted('the cell calls `lookup` and `shell` from its sandbox'),
     SubCallOutput: Scripted("the cell's `shell` call prints"),
@@ -236,7 +250,49 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     # The pax conftest runs each test in a fresh working directory, which is the session's workspace.
     for path in EDITS:
         Path(path).write_text(CALC, encoding='utf-8')
-    agent = Agent(FunctionModel(stream_function=turns), capabilities=[FileSystem(), Shell(tools=['shell'])])
+
+    class _ScriptedCompaction(AbstractCapability[object]):
+        """Decline compaction on turn 1 (`CompactionSkipped`), then record a summary after `run_code` (`CompactionDone`)."""
+
+        def __init__(self) -> None:
+            self._declined = False
+            self._compacted = False
+
+        async def before_model_request(
+            self, ctx: RunContext[object], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if not self._declined:
+                self._declined = True
+                ctx.request_compaction(reason='threshold')
+            elif not self._compacted and any(
+                isinstance(message, ModelRequest)
+                and any(isinstance(part, UserPromptPart) and part.content == CODE for part in message.parts)
+                for message in ctx.messages
+            ):
+                if any(
+                    isinstance(part, ToolReturnPart)
+                    for message in ctx.messages[-1:]
+                    if isinstance(message, ModelRequest)
+                    for part in message.parts
+                ):
+                    self._compacted = True
+                    ctx.request_compaction(reason='threshold')
+            return request_context
+
+        async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+            if not self._compacted:
+                return None
+            part = CompactionPart(content='Summary of earlier work.')
+            last = request.messages[-1]
+            assert isinstance(last, ModelRequest)
+            merged = ModelRequest(parts=[*last.parts, part], run_id=last.run_id)
+            compacted = [*request.messages[:-1], merged]
+            return CompactionResult(messages=compacted, part=part, handler='summarizing', kept_from=len(compacted))
+
+    agent = Agent(
+        FunctionModel(stream_function=turns),
+        capabilities=[FileSystem(), Shell(tools=['shell']), _ScriptedCompaction()],
+    )
 
     @agent.tool_plain
     def lookup(query: str) -> str:

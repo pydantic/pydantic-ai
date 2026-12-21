@@ -215,9 +215,9 @@ function applyItem(entries: Entry[], message: ItemMessage): Entry[] {
     case 'diff':
       return change((item) => ({ ...item, diffs: [...item.diffs, message.diff] }))
     case 'compaction_done':
-      return message.name
-        ? change((item) => ({ ...item, name: message.name, text: message.text, state: message.state }))
-        : entries.filter((entry) => entry.id !== message.id)
+      return change((item) => ({ ...item, name: message.name, text: message.text, state: 'done' }))
+    case 'compaction_skipped':
+      return entries.filter((entry) => entry.id !== message.id)
   }
 }
 
@@ -260,6 +260,7 @@ function reduceChat(chat: Chat, message: SessionMessage): Chat {
     case 'shell_done':
     case 'diff':
     case 'compaction_done':
+    case 'compaction_skipped':
       return { ...chat, entries: applyItem(chat.entries, message) }
     case 'task':
       return taskChanged(chat, message.task)

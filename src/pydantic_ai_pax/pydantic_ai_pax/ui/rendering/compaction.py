@@ -22,24 +22,9 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
     terminal_text,
 )
 
-_REASON_LABELS: dict[str, str] = {
-    'threshold': 'threshold',
-    'cache_expiry': 'cache expiry',
-    'manual': 'manual',
-    'model_requested': 'model requested',
-    'model_switch': 'model switch',
-    'context_overflow': 'context overflow',
-}
-
 _HANDLER_LABELS: dict[str, str] = {
-    'native': 'native',
     'summarizing': 'summary',
     'in_context': 'summary',
-    'sliding_window': 'sliding window',
-    'relevance': 'relevance',
-    'reset': 'reset',
-    'tiered': 'tiered',
-    'fallback': 'fallback',
     'prune_tool_results': 'tool results pruned',
     'clear_tool_results': 'tool results cleared',
     'deduplicate_file_reads': 'file reads deduplicated',
@@ -60,12 +45,12 @@ def is_effective_compaction(part: CompactionPart) -> bool:
 
 def compaction_reason_label(reason: str) -> str:
     """Human-readable label for a `CompactionReason`."""
-    return _REASON_LABELS.get(reason) or terminal_text(reason, keep='')
+    return terminal_text(reason.replace('_', ' '), keep='')
 
 
 def compaction_handler_label(handler: str) -> str:
     """Human-readable label for a `CompactionRecord.handler`."""
-    return _HANDLER_LABELS.get(handler) or terminal_text(handler, keep='')
+    return _HANDLER_LABELS.get(handler) or terminal_text(handler.replace('_', ' '), keep='')
 
 
 def compaction_start_label(event: CompactionStartEvent) -> str:

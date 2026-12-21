@@ -187,7 +187,6 @@ const EntryView = memo(function EntryView({
 function Compaction({ item }: { item: Item }) {
   const [open, setOpen] = useState(false)
   const running = item.state === 'running'
-  if (!running && !item.name) return null
   const expandable = !running && item.text.trim().length > 0
   return (
     <div className={`compaction ${open ? 'open' : ''}`}>
