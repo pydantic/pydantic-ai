@@ -19,7 +19,6 @@ __all__ = (
     'DEFAULT_TRANSCRIPT_SUBDIR',
     'TRANSCRIPT_FILENAME',
     '_FreehandGuidance',
-    'freehand_instructions',
     'resolve_transcript_path',
     'safe_segment',
     'validate_transcript_path',
@@ -94,17 +93,6 @@ def resolve_transcript_path(transcript_path: str | None, conversation_id: str | 
     return f'{METADATA_DIR}/{DEFAULT_TRANSCRIPT_SUBDIR}/{TRANSCRIPT_FILENAME}'  # pragma: no cover
 
 
-def freehand_instructions(*, transcript_path: str, meter: bool = True, extra: str | None = None) -> str:
-    """Format the minimal `Freehand` runtime prompt with the resolved transcript path and optional extra text."""
-    text = _FREEHAND_INSTRUCTIONS.format(
-        transcript_path=transcript_path,
-        meter_sentence=_METER_SENTENCE if meter else '',
-    )
-    if extra:
-        return f'{text}\n\n{extra}'
-    return text
-
-
 @dataclass
 class _FreehandGuidance(AbstractCapability[AgentDepsT]):
     """Descriptive runtime instructions for `Freehand`, with the conversation's transcript path resolved per run.
@@ -121,11 +109,13 @@ class _FreehandGuidance(AbstractCapability[AgentDepsT]):
         self.id = 'freehand_instructions'
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        return freehand_instructions(
+        text = _FREEHAND_INSTRUCTIONS.format(
             transcript_path=self.resolved_path,
-            meter=self.meter,
-            extra=self.extra_instructions,
+            meter_sentence=_METER_SENTENCE if self.meter else '',
         )
+        if self.extra_instructions:
+            return f'{text}\n\n{self.extra_instructions}'
+        return text
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         resolved = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
