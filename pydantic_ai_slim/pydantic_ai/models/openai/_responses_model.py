@@ -3708,9 +3708,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # Status only, as main sends `outputs: None` for the call itself: the recorded logs are
         # not replayed, so nothing in them needs lookalike handling on the way back in.
         status = 'completed'
-        if return_part is not None:
-            content = cast(dict[str, Any], return_part.content)
-            if isinstance(content, dict) and isinstance(content_status := content.get('status'), str):
+        if return_part is not None and _is_str_dict(return_part.content):
+            if isinstance(content_status := return_part.content.get('status'), str):
                 status = content_status
         output = to_json({'status': status}).decode()
         context.openai_messages += [
