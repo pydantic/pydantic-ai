@@ -583,30 +583,23 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
                 continue
             return [await to_thread.run_sync(menu.choose, name)]
         provider = picked
-        name = await _pick_catalog_model(menu, dialogs, provider)
+        name = await dialogs.choose(
+            title=f'Add a model: {provider}',
+            options=[
+                Option(
+                    value=model.name,
+                    label=display_label(menu.store, model.name),
+                    description=' · '.join(fact for fact in (model.label, _tokens(model.context_window)) if fact),
+                )
+                for model in menu.models
+                if model.provider == provider
+            ],
+            current=menu.current,
+        )
+        if name is not None:
+            name = await choose_model_account(context.store, dialogs, name, listed=context.settings.accounts)
         if name is not None:
             return [await to_thread.run_sync(menu.choose, name)]
-
-
-async def _pick_catalog_model(menu: ModelMenu, dialogs: Dialogs, provider: str) -> str | None:
-    """Choose a catalog model and one of its accounts, or return to providers."""
-    context = menu.context
-    name = await dialogs.choose(
-        title=f'Add a model: {provider}',
-        options=[
-            Option(
-                value=model.name,
-                label=display_label(menu.store, model.name),
-                description=' · '.join(fact for fact in (model.label, _tokens(model.context_window)) if fact),
-            )
-            for model in menu.models
-            if model.provider == provider
-        ],
-        current=menu.current,
-    )
-    if name is None:
-        return None
-    return await choose_model_account(context.store, dialogs, name, listed=context.settings.accounts)
 
 
 async def model_settings_command(context: CommandContext, args: list[str], *, runners: Runners = TERMINAL) -> str:

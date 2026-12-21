@@ -814,6 +814,7 @@ def _key_refused(name: str) -> bool:
     """Whether an `api_key` copied onto `name` would make the resolver refuse it: pooled, or a provider that takes no key."""
     if is_pooled(name):
         return True
+    # Local import: key_profiles imports models.resolver, which imports this module.
     from pydantic_ai_pax.models.key_profiles import takes_key
 
     try:

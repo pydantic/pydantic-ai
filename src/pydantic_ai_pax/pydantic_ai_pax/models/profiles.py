@@ -113,6 +113,11 @@ def has_profile(model: str) -> bool:
         return True
 
 
+def bare_identity(text: str) -> bool:
+    """One non-blank identity token: no spaces or control characters."""
+    return bool(text.strip()) and text.isprintable() and not any(c.isspace() for c in text)
+
+
 def connection_candidates(model: str) -> dict[Literal['base_url', 'api_key'], tuple[str, ...]]:
     """Saved connection lookup order for a model, shared by resolution and identity edits."""
     plain = base_model(model)
