@@ -362,7 +362,7 @@ class SettingsStore:
                     connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
 
-    def duplicate_model(self, *, source: str, name: str, live_models: Iterable[str] = ()) -> None:
+    def duplicate_model(self, *, source: str, name: str, live_models: Iterable[str]) -> None:
         """Copy `source`'s saved settings to `name`, carrying inherited connection bindings.
 
         The copy inherits the source's saved settings verbatim, display label included,
