@@ -386,7 +386,7 @@ The outcomes map onto Pydantic AI control flow:
 | Outcome | `guard` (arguments) | `result_guard` (result) |
 |---|---|---|
 | **allow** | run the tool | return the result unchanged (the guard gets the tool's own object: use `replace`, don't mutate it) |
-| **block** | skip execution; the refusal message becomes the tool result (`SkipToolExecution`) | the refusal message replaces the result |
+| **block** | skip execution; the refusal message becomes the tool result, recorded with `outcome='denied'` (`SkipToolExecution(ToolDenied(...))`); in [`CodeMode`](code-mode.md) or [`IPythonCodeMode`](ipython-code-mode.md) code the call raises an error carrying it, as a `Permissions` denial does | the refusal message replaces the result |
 | **replace** | run the tool with substituted arguments (a mapping); the message history keeps the model's original arguments. Keys are not checked against the tool's signature: an unknown one raises a bare `TypeError` naming neither the tool nor the guard | substitute a sanitized result |
 | **retry** | ask the model to redo the call (`ModelRetry`) | same, but the tool has already run, so its side effects happened and the retry runs it again |
 | **approve** | defer the call for human approval (`ApprovalRequired`) | not valid (the tool has already run) |

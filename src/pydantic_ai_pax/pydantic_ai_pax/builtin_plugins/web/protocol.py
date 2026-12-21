@@ -18,9 +18,13 @@ from typing_extensions import TypeIs
 
 from pydantic_ai import (
     AgentStreamEvent,
+    CompactionEndEvent,
+    CompactionPart,
+    CompactionStartEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
+    PartEndEvent,
     PartStartEvent,
 )
 from pydantic_ai.messages import (
@@ -66,6 +70,13 @@ from pydantic_ai_pax.runtime.session import FORMER_STEERING, STEERING
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
+from pydantic_ai_pax.ui.rendering.compaction import (
+    compaction_end_label,
+    compaction_part_label,
+    compaction_start_label,
+    compaction_summary,
+    is_effective_compaction,
+)
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.ui.rendering.task_reports import task_report_body, task_report_label, task_report_outcome
 from pydantic_ai_pax.ui.rendering.tool_output import FileChangeTracker
@@ -77,7 +88,7 @@ MONTY_TOOL = 'run_code'
 RESULT_CHARS = 20_000
 """The most of a tool result the browser receives; the model's copy is unchanged."""
 
-ItemKind = Literal['user', 'assistant', 'thinking', 'tool', 'task_report']
+ItemKind = Literal['user', 'assistant', 'thinking', 'tool', 'compaction', 'task_report']
 ToolState = Literal['running', 'done', 'error', 'interrupted']
 
 
@@ -530,6 +541,24 @@ class DiffAdded:
 
 
 @dataclass(kw_only=True)
+class CompactionDone:
+    """An automatic compaction finished and replaced its running placeholder."""
+
+    type: Literal['compaction_done'] = 'compaction_done'
+    id: str
+    name: str
+    text: str
+
+
+@dataclass(kw_only=True)
+class CompactionSkipped:
+    """A requested compaction did not run, so its running placeholder is removed."""
+
+    type: Literal['compaction_skipped'] = 'compaction_skipped'
+    id: str
+
+
+@dataclass(kw_only=True)
 class TurnStarted:
     """A turn started; `item` is its prompt, or `None` for a turn a finished task woke."""
 
@@ -780,6 +809,8 @@ ItemMessage = (
     | ToolDone
     | ShellDone
     | DiffAdded
+    | CompactionDone
+    | CompactionSkipped
     | SubCallAdded
     | SubCallOutput
     | SubCallDone
@@ -1280,6 +1311,17 @@ def _end_turn(history: _HistoryEntriesContext) -> None:
         history.entries.append(TurnSummary(id=f'h{len(history.entries)}', usage=usage_info(history.usage)))
 
 
+def _compaction_item(part: CompactionPart, *, id: str) -> Item:
+    """A saved or streamed `CompactionPart` as a collapsible transcript item."""
+    return Item(
+        id=id,
+        kind='compaction',
+        name=compaction_part_label(part),
+        text=_display_text(compaction_summary(part)),
+        state='done',
+    )
+
+
 def _task_report_item(part: TaskOutputPart, *, id: str) -> Item:
     """A delivered or saved `TaskOutputPart` as a collapsible transcript item."""
     outcome = task_report_outcome(part)
@@ -1302,6 +1344,8 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                     user_item(part, id=f'h{len(history.entries)}', image_ids=history.image_ids, run_id=run_id)
                 )
                 run_id = None
+            case CompactionPart() if is_effective_compaction(part):
+                history.entries.append(_compaction_item(part, id=f'h{len(history.entries)}'))
             case TaskOutputPart():
                 history.entries.append(_task_report_item(part, id=f'h{len(history.entries)}'))
             case ParentMessagePart():
@@ -1349,6 +1393,8 @@ def _add_response_entries(history: _HistoryEntriesContext, response: ModelRespon
                 _add_tool_call(history, native_call(part))
             case NativeToolReturnPart():
                 _join_tool_result(history, native_result(part))
+            case CompactionPart() if is_effective_compaction(part):
+                history.entries.append(_compaction_item(part, id=f'h{len(history.entries)}'))
             case _:
                 pass
 
@@ -1411,12 +1457,15 @@ class EventTranslator:
         self._file_changes = FileChangeTracker()
         self._streamed: set[str] = set()
         """`run_code` cells already shown from their streamed part, so their call event only completes them."""
+        self._compaction_id: str | None = None
+        """In-progress compaction item waiting for its `CompactionEndEvent`."""
 
     def reset(self) -> None:
         """Forget the ended turn's parts, pending writes and streamed cells; item IDs stay unique."""
         self._parts.clear()
         self._file_changes.clear()
         self._streamed.clear()
+        self._compaction_id = None
 
     def translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
         """The item messages `event` makes; none for an event the browser does not show."""
@@ -1429,6 +1478,50 @@ class EventTranslator:
             else replace(message, id=self._scope + message.id)
             for message in messages
         ]
+
+    def _clear_pending_compaction(self) -> list[ItemMessage]:
+        """Remove an unfinished compaction placeholder when compaction was skipped or declined."""
+        if self._compaction_id is None:
+            return []
+        item_id, self._compaction_id = self._compaction_id, None
+        return [CompactionSkipped(id=item_id)]
+
+    def _finish_compaction(self, *, label: str, summary: str) -> list[ItemMessage]:
+        summary = _display_text(summary)
+        if self._compaction_id is not None:
+            item_id, self._compaction_id = self._compaction_id, None
+            return [CompactionDone(id=item_id, name=label, text=summary)]
+        self._count += 1
+        return [
+            ItemAdded(item=Item(id=f'live{self._count}', kind='compaction', name=label, text=summary, state='done'))
+        ]
+
+    def _compaction(self, event: AgentStreamEvent) -> list[ItemMessage] | None:
+        """Translate compaction lifecycle and provider-streamed `CompactionPart` events, or `None` for other events."""
+        if isinstance(event, CompactionStartEvent):
+            if event.cancelled:
+                return []
+            cleared = self._clear_pending_compaction()
+            self._count += 1
+            item_id = f'live{self._count}'
+            self._compaction_id = item_id
+            return [
+                *cleared,
+                ItemAdded(
+                    item=Item(id=item_id, kind='compaction', name=compaction_start_label(event), state='running')
+                ),
+            ]
+        if isinstance(event, CompactionEndEvent):
+            return self._finish_compaction(
+                label=compaction_end_label(event), summary=compaction_summary(event.record.part)
+            )
+        if isinstance(event, PartEndEvent) and isinstance(event.part, CompactionPart):
+            if not is_effective_compaction(event.part):
+                return []
+            return self._finish_compaction(
+                label=compaction_part_label(event.part), summary=compaction_summary(event.part)
+            )
+        return None
 
     def _enqueued_reports(self, event: EnqueuedMessagesEvent) -> list[ItemMessage]:
         items: list[ItemMessage] = []
@@ -1443,21 +1536,24 @@ class EventTranslator:
 
     def _translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
         event = native_stream_event(event) or event
+        if (compaction := self._compaction(event)) is not None:
+            return compaction
         if isinstance(event, EnqueuedMessagesEvent):
             return self._enqueued_reports(event)
         if isinstance(event, PartStartEvent):
-            return self._start(event)
+            return [*self._clear_pending_compaction(), *self._start(event)]
         if isinstance(event, PartDeltaEvent):
             return self._delta(event)
         if isinstance(event, (SandboxCallStartedEvent, SandboxCallFinishedEvent)):
             return self._sandbox_call(event)
         if isinstance(event, FunctionToolCallEvent):
+            cleared = self._clear_pending_compaction()
             part = event.part
             if part.tool_call_id in self._streamed:
                 self._streamed.remove(part.tool_call_id)
-                return [ToolArgs(id=part.tool_call_id, args=part.args_as_json_str())]
+                return [*cleared, ToolArgs(id=part.tool_call_id, args=part.args_as_json_str())]
             item = Item(id=part.tool_call_id, kind='tool', name=part.tool_name, args=part.args_as_json_str())
-            return [ItemAdded(item=replace(item, state='running'))]
+            return [*cleared, ItemAdded(item=replace(item, state='running'))]
         if isinstance(event, FunctionToolResultEvent):
             result = event.part
             state = tool_result_state(result)
@@ -1569,14 +1665,23 @@ class ItemLog:
                 item.exit_code = message.exit_code
             case DiffAdded():
                 item.diffs.append(message.diff)
-            case SubCallAdded():
-                item.calls.append(replace(message.call))
-            case SubCallOutput() | SubCallDone():
-                for call in item.calls:
-                    if call.id == message.call_id:
-                        if isinstance(message, SubCallOutput):
-                            call.output += message.text
-                        else:
-                            call.text, call.state = message.text, message.state
+            case CompactionDone():
+                item.name, item.text, item.state = message.name, message.text, 'done'
+            case CompactionSkipped():
+                self.items.pop(message.id, None)
+            case SubCallAdded() | SubCallOutput() | SubCallDone():
+                self._apply_sub_call(item, message)
             case _:
                 assert_never(message)
+
+    @staticmethod
+    def _apply_sub_call(item: Item, message: SubCallAdded | SubCallOutput | SubCallDone) -> None:
+        if isinstance(message, SubCallAdded):
+            item.calls.append(replace(message.call))
+            return
+        for call in item.calls:
+            if call.id == message.call_id:
+                if isinstance(message, SubCallOutput):
+                    call.output += message.text
+                else:
+                    call.text, call.state = message.text, message.state

@@ -479,7 +479,8 @@ whatever the order. A compound command runs by rule only if an allow rule matche
 an ask or deny rule matching any one decides it. An allow skips `'read-only'`'s blanket ask but not `ask_commands`.
 A denied call returns a `ToolReturnPart` with `outcome='denied'`, even when it was approved.
 `args` globs match string values by Python parameter name; ask and deny rules also glob the text the model sent
-(aliases, `Path`, URLs, enums). An ask or deny rule whose `tools` lists names raises `UserError` when tools are
+(aliases, `Path`, URLs, enums) and the schema default of an argument the call leaves out, which allow rules never
+match on. An ask or deny rule whose `tools` lists names raises `UserError` when tools are
 prepared if a named tool's schema types one of its `args` as non-string, and treats an argument none of its named
 tools declares (a misspelling) as matching.
 `parse_permission_rules({'allow': ['Bash(git status:*)'], 'deny': ['Bash(rm -rf)']})` builds rules from
@@ -492,6 +493,8 @@ such as the agent's own settings: outside `'full'`, a file write to a matching p
 and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
 `PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
 for a command, the location may be the folder holding a protected path or where a copied file would land.
+For a call held by one of `protected_commands`, `PermissionRequest.protected_command` is that entry, as given
+(one of them when several match; `None` for a command too long to check, which is still held).
 A deny rule still refuses it. It is checked best effort, by the command's
 text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
 
@@ -552,7 +555,10 @@ Gotchas:
   `id` and `tools=[]`, so its deferred handler doesn't approve the commands held for the person.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
   skips asking about the same tool and command, path, or `read_only=False` call arguments for the rest of the conversation, via the caller-ownable
-  `remembered` set; inside durable execution it is kept in the message history instead.
+  `remembered` set; inside durable execution it is kept in the message history instead. It holds only in the
+  workspace it was given in; in-process, a file write's also holds only for the file it reached, symlinks followed.
+- An `'ask'` or `'deny'` rule's `args={'path': ...}` glob on a `FileSystem` tool also matches the resolved file
+  (working directory joined, symlinks followed); an `'allow'` glob matches only the path as given.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
 - Each decision is recorded on core's `execute_tool` span as `pydantic_ai.permissions.decision`, `.source`
   (`rule`, `protected`, `mode`, `approved`, `remembered`, `reviewed`) and `.mode`; `.reason` only with

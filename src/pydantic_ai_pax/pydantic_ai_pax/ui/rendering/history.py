@@ -8,6 +8,7 @@ from rich.text import Text
 
 from pydantic_ai import FunctionToolCallEvent, FunctionToolResultEvent, PartEndEvent, PartStartEvent
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -27,6 +28,7 @@ from pydantic_ai_pax.runtime.monty_cells import MontyCellPart
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compaction import is_effective_compaction
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, peer_message_row, print_prompt
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -98,6 +100,8 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
             case UserPromptPart() if is_typed_prompt(part) and not steered:
                 await renderer.finish()
                 print_prompt(console, prompt_text(part))
+            case CompactionPart() if is_effective_compaction(part):
+                await renderer.render_compaction_part(part)
             case PeerMessagePart():
                 await renderer.print_renderable(peer_message_row(part))
             case TaskOutputPart():
@@ -122,5 +126,7 @@ async def _render_response(response: ModelResponse, *, renderer: StreamRenderer)
                 await renderer.on_stream_event(PartEndEvent(index=index, part=part))
             case ToolCallPart():
                 await renderer.on_stream_event(FunctionToolCallEvent(part))
+            case CompactionPart() if is_effective_compaction(part):
+                await renderer.render_compaction_part(part)
             case _:
                 pass
