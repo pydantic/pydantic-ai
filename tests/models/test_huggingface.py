@@ -835,6 +835,38 @@ async def test_tool_call_arguments_sent_in_message_history(
     )
 
 
+async def test_no_tools_omits_tools_field(allow_model_requests: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Omits `tools` from the wire payload when no tools are declared.
+
+    https://github.com/pydantic/pydantic-ai/issues/11177
+    """
+    request_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=_completion_body({'role': 'assistant', 'content': 'Hi!'}))
+
+    monkeypatch.setattr(
+        huggingface_hub.utils._http,
+        '_GLOBAL_ASYNC_CLIENT_FACTORY',
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    hf_client = AsyncInferenceClient(base_url='http://localhost/v1', api_key='test-key')
+    agent = Agent(HuggingFaceModel('m', provider=HuggingFaceProvider(hf_client=hf_client, api_key='test-key')))
+
+    result = await agent.run('Hi')
+    assert result.output == 'Hi!'
+    assert 'tools' not in request_bodies[0]
+    assert 'tool_choice' not in request_bodies[0]
+
+    @agent.tool_plain
+    def ping() -> str:
+        return 'pong'
+
+    await agent.run('Ping')
+    assert [t['function']['name'] for t in request_bodies[1]['tools']] == ['ping']
+
+
 def test_model_status_error(allow_model_requests: None) -> None:
     error = HfHubHTTPError(
         message='test_error',
