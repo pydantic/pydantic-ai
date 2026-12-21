@@ -51,7 +51,8 @@ def _stream_fn(fn: Callable[[list[ModelMessage], AgentInfo], ModelResponse]):
         for idx, part in enumerate(response.parts):
             if isinstance(part, TextPart):
                 yield part.content
-            elif isinstance(part, ToolCallPart):
+            else:
+                assert isinstance(part, ToolCallPart)
                 yield {
                     idx: DeltaToolCall(
                         name=part.tool_name,
@@ -383,14 +384,10 @@ class TestPeerNetworkConformance:
         self, kind: str, tmp_path: Path
     ) -> None:
         net = _make_network(kind, tmp_path)
-        delivered_late = False
 
         async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal delivered_late
-            if not delivered_late:
-                delivered_late = True
-                # Message arrives during the model call that returns an approval-requiring tool call
-                await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='late-msg', key='k-late')
+            # Message arrives during the model call that returns an approval-requiring tool call
+            await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='late-msg', key='k-late')
             return ModelResponse(parts=[ToolCallPart('sensitive', {}, tool_call_id='tc1')])
 
         async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
@@ -501,18 +498,13 @@ class TestPeerNetworkConformance:
         started = asyncio.Event()
         never = asyncio.Event()
 
-        async def slow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            started.set()
-            await never.wait()
-            return ModelResponse(parts=[TextPart('never')])  # pragma: no cover
-
         async def slow_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             started.set()
             await never.wait()
             yield 'never'  # pragma: no cover
 
         slow_agent = Agent(
-            FunctionModel(slow, stream_function=slow_stream),
+            FunctionModel(stream_function=slow_stream),
             name='bob2',
             capabilities=[Peers(net, address=lambda ctx: 'bob')],
         )

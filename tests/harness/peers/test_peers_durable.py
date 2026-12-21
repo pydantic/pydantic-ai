@@ -25,7 +25,8 @@ def _stream_fn(fn: Callable[[list[ModelMessage], AgentInfo], ModelResponse]):
         for idx, part in enumerate(response.parts):
             if isinstance(part, TextPart):
                 yield part.content
-            elif isinstance(part, ToolCallPart):
+            else:
+                assert isinstance(part, ToolCallPart)
                 yield {
                     idx: DeltaToolCall(
                         name=part.tool_name,
