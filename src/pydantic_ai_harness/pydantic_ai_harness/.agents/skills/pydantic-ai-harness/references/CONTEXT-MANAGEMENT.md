@@ -138,7 +138,8 @@ from pydantic_ai_harness import (
 def file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -229,7 +230,8 @@ retry, reasoning, enabled tool, and conversation-state settings are not inherite
 (for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `retries=1`, `incremental=True` (update the previous summary rather than
-re-summarize), `incremental_instruction` (notes appended to the built-in update instruction, also between
+re-summarize, carrying the user's requirements over, when the summary prompt has a Requirements section,
+until they lift or replace one), `incremental_instruction` (notes appended to the built-in update instruction, also between
 chunks; `summary_prompt` and `instructions` are unchanged), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
 contain `{messages}` and no other replacement field; any other prompt emits a `HarnessDeprecationWarning`
 and will raise `ValueError` in a future release; a custom prompt replaces the default's rule that instructions

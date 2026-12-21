@@ -161,6 +161,10 @@ def test_remember_and_sign_out(tmp_path: Path) -> None:
     assert sign_out(store, by_login['openai-codex@work']) == 'Signed out of openai-codex@work.'
     assert not has_credentials(account='openai-codex@work')
     assert 'its own logout' in sign_out(store, by_login['claude@work'])
+    save_credentials(account='openai-codex@bad', value='{"token":')
+    remember(store, login='openai-codex', profile='bad')
+    bad = next(item for item in accounts(store) if item.login == 'openai-codex@bad')
+    assert sign_out(store, bad) == 'Signed out of openai-codex@bad.'
     assert [item.login for item in accounts(store)] == ['solo']
 
 

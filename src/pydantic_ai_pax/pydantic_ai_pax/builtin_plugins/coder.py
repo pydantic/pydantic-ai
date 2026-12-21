@@ -48,7 +48,7 @@ from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, Tas
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
-from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities
+from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities, search_index
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
@@ -62,6 +62,7 @@ from pydantic_ai_pax.plugins import (
     DepsT,
     Plugin,
     PluginHost,
+    SessionEnd,
     SessionStart,
     TaskProgress,
     TurnEnd,
@@ -224,9 +225,9 @@ class CoderSettings(BaseModel):
         default=True,
         validation_alias=AliasChoices('conversation_search', 'session_recall'),
         description=(
-            'Let the model search this conversation and earlier saved sessions in this repository. By default only '
-            'sessions held with the current model are searched; once saved, even as true, every unarchived session '
-            'in this repository is.'
+            'Let the model search this conversation and earlier saved sessions: in any repository once the search '
+            'index is built, and in this repository until then. By default only sessions held with the current model '
+            'are searched; once saved, even as true, every unarchived session is.'
         ),
     )
     cache_notices: bool = Field(
@@ -674,6 +675,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
 
             all_chains = {**store.chains(), **configured_chains}
             keys = saved_key_names()
+            checked_accounts: dict[str, bool] = {}
             return [
                 name
                 for name in saved
@@ -685,6 +687,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     listed_accounts=listed_accounts,
                     chains=all_chains,
                     keys=keys,
+                    checked_accounts=checked_accounts,
                 )
             ]
 
@@ -846,6 +849,14 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
             self.host.warn(terminal_text(notice))
+        if self.settings.conversation_search and (index := search_index(self.host.conversation.step_store)) is not None:
+            # Searches scan this repository's sessions until the index of every session is built.
+            # Sessions in this process share the build; it is cancelled only once the last of them ends.
+            index.start(self)
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        if (index := search_index(self.host.conversation.step_store)) is not None:
+            await index.stop(self)
 
     async def on_turn_start(self, event: TurnStart) -> None:
         if not event.automated:

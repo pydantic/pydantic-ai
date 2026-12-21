@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, 
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import chain, count
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, assert_never, cast, overload
@@ -909,7 +909,8 @@ class BedrockModelSettings(ModelSettings, total=False):
 
     When enabled, an extra `cachePoint` is appended to the system prompt so Bedrock can cache system instructions.
 
-    Set to `True` or `'5m'` for a 5-minute TTL (the default), or `'1h'` for a 1-hour TTL.
+    Set to `True` for the provider's default TTL (5 minutes for Claude and Nova, 30 minutes for Ergo), `'5m'` for a
+    5-minute TTL, or `'1h'` for a 1-hour TTL.
     See https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html for more information.
     """
 
@@ -1100,14 +1101,40 @@ class BedrockConverseModel(Model[BaseClient]):
         if self._has_provider_cache_settings(merged_settings):
             settings = cast(BedrockModelSettings, merged_settings)
             supports_prompt_caching = self.profile.get('bedrock_supports_prompt_caching', False)
-            return (
-                settings.get('bedrock_cache_instructions') if supports_prompt_caching else None,
+            supports_instruction_caching = self._supports_instruction_caching
+            effective: tuple[CacheSetting | None, ...] = (
+                settings.get('bedrock_cache_instructions') if supports_instruction_caching else None,
                 settings.get('bedrock_cache_messages') if supports_prompt_caching else None,
                 settings.get('bedrock_cache_tool_definitions')
                 if self.profile.get('bedrock_supports_tool_caching', False)
                 else None,
             )
-        return super()._effective_cache_settings(merged_settings)
+        else:
+            effective = super()._effective_cache_settings(merged_settings)
+        if self.profile.get('default_cache_retention') == timedelta(minutes=30):
+            # Models whose provider default is 30 minutes (Ergo) send no `ttl` for a `True` setting, so report
+            # the provider default rather than the generic 5 minutes `_max_cache_retention` assumes for `True`.
+            effective = tuple('30m' if setting is True else setting for setting in effective)
+        return effective
+
+    @property
+    def _supports_instruction_caching(self) -> bool:
+        # Instruction checkpoints are gated independently of `bedrock_supports_prompt_caching` (message-turn
+        # checkpoints and user `CachePoint` markers); tool definitions are gated separately by
+        # `bedrock_supports_tool_caching`. A model that caches system prompts but not whole message turns sets
+        # `bedrock_supports_instruction_caching` without `bedrock_supports_prompt_caching`.
+        return self.profile.get(
+            'bedrock_supports_instruction_caching',
+            self.profile.get('bedrock_supports_prompt_caching', False),
+        )
+
+    def _caching_not_enabled(self, model_settings: ModelSettings | None) -> bool:
+        # Instruction-only profiles (Ergo) cache implicitly on Bedrock — AWS lists implicit prompt caching as
+        # supported for Ergo (https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html) —
+        # so unconfigured isn't uncached there.
+        if self._supports_instruction_caching and not self.profile.get('bedrock_supports_prompt_caching', False):
+            return False
+        return super()._caching_not_enabled(model_settings)
 
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
@@ -2214,7 +2241,7 @@ class BedrockConverseModel(Model[BaseClient]):
         if (
             system_prompt
             and (cache_instructions := settings.get('bedrock_cache_instructions'))
-            and self.profile.get('bedrock_supports_prompt_caching', False)
+            and self._supports_instruction_caching
         ):
             # After the literal instructions (or the system prompt when there are none), and after the append
             # blocks; see `instruction_cache_boundaries`. `_limit_cache_points` drops the second first.
