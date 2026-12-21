@@ -1858,7 +1858,7 @@ A `LiveSession` is one live session:
 | `forks` | its background `/fork` runs, oldest first, each a `ForkInfo` as `/forks` lists it |
 | `running` | whether a turn runs in it now |
 | `busy` | whether it handles input now (a turn, a command, or the terminal's rewind) or has input queued; check it before replacing its history between turns |
-| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, or delegated task, so closing or restarting it loses nothing |
+| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, delegated task, or peer message held after an interrupt, so closing or restarting it loses nothing |
 | `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions and its built-in approval prompts automatically |
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |

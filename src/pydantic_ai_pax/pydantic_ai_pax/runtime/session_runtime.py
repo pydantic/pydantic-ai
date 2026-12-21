@@ -1337,7 +1337,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     @property
     def idle(self) -> bool:
-        """Whether nothing runs or waits: no turn, command, queued input, background fork, or delegated task."""
+        """Whether nothing runs or waits: no turn, command, input, fork, task, or peer message held after Esc."""
         return not (
             self._handling
             or self.session.running
