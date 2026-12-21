@@ -131,7 +131,7 @@ async def test_keys_reach_the_command(user: int) -> None:
     task = asyncio.create_task(
         run_shell_command(command, console=Console(file=console), interrupts=Interrupts(), cwd=Path.cwd())
     )
-    await _console_shows(console, 'prompt\nname? ')
+    await _console_shows(console, 'characters each\nname? ')
     os.write(user, b'bob\r')
     parts = await task
     # The pseudo-terminal echoes what was typed, as a terminal does.
