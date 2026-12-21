@@ -11,7 +11,7 @@ import httpx2
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
-from pydantic_ai import Agent, direct
+from pydantic_ai import Agent
 from pydantic_ai._context_size import context_input_tokens
 from pydantic_ai._http import DEFAULT_HTTP_TIMEOUT
 from pydantic_ai.direct import model_request, model_request_stream
@@ -2712,7 +2712,11 @@ async def test_shared_google_thinking_uses_profile_on_wire(
 async def test_thinking_summary_false_sends_no_summaries(
     allow_model_requests: None, mock_model: GoogleInteractionsModel, mock_google: MockGoogle
 ) -> None:
-    """The unified `thinking_summary` maps onto the Interactions generation config."""
+    """The unified `thinking_summary` maps onto the Interactions generation config.
+
+    Not a VCR test: a cassette matcher does not compare this field, so only a direct assertion on the
+    outgoing body pins it against drift.
+    """
     agent: Agent[None, str] = Agent(mock_model)
     await agent.run('hello', model_settings=ModelSettings(thinking='medium', thinking_summary=False))
     assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'none', 'thinking_level': 'medium'}
@@ -2723,34 +2727,20 @@ async def test_thinking_summary_false_sends_no_summaries(
     await agent.run('hello', model_settings=ModelSettings(thinking='medium'))
     assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'auto', 'thinking_level': 'medium'}
 
-
-async def test_native_thinking_summaries_settings_take_precedence(
-    allow_model_requests: None, mock_model: GoogleInteractionsModel, mock_google: MockGoogle
-) -> None:
-    """The native thinking-summary settings beat the unified one on the wire."""
-    native_settings: GoogleInteractionsModelSettings = {
-        'thinking': 'medium',
-        'thinking_summary': True,
-        'google_interactions_thinking_summaries': 'none',
-    }
-    await direct.model_request(mock_model, [ModelRequest.user_text_prompt('hello')], model_settings=native_settings)
-    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'none', 'thinking_level': 'medium'}
-
-    generation_config_settings: GoogleInteractionsModelSettings = {
-        'thinking': 'medium',
-        'thinking_summary': True,
-        'google_interactions_generation_config': {'thinking_summaries': 'none'},
-    }
-    await direct.model_request(
-        mock_model, [ModelRequest.user_text_prompt('hello')], model_settings=generation_config_settings
-    )
-    assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'none', 'thinking_level': 'medium'}
+    # `thinking=False` still thinks at the lowest level here, so an explicit `True` asks for summaries.
+    await agent.run('hello', model_settings=ModelSettings(thinking=False, thinking_summary=True))
+    disabled_config = TypeAdapter(dict[str, JsonValue]).validate_python(mock_google.requests[-1]['generation_config'])
+    assert disabled_config['thinking_summaries'] == 'auto'
 
 
 def test_generation_config_without_thinking_summaries_overrides_nothing(
     mock_model: GoogleInteractionsModel,
 ) -> None:
-    """A generation config that says nothing about summaries leaves the unified setting alone."""
+    """A generation config that says nothing about summaries leaves the unified setting alone.
+
+    Not a wire test: the override list is the behaviour, and the cross-scope cases in `tests/test_thinking.py`
+    pin what the overriding settings send.
+    """
     assert (
         mock_model._settings_overriding_thinking_summary(  # pyright: ignore[reportPrivateUsage]
             {'thinking_summary': True, 'google_interactions_generation_config': {'temperature': 0.4}}

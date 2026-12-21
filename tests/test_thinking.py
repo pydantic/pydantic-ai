@@ -81,7 +81,7 @@ with try_import() as openai_imports:
 
 with try_import() as google_imports:
     from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
-    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel, GoogleInteractionsModelSettings
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
@@ -2051,6 +2051,32 @@ _CROSS_SCOPE_SUMMARY_CASES = [
         lambda p: json.loads(p['body']).get('additionalModelRequestFields', {}).get('reasoning', {}).get('summary'),
         overrides=False,
         marks=_SKIP_WITHOUT_BEDROCK,
+    ),
+    _CrossScopeCase(
+        'google-interactions-thinking-summaries',
+        lambda s: http_probe(
+            lambda c: GoogleInteractionsModel(
+                'gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: GoogleInteractionsModelSettings(google_interactions_thinking_summaries='none'),
+        True,
+        lambda p: p['body'].get('generation_config', {}).get('thinking_summaries'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_GOOGLE,
+    ),
+    _CrossScopeCase(
+        'google-interactions-generation-config-thinking-summaries',
+        lambda s: http_probe(
+            lambda c: GoogleInteractionsModel(
+                'gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: GoogleInteractionsModelSettings(google_interactions_generation_config={'thinking_summaries': 'none'}),
+        True,
+        lambda p: p['body'].get('generation_config', {}).get('thinking_summaries'),
+        overrides=True,
+        marks=_SKIP_WITHOUT_GOOGLE,
     ),
 ]
 

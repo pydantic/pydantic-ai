@@ -679,6 +679,7 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic
     * Claude Agent
     * Google
+    * Google Interactions
     * Groq
     * Mistral
     * Cohere (as `thinking`, with effort levels as a `token_budget`)

@@ -153,13 +153,14 @@ class GoogleInteractionsModelSettings(ModelSettings, total=False):
 
     These native Interactions settings are ignored by `GoogleModel`, except for the shared
     `google_labels` and `google_video_resolution`.
-    Use the shared `thinking` and `service_tier` settings when switching between the two APIs.
+    Use the shared `thinking`, `thinking_summary`, and `service_tier` settings when switching
+    between the two APIs.
     """
 
     google_interactions_thinking_level: gi.ThinkingLevel
     """Native thinking level; overrides the shared `thinking` setting."""
     google_interactions_thinking_summaries: gi.ThinkingSummaries
-    """Whether the API includes thought summaries."""
+    """Whether the API includes thought summaries; overrides the shared `thinking_summary` setting."""
     google_interactions_safety_settings: list[gi.SafetySettingParam]
     """Safety settings in the Interactions API format. Support depends on the model and API."""
     google_interactions_response_format: gi.CreateModelInteractionResponseFormatParam
@@ -641,8 +642,9 @@ class GoogleInteractionsModel(Model[Client]):
         config: gi.GenerationConfigParam = {}
         if thinking is None:
             return config
-        # `thinking=False` disables summaries on its own; otherwise only an explicit `False` turns them off.
-        config['thinking_summaries'] = 'none' if thinking is False or thinking_summary is False else 'auto'
+        if thinking_summary is None:
+            thinking_summary = thinking is not False
+        config['thinking_summaries'] = 'auto' if thinking_summary else 'none'
         if thinking is not True and self.profile.get('google_supports_thinking_level', True):
             effort = 'minimal' if thinking is False else thinking
             level = _google_common.resolve_google_thinking_level(effort, self.profile)
