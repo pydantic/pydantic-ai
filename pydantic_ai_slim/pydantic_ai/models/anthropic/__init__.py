@@ -174,6 +174,7 @@ try:
         BetaContentBlockParam,
         BetaContextManagementConfigParam,
         BetaDiagnosticsParam,
+        BetaFallbackBlock,
         BetaFileDocumentSourceParam,
         BetaFileImageSourceParam,
         BetaImageBlockParam,
@@ -2772,6 +2773,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             match item:
                 # The SDK builds a block type it doesn't know as a `BetaTextBlock` carrying that type.
                 case BetaTextBlock() if item.type != 'text':
+                    warnings.warn(
+                        f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
+                        UserWarning,
+                    )
+                case BetaFallbackBlock():
                     warnings.warn(
                         f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
                         UserWarning,
