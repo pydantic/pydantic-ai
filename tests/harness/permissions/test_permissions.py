@@ -902,12 +902,14 @@ class _WindowsBackend:
 class _WindowsRealpathBackend(_WindowsBackend):
     """A `'windows'` workspace that records each path it follows symlinks in, and follows only `links`."""
 
-    def __init__(self, root: str, links: Mapping[str, str] | None = None) -> None:
+    def __init__(self, root: str | None, links: Mapping[str, str] | None = None) -> None:
         self.root = root
         self.links = links or {}
         self.looked_up: list[str] = []
 
     async def working_dir(self) -> str:
+        if self.root is None:
+            raise WorkspaceError('no working directory')
         return self.root
 
     async def realpath(self, path: str) -> str:
@@ -1886,10 +1888,11 @@ class TestProtectedPaths:
             ('C:\\project', '\\\\?\\C:\\project\\notes.md', True),
             ('\\\\fileserver\\share\\project', '\\\\attacker.example\\share\\x', False),
             ('\\\\fileserver\\share\\project', '\\\\FileServer\\Share\\project\\alias\\x', True),
+            (None, '\\\\fileserver\\share\\project\\x', False),
         ],
     )
     async def test_a_write_to_another_windows_network_share_is_not_looked_up(
-        self, root: str, path: str, looked_up: bool
+        self, root: str | None, path: str, looked_up: bool
     ) -> None:
         """Looking up a share connects to it, which can send the user's credentials to its host.
 
