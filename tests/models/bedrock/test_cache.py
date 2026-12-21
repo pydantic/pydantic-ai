@@ -124,9 +124,9 @@ async def test_bedrock_ergo_cache_instructions_only(
 ):
     """Ergo places an instruction cache point from the legacy setting; the tool-definition setting stays inert.
 
-    Offline on purpose: this pins the suppression side of the wire shape through the public run path. The accepted
-    system checkpoint was verified by a live probe; a combined system+tools request was rejected by Bedrock, so
-    tool caching stays off pending a tools-only probe.
+    Offline on purpose: this pins the suppression side of the wire shape through the public run path. Live probes
+    (2026-12-21) accepted the system checkpoint and rejected tool cache points alone or combined with it, so tool
+    caching stays off.
     """
     model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
     agent = Agent(model, instructions='System instructions.')
@@ -200,10 +200,14 @@ async def test_bedrock_ergo_cache_messages_and_markers_stay_inert(
 
 
 @pytest.mark.parametrize('ttl', ['5m', '1h'])
-async def test_bedrock_ergo_cache_explicit_ttl_forwarded(
+async def test_bedrock_ergo_cache_explicit_ttl_sends_no_ttl(
     allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture, ttl: Literal['5m', '1h']
 ):
-    """An explicit legacy `ttl` on `bedrock_cache_instructions` is forwarded for Ergo, unverified live (see #19018)."""
+    """An explicit `bedrock_cache_instructions` value sends a bare cache point on Ergo, like `True`.
+
+    Bedrock rejects a `ttl` on Ergo ("Extended TTL prompt caching is only supported for Anthropic models",
+    verified live 2026-12-21, see #19018), so the provider's 30-minute default applies instead.
+    """
     model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
     agent = Agent(model, instructions='System instructions.')
 
@@ -211,9 +215,7 @@ async def test_bedrock_ergo_cache_explicit_ttl_forwarded(
     await agent.run('Hi!', model_settings=BedrockModelSettings(bedrock_cache_instructions=ttl))
 
     [sent] = sent_requests
-    assert [block for block in sent['system'] if 'cachePoint' in block] == [
-        {'cachePoint': {'type': 'default', 'ttl': ttl}}
-    ]
+    assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
 
 
 async def test_bedrock_ergo_cache_instructions_streaming(
