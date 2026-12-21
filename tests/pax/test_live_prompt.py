@@ -1876,17 +1876,25 @@ async def test_escape_switches_working_rule_to_interrupting_and_second_escape_re
 
         # Hidden runs (such as TurnEnd hooks) draw no Working rule; Esc still cancels them, without a notice.
         hidden_started = anyio.Event()
+        user_cancelled: list[bool] = []
 
         async def hidden() -> None:
             hidden_started.set()
             await anyio.sleep_forever()
 
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(lambda: live.interrupts.run(hidden(), visible=False))
-            await hidden_started.wait()
-            assert not any('Working' in Text.from_ansi(row).plain for row in live.frame())
-            live.notice = ''
-            live.feed('escape')
-            live.feed('escape')
-            assert live.notice == ''
+        async def run_hidden() -> None:
+            user_cancelled.append(not await live.interrupts.run(hidden(), visible=False))
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(run_hidden)
+                await hidden_started.wait()
+                assert not any('Working' in Text.from_ansi(row).plain for row in live.frame())
+                live.notice = ''
+                live.feed('escape')
+                assert live.interrupts.interrupting
+                live.feed('escape')
+                assert live.notice == ''
+        # The group ended by itself: only Esc could have stopped the run, and `run` says it was the user.
+        assert user_cancelled == [True]
         assert not live.interrupts.active

@@ -1851,7 +1851,7 @@ and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
 edit a queued message, it shows the keys that finish the edit instead. Once you
 press Esc, the rule switches immediately to `─ Interrupting ⠋ 12s ─` without the
-Esc hint, and names the active cleanup stage (such as `saving turn` or `closing model`)
+Esc hint, and names the active cleanup stage (`saving turn`, `closing model` or `stopping tasks`)
 if cleanup runs past a second.
 A turn that finishes ends with a muted `Done in 12s` row; an interrupted one with
 `Interrupted. Type what to do instead.`

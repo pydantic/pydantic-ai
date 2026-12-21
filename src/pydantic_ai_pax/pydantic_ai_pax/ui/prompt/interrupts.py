@@ -13,7 +13,7 @@ from typing import Literal, TypeAlias
 
 import anyio
 
-CancelStage: TypeAlias = Literal['saving turn', 'closing model']
+CancelStage: TypeAlias = Literal['saving turn', 'closing model', 'stopping tasks']
 """The cleanup step a cancelled turn waits on, which the rule and `Status.activity` name."""
 
 InterruptStage: TypeAlias = CancelStage | Literal['']
@@ -66,6 +66,11 @@ class Interrupts:
     def interrupting(self) -> bool:
         """Whether the newest active operation has been interrupted and is finishing cleanup."""
         return bool(self._runs) and self._runs[-1].interrupted
+
+    @property
+    def stopped_by_user(self) -> bool:
+        """Whether the newest active operation is stopping because the user cancelled it, not because its caller was."""
+        return self.interrupting and not self._runs[-1].external
 
     @property
     def interrupted_elapsed(self) -> float:
@@ -141,6 +146,7 @@ class Interrupts:
                 # `CancelledError` here is always external and must propagate.
                 await asyncio.wait({task})
             except asyncio.CancelledError:
+                entry.external = True
                 cancel(False)
                 # Wait out its cleanup without cancelling it again, which would pierce a shield it holds. The shield
                 # stops anyio re-cancelling this wait on every await; a plain `Task.cancel` still lands and is absorbed.
@@ -199,6 +205,7 @@ class _Run:
     visible: bool = True
     interrupted: bool = False
     interrupted_at: float | None = None
+    external: bool = False
     stage: InterruptStage = ''
 
 

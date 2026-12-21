@@ -1322,9 +1322,16 @@ tests need no special case. The status row itself is Pax's; a plugin adds to it
 with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
 or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
 row prefixes the value with `>=`. While the main run waits on a sub-agent, the row
-shows that sub-agent's figures instead. These fields keep the main conversation's
-values meanwhile and show again when it settles. Plugin fragments stay with the
-main footer's `plugins` field, subject to its visibility and position.
+shows that sub-agent's figures instead, unless the turn is stopping after an interrupt.
+These fields keep the main conversation's values meanwhile and show again when it
+settles. Plugin fragments stay with the main footer's `plugins` field, subject to its
+visibility and position.
+
+`interrupting` says whether the turn is stopping after Esc, Ctrl+C or `interrupt()`:
+`None` when it isn't, `''` before a cleanup stage is named, else the stage
+(`'saving turn'`, `'closing model'` or `'stopping tasks'`). While it is set, `activity`
+reads `interrupting` or `interrupting: <stage>`. The shell owns it: read it, but don't
+call `set_interrupting`, which holds `activity` until the shell releases it.
 
 The shell owns `assistant_age`, the optional time since nonempty main-assistant
 text. Thinking, tools, user messages, and descendants do not reset it, even while
