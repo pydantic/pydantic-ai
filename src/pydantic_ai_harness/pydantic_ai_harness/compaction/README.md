@@ -595,7 +595,7 @@ that holds a provider's compaction. The record request counts in `usage.requests
 made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
 reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. With
 `count_tokens_before_request`, its input tokens are counted ahead of it and checked against the run's
-token limits, though not `cost_limit`; over one, or when counting fails, an automatic compaction leaves
+token limits and, priced as core prices them, its `cost_limit`; over one, or when counting fails, an automatic compaction leaves
 the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `'manual'` one raises. A record a
 `FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
 against its usage limits, as core counts a rejected response, though not as a request. A compaction
