@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "`SystemPromptPart.source` changes from a read-only property to a stored keyword-only field defaulting to `OperatorSource()`, the value the property returned for every part. Reading it returns the same value for every part built outside a lowered capability. The only change is that a part a capability lowered below `'operator'` builds is stamped with its `CapabilitySource` and framed as data (#19229). Stored histories round-trip byte-identically, since `ModelMessagesTypeAdapter` leaves out an operator source.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19247"
+}

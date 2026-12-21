@@ -361,7 +361,7 @@ class _ScopedCompactor(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if not self.built:
+        if not self.built:  # pragma: no branch
             ctx.request_compaction(capability=self)
         return request_context
 

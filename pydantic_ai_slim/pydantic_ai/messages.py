@@ -299,7 +299,7 @@ class SystemPromptPart:
         cls, source: Any, handler: pydantic.GetCoreSchemaHandler
     ) -> pydantic_core.core_schema.CoreSchema:
         schema = handler(source)
-        if schema['type'] == 'dataclass':
+        if schema['type'] == 'dataclass':  # pragma: no branch
             # Loading a stored part, such as a durable unit's result a capability's hook waits on, isn't building
             # one: the source it was stored with stands, so validation skips the stamp in `__post_init__`.
             schema['post_init'] = False

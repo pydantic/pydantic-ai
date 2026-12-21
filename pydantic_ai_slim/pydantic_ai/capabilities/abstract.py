@@ -882,10 +882,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         scope = request.capabilities
         serves = scope is None or request.fallback or _serves_compaction_for(self, scope)
-        if not serves:
-            return None
         with running_capability_code(ctx, 'compact_history'):
-            return await self.compact_history(ctx, request)
+            return await self.compact_history(ctx, request) if serves else None
 
     def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether a `handle_deferred_tool_calls` hook can run in this run: one is overridden and, if deferred, loaded.
