@@ -56,6 +56,7 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/rewind.py` | double-Esc rewind picker over `runtime/rewind.py`'s points, and durable history replacement before draft restoration |
 | `ui/rendering/welcome.py` | `print_welcome`: the banner, version, worktree notice, hints, and project-settings report a fresh launch and `/clear` show |
 | `ui/rendering/rendering.py` | streaming Markdown and thinking |
+| `ui/rendering/task_reports.py` | shared labels and collapsible terminal blocks for delivered background `TaskOutputPart` reports |
 | `ui/rendering/markdown_table.py` | `table_lines`: Markdown tables as Termflow draws them when they fit, else columns no narrower than their longest word, else one `Header: value` block per row |
 | `ui/rendering/command_syntax.py` | shell command highlighting: pure, table-driven detection of heredoc and `-c`/`-e` code languages, lexed with `theme.syntax_theme()`, dimmed, without underlines |
 | `ui/rendering/compact_renderer.py` | `display.transcript = compact`: `CompactStreamRenderer(StreamRenderer)`, buffering provisional assistant text and routing turn events into `CompactTranscript` without branching inside full-mode `StreamRenderer` |

@@ -3536,8 +3536,12 @@ not a result. Pax delivers a settled child's report through core's native
 queued-message API, as the child's output in a
 `<pyai:data kind="subagents.task_output">` frame, never in system voice. Reports are not user
 instructions or permission grants, and the transcript, `/rewind` and the web
-history don't show them as prompts you typed. In the interactive stock CLI, a report
-that arrives while idle automatically continues the parent. No extra user prompt
+history don't show them as prompts you typed. Instead, each delivered report appears where the
+model receives it (before the model's reply, and on `/resume` and web reload) as a collapsible row
+showing the agent name, short task ID, outcome, and a one-line preview; press Ctrl+O in the
+interactive terminal or click the row in the web UI to expand the full report. In both the
+interactive stock CLI and served/web sessions, a report that arrives while idle (including after a
+restart or `/resume`) automatically wakes and continues the parent. No extra user prompt
 is needed, and your unfinished draft and queued input are preserved. Reports
 arriving during a turn use that run's queue; completed reports are not replayed.
 Nested children join their descendants and receive their reports before settling.
