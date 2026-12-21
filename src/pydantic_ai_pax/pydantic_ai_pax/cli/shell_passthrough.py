@@ -387,6 +387,8 @@ async def _take_screen(
         try:
             pty.take_terminal()
             await finished.wait()
+            # A command that ended before the handover may have output left to show.
+            await pty.drain()
         finally:
             pty.close()
 

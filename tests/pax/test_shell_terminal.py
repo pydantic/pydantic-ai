@@ -332,7 +332,8 @@ async def test_a_line_that_ends_before_its_screen_is_taken_still_shows_it(
         yield True
         events.append('editor back')
 
-    command = "printf '\\033[?1049hFULL'; printf '\\033[?1049l'"
+    # The leave arrives in a later chunk, still unread when the line takes the terminal.
+    command = "printf '\\033[?1049hFULL'; sleep 0.3; printf '\\033[?1049l'"
     screen = bytearray()
     drain = PtyRun.drain
 
