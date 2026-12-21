@@ -398,6 +398,8 @@ class SessionPlugins(Generic[DepsT]):
         self._session_only: tuple[str, Path | None] | None = None
         # Plugins unloaded while a turn or a handler holds them back, with their `session_end` reasons.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] = []
+        self._lent: list[LoadedPlugin[DepsT]] = []
+        """Process-scoped plugins detached here while a turn or a handler still uses what they bound."""
         self._holds = 0
         self._turning = False
         self.enabled = enabled
@@ -1019,8 +1021,16 @@ class SessionPlugins(Generic[DepsT]):
         included = self._includes(entry, loaded)
         # Only loaded plugins are unloaded, and `_entries` holds every one, so the declarations need no new read.
         for other in list(self._entries.values()):
-            if other.loaded is not None and other.declaration.factory in included:
+            if other.loaded is None or other.declaration.factory not in included:
+                continue
+            holder = next(
+                (s for s in self._process.sessions if s is not self and s.holds(other.name, other.loaded)), None
+            )
+            if holder is None:
                 await self.unload(other.name)
+            else:
+                self.detach(other.name, other.loaded)
+                self._process.claim(other.name, holder)
 
     async def attach(self, name: str, loaded: LoadedPlugin[DepsT]) -> None:
         """Join a process-scoped plugin that is already running: no `session_start`, it had its own.
@@ -1069,10 +1079,16 @@ class SessionPlugins(Generic[DepsT]):
         """Whether this session has `loaded` as its plugin `name`."""
         return self._loaded.get(name) is loaded
 
+    def uses(self, name: str, loaded: LoadedPlugin[DepsT]) -> bool:
+        """Whether a running turn or handler here still uses `loaded`, held or detached meanwhile."""
+        return self.held and (self.holds(name, loaded) or loaded in self._lent)
+
     def detach(self, name: str, loaded: LoadedPlugin[DepsT]) -> None:
         """Take a process-scoped plugin out of this session without ending it."""
         if self.holds(name, loaded):
             self._drop(self._entries[name])
+            if self.held:
+                self._lent.append(loaded)
 
     def _with_override(self, name: str, declaration: PluginSettings) -> PluginSettings:
         """Apply any host-level per-plugin settings override without mutating saved declarations."""
@@ -1198,6 +1214,7 @@ class SessionPlugins(Generic[DepsT]):
         finally:
             self._holds -= 1
             if not self._holds:
+                self._lent = []
                 retired, self._retired = self._retired, []
                 with CancelScope(shield=True):
                     for name, loaded, reason in retired:
@@ -1496,15 +1513,14 @@ class SessionPlugins(Generic[DepsT]):
         included = INCLUDED.get(factory, {})
         if (sole := SOLE_CONTEXT.get(factory)) is None:
             return included
-        kept = {entry.declaration.factory for entry in self._entries.values() if entry.name in self.kept}
-        return {
-            **{
-                entry.declaration.factory: sole
-                for entry in self._entries.values()
-                if entry.declaration.factory not in kept | {factory} and self._shapes_context(entry)
-            },
-            **included,
+        entries = self._entries.values()
+        spared = {factory} | {
+            entry.declaration.factory
+            for entry in entries
+            if entry.name in self.kept or (entry.path is None and not entry.project and not self._shapes_context(entry))
         }
+        shaping = {entry.declaration.factory for entry in entries if self._shapes_context(entry)} - spared
+        return {**dict.fromkeys(shaping, sole), **included}
 
     def _shapes_context(self, entry: PluginEntry[DepsT]) -> bool:
         """The entry's `Plugin.shapes_context`; a drop-in, a project's declaration, or one that won't import shapes it."""

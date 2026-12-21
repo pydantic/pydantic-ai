@@ -72,7 +72,7 @@ Opting in trades several default Pax capabilities for the minimal single-tool lo
 
 - Because `coder` is off, a Freehand session has no file tools, no Agent Skills or `/skill` commands, no sub-agents, no Review, and no conversation search.
 - Because `compaction` is off, context stays bounded only by the model editing `transcript.json`.
-- `repo_context`, `memory`, `planning`, `current_time`, MCP servers, integrations, and any other plugin that adds instructions, tools, history, or prompts are off too. Plugins that only show, report, or record, the `workspace` sandbox, and `spend_limits` stay on.
+- `repo_context`, `memory`, `planning`, `current_time`, MCP servers, integrations, and any other plugin that adds instructions, tools, history, or prompts are off too. Plugins that only show, report, or record stay on, as do the guards: the `workspace` sandbox, `hooks`, and `spend_limits`.
 - The transcript file holds full prompts and tool output in the workspace's git-ignored `.pydantic-ai-harness/` folder.
 
 ## Telemetry

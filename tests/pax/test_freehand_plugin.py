@@ -7,6 +7,7 @@ import io
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from pydantic import ValidationError
@@ -25,9 +26,10 @@ from pydantic_ai_pax.builtin_plugins.freehand import FreehandPlugin, FreehandSet
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart, load_plugin, loader as loader_module
+from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd, SessionStart, load_plugin, loader as loader_module
 from pydantic_ai_pax.plugins.factories import shapes_context
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 
 
 def test_builtin_declaration_is_opt_in_and_ordered_before_coder() -> None:
@@ -257,6 +259,7 @@ def test_builtins_left_on_under_freehand() -> None:
         'aoe',
         'worktrees',
         'workspace',
+        'hooks',
         'spend_limits',
     }
 
@@ -331,3 +334,72 @@ async def test_a_drop_in_is_held_off_whatever_it_declares(tmp_path: Path) -> Non
     assert _statuses(loader) == {'freehand': 'on', 'dropped': 'included'}
     await loader.disable('freehand')
     assert _statuses(loader) == {'freehand': 'off', 'dropped': 'on'}
+
+
+FREEHAND = next(p for p in DEFAULT_PLUGINS if p.id == 'freehand')
+
+
+async def test_a_project_declaration_is_held_off_whatever_it_declares(tmp_path: Path) -> None:
+    loader: PluginLoader[None] = PluginLoader(
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(FREEHAND,),
+        project=(QUIET.model_copy(update={'id': 'project_plugin'}),),
+    )
+    await loader.load_all()
+    assert _statuses(loader) == {'freehand': 'off', 'project_plugin': 'on'}
+    await loader.enable('freehand')
+    assert _statuses(loader) == {'freehand': 'on', 'project_plugin': 'included'}
+
+
+async def test_an_alias_cannot_hold_off_a_trusted_plugin_that_shapes_nothing(tmp_path: Path) -> None:
+    loader: PluginLoader[None] = PluginLoader(
+        store=SettingsStore(tmp_path / 'settings.db'),
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(FREEHAND, QUIET),
+        project=(QUIET.model_copy(update={'id': 'quiet_alias'}),),
+    )
+    await loader.load_all()
+    await loader.enable('freehand')
+    assert _statuses(loader)['quiet'] == 'on'
+
+
+class Hub(Plugin):
+    """A process-scoped plugin that shapes the context."""
+
+    scope = 'process'
+    ended: ClassVar[list[str]] = []
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        self.ended.append(event.reason)
+
+
+async def test_a_shared_plugin_another_session_keeps_stays_there(tmp_path: Path) -> None:
+    hub = PluginSettings(id='hub', factory='tests.pax.test_freehand_plugin:Hub')
+    process = ProcessPlugins[None](store=SettingsStore(tmp_path / 'settings.db'), builtin=(FREEHAND, hub))
+
+    def session(live_id: str, kept: frozenset[str]) -> PluginLoader[None]:
+        return PluginLoader(
+            store=None,
+            process=process,
+            console=Console(file=io.StringIO()),
+            commands=Commands(),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
+            live_id=live_id,
+            kept=kept,
+        )
+
+    keeping, other = session('keeping', frozenset({'hub'})), session('other', frozenset())
+    await keeping.load_all()
+    await other.load_all()
+    Hub.ended.clear()
+    async with other.turn():
+        await other.enable('freehand')
+        assert (_statuses(keeping)['hub'], _statuses(other)['hub']) == ('on', 'included')
+        await keeping.disable('hub')
+        assert Hub.ended == []
+    assert Hub.ended == ['exit']

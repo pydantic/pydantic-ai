@@ -65,8 +65,9 @@ catalog, matches too.
 SOLE_CONTEXT: Mapping[str, Binds] = {'pydantic_ai_pax.builtin_plugins.freehand': Freehand}
 """Factory of a plugin that, while it binds these, includes every other plugin whose `Plugin.shapes_context` holds.
 
-A plugin a launch keeps, such as `web` under `pax --web`, is left on. A drop-in file or a project's declaration is not
-imported to read its class, so it counts as shaping the context.
+A plugin a launch keeps, such as `web` under `pax --web`, is left on, as is any declaration of a factory whose
+trusted (built-in, saved, or installed) declaration says it doesn't shape it. A drop-in file or a project's declaration
+is not imported to read its class, so otherwise it counts as shaping the context.
 """
 
 AGENT_INCLUDED: Mapping[str, Binds] = {
