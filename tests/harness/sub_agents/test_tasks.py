@@ -1054,6 +1054,7 @@ async def test_reconcile_settles_orphaned_running_tasks_after_open(tmp_path: Pat
             False,
         )
         assert 'Execution interrupted by process exit' in on_disk.output
+        assert await owner.reconcile(conversation_id='target') == []
 
 
 TASK = TypeAdapter(DelegationTask)
@@ -1091,7 +1092,8 @@ def blank(path: Path) -> None:
 async def test_tasks_saved_without_tool_file_records_load_by_the_default_rules(tmp_path: Path) -> None:
     """A task saved before tool results recorded their files loads them as any record-less history does.
 
-    Opening the directory reads an interrupted task's history; `history` reads a settled one's from its file.
+    Opening the directory settles and saves an interrupted task; `history` reads both its and a settled task's history
+    from disk.
     """
     settled, interrupted = settled_task('a' * 32), replace(settled_task('b' * 32), status='running')
     record_less = json.loads(record_less_json(tool_files_history()))
@@ -1100,7 +1102,8 @@ async def test_tasks_saved_without_tool_file_records_load_by_the_default_rules(t
             json.dumps(json.loads(TASK.dump_json(record)) | {'messages': record_less})
         )
     async with DelegationTasks(directory=tmp_path).opened() as owner:
-        assert_record_less_tool_files_loaded(owner.records[interrupted.id].messages)
+        assert owner.records[interrupted.id].messages == []
+        assert_record_less_tool_files_loaded(await saved_history(owner, interrupted.id))
         assert_record_less_tool_files_loaded(await saved_history(owner, settled.id))
 
 
@@ -1163,7 +1166,7 @@ async def test_a_task_saved_running_since_indexed_loads_with_its_history(tmp_pat
         pass
     path.write_bytes(TASK.dump_json(replace(record, status='running', outcome=None, owner_pid=2**22 + 12345)))
     async with DelegationTasks(directory=tmp_path).opened() as restored:
-        assert (restored.records[record.id].outcome, restored.records[record.id].messages) == (
+        assert (restored.records[record.id].outcome, await saved_history(restored, record.id)) == (
             'cancelled',
             record.messages,
         )
@@ -1445,7 +1448,8 @@ async def test_interrupted_restore_and_copy_history(tmp_path: Path) -> None:
         saved = restored.records[record.id]
         assert saved.outcome == 'cancelled'
         assert 'process exit' in saved.output
-        assert saved.messages == history
+        assert saved.messages == []
+        assert await saved_history(restored, record.id) == history
 
 
 async def test_cancellation_before_worker_starts_and_manual_resume(tmp_path: Path) -> None:
@@ -1508,9 +1512,11 @@ async def test_restore_interrupted_step_history(tmp_path: Path, snapshot: bool) 
     async with DelegationTasks(directory=directory, step_store=store).opened() as restored:
         saved = restored.records[record.id]
         assert saved.outcome == 'cancelled'
-        assert bool(saved.messages) == snapshot
+        assert saved.messages == []
+        recovered = await saved_history(restored, record.id)
+        assert bool(recovered) == snapshot
         if snapshot:
-            assert 'step evidence' in str(saved.messages)
+            assert 'step evidence' in str(recovered)
 
 
 async def test_resume_closes_out_tool_calls_interrupted_by_process_exit(tmp_path: Path) -> None:

@@ -555,7 +555,8 @@ async def converse():
 ### Opening, depth, and restoring
 
 - `opened()` cancels and drains workers on exit. If a child hasn't released its resources within ten seconds, `opened()` raises `RuntimeError`, or only logs it when an error is already closing the owner, so that error isn't masked. Keep workspace and plugin resources alive outside that scope.
-- A task still running when its process exited loads as cancelled when the owner next opens; if it was waiting for an answer, its output names the question, so the parent can resume it with the answer.
+- A task still running when its process exited loads as cancelled and is saved to disk when the owner next opens; if it was waiting for an answer, its output names the question, so the parent can resume it with the answer.
+- `await reconcile(conversation_id=...)` rescans `directory` while the owner is already open and settles, persists, and returns any saved `running` tasks whose owning process has exited (filtering by `conversation_id` when given, or scanning all conversations when omitted), queuing reports on any active receiver. Use it in a long-lived owner sharing `directory` with other processes; it returns `[]` while the owner is closed or has no `directory`.
 - `directory` is on the machine running the agent, not in the workspace. Without it, tasks are kept in memory only.
 - A running task records the process running it. An owner opening the same `directory` in another process while that process still runs leaves the task out of `records` and never saves over it; once that process is gone, the next owner to open loads it as cancelled. As with saved sessions, this is a check on the local machine, not a lock: don't share `directory` between hosts.
 - Detached execution is refused for run-owned non-local workspaces; foreground delegation still works.

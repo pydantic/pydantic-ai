@@ -679,13 +679,17 @@ class DelegationTasks:
                 if await _running_elsewhere(record):
                     # Its process still runs it and saves it, so this owner neither shows nor writes it.
                     continue
-                await self._settle_interrupted(record)
-                self._withhold_cancelled_report(record)
-                with self._holding_history(record):
-                    await self.save(record)
+                await self._settle_and_save_interrupted(record)
             else:
                 self._history_on_disk[record.id] = _digest(record)
-            self.records[record.id] = record
+                self.records[record.id] = record
+
+    async def _settle_and_save_interrupted(self, record: DelegationTask) -> None:
+        """Settle, register, and persist a saved `running` task whose owning process exited."""
+        await self._settle_interrupted(record)
+        self._withhold_cancelled_report(record)
+        self.records[record.id] = record
+        await self.save(record)
 
     async def _settle_interrupted(self, record: DelegationTask) -> None:
         """Settle a saved child that was still running when its process exited."""
@@ -710,6 +714,9 @@ class DelegationTasks:
             return []
         reader = _IndexedReader(index=await to_thread.run_sync(_read_index, self.directory))
         saved = await _discover(self.directory, read=reader)
+        if reader.entries != reader.index:
+            async with self._index_lock:
+                await to_thread.run_sync(_write_index, self.directory, reader.entries)
         settled: list[DelegationTask] = []
         for record in saved.tasks.values():
             if (
@@ -720,10 +727,7 @@ class DelegationTasks:
                 or await _running_elsewhere(record)
             ):
                 continue
-            await self._settle_interrupted(record)
-            self._withhold_cancelled_report(record)
-            self.records[record.id] = record
-            await self.save(record)
+            await self._settle_and_save_interrupted(record)
             self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
             settled.append(record)
         return settled

@@ -1473,6 +1473,7 @@ async def test_resume_reconciles_and_delivers_orphaned_running_task(tmp_path: Pa
         messages=[ModelRequest.user_text_prompt('start background work'), ModelResponse(parts=[TextPart('launched')])],
     )
 
+    ready = asyncio.Event()
     delivered = asyncio.Event()
     seen_reports: list[str] = []
 
@@ -1483,7 +1484,8 @@ async def test_resume_reconciles_and_delivers_orphaned_running_task(tmp_path: Pa
             delivered.set()
             yield 'Noted the interrupted task.'
         else:
-            yield 'Ready.'  # pragma: no cover
+            ready.set()
+            yield 'Ready.'
 
     shell = create_shell(
         create_stock_agent(FunctionModel(stream_function=stream)),
@@ -1509,7 +1511,10 @@ async def test_resume_reconciles_and_delivers_orphaned_running_task(tmp_path: Pa
     ):
         async with anyio.create_task_group() as group:
             group.start_soon(shell.run)
-            await anyio.lowlevel.checkpoint()
+            # Wait until `shell.run` has opened the task owner and finished its startup `_load_saved`.
+            pipe.send_text('hello\r')
+            await ready.wait()
+            assert task_id not in shell.tasks.owner.records
             task_file.parent.mkdir(parents=True, exist_ok=True)
             task_file.write_text(
                 json.dumps(
@@ -1529,6 +1534,7 @@ async def test_resume_reconciles_and_delivers_orphaned_running_task(tmp_path: Pa
             assert shell.editor is not None
             shell.editor.submit(f'/resume {target_id}')
             await delivered.wait()
+            assert shell.tasks.owner.records[task_id].outcome == 'cancelled'
             shell.editor.submit('/exit')
 
     assert len(seen_reports) == 1
