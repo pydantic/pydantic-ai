@@ -473,7 +473,7 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     A polled background response carries no encrypted content, so its reasoning goes back by
     ID on the next request, with or without a summary. OpenAI accepts that only while it
     still holds the stored response (30 days by default); resuming the history after OpenAI
-    has dropped the response fails with a 404, with or without a summary. Set
+    has dropped the response fails with a 404. Set
     [`openai_send_reasoning_ids=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids]
     to replay such a history without item IDs instead.
     """
