@@ -92,7 +92,7 @@ def install_command() -> list[str]:
     uv = find_uv()
     if uv is not None:
         return [uv, 'pip', 'install', '--no-config', '--python', sys.executable, _SDK_REQUIREMENT]
-    return [sys.executable, '-m', 'pip', 'install', '--isolated', _SDK_REQUIREMENT]
+    return [sys.executable, '-I', '-m', 'pip', 'install', '--isolated', _SDK_REQUIREMENT]
 
 
 def install_sdk() -> None:

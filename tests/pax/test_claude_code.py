@@ -269,6 +269,7 @@ def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai_pax.cli.self_update.find_uv', lambda: None)
     assert claude_code.install_command() == [
         sys.executable,
+        '-I',
         '-m',
         'pip',
         'install',
