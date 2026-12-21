@@ -3563,9 +3563,13 @@ you cancel waits for your next prompt.
   that call directly; when multiple eligible tasks or tool calls are running,
   Ctrl+B opens a picker to move one or all of them. A call becomes eligible once
   its approval checks and `before_tool_execute` hooks have passed and the tool is
-  about to run, so pending approvals are never shown or backgrounded. The
-  foreground-tool hint appears once a call has been visible for 1.5 seconds so
-  fast calls do not flicker the panel (Ctrl+B itself works immediately). Because a backgrounded
+  about to run, so pending approvals are never shown or backgrounded. The foreground-tool hint appears once a call has been visible for 1.5 seconds so
+fast calls do not flicker the panel (Ctrl+B itself works immediately). Long-running
+foreground tool calls also get a live panel row above the Working rule after 1.5
+seconds showing per-call elapsed time, the first line of the command or active nested
+`run_code` call, and (for `shell` calls, regardless of `display.tool_output`) the
+sanitised last output line and line count — switching to `quiet <duration>` after 15
+seconds without output so hung commands stand out. Because a backgrounded
   tool call is detached when the turn finishes, tools that rely on run-scoped
   resources (such as an MCP session entered only for that turn, a per-run
   toolset copy, or `Shell(persist_cwd=True)`'s run cwd) can fail once the turn

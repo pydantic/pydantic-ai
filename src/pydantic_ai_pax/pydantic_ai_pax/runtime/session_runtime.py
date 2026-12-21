@@ -170,6 +170,7 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, PickerRequest, Tasks, question_row, resume_prompt
+from pydantic_ai_pax.runtime.tool_activity import ToolActivityTracker
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     folder_pax_picked,
@@ -1208,6 +1209,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
     tasks: Tasks = field(init=False)
+    tool_activity: ToolActivityTracker = field(default_factory=ToolActivityTracker, init=False)
     shell_jobs: ShellJobWatcher = field(init=False)
     """Per-session watcher for background shell jobs launched by this conversation's runs."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
@@ -2167,6 +2169,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self._picker_pending = False
 
+    def tool_activity_rows(self, glyph: str) -> tuple[str, ...]:
+        """Live foreground tool-call rows, excluding calls already moved to the background."""
+        exclude = (
+            {
+                call.call_id
+                for call in self.tasks.calls.live(conversation_id=self.session.summary.id)
+                if call.backgrounded
+            }
+            if self.tasks.calls is not None
+            else ()
+        )
+        return self.tool_activity.rows(glyph, exclude=exclude)
+
     def background_running(self) -> bool:
         """Whether a background fork, delegated task, tool call, or watched shell job runs or awaits delivery."""
         return (
@@ -2887,6 +2902,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             steering=(steering_send, steering_receive),
                             run_ended=self._end_run,
                             tasks=self.tasks if self.session.delegations is not None else None,
+                            tool_activity=self.tool_activity,
                         )
                     finally:
                         self._end_run()
@@ -3093,6 +3109,7 @@ async def _run_prompt(
     images: Sequence[BinaryContent] = (),
     extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
+    tool_activity: ToolActivityTracker | None = None,
     turn_text: str | None = None,
 ) -> TurnEnd:
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
@@ -3107,6 +3124,8 @@ async def _run_prompt(
 
     async def observe(event: AgentStreamEvent) -> None:
         async with render_lock:
+            if tool_activity is not None:
+                tool_activity.observe(event)
             status.observe(event)
             await renderer.on_stream_event(event)
 
@@ -3179,5 +3198,7 @@ async def _run_prompt(
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None
+            if tool_activity is not None:
+                tool_activity.clear()
             status.activity = 'ready'
             await renderer.finish()
