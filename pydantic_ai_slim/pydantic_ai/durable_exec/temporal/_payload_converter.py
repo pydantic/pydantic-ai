@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from functools import cache
 from typing import Any
 
 from pydantic import TypeAdapter
@@ -15,33 +14,40 @@ from temporalio.converter import CompositePayloadConverter, DefaultPayloadConver
 from pydantic_ai._event_registry import event_registry_version
 
 
-@cache
-def _type_adapter(type_hint: Any, event_registry_version: int) -> TypeAdapter[Any]:
-    """Build an adapter once for each type hint, per event-registry version.
+_type_adapters: dict[Any, tuple[int, TypeAdapter[Any]]] = {}
+"""The adapter built for each type hint, with the event-registry version it was built at.
 
-    The cache is replay-safe: a `TypeAdapter` is a pure function of its type hint and of the event
-    registries at build time, and both are cache keys, so hits and misses validate identically and
-    cannot change workflow history. The registry version is a key because a hint containing
-    `AgentStreamEvent` embeds a snapshot of the registered `CustomEvent`/`CapabilityEvent` classes
-    (see `event_family_schema`): without it, a worker that built an adapter before the module
-    defining an event class was imported would decode that class's events as `Unknown*` for the rest
-    of its life, and two workers in one deployment could disagree based on import order alone.
+The cache is replay-safe: a `TypeAdapter` is a pure function of its type hint and of the event
+registries at build time, and an entry is only served at the version it was built at, so hits and
+misses validate identically and cannot change workflow history. The registry version matters because
+a hint containing `AgentStreamEvent` embeds a snapshot of the registered `CustomEvent`/`CapabilityEvent`
+classes (see `event_family_schema`): without it, a worker that built an adapter before the module
+defining an event class was imported would decode that class's events as `Unknown*` for the rest of
+its life, and two workers in one deployment could disagree based on import order alone.
 
-    It is deliberately unbounded. Hints reach it from workflow and activity signatures and from
-    explicit `result_type=` arguments, all of which are written in application code, so the key space
-    is fixed by the code rather than growing with traffic. Bounding it is the wrong tool: an LRU
-    smaller than the set of hints a worker cycles through has a 0% hit rate, because each lookup
-    evicts the entry needed next, so it pays the full `TypeAdapter` build on every payload — the
-    problem this cache exists to solve (#7027). An application that builds new type objects per
-    request should reuse them instead, as each distinct hint is retained for the life of the worker.
-    Event classes register at import time, so the version key adds entries only during startup.
-    """
-    return TypeAdapter(type_hint)
+Each hint keeps only the adapter for the newest version: the version only grows, so an adapter built
+at an older one can never be served again, and keeping it would grow memory with every registration
+in a process that keeps defining event classes after startup (#18840).
+
+It is deliberately unbounded in hints. Hints reach it from workflow and activity signatures and from
+explicit `result_type=` arguments, all of which are written in application code, so the key space is
+fixed by the code rather than growing with traffic. Bounding it is the wrong tool: an LRU smaller than
+the set of hints a worker cycles through has a 0% hit rate, because each lookup evicts the entry
+needed next, so it pays the full `TypeAdapter` build on every payload — the problem this cache exists
+to solve (#7027). An application that builds new type objects per request should reuse them instead,
+as each distinct hint is retained for the life of the worker.
+"""
 
 
 def type_adapter(type_hint: Any) -> TypeAdapter[Any]:
     """The cached adapter for `type_hint`, rebuilt if an event class registered since the last build."""
-    return _type_adapter(type_hint, event_registry_version())
+    version = event_registry_version()
+    cached = _type_adapters.get(type_hint)
+    if cached is not None and cached[0] == version:
+        return cached[1]
+    adapter = TypeAdapter(type_hint)
+    _type_adapters[type_hint] = (version, adapter)
+    return adapter
 
 
 class PydanticAIJSONPlainPayloadConverter(PydanticJSONPlainPayloadConverter):

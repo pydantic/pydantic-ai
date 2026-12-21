@@ -5,7 +5,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
-from functools import cache
 
 import anyio
 from pydantic import TypeAdapter
@@ -99,15 +98,22 @@ class _Mailbox:
     arrived: anyio.Event = field(default_factory=anyio.Event)
 
 
-@cache
-def _message_adapter(registry_version: int) -> TypeAdapter[CapabilityEvent]:
-    # Keyed on the registry version: the adapter snapshots the event kinds registered when it is built.
-    return TypeAdapter(CapabilityEvent)
+_cached_message_adapter: tuple[int, TypeAdapter[CapabilityEvent]] | None = None
+
+
+def _message_adapter() -> TypeAdapter[CapabilityEvent]:
+    # The adapter snapshots the event kinds registered when it is built, so it is rebuilt when the registry
+    # version moves. Only the newest is kept: the version only grows, so an older adapter is never used again.
+    global _cached_message_adapter
+    version = event_registry_version()
+    if _cached_message_adapter is None or _cached_message_adapter[0] != version:
+        _cached_message_adapter = (version, TypeAdapter(CapabilityEvent))
+    return _cached_message_adapter[1]
 
 
 def serialize_message(message: SubAgentMessageEvent) -> bytes:
     """Serialize a sub-agent message to JSON, for a transport that crosses a process boundary."""
-    return _message_adapter(event_registry_version()).dump_json(message)
+    return _message_adapter().dump_json(message)
 
 
 def deserialize_message(data: str | bytes) -> SubAgentMessageEvent:
@@ -116,7 +122,7 @@ def deserialize_message(data: str | bytes) -> SubAgentMessageEvent:
     Raises:
         ValueError: If `data` is not a sub-agent message.
     """
-    event = _message_adapter(event_registry_version()).validate_json(data)
+    event = _message_adapter().validate_json(data)
     if not isinstance(event, SubAgentMessageEvent):
         raise ValueError(f'Expected a sub-agent message, got a {event.kind!r} event.')
     return event

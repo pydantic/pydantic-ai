@@ -52,6 +52,7 @@ from pydantic_ai import (
 from pydantic_ai._capability_state import CapabilityStateValues
 from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import recording_unit_side_effects
+from pydantic_ai._event_registry import event_registry_version
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
@@ -1488,7 +1489,7 @@ async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_
     `AgentStreamEvent` would keep decoding a later-registered class's events as `UnknownCustomEvent`
     for the life of the worker, making decoding depend on import order.
     """
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     temporal_payload_converter.type_adapter(AgentStreamEvent)  # primed before the class below exists
 
     @dataclass(kw_only=True)
@@ -1502,6 +1503,9 @@ async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_
             decoded = temporal_payload_converter.type_adapter(AgentStreamEvent).validate_python(payload)
         assert isinstance(decoded, LateEvent)
         assert decoded.done == 1
+        # The rebuilt adapter replaces the stale one rather than living alongside it.
+        cached = temporal_payload_converter._type_adapters  # pyright: ignore[reportPrivateUsage]
+        assert list(cached) == [AgentStreamEvent]
     finally:
         CUSTOM_EVENT_TYPES.pop('temporal_late_registration', None)
 
@@ -3205,7 +3209,7 @@ class MockPayloadCodec(PayloadCodec):
 
 async def test_pydantic_ai_payload_converter_builds_type_adapter_once() -> None:
     """Repeated decoding reuses one adapter instead of rebuilding it for every payload."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
     payloads = await converter.encode(['result'])
 
@@ -3220,23 +3224,46 @@ async def test_pydantic_ai_payload_converter_builds_type_adapter_once() -> None:
 
 async def test_pydantic_ai_payload_converter_reuses_more_than_128_type_adapters() -> None:
     """Cyclic access over 129 distinct hints does not rebuild adapters after warmup."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     hints = [type(f'Result{i}', (BaseModel,), {'__annotations__': {'v': int}}) for i in range(129)]
 
     for hint in hints:
         temporal_payload_converter.type_adapter(hint)
 
-    misses_after_warmup = temporal_payload_converter._type_adapter.cache_info().misses  # pyright: ignore[reportPrivateUsage]
-    for _ in range(3):
-        for hint in hints:
-            temporal_payload_converter.type_adapter(hint)
+    with patch.object(
+        temporal_payload_converter, 'TypeAdapter', wraps=temporal_payload_converter.TypeAdapter
+    ) as type_adapter:
+        for _ in range(3):
+            for hint in hints:
+                temporal_payload_converter.type_adapter(hint)
 
-    assert temporal_payload_converter._type_adapter.cache_info().misses == misses_after_warmup  # pyright: ignore[reportPrivateUsage]
+    assert type_adapter.call_count == 0
+
+
+async def test_pydantic_ai_payload_converter_keeps_only_the_newest_registry_version() -> None:
+    """A registration replaces a hint's adapter instead of adding one, so memory doesn't grow with registrations."""
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
+    tags = [f'temporal_registration_{i}' for i in range(3)]
+    try:
+        for tag in tags:
+            temporal_payload_converter.type_adapter(AgentStreamEvent)
+
+            @dataclass
+            class _RegisteredEvent(CustomEvent, name=tag):
+                pass
+
+        adapter = temporal_payload_converter.type_adapter(AgentStreamEvent)
+        assert temporal_payload_converter._type_adapters == {  # pyright: ignore[reportPrivateUsage]
+            AgentStreamEvent: (event_registry_version(), adapter)
+        }
+    finally:
+        for tag in tags:
+            CUSTOM_EVENT_TYPES.pop(tag, None)
 
 
 async def test_pydantic_ai_payload_converter_separates_type_hints() -> None:
     """Different hints use distinct adapters and preserve their respective output types."""
-    temporal_payload_converter._type_adapter.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
     str_payloads = await converter.encode(['1'])
     int_payloads = await converter.encode([1])
