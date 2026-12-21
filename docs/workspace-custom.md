@@ -149,8 +149,8 @@ workspace run                   12.4s
 
 - The span records its name, its duration and, if the block raises, the error type. The error message is
   recorded only when the run records content.
-- The name is recorded even with `include_content=False`, so keep paths, commands and ids out of it. Use the
-  same name every time: the wrapper and the step.
+- The name is recorded even with `include_content=False`, so keep paths, commands and ids out of it. Name the
+  wrapper and the step, such as `'dependencies install'`, and use the same name every time the step runs.
 - Inside a call, the workspace calls the block makes add no spans, like the call's other calls.
 - Outside an instrumented run, it records nothing.
 - A backend can use it too, around work of its own inside a call.
