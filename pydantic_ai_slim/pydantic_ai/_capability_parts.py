@@ -274,7 +274,9 @@ def _framed(
     lookalikes = _body_lookalikes(part, items, inlines_text_file=inlines_text_file, file_texts=file_texts(body))
     naming = _lookalike_naming(part.source)
     text = note_for(open_tag if isinstance(part, StatePart) else _note_frame(tag, attrs, open_tag))
-    # The framework's own note, naming a frame whose tag and attributes `capability_frame_tags` checked.
+    # The framework's note, naming a frame whose tag and attributes `capability_frame_tags` checked. It can also carry
+    # a statement's `description` and a kind's declared `note`, which are sent in the application's voice by design
+    # (see `StatePart.description`). TODO(#19249): a lowered capability's description, or one revived from history.
     note = None if text is None else system_voice(OperatorText(text), timestamp=part.timestamp)
     parts: list[SystemPromptPart | UserPromptPart] = [body] if note is None else [note, body]
     return RenderedCapabilityPart(parts=parts, body=body, note=note, lookalikes=lookalikes, naming=naming)
