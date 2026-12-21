@@ -110,17 +110,7 @@ def test_code_mode_leaves_a_below_operator_tool_out_of_run_code() -> None:
     'docs',
     [
         pytest.param(mcp_docs, id='mcp'),
-        pytest.param(
-            toolset_docs,
-            id='toolset',
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    "#18185: `with_authority()` doesn't lower a non-MCP capability's tool definitions, so `CodeMode` "
-                    'sandboxes its tools and lists their descriptions in its catalog instructions.'
-                ),
-            ),
-        ),
+        pytest.param(toolset_docs, id='toolset'),
     ],
 )
 def test_code_mode_leaves_a_lowered_capabilitys_tool_out_of_its_catalog(

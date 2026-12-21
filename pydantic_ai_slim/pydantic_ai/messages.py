@@ -3759,7 +3759,7 @@ class InstructionDeltaPart(_SerializesItself):
     """Replace or withdraw one instruction block from this point in history onward.
 
     Earlier statements remain in history; the latest statement for an id is effective. History holding it is
-    trusted server state, so `sanitize_messages(strip_system_prompts=True)` strips it, whatever its `authority`.
+    trusted server state, so `sanitize_messages` strips it, whatever its `authority`, unless `max_authority='operator'`.
     """
 
     id: SerializedInstructionId
@@ -4392,7 +4392,7 @@ class InstructionBaselinePart:
     It's never sent to a model: it records what the request's
     [`instructions`][pydantic_ai.messages.ModelRequest.instructions] were made of, so a later request can
     tell whether it can keep the prefix and what its append-mode blocks said. Like a system prompt, it's
-    trusted operator content, so `sanitize_messages(strip_system_prompts=True)` strips it.
+    trusted operator content, so `sanitize_messages` strips it, unless `max_authority='operator'`.
     """
 
     instructions: list[
@@ -5795,6 +5795,46 @@ class CapabilityPartRendering:
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
+@dataclass(repr=False, frozen=True, kw_only=True)
+class CompactionSurvival:
+    """How a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] survives compaction: the policy its class declared, stored on each part.
+
+    A kind declares it with one class keyword, `compaction_survival=CompactionSurvival(...)`, and each part of the kind
+    stores that same object as its [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival].
+
+    ```python {test="skip" lint="skip"}
+    @dataclass(kw_only=True)
+    class HandoffNotePart(
+        DataCapabilityPart[str],
+        namespace='handoff',
+        tag='handoff_note',
+        compaction_survival=CompactionSurvival(keep_latest_by=('agent_id',)),
+    ):
+        agent_id: str
+    ```
+
+    A part gets its class's policy when code creates it, and keeps the one it was stored with when it's loaded, so a
+    history loaded by a process that doesn't import the part's kind still keeps the part across compaction. A part
+    stored without a policy, such as before its kind declared one, is loaded without one.
+    """
+
+    keep_latest_by: tuple[str, ...]
+    """The names of the part's typed fields that key its latest part.
+
+    After any compaction, Pydantic AI adds the latest part of the kind for each combination of these fields' values
+    again if the compaction dropped it, where it records the capability loads it dropped. An empty tuple keeps the
+    single latest part of the kind.
+    """
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+_CompactionSurvivalField = Annotated[
+    CompactionSurvival | None, pydantic.Field(exclude_if=lambda compaction_survival: compaction_survival is None)
+]
+"""A part's `compaction_survival`, left out when serialized if it's `None`, so such parts serialize as before."""
+
+
 _CONVERSATION_SUMMARY_RENDERING: Final = CapabilityPartRendering(
     voice='data',
     tag=CONVERSATION_SUMMARY_TAG,
@@ -5885,6 +5925,13 @@ class CapabilityPart:
     class name in snake_case, without a `Part` suffix), which make up its
     [`kind`][pydantic_ai.messages.CapabilityPart.kind], `namespace.name`.
 
+    Every kind also takes `compaction_survival`, a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival]
+    whose `keep_latest_by` names the typed fields (strings or integers, or `None`) that key the parts of the kind that
+    must survive compaction: after any compaction, the latest part for each combination of their values is added again
+    if the compaction dropped it. Pass `keep_latest_by=()` to keep only the single latest part of the kind. Subclasses
+    inherit it, and each part created from then on stores it as its
+    [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival].
+
     Only the content, a data kind's note and its declared attributes reach the model. Everything else, including
     typed fields that aren't attributes, is for your code.
     """
@@ -5921,6 +5968,11 @@ class CapabilityPart:
     rendering: CapabilityPartRendering = field(default_factory=CapabilityPartRendering)
     """How the part is rendered, taken from its class when it's created and stored with it."""
 
+    compaction_survival: _CompactionSurvivalField = None
+    """How the part survives compaction, taken from its class when code creates it and stored with it; `None` for a kind
+    that declares no policy, and for a part loaded from history that was stored without one, whose parts a compaction
+    can drop like any other."""
+
     kind: str = ''
     """The part's kind, `namespace.name`, injected as the default on registered subclasses."""
 
@@ -5935,6 +5987,9 @@ class CapabilityPart:
 
     _class_rendering: ClassVar[CapabilityPartRendering | None] = None
     """The rendering facts this class declares, which new instances store."""
+
+    _class_compaction_survival: ClassVar[CompactionSurvival | None] = None
+    """The survival policy this class declares, which new instances store."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -5962,9 +6017,25 @@ class CapabilityPart:
             _check_instruction_kind_tag(owner, self.kind)
         self._check_voice(owner)
         for name in self.rendering.attributes:
-            value = self._attribute_value(name)
-            if value is not None and (not isinstance(value, str | int) or isinstance(value, bool)):
+            if not _is_key_value(self._attribute_value(name)):
                 raise UserError(f'{owner} renders `{name}` as an attribute, so it must be a string or an integer.')
+        self._check_compaction_survival(owner)
+
+    def _check_compaction_survival(self, owner: str) -> None:
+        """Raise unless the part can be kept across compaction as its `compaction_survival` says."""
+        if self.compaction_survival is None:
+            return
+        if self.scope == 'request':
+            raise UserError(f"{owner} keeps its latest part across compaction, so it can't have `scope='request'`.")
+        for name in self.compaction_survival.keep_latest_by:
+            if not _is_key_value(self._attribute_value(name)):
+                raise UserError(f'{owner} keeps its latest part per `{name}`, so it must be a string or an integer.')
+
+    def _compaction_survival_key(self) -> tuple[str, tuple[object, ...]] | None:
+        """The kind and the values of the `keep_latest_by` fields that key this part, or `None` without a policy."""
+        if self.compaction_survival is None:
+            return None
+        return self.kind, tuple(self._attribute_value(name) for name in self.compaction_survival.keep_latest_by)
 
     def _check_voice(self, owner: str) -> None:
         """Raise unless the content and scope fit the part's voice, and lower an instruction's source to its text's.
@@ -5997,6 +6068,7 @@ class CapabilityPart:
         attributes: Sequence[str] | None = None,
         note: str | None = None,
         attribution_only: bool | None = None,
+        compaction_survival: CompactionSurvival | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
@@ -6012,16 +6084,18 @@ class CapabilityPart:
         # `@dataclass(slots=True)` recreates the class, re-invoking registration without the original class
         # arguments; the copied class body carries the original registration.
         recreated = cls.__dict__.get('_registered_kind') is not None and all(
-            arg is None for arg in (namespace, name, tag, attributes, note, attribution_only)
+            arg is None for arg in (namespace, name, tag, attributes, note, attribution_only, compaction_survival)
         )
         if recreated:
             part_kind = cls.__dict__['_registered_kind']
             rendering = cls.__dict__['_class_rendering']
+            compaction_survival = cls.__dict__['_class_compaction_survival']
         else:
             part_kind = _capability_part_kind(cls, namespace, name)
             rendering = _class_rendering(
                 cls, tag=tag, attributes=attributes, note=note, attribution_only=attribution_only
             )
+            compaction_survival = _class_compaction_survival(cls, compaction_survival=compaction_survival)
         existing = CAPABILITY_PART_TYPES.get(part_kind)
         if existing is not None and not recreated and not _is_redefinition(existing, cls):
             raise UserError(
@@ -6040,7 +6114,12 @@ class CapabilityPart:
             CAPABILITY_PART_TYPES[part_kind] = cls
         cls._registered_kind = part_kind
         cls._class_rendering = rendering
-        injected: dict[str, Any] = {'kind': str, 'rendering': CapabilityPartRendering}
+        cls._class_compaction_survival = compaction_survival
+        injected: dict[str, Any] = {
+            'kind': str,
+            'rendering': CapabilityPartRendering,
+            'compaction_survival': _CompactionSurvivalField,
+        }
         if (content_type := _narrowed_content_type(cls)) is not None:
             # `DataCapabilityPart[str]` narrows `content` for type checkers; this narrows it for validation too.
             injected['content'] = content_type
@@ -6049,6 +6128,7 @@ class CapabilityPart:
         _utils.prepend_class_annotations(cls, injected)
         setattr(cls, 'kind', field(default=part_kind, kw_only=True))
         setattr(cls, 'rendering', field(default_factory=lambda: rendering, kw_only=True))
+        setattr(cls, 'compaction_survival', field(default=compaction_survival, kw_only=True))
 
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         """What the model sees of this part: its `content`, which every kind declares with the type its base allows.
@@ -6092,7 +6172,17 @@ class CapabilityPart:
         imported a module this one didn't still round-trips, and renders the same.
         """
         if cls is not CapabilityPart:
-            return handler(source)
+            if cls._registered_kind is None:
+                return handler(source)
+            # The class's policy is stamped on a part when code creates it, never when one is loaded: a part stored
+            # without a policy, such as before its kind declared one, keeps none, so the history it's in stays as stored.
+            # The validator takes over the dataclass schema's `ref`, so pydantic still defines the kind once, under its
+            # usual name, and refers to it at every use site rather than copying the kind into each one.
+            schema = dict(handler(source))
+            ref = cast(str | None, schema.pop('ref', None))
+            return pydantic_core.core_schema.no_info_before_validator_function(
+                _stored_without_compaction_survival, cast(pydantic_core.CoreSchema, schema), ref=ref
+            )
         return _event_family_schema(
             handler,
             registry=CAPABILITY_PART_TYPES,
@@ -6106,6 +6196,13 @@ class CapabilityPart:
             # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
             skip_unbuildable=False,
         )
+
+
+def _stored_without_compaction_survival(value: Any) -> Any:
+    """A stored capability part with the `compaction_survival` it was stored with: `None` if none, not its class's."""
+    if _utils.is_str_dict(value) and 'compaction_survival' not in value:
+        return {**value, 'compaction_survival': None}
+    return value
 
 
 def _narrowed_content_type(cls: type[CapabilityPart]) -> Any:
@@ -6182,14 +6279,7 @@ def _class_rendering(
         attributes=tuple(attributes) if attributes is not None else inherited.attributes,
     )
     _check_capability_rendering(f'Capability part {cls.__qualname__}', rendering)
-    # A kind's own typed fields: `content` and the other fields every part has can't be attributes, which an unknown
-    # part would then have nowhere to read from.
-    declared = {
-        field_name
-        for klass in cls.__mro__
-        if issubclass(klass, CapabilityPart) and klass is not CapabilityPart
-        for field_name in _utils.own_annotations(klass)
-    } - _CAPABILITY_PART_ENVELOPE_FIELDS
+    declared = _declared_fields(cls)
     if missing := [attribute for attribute in rendering.attributes if attribute not in declared]:
         raise UserError(
             f'Capability part {cls.__qualname__} renders {", ".join(map(repr, missing))} as attributes, but declares '
@@ -6201,6 +6291,51 @@ def _class_rendering(
         stacklevel=3,  # user's class statement -> `__init_subclass__` -> here
     )
     return rendering
+
+
+def _class_compaction_survival(
+    cls: type[CapabilityPart], *, compaction_survival: CompactionSurvival | None
+) -> CompactionSurvival | None:
+    """The compaction survival policy `cls` declares: its class argument, or that of the kind it extends."""
+    if compaction_survival is None:
+        return cls._class_compaction_survival  # pyright: ignore[reportPrivateUsage]
+    if not isinstance(compaction_survival, CompactionSurvival):
+        raise UserError(
+            f'Capability part {cls.__qualname__} takes `compaction_survival` as a `CompactionSurvival`, such as '
+            "`compaction_survival=CompactionSurvival(keep_latest_by=('field',))`."
+        )
+    keep_latest_by = compaction_survival.keep_latest_by
+    if isinstance(keep_latest_by, str):
+        raise UserError(
+            f'Capability part {cls.__qualname__} takes `keep_latest_by` as a sequence of field names, not a string: '
+            f'pass `keep_latest_by=({keep_latest_by!r},)`.'
+        )
+    declared = _declared_fields(cls)
+    if missing := [name for name in keep_latest_by if name not in declared]:
+        raise UserError(
+            f'Capability part {cls.__qualname__} keeps its latest part per {", ".join(map(repr, missing))}, but '
+            'declares no such field.'
+        )
+    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by))
+
+
+def _declared_fields(cls: type[CapabilityPart]) -> set[str]:
+    """A kind's own typed fields, the ones its class arguments can name.
+
+    `content` and the other fields every part has can't be named, which an unknown part would then have nowhere to read
+    from.
+    """
+    return {
+        field_name
+        for klass in cls.__mro__
+        if issubclass(klass, CapabilityPart) and klass is not CapabilityPart
+        for field_name in _utils.own_annotations(klass)
+    } - _CAPABILITY_PART_ENVELOPE_FIELDS
+
+
+def _is_key_value(value: object) -> bool:
+    """Whether `value` can be a part's attribute, or key a part that survives compaction: a string, integer or `None`."""
+    return value is None or (isinstance(value, str | int) and not isinstance(value, bool))
 
 
 _DataContentT = TypeVar(
@@ -6255,6 +6390,8 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
     - `tag`: no longer rendered, since every data kind's frame is `<pyai:data>`, but keep declaring one (a lowercase
       snake_case name): earlier versions refuse to load a stored data part without a `tag`, so leaving it out makes new
       histories unreadable by them.
+    - `compaction_survival`: a [`CompactionSurvival`][pydantic_ai.messages.CompactionSurvival] saying which parts
+      survive compaction, as described on [`CapabilityPart`][pydantic_ai.messages.CapabilityPart].
     """
 
     content: _DataContentT
@@ -6305,7 +6442,9 @@ class InstructionCapabilityPart(CapabilityPart, _register=False):
     #> budget.requests_left
     ```
 
-    It takes no class arguments besides `namespace` and `name`.
+    It takes no class arguments besides `namespace`, `name` and `compaction_survival`, as described on
+    [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]. A kind that declares `compaction_survival` can't have
+    `'request'`-scoped parts.
     """
 
     if TYPE_CHECKING:
@@ -6376,7 +6515,23 @@ class _CapabilityInstructionPart(InstructionCapabilityPart, namespace='pydantic_
     """A `SystemPromptPart` a capability with less than `'operator'` authority enqueued, downgraded to that authority.
 
     `ctx.enqueue` turns such a capability's system prompt into this, so it can't reach the model in the application's
-    voice.
+    voice. `sanitize_messages` turns a stored system prompt above its `max_authority` into this the same way.
+    """
+
+    dynamic_ref: str | None = None
+    """The [`dynamic_ref`][pydantic_ai.messages.SystemPromptPart.dynamic_ref] of the system prompt this was lowered from.
+
+    Lets [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] recognize a copy of the agent's own
+    dynamic system prompt that history carried back, and replace it rather than keep it as data.
+    """
+
+    forwarded: Annotated[bool, pydantic.Field(exclude_if=lambda forwarded: not forwarded)] = False
+    """Whether this is the system prompt of an agent that handed the conversation over, which
+    [`ReinjectSystemPrompt(forward_foreign_prompts=True)`][pydantic_ai.capabilities.ReinjectSystemPrompt.forward_foreign_prompts]
+    forwarded, rather than a client's that `sanitize_messages` lowered.
+
+    A later `ReinjectSystemPrompt` that doesn't forward foreign prompts removes it, as it removes the system prompt it
+    was lowered from. Left out of the serialized form when `False`.
     """
 
 
@@ -6388,6 +6543,46 @@ class _CapabilityInstructionsPart(InstructionCapabilityPart, namespace='pydantic
     [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] below `'operator'`, so the statement renders
     like any capability part at that authority.
     """
+
+
+_STORED_CONVERSATION: Final = 'stored conversation'
+"""The author a system prompt lowered to `'none'` is credited to: the notes name it as "the stored conversation"."""
+
+
+def _lowered_system_prompt(
+    part: SystemPromptPart, max_authority: Authority, position: str, *, forwarded: bool = False
+) -> _CapabilityInstructionPart:
+    """`part`, a stored system prompt, as framed data at `max_authority`, which is below `'operator'`.
+
+    The text isn't the application's: it rides on a part whose source has no more authority than `max_authority`, so
+    it renders by the usual rules for a capability part at that authority and never in the application's voice.
+    `position` says where `part` came from, such as `'sanitize:3:0'`: the message and part index in the history, or the
+    kind of caller. What it keeps of `part` is only what the model sees (its text and `scope`) and its `dynamic_ref`; its
+    `context_id`, which would let it replace the application's own context, and its `metadata` don't survive.
+    `forwarded` marks another agent's prompt that a handoff forwarded (see `_CapabilityInstructionPart.forwarded`).
+    """
+    assert max_authority != 'operator'
+    source: CapabilityPartSource = UserSource() if max_authority == 'user' else ModelSource(_STORED_CONVERSATION)
+    # Derived from where the prompt sits and what lowered it, never from its text: sanitizing the same history twice, in
+    # a workflow replay say, gives equal parts, and a redaction of the text leaves nothing of it in the id.
+    digest = hashlib.sha256(f'{max_authority}\0{position}'.encode()).hexdigest()
+    return _CapabilityInstructionPart(
+        content=OperatorText(part.content),
+        source=source,
+        scope=part.scope,
+        dynamic_ref=part.dynamic_ref,
+        timestamp=part.timestamp,
+        record_id=f'{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}',
+        forwarded=forwarded,
+    )
+
+
+def _is_lowered_system_prompt(part: ModelRequestPart) -> TypeGuard[_CapabilityInstructionPart]:
+    """Whether `part` is a stored system prompt that `sanitize_messages` lowered, not one a capability enqueued."""
+    return isinstance(part, _CapabilityInstructionPart) and (
+        isinstance(part.source, UserSource)
+        or (isinstance(part.source, ModelSource) and part.source.author == _STORED_CONVERSATION)
+    )
 
 
 _UNSOURCED: Final = CapabilitySource('', authority='none')
@@ -6437,6 +6632,19 @@ class _StateContentPart(CapabilityPart, _register=False):
         self._lower_to_text_origin(self.content)
 
 
+PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
+"""Where a pending message lands when it's delivered into the request being prepared.
+
+- `'append'`: after what the history already holds: as its own messages, or, for content enqueued during a tool
+    call, right after that call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart].
+- `'before_prompt'`: inside the request being sent, right before its
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], so context the model should read first comes before the
+    user's question. When that request holds no user prompt, it lands as `'append'` would put it. Only for
+    [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart] kinds, and a
+    [`StatePart`][pydantic_ai.messages.StatePart].
+"""
+
+
 @dataclass(repr=False, kw_only=True)
 class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='state'):
     """The current value of one piece of state the model sees, such as the state of the UI the user is looking at.
@@ -6479,9 +6687,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         description: str | None = None,
         note: str | None = None,
         attributes: Sequence[str] | None = None,
+        compaction_survival: CompactionSurvival | None = None,
         _register: bool = True,
         **kwargs: Any,
     ) -> None:
+        if compaction_survival is not None:
+            raise UserError(
+                f'`StatePart` subclass {cls.__qualname__} declares `compaction_survival`, which state needs no policy '
+                'for: the framework states the current value of every key again after a compaction on its own.'
+            )
         if tag is not None:
             raise UserError(
                 f'`StatePart` subclass {cls.__qualname__} declares a `tag`, which a statement of state is never framed '
@@ -6554,6 +6768,20 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     the model is sent only the latest statement of the key, in the place it was recorded, and the earlier ones are left
     off the request. That moves the cache from the first statement it leaves off, so use it for a value where the history
     itself would mislead the model or leak something.
+    """
+
+    placement: PendingMessagePlacement = 'before_prompt'
+    """Where in its request the statement is recorded, when the request has a user prompt.
+
+    `'before_prompt'` records it right before the user's prompt, after the instructions and system prompt the request
+    opens with, so the model reads what's current before the question it answers. `'append'` records it at the end of
+    the request, after the prompt: the values of [`ctx.enqueue`][pydantic_ai.tools.RunContext.enqueue]'s
+    `placement`. It applies to the statements Pydantic AI records from
+    [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state] and the `state` decorators. A statement you
+    enqueue yourself lands where `ctx.enqueue`'s own `placement` puts it, as any enqueued content does, so pass
+    `placement='before_prompt'` there to have it read before the prompt. A request without a user prompt, such as one
+    carrying tool results, gets it at its end either way. Where it's recorded is where it stays in history, so either
+    one leaves the prompt cache alone.
     """
 
     withdrawn: bool = False
@@ -8057,7 +8285,8 @@ def repair_messages(messages: Sequence[ModelMessage], *, repair_last_response: b
 def sanitize_messages(
     messages: Sequence[ModelMessage],
     *,
-    strip_system_prompts: bool = True,
+    max_authority: Literal['operator', 'user'] | None = None,
+    strip_system_prompts: bool | None = None,
     strip_instructions: bool = True,
     strip_compaction_parts: bool = False,
     allowed_file_url_schemes: Collection[str] = ('http', 'https'),
@@ -8073,27 +8302,39 @@ def sanitize_messages(
     client-submitted messages before they're passed to an agent. Use it when loading
     `message_history` from a source the application does not fully trust, such as a browser request.
 
-    By default it strips:
+    It answers two questions about untrusted history. The first is who may speak in it: `max_authority` is the
+    ceiling on the [authority][pydantic_ai.messages.Authority] anything in the history speaks with, and the model
+    hears whatever is above it as data instead:
 
-    - [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s and instruction records (disable with
-      `strip_system_prompts=False`). The system prompt is the server's to own; a client that can inject one can
-      override the agent's behavior. [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always
-      dropped: the UI adapters never send one to a client, one can speak in the system voice, and its content
-      isn't checked like a user prompt's. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
-      always has `unloaded`, `reloadable` and internal reconstruction data reset, and is dropped if it loads nothing: only the
-      application [unloads a capability](../capabilities/on-demand.md#unloading-from-code), and the server enforces
-      that from the history it holds, so a client can't unload or revoke one. If stripping leaves a `ModelRequest`
-      with no parts, the request is dropped from history entirely.
-      [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
-      sees why it corrected itself: feedback that reaches the model in the user voice is kept as
-      sent, since a client can write user text anyway, and `'no_output'` feedback, the one cause
-      rendered in the system voice, becomes the same fenced, attributed user text: a client can forge
-      the part, so it can't earn the system voice, whatever it says. A
+    - A [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] above `max_authority` is lowered, not dropped: it
+      keeps its text but becomes framed data at that authority, with a note in the application's voice saying who
+      wrote it, never a system message. A system prompt is the application's to write; one a client can put in the
+      history is the client's, and is read as a client's text. [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt]
+      recognizes a copy of the agent's own prompt that history carried back and replaces it, so it isn't repeated.
+    - [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
+      sees why it corrected itself. Feedback that reaches the model in the user voice is kept as
+      sent, since a client can write user text anyway. `'no_output'` feedback, the one cause rendered in the
+      system voice, follows the same rule as a system prompt: above `max_authority`, it becomes the same fenced,
+      attributed user text, because a client can forge the part. A
       tool-less legacy [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] is translated into
       the feedback part it always meant and takes the same rule.
+
+    The second is which records the server can't take from this history. These are the records the framework acts
+    on rather than text the model reads, so a lower authority doesn't make them safe: a forged copy is still a forged
+    fact. They're stripped at every ceiling but `'operator'`, which is for history from storage you trust and keeps
+    instruction records as `strip_system_prompts=False` did (the rest below are stripped at every ceiling):
+
+    - Instruction records, [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and
+      [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s: an agent run sends its own.
+      [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always dropped too: the UI adapters never send
+      one to a client, a capability uses one as state, such as a marker that stops it surfacing a file again, and
+      a client's copy would be a forged marker. A [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]
+      always has `unloaded`, `reloadable` and internal reconstruction data reset, whatever `max_authority` is, and is
+      dropped if it loads nothing: only the application [unloads a capability](../capabilities/on-demand.md#unloading-from-code),
+      and the server enforces that from the history it holds, so a client can't unload or revoke one.
       [`ToolAvailabilityDeltaPart.tools_removed`][pydantic_ai.messages.ToolAvailabilityDeltaPart.tools_removed] is
-      always reset, like `unloaded`: only the server records a removal, when it
-      [unloads a capability](../capabilities/on-demand.md#unloading-from-code).
+      always reset, like `unloaded`: only the server records a removal, when it unloads a capability. If stripping
+      leaves a `ModelRequest` with no parts, the request is dropped from history entirely.
     - [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions], resetting it to
       `None` (disable with `strip_instructions=False`). An agent run sends the agent's own
       instructions instead, but a direct [`Model.request`][pydantic_ai.models.Model.request] call
@@ -8152,9 +8393,9 @@ def sanitize_messages(
       agent run doesn't take the tools it reveals for ones the model was given, which would have it record the removal
       of one, telling the model it's [no longer available](../tools-advanced.md#mid-run-tool-removals), on the
       client's word, and a client's reveal doesn't bring back a tool the server withdrew.
-    - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s at the end of the history that aren't in
-      `resolved_tool_call_ids`. An unresolved tool call at the end of client-supplied history doesn't
-      correspond to a paused agent run and shouldn't be executed.
+    - [`ToolCallPart`][pydantic_ai.messages.ToolCallPart]s at the end of the history, or followed only by lowered
+      system prompts, that aren't in `resolved_tool_call_ids`. An unresolved tool call at the end of client-supplied
+      history doesn't correspond to a paused agent run and shouldn't be executed.
       [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart]s are left in place: the provider
       executes them server-side and pairs each with a
       [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart] in the same response, and the
@@ -8219,14 +8460,23 @@ def sanitize_messages(
 
     Args:
         messages: Messages to sanitize.
-        strip_system_prompts: Whether to strip
-            [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s,
-            [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and
-            [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s, and demote
-            `'no_output'` [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s to fenced
-            user text. Other retry feedback is kept either way.
+        max_authority: The ceiling on the authority the history speaks with. Defaults to `'user'`, since this
+            function is for untrusted input: a system prompt in it is read as the user's text. Pass `'operator'` for
+            history from a store you trust, which leaves system prompts, instruction records and `'no_output'`
+            feedback as they are, exactly as `strip_system_prompts=False` did; a `'none'` ceiling isn't offered yet.
+            A run with `message_history` never adds the agent's configured `system_prompt`, with or without lowered
+            prompts in it, so pass [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] to have it
+            added.
+        strip_system_prompts: Deprecated, use `max_authority`; passing both raises `UserError`. `True` drops
+            [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s and instruction records and demotes
+            every `'no_output'` [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] to fenced user text,
+            as it did before `max_authority`; `False` keeps system prompts, instruction records and `'no_output'`
+            feedback as they are.
         strip_instructions: Whether to reset
-            [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions] to `None`.
+            [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions] to `None`. Turning it off
+            keeps instructions that a direct model call sends in the application's voice, so pass it with
+            `max_authority='operator'`: with `'user'` it raises a [`UserError`][pydantic_ai.exceptions.UserError], and
+            without `max_authority` it still keeps them, with a warning.
         strip_compaction_parts: Whether to drop
             [`CompactionPart`][pydantic_ai.messages.CompactionPart]s entirely. Off by default, for
             when the untrusted input is the entire conversation; pass `True` when the sanitized
@@ -8251,10 +8501,46 @@ def sanitize_messages(
             Use this for human-in-the-loop resumption when matching tool results are being submitted
             with the same request.
     """
+    if max_authority not in (None, 'operator', 'user'):
+        raise UserError(
+            f"`max_authority` is 'operator' or 'user', not {max_authority!r}: a `'none'` ceiling isn't offered yet."
+        )
+    if not strip_instructions:
+        if max_authority == 'user':
+            raise UserError(
+                "`strip_instructions=False` keeps a request's `instructions`, which a model call without "
+                "`instruction_parts` sends in the application's voice, so it needs `max_authority='operator'`. With a "
+                "ceiling of `'user'`, leave `strip_instructions` on and supply trusted instructions separately: an agent "
+                'run sends its own.'
+            )
+        if max_authority is None and strip_system_prompts is None:
+            warnings.warn(
+                "`strip_instructions=False` keeps the request instructions of the submitted messages at the application's "
+                "authority, though the messages aren't trusted. Pass `max_authority='operator'` to keep them knowingly, "
+                'or leave `strip_instructions` on.',
+                UserWarning,
+                stacklevel=2,
+            )
+    if strip_system_prompts is not None:
+        if max_authority is not None:
+            raise UserError(
+                'Pass `max_authority` or the deprecated `strip_system_prompts`, not both: the ceiling would '
+                'contradict the older option.'
+            )
+        # TODO(v3): remove `strip_system_prompts`
+        warnings.warn(
+            '`strip_system_prompts` is deprecated; use `max_authority` instead: it lowers a system prompt above the '
+            "ceiling to framed data rather than dropping it. `max_authority='operator'` keeps system prompts as they are.",
+            PydanticAIDeprecationWarning,
+            stacklevel=2,
+        )
+        # A truthy value such as `1` has always meant `True`, and the checks below compare by identity.
+        strip_system_prompts = bool(strip_system_prompts)
     if strip_compaction_parts:
         messages = _drop_compaction_parts(messages)
     sanitized, _ = _sanitize_messages(
         messages,
+        max_authority=max_authority or 'user',
         strip_system_prompts=strip_system_prompts,
         strip_instructions=strip_instructions,
         allowed_file_url_schemes=allowed_file_url_schemes,
@@ -8270,7 +8556,8 @@ def sanitize_messages(
 def _sanitize_messages(
     messages: Sequence[ModelMessage],
     *,
-    strip_system_prompts: bool,
+    max_authority: Authority,
+    strip_system_prompts: bool | None,
     strip_instructions: bool,
     allowed_file_url_schemes: Collection[str],
     allowed_file_url_force_download: Collection[ForceDownloadMode],
@@ -8286,6 +8573,7 @@ def _sanitize_messages(
     the public function that called this one.
     """
     context = _SanitizeMessagesContext(
+        max_authority=max_authority,
         strip_system_prompts=strip_system_prompts,
         strip_instructions=strip_instructions,
         allowed_schemes={scheme.lower() for scheme in allowed_file_url_schemes},
@@ -8300,7 +8588,7 @@ def _sanitize_messages(
     sources: list[int] = []
     for index, message in enumerate(messages):
         if isinstance(message, ModelRequest):
-            new_message = _sanitize_request(context, message)
+            new_message = _sanitize_request(context, message, index)
         elif isinstance(message, ModelResponse):
             new_message = _sanitize_response(context, message)
         else:
@@ -8310,9 +8598,7 @@ def _sanitize_messages(
             sources.append(index)
     # This must stay the last step that drops or merges messages, here and in every caller: it can only
     # check the end of the history once that end is final. See `_strip_dangling_tail_tool_calls`.
-    _strip_dangling_tail_tool_calls(sanitized, resolved_ids, context.dangling_tool_call_names)
-    # Stripping only drops or rewrites messages at the end, so the remaining sources still line up.
-    del sources[len(sanitized) :]
+    _strip_dangling_tail_tool_calls(sanitized, sources, resolved_ids, context.dangling_tool_call_names)
     _warn_sanitized(context)
     return sanitized, sources
 
@@ -8321,7 +8607,8 @@ def _sanitize_messages(
 class _SanitizeMessagesContext:
     """The options of one `_sanitize_messages` call, and what it dropped or reset, for its warnings."""
 
-    strip_system_prompts: bool
+    max_authority: Authority
+    strip_system_prompts: bool | None
     strip_instructions: bool
     allowed_schemes: set[str]
     allowed_force_download: set[ForceDownloadMode]
@@ -8330,6 +8617,7 @@ class _SanitizeMessagesContext:
     strip_provider_part_state: bool
 
     stripped_system_prompt: bool = False
+    lowered_system_prompt: bool = False
     dropped_capability_part: bool = False
     disallowed_url_schemes: set[str] = field(default_factory=set[str])
     reset_force_download_values: set[ForceDownloadMode] = field(default_factory=set[ForceDownloadMode])
@@ -8340,11 +8628,20 @@ class _SanitizeMessagesContext:
     dangling_tool_call_names: list[str] = field(default_factory=list[str])
 
 
-def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) -> ModelRequest | None:
+def _sanitize_request(
+    context: _SanitizeMessagesContext, message: ModelRequest, message_index: int
+) -> ModelRequest | None:
     parts = [_without_reserved_return_metadata(part) for part in message.parts]
     stripped_return_metadata = any(part is not original for part, original in zip(parts, message.parts))
-    new_request_parts, request_stripped_system_prompt, request_dropped_capability_part = _sanitize_request_parts(
+    (
+        new_request_parts,
+        request_stripped_system_prompt,
+        request_lowered_system_prompt,
+        request_dropped_capability_part,
+    ) = _sanitize_request_parts(
         parts,
+        message_index=message_index,
+        max_authority=context.max_authority,
         strip_system_prompts=context.strip_system_prompts,
         allowed_file_url_schemes=context.allowed_schemes,
         allowed_file_url_force_download=context.allowed_force_download,
@@ -8356,6 +8653,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
         stripped_text_metadata=context.stripped_text_metadata,
     )
     context.stripped_system_prompt = context.stripped_system_prompt or request_stripped_system_prompt
+    context.lowered_system_prompt = context.lowered_system_prompt or request_lowered_system_prompt
     context.dropped_capability_part = context.dropped_capability_part or request_dropped_capability_part
     if not new_request_parts:
         # Drop the request entirely so we don't leave an empty `ModelRequest(parts=[])` in history.
@@ -8422,10 +8720,20 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
 
     if context.stripped_system_prompt:
         warnings.warn(
-            'Parts carrying the system voice were stripped from the client-submitted messages: system '
-            'prompts and instruction records, which a client can forge as easily as a round-trip brings '
-            'them back. Pass `strip_system_prompts=False` only when the client is trusted to own the '
-            "system prompt, or set `manage_system_prompt='client'` on a UI adapter.",
+            'Parts carrying the system voice were stripped from the client-submitted messages: '
+            f'{"system prompts and instruction records" if context.strip_system_prompts else "instruction records"}, '
+            'which a client can forge as easily as a round-trip brings them back.',
+            UserWarning,
+            stacklevel=4,
+        )
+
+    if context.lowered_system_prompt:
+        warnings.warn(
+            f'System prompts in the client-submitted messages were lowered to {context.max_authority!r} '
+            "authority: they reach the model as framed data, not in the application's voice, because a client "
+            "can write a system prompt as easily as a user message. A copy of the agent's own system prompt that "
+            'the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass '
+            "`max_authority='operator'` only when the history comes from storage the application trusts.",
             UserWarning,
             stacklevel=4,
         )
@@ -8604,17 +8912,22 @@ def _holds_only_framework_marks(namespace: object) -> bool:
 
 def _strip_dangling_tail_tool_calls(
     sanitized: list[ModelMessage],
+    sources: list[int],
     resolved_tool_call_ids: set[str],
     dangling_names: list[str],
 ) -> None:
     """Strip unresolved (dangling) tool calls from the surviving tail of already-sanitized history.
 
     The tail is only known once empty messages have been dropped: a trailing `ModelRequest` that
-    sanitized to empty (e.g. a client-supplied system prompt) is gone, which can re-expose an earlier
+    sanitized to empty is gone, which can re-expose an earlier
     [`ModelResponse`][pydantic_ai.messages.ModelResponse] whose tool calls a promptless run would
     dispatch directly. Anchoring on the pre-drop index would miss that re-exposed response. Walks
     back over trailing responses so several dropped messages can't hide a dangling call, keeping
     calls in `resolved_tool_call_ids` so a same-request human-in-the-loop resume still works.
+
+    A trailing request that holds only system prompts lowered to framed data is walked past too: it answers no call,
+    and [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] removes a lowered copy of the agent's
+    own prompt, which would bring the call back to the end.
 
     Only user-executed `ToolCallPart`s are stripped;
     [`NativeToolCallPart`][pydantic_ai.messages.NativeToolCallPart]s are left in place since the
@@ -8622,22 +8935,54 @@ def _strip_dangling_tail_tool_calls(
     [`NativeToolReturnPart`][pydantic_ai.messages.NativeToolReturnPart]) and the agent loop never
     dispatches them.
 
-    Mutates `sanitized` (dropping/rewriting trailing responses) and appends stripped tool names to
-    `dangling_names` in place.
+    Mutates `sanitized` (dropping/rewriting trailing responses) and the `sources` lined up with it, and appends
+    stripped tool names to `dangling_names` in place. The responses to drop are marked on the walk and dropped in one
+    pass after it, so a tail alternating them with lowered prompts is stripped in linear time.
     """
-    while sanitized and isinstance(tail := sanitized[-1], ModelResponse):
-        kept_parts: list[ModelResponsePart] = []
-        for part in tail.parts:
-            if isinstance(part, ToolCallPart) and part.tool_call_id not in resolved_tool_call_ids:
-                dangling_names.append(part.tool_name)
-            else:
-                kept_parts.append(part)
+    dropped = _strip_tail_responses(sanitized, resolved_tool_call_ids, dangling_names)
+    if dropped:
+        sanitized[:] = [message for index, message in enumerate(sanitized) if index not in dropped]
+        sources[:] = [source for index, source in enumerate(sources) if index not in dropped]
+
+
+def _strip_tail_responses(
+    sanitized: list[ModelMessage], resolved_tool_call_ids: set[str], dangling_names: list[str]
+) -> set[int]:
+    """Strip unresolved tool calls from the tail of `sanitized`, returning the indices of the responses left empty.
+
+    A response keeping other parts is rewritten in place. One left empty is only marked, for the caller to drop.
+    """
+    dropped: set[int] = set()
+    for index in range(len(sanitized) - 1, -1, -1):
+        tail = sanitized[index]
+        if isinstance(tail, ModelRequest):
+            if all(_is_lowered_system_prompt(part) for part in tail.parts):
+                continue
+            break
+        kept_parts = _without_unresolved_tool_calls(tail, resolved_tool_call_ids, dangling_names)
         if len(kept_parts) == len(tail.parts):
             break
         if kept_parts:
-            sanitized[-1] = _sanitized_response_keeping(tail, kept_parts)
+            sanitized[index] = _sanitized_response_keeping(tail, kept_parts)
             break
-        sanitized.pop()
+        dropped.add(index)
+    return dropped
+
+
+def _without_unresolved_tool_calls(
+    response: ModelResponse, resolved_tool_call_ids: set[str], dangling_names: list[str]
+) -> list[ModelResponsePart]:
+    """The parts of `response` without its tool calls that aren't in `resolved_tool_call_ids`.
+
+    Each dropped tool call's name is appended to `dangling_names`.
+    """
+    kept_parts: list[ModelResponsePart] = []
+    for part in response.parts:
+        if isinstance(part, ToolCallPart) and part.tool_call_id not in resolved_tool_call_ids:
+            dangling_names.append(part.tool_name)
+        else:
+            kept_parts.append(part)
+    return kept_parts
 
 
 def _sanitized_response_keeping(response: ModelResponse, parts: list[ModelResponsePart]) -> ModelResponse:
@@ -8676,7 +9021,9 @@ def _client_safe_retry_feedback(part: ModelRequestPart) -> ModelRequestPart:
 def _sanitize_request_parts(
     parts: Sequence[ModelRequestPart],
     *,
-    strip_system_prompts: bool,
+    message_index: int,
+    max_authority: Authority,
+    strip_system_prompts: bool | None,
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
@@ -8685,7 +9032,7 @@ def _sanitize_request_parts(
     dropped_uploaded_file_providers: set[str],
     dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
-) -> tuple[list[ModelRequestPart], bool, bool]:
+) -> tuple[list[ModelRequestPart], bool, bool, bool]:
     """Sanitize the parts of an untrusted [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
     `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
@@ -8693,17 +9040,23 @@ def _sanitize_request_parts(
     values, and dropped uploaded file providers and provider file URLs encountered, and `stripped_text_metadata` with
     the user prompt [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
     return ones whose reserved `__pydantic_ai__` metadata key was dropped. Returns the kept parts, whether any part
-    carrying the system voice ([`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction part) was
-    stripped, and whether a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept,
-    in a form that can't carry client-written system text; see `_client_safe_retry_feedback`.
+    carrying the system voice (a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction record)
+    was stripped, whether a [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] was lowered to `max_authority`,
+    and whether a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept, in a form
+    that can't carry client-written system text; see `_client_safe_retry_feedback`.
+
+    `strip_system_prompts` is the deprecated option: `True` drops system prompts and instruction records, `False`
+    keeps them, and `None` lowers system prompts above `max_authority` and drops instruction records, which are
+    facts the framework acts on.
     """
     # Imported here: `_deferred_capabilities` imports this module.
     from ._deferred_capabilities import without_tool_removals
 
     stripped_system_prompt = False
+    lowered_system_prompt = False
     dropped_capability_part = False
     new_parts: list[ModelRequestPart] = []
-    for part in parts:
+    for part_index, part in enumerate(parts):
         # The UI adapters never send a capability part to a client, so one a client sends is forged: it could speak
         # in the system voice, or carry file references the checks below don't reach. Dropped whatever the setting.
         if isinstance(part, CapabilityPart):
@@ -8713,11 +9066,13 @@ def _sanitize_request_parts(
             continue
         # Like an unload, a tool removal is the server's record of one, whatever the client may say in the system voice.
         part = without_tool_removals(part)
-        if strip_system_prompts and isinstance(part, SystemPromptPart | InstructionDeltaPart | InstructionBaselinePart):
+        part, lowered = _bounded_system_voice(
+            part, max_authority, strip_system_prompts, f'sanitize:{message_index}:{part_index}'
+        )
+        if part is None:
             stripped_system_prompt = True
             continue
-        if strip_system_prompts:
-            part = _client_safe_retry_feedback(part)
+        lowered_system_prompt = lowered_system_prompt or lowered
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
             filtered_content = _filter_user_content(
                 part.content,
@@ -8747,7 +9102,33 @@ def _sanitize_request_parts(
             )
         else:
             new_parts.append(part)
-    return new_parts, stripped_system_prompt, dropped_capability_part
+    return new_parts, stripped_system_prompt, lowered_system_prompt, dropped_capability_part
+
+
+def _bounded_system_voice(
+    part: ModelRequestPart, max_authority: Authority, strip_system_prompts: bool | None, position: str
+) -> tuple[ModelRequestPart | None, bool]:
+    """`part` as an untrusted history may keep it, and whether that lowered it; `None` if it's stripped.
+
+    What speaks in the system voice is capped at `max_authority`: a system prompt above it is lowered, and `'no_output'`
+    feedback becomes fenced user text. An instruction record is a fact the framework acts on, which a ceiling below
+    `'operator'` doesn't make safe, so it's stripped there. `strip_system_prompts` is the deprecated option: `True`
+    drops system prompts too, and `False` keeps everything as it is.
+    """
+    if isinstance(part, InstructionDeltaPart | InstructionBaselinePart):
+        # The trusted ceiling and the deprecated `False` keep them: nothing is stripped that `False` kept.
+        keep = strip_system_prompts is False or (strip_system_prompts is None and max_authority == 'operator')
+        return (part, False) if keep else (None, False)
+    if isinstance(part, SystemPromptPart):
+        if strip_system_prompts is True:
+            return None, False
+        if strip_system_prompts is False or max_authority == 'operator':
+            return part, False
+        return _lowered_system_prompt(part, max_authority, position), True
+    # `'no_output'` is the one retry cause that speaks in the system voice, so it's capped like a system prompt.
+    if strip_system_prompts is True or (strip_system_prompts is None and max_authority != 'operator'):
+        return _client_safe_retry_feedback(part), False
+    return part, False
 
 
 def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:

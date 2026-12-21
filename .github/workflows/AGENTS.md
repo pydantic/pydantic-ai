@@ -123,8 +123,10 @@ the labelling jobs and `PR Review Checks` skip it. After each Dependabot push, a
 and reapplies `trusted:ci-run`. Until then the head has no `PR Review Checks` status.
 
 The review and report labels check their own sender instead. `douwebot`,
-`douwebot:review-agent-config`, `trigger:docs-preview` and `trigger:ci-duration-report` each require
-the sender's `write` or `admin` permission. The triage role, below write, can apply labels.
+`douwebot:review-agent-config`, `trigger:docs-preview`, `trigger:ci-duration-report` and
+`trigger:latest-versions` each require the sender's `write` or `admin` permission. The triage role,
+below write, can apply labels. `latest-versions-canary-pr.yml` handles `trigger:latest-versions` with
+`contents: read` only, so it leaves the label on the PR.
 
 ## A douwebot review of a PR that changes `bots.yml` uses that PR's `bots.yml`
 
@@ -314,8 +316,9 @@ window. An exemption lets a release that is hours old into the lock, and from th
     Removing or tightening an exemption does not trigger it. A bare date counts as its latest possible instant on the
     new side and its earliest on the old one, because uv reads it in the machine's time zone.
   - **A cutoff the gate cannot order.** It counts as later. That includes every spelling uv rejects (a capitalized or
-    misordered unit, a leading space, an ISO week date), because uv then ignores the whole `[tool.uv]` table. A changed
-    file that does not parse fails this gate only, and the job.
+    misordered unit, a leading space, an ISO week date) and every value of a type uv rejects (a number, a list, a
+    table), because uv then ignores the whole `[tool.uv]` table. A changed file that does not parse fails this gate
+    only, and the job.
   - **Where uv looks.** uv takes `uv.toml` over `pyproject.toml`, skips a `pyproject.toml` with no `[tool.uv]` and reads
     the nearest parent directory's file, so a nested project that gains a `[tool.uv]` table of its own stops
     inheriting the parent's cutoffs; the gate compares what each directory inherits. A workspace member keeps no
@@ -378,9 +381,7 @@ window. An exemption lets a release that is hours old into the lock, and from th
   files are guarded only by the `Gate: .github changes by a maintainer` one-maintainer rule, like every gate here.
   Main judges every pull request with main's copy of the gate, so a change to the gate takes effect only after it
   merges.
-- **Rollout.** The `main` ruleset does not require this context yet. A repository admin adds it to the required checks,
-  from the `pydantic-ai-review-gates` app, only once this gate is live on `main`: required earlier, every PR blocks on
-  a status nothing posts.
+- **Rollout.** The `main` ruleset requires this context, posted by the `pydantic-ai-review-gates` app.
 
 `Gate: clean douwebot approval` requires a clean douwebot approval for M/L/XL.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
@@ -910,8 +911,8 @@ The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and o
 it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-integration` and
 `harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
 that `latest-versions-canary-tag.yml` runs on tags. Those two reusable workflows read it wherever
-they run, so it also moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
-`latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
+they run, so it also moves the build that `pax-bleeding.yml` publishes, the scheduled canary of
+`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. A fork or other copy sets it when GitHub's standard runners
 are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
 job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
 `all-extras` uv cache (see below), and `ubuntu-latest` for the rest.

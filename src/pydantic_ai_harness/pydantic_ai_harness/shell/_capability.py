@@ -109,7 +109,7 @@ class Shell(AbstractCapability[AgentDepsT]):
     """
 
     denied_operators: Sequence[str] = field(default_factory=list[str])
-    """Shell operators that are blocked (e.g. '>', '>>', '|' for restrictive mode)."""
+    """Shell operators that are blocked (e.g. '>', '>>', '|' for restrictive mode). Empty entries are ignored."""
 
     default_timeout: float = 30.0
     """Default timeout in seconds for command execution."""
@@ -226,7 +226,7 @@ class Shell(AbstractCapability[AgentDepsT]):
             run = copy.copy(self)
             run._loaded_working_directory = LoadedWorkingDirectory()
             return run
-        return CombinedCapability([self, AnnounceWorkingDirectory()])
+        return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
         """Name the working directory in the loaded block, unless an always-on announcer already does.

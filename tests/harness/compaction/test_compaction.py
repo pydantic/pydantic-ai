@@ -58,6 +58,7 @@ from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilitySource,
     CompactionPart,
+    CompactionSurvival,
     DataCapabilityPart,
     FilePart,
     ImageUrl,
@@ -163,7 +164,7 @@ from pydantic_ai_harness.compaction._summary import (
     is_summary_part,
     summary_request,
 )
-from pydantic_ai_harness.memory import InMemoryMemoryStore
+from pydantic_ai_harness.memory import InMemoryMemoryStore, MemorySnapshotPart
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
@@ -6022,6 +6023,108 @@ class TestPinsSurviveStrategies:
         messages: list[ModelMessage] = [_pinned_msg('PINNED STATE'), _assistant('y' * 40)]
         result = await clamp.compact(messages, _make_ctx())
         assert any(is_pinned(p) for m in result if isinstance(m, ModelRequest) for p in m.parts)
+
+
+@dataclass(kw_only=True)
+class _BoardPart(
+    DataCapabilityPart[str],
+    namespace='test_pinning',
+    name='board',
+    tag='pinning_board',
+    compaction_survival=CompactionSurvival(keep_latest_by=('board_id',)),
+):
+    board_id: str
+
+
+def _boards(messages: list[ModelMessage]) -> list[str]:
+    return [
+        f'{part.board_id}: {part.content}'
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, _BoardPart)
+    ]
+
+
+class TestSurvivingPartsArePinned:
+    """The harness strategies keep the latest part of each key of a kind with `compaction_survival`, as they keep a pin."""
+
+    @pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
+    async def test_the_latest_part_of_each_key_is_kept_once_after_the_compaction(self, strategy: str) -> None:
+        compaction: AbstractCapability[None] = (
+            SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+            if strategy == 'sliding_window'
+            else SummarizingCompaction(model=_recording_summarizer([]), keep_messages=1)
+        )
+        history: list[ModelMessage] = [
+            ModelRequest(
+                parts=[UserPromptPart('start'), _BoardPart(board_id='a', content='a1', source=ModelSource('model'))]
+            ),
+            _assistant('x'),
+            ModelRequest(
+                parts=[
+                    _BoardPart(board_id='a', content='a2', source=ModelSource('model')),
+                    _BoardPart(board_id='b', content='b1', source=ModelSource('model')),
+                ]
+            ),
+            _assistant('y'),
+            _user('go'),
+        ]
+
+        # The strategy's own output, before core adds surviving parts again, so this fails if the strategy drops them.
+        result = await handled(compaction, history)
+
+        # The superseded `a1` is dropped, and the latest of each key is kept right after the compaction part.
+        assert _boards(result) == ['a: a2', 'b: b1']
+        assert [len(_boards([message])) for message in result] == [0, 2, 0]
+        assert isinstance(result[0], ModelRequest) and isinstance(result[0].parts[0], CompactionPart)
+
+    @pytest.mark.parametrize('legacy', [False, True])
+    async def test_the_latest_part_is_the_one_created_last_not_the_one_found_last(self, legacy: bool) -> None:
+        """A part core added again after a compaction goes ahead of an older one of its key that the compaction kept.
+
+        The strategies pick the latest by the same rule as core, so they don't keep the older one too.
+        """
+        older = MemorySnapshotPart(content='- older', source=ModelSource('model'), scope_hash='s', memory_id='')
+        if legacy:
+            older = dataclasses.replace(older, compaction_survival=None)
+        newer = MemorySnapshotPart(content='- newer', source=ModelSource('model'), scope_hash='s', memory_id='')
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[newer]),
+            ModelRequest(parts=[UserPromptPart('start'), older]),
+            _assistant('x'),
+            _user('go'),
+        ]
+        history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+
+        result = await compacted(SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False), history)
+
+        assert [
+            part.content for message in result for part in message.parts if isinstance(part, MemorySnapshotPart)
+        ] == ['- newer']
+
+    async def test_a_memory_snapshot_stored_without_a_policy_is_still_kept(self) -> None:
+        """A snapshot an earlier release stored has no `compaction_survival`, so core doesn't keep it, but the strategies do.
+
+        Until a later snapshot of its scope and capability supersedes it.
+        """
+        sliding = SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+        stored = MemorySnapshotPart(
+            content='- stored', source=ModelSource('model'), scope_hash='s', memory_id='', compaction_survival=None
+        )
+        current = MemorySnapshotPart(content='- current', source=ModelSource('model'), scope_hash='s', memory_id='')
+        assert current.compaction_survival is not None
+        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('start'), stored]), _assistant('x')]
+
+        kept = await compacted(sliding, [*history, _user('go')])
+        superseded = await compacted(sliding, [*history, ModelRequest(parts=[current]), _assistant('y'), _user('go')])
+
+        assert [part.content for message in kept for part in message.parts if isinstance(part, MemorySnapshotPart)] == [
+            '- stored'
+        ]
+        assert [
+            part.content for message in superseded for part in message.parts if isinstance(part, MemorySnapshotPart)
+        ] == ['- current']
 
 
 # ---------------------------------------------------------------------------

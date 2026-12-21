@@ -13,17 +13,22 @@ Core's compaction step calls `keep_loaded_state` once per attempt, after whichev
 compacted, a provider's included. A provider compacting inside a model request runs no hook, so preparing the next
 request calls it too. It's a no-op on a history it already recorded the loads in, and a plain function of messages
 and capability ids, so it runs workflow-side in a durable run.
+
+The same steps call `keep_surviving_parts`, which adds again the capability parts whose kind declares a survival
+policy (see `CompactionSurvival`) that the compaction dropped, in the same place.
 """
 
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 
 from pydantic_ai._deferred_capabilities import LoadExchanges, code_unloaded_capability_ids, code_unloaded_prepared_tools
 from pydantic_ai._instructions import loaded_instruction_id, restated_lowered_instructions
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
+    CapabilityPart,
     CompactionPart,
     InstructionDeltaPart,
     InstructionId,
@@ -412,6 +417,70 @@ def _anchored(
     if isinstance(part, InstructionDeltaPart) and part.content is None and part.id is not None:
         return [blocks.get(part.id)]
     return []
+
+
+def _created_order(part: CapabilityPart) -> tuple[datetime, str]:
+    """When *part* was created, for finding the latest: a naive `timestamp` a caller passed counts as UTC.
+
+    So a part with a naive one next to one with the default aware `now_utc()` compares, rather than raising.
+    """
+    timestamp = part.timestamp if part.timestamp.tzinfo is not None else part.timestamp.replace(tzinfo=UTC)
+    return timestamp, part.record_id
+
+
+def surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+    """The latest part per key of each capability part kind with `compaction_survival`, in the order they were found.
+
+    Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
+    The latest is the one created last: by `timestamp`, then by `record_id`, a UUIDv7 that orders the parts a process
+    created within one clock tick, and then the one found last. Not by position first: a part added again after a
+    compaction that kept an older one of its key goes ahead of that one.
+    """
+    latest: dict[tuple[str, tuple[object, ...]], CapabilityPart] = {}
+    for message in post_compaction_window(messages):
+        for part in message.parts:
+            if not isinstance(part, CapabilityPart) or (key := part._compaction_survival_key()) is None:  # pyright: ignore[reportPrivateUsage]
+                continue
+            if (found := latest.get(key)) is None or _created_order(part) >= _created_order(found):
+                # Moved to the end, so the parts keep the order their latest ones were found in.
+                latest.pop(key, None)
+                latest[key] = part
+    return list(latest.values())
+
+
+def keep_surviving_parts(
+    original: Sequence[ModelMessage],
+    compacted: list[ModelMessage],
+    *,
+    kept_from: int,
+    upcoming: Sequence[ModelMessage] = (),
+) -> list[ModelMessage]:
+    """Add again each capability part that must survive compaction that *compacted* dropped from *original*.
+
+    Such a part is the latest of its kind for its key, as its kind's `keep_latest_by` policy says, in *original*'s
+    post-compaction window. It's dropped when no capability part with its `record_id` is in *compacted*'s, and then
+    it's added again as stored, in a request of its own where the load records go. Unless *compacted*'s window already
+    holds a part of its key created as late or later, such as a fresher state or a redacted replacement a
+    `compact_history` hook wrote: that one supersedes it. So does one in *upcoming*, the messages on their way into
+    that window, such as what a tool enqueued for the request being prepared. A no-op when nothing was dropped,
+    including on its own result.
+    """
+    window = post_compaction_window(compacted)
+    kept = {part.record_id for message in window for part in message.parts if isinstance(part, CapabilityPart)}
+    newest = {part._compaction_survival_key(): part for part in surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
+    dropped = [
+        part
+        for part in surviving_parts(original)
+        if part.record_id not in kept
+        and not (
+            (superseding := newest.get(part._compaction_survival_key())) is not None  # pyright: ignore[reportPrivateUsage]
+            and _created_order(superseding) >= _created_order(part)
+        )
+    ]
+    if not dropped:
+        return compacted
+    index = _insert_index(compacted, kept_from)
+    return [*compacted[:index], ModelRequest(parts=[*dropped]), *compacted[index:]]
 
 
 def keep_lowered_instructions(
