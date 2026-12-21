@@ -32,7 +32,7 @@ from ..messages import (
 from ..native_tools import AbstractNativeTool
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
-from . import ModelRequestParameters
+from . import ModelRequestParameters, _is_framework_added  # pyright: ignore[reportPrivateUsage]
 from ._tool_choice import resolve_tool_choice
 
 try:
@@ -353,20 +353,32 @@ class _SystemTextPart(UserPromptPart):
     """A wrapped mid-conversation `SystemPromptPart` or framework note beside tool returns."""
 
 
-def _unprepared_trailing_is_tool_returns_and_system(messages: Sequence[ModelMessage]) -> bool:
-    """Whether the unprepared trailing `ModelRequest`(s) contain only tool returns and application-voice parts."""
+def _trailing_request_parts(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
+    """Parts of the trailing `ModelRequest`(s) after the last `ModelResponse`."""
     parts: list[ModelRequestPart] = []
     for message in reversed(messages):
         if isinstance(message, ModelResponse):
             break
         parts.extend(message.parts)
+    return parts
+
+
+def _is_system_text_part(part: ModelRequestPart) -> bool:
+    return isinstance(part, _SystemTextPart) or (isinstance(part, UserPromptPart) and _is_framework_added(part))
+
+
+def _unprepared_trailing_is_tool_returns_and_system(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the unprepared trailing `ModelRequest`(s) contain only tool returns and application-voice parts."""
+    parts = _trailing_request_parts(messages)
     return any(isinstance(part, ToolReturnPart) for part in parts) and all(
-        isinstance(part, ToolReturnPart | SystemPromptPart | InstructionDeltaPart | _SystemTextPart) for part in parts
+        isinstance(part, ToolReturnPart | SystemPromptPart | InstructionDeltaPart | _SystemTextPart)
+        or (isinstance(part, UserPromptPart) and _is_framework_added(part))
+        for part in parts
     )
 
 
 def _mark_trailing_system_text(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Tag wrapped string `UserPromptPart`s produced by `prepare_messages` in the trailing `ModelRequest`(s)."""
+    """Tag plain wrapped string `UserPromptPart`s produced by `prepare_messages`, preserving `_FrameworkAdded` parts."""
     result = list(messages)
     for index in range(len(result) - 1, -1, -1):
         message = result[index]
@@ -376,7 +388,7 @@ def _mark_trailing_system_text(messages: list[ModelMessage]) -> list[ModelMessag
             message,
             parts=[
                 _SystemTextPart(content=part.content, timestamp=part.timestamp)
-                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+                if type(part) is UserPromptPart and isinstance(part.content, str)
                 else part
                 for part in message.parts
             ],
@@ -385,17 +397,13 @@ def _mark_trailing_system_text(messages: list[ModelMessage]) -> list[ModelMessag
 
 
 def _midturn_system_text_count(messages: Sequence[ModelMessage]) -> int:
-    """Count of `_SystemTextPart` blocks when the trailing `ModelRequest`(s) carry only tool returns and them."""
-    parts: list[ModelRequestPart] = []
-    for message in reversed(messages):
-        if isinstance(message, ModelResponse):
-            break
-        parts.extend(message.parts)
+    """Count of system-voice text blocks when the trailing `ModelRequest`(s) carry only tool returns and them."""
+    parts = _trailing_request_parts(messages)
     if not any(isinstance(part, ToolReturnPart) for part in parts) or not all(
-        isinstance(part, ToolReturnPart | _SystemTextPart) for part in parts
+        isinstance(part, ToolReturnPart) or _is_system_text_part(part) for part in parts
     ):
         return 0
-    return sum(isinstance(part, _SystemTextPart) for part in parts)
+    return sum(_is_system_text_part(part) for part in parts)
 
 
 def _has_document(part: ToolReturnPart) -> bool:
