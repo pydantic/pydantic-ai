@@ -1388,6 +1388,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     node = await cap.before_node_run(run_ctx, node=node)
 
                 if self.is_model_request_node(node):
+                    stream_opened_at = len(graph_ctx.state.message_history)
                     try:
                         async with node.stream(graph_ctx) as stream:
                             # The result is handed out at the first attempt's final result, so no other attempt's stream
@@ -1441,7 +1442,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         # processed tool calls' request follows it there, including when the consumer raises,
                         # before `iter()` exits. Appending it in `_complete_streamed_run` would put it before the
                         # response. A no-op until the final result's stream completes them.
-                        self._append_final_requests(graph_ctx.state, final_requests)
+                        self._append_final_requests(graph_ctx.state, final_requests, stream_opened_at)
                 elif self.is_call_tools_node(node):
                     async with node.stream(agent_run.ctx) as stream:
                         # Drains after the handler, same as the `ModelRequestNode` branch above, so the
@@ -2456,14 +2457,16 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
     @staticmethod
     def _append_final_requests(
-        state: _agent_graph.GraphAgentState, final_requests: list[_messages.ModelRequest]
+        state: _agent_graph.GraphAgentState, final_requests: list[_messages.ModelRequest], stream_opened_at: int
     ) -> None:
         """Append the requests built from a streamed run's processed tool calls to the run's live history.
 
-        A request whose tool returns answer no tool call in the history is skipped, so a response a model
-        request hook kept from being committed leaves no orphan return behind. Kept out of `run_stream` to
-        stay under the cognitive complexity limit.
+        A request with a tool return whose call is not in the response this stream produced is skipped, so a
+        response a model request hook kept from being committed leaves no orphan return behind. Kept out of
+        `run_stream` to stay under the cognitive complexity limit.
         """
+        if not final_requests:
+            return
         returned = {
             part.tool_call_id
             for request in final_requests
@@ -2472,11 +2475,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         }
         called = {
             call.tool_call_id
-            for message in state.message_history
+            for message in state.message_history[stream_opened_at:]
             if isinstance(message, _messages.ModelResponse)
             for call in message.tool_calls
         }
-        if final_requests and not returned - called:
+        if not returned - called:
             state.appended_messages.append(state.message_history, *final_requests)
 
     def _retried_after_streaming(self, node: _agent_graph.AgentNode[Any, Any]) -> bool:

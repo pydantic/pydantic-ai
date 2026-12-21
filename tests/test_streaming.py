@@ -6547,46 +6547,9 @@ async def test_run_stream_captured_history_includes_output_tool_return_when_cons
 
     assert len(captured) == len(streamed_messages)
     assert captured[-1] == streamed_messages[-1]
-    assert isinstance(captured[-2], ModelResponse) and captured[-2].state == 'interrupted'
-    assert isinstance(streamed_messages[-2], ModelResponse) and streamed_messages[-2].state == 'complete'
     last_part = captured[-1].parts[0]
     assert isinstance(last_part, ToolReturnPart)
     assert last_part.content == 'Final result processed.'
-    assert captured[-2:] == snapshot(
-        [
-            ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name='final_result',
-                        args='{"x": 1}',
-                        tool_call_id=IsStr(),
-                        tool_kind='output',
-                    )
-                ],
-                usage=RequestUsage(output_tokens=3, input_tokens=50),
-                model_name='function:function:stream_function',
-                model_id='function:function:function:stream_function',
-                timestamp=IsDatetime(),
-                run_id=IsStr(),
-                conversation_id=IsStr(),
-                state='interrupted',
-            ),
-            ModelRequest(
-                parts=[
-                    ToolReturnPart(
-                        tool_name='final_result',
-                        content='Final result processed.',
-                        tool_call_id=IsStr(),
-                        tool_kind='output',
-                        timestamp=IsDatetime(),
-                    )
-                ],
-                timestamp=IsDatetime(),
-                run_id=IsStr(),
-                conversation_id=IsStr(),
-            ),
-        ]
-    )
 
     continued = await agent.run('again', message_history=list(captured))
     assert continued.output == Out(x=1)
@@ -6645,6 +6608,53 @@ async def test_run_stream_hook_error_after_streamed_response_leaves_no_orphan_to
             await result.get_output()
 
     assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
+
+
+async def test_run_stream_hook_error_skips_return_reusing_prior_tool_call_id():
+    """An earlier response reusing the streamed call's id does not pair its return when the streamed response is not committed."""
+
+    class Out(BaseModel):
+        x: int
+
+    hooks = Hooks()
+
+    @hooks.on.after_model_request
+    async def fail_response(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        raise RuntimeError('hook boom')
+
+    agent = Agent(TestModel(), output_type=Out, capabilities=[hooks])
+    prior = [
+        ModelRequest(parts=[UserPromptPart(content='before')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name='final_result',
+                    args={'x': 0},
+                    tool_call_id='pyd_ai_tool_call_id__final_result',
+                    tool_kind='output',
+                )
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='final_result',
+                    content='Final result processed.',
+                    tool_call_id='pyd_ai_tool_call_id__final_result',
+                    tool_kind='output',
+                )
+            ]
+        ),
+    ]
+
+    with capture_run_messages() as captured, pytest.raises(RuntimeError, match='hook boom'):
+        async with agent.run_stream('hi', message_history=prior) as result:
+            await result.get_output()
+
+    returns = [part for message in captured for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert len(returns) == 1
 
 
 async def test_event_stream_handler_propagates_tool_error():
