@@ -1267,7 +1267,7 @@ class _SqliteSearchIndex:
 
     async def read(self, query: Callable[[_IndexReader], T]) -> T:
         """Run `query` against the index in one read transaction, on a worker thread."""
-        return await self._in_worker(self._sync_read, query)
+        return await anyio.to_thread.run_sync(self._sync_read, query, limiter=self._workers)
 
     def _sync_read(self, query: Callable[[_IndexReader], T]) -> T:
         with self._connect() as conn, _transaction(conn, 'BEGIN'):
