@@ -674,6 +674,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
 
             all_chains = {**store.chains(), **configured_chains}
             keys = saved_key_names()
+            checked_accounts: dict[str, bool] = {}
             return [
                 name
                 for name in saved
@@ -685,6 +686,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     listed_accounts=listed_accounts,
                     chains=all_chains,
                     keys=keys,
+                    checked_accounts=checked_accounts,
                 )
             ]
 
