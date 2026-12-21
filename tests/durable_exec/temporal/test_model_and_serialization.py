@@ -3241,7 +3241,10 @@ async def test_pydantic_ai_payload_converter_reuses_adapters_for_many_hints() ->
 
 
 async def test_pydantic_ai_payload_converter_keeps_only_the_newest_registry_version() -> None:
-    """A registration replaces a hint's adapter instead of adding one, so memory doesn't grow with registrations."""
+    """A registration replaces a hint's adapter instead of adding one, so memory doesn't grow with registrations.
+
+    Not a VCR test: it inspects the in-memory adapter cache, with no provider request.
+    """
     temporal_payload_converter._type_adapters.clear()  # pyright: ignore[reportPrivateUsage]
     tags = [f'temporal_registration_{i}' for i in range(3)]
     try:
