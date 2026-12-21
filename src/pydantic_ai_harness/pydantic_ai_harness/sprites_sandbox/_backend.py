@@ -990,8 +990,8 @@ def _ending_with(marker: str, capture: str, token: str, args: list[str]) -> list
     start of the command, so it runs under `env`. Without the token at the end, the environment didn't
     arrive whole, and the `sh` exits 125 without running the command rather than run it without its
     environment. It still prints the marker, with its message after it as the command's stderr: a wrapper
-    that never reports is taken for one a deletion ended, which waits out `_DELETION_WAIT`. The token is never empty: the exec URL carries argv as query values, and an empty one
-    can be dropped on the way.
+    that never reports is taken for one a deletion ended, which waits out `_DELETION_WAIT`. The token is
+    never empty: the exec URL carries argv as query values, and an empty one can be dropped on the way.
 
     The live Sprite's stderr stream is not dependable: the same command's stderr arrived on the stderr
     stream in one run and on the stdout stream in the next, whole lines included (2026-09-25), while

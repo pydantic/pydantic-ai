@@ -1190,6 +1190,17 @@ class TestSpritesSandbox:
         assert not any('secret' in unquote(socket.query_url) for socket in transport.execs)
         assert any(b'call-secret' in data for data in transport.stdin_data)
 
+    @pytest.mark.parametrize(
+        'value',
+        ['$(touch pwned)', '`touch pwned`', '$HOME', "it's", 'a\nb', 'trailing\n', 'trailing ', ' "x" \\ ; *'],
+    )
+    async def test_env_values_reach_the_command_as_written(self, transport: SpriteTransport, value: str) -> None:
+        """The wrapper `eval`s the words on stdin, so only their quoting keeps a value from running as shell code."""
+        result = await SpritesSandboxBackend().run(['sh', '-c', 'printf %s "$KEY"'], env={'KEY': value})
+
+        assert (result.exit_code, result.stdout, result.stderr) == (0, value, '')
+        assert not (transport.root / 'pwned').exists()
+
     async def test_a_command_whose_env_does_not_arrive_does_not_run(self, transport: SpriteTransport) -> None:
         """A Sprite that stops delivering stdin data must not run the command without its environment."""
         transport.drop_stdin_data = True
