@@ -52,6 +52,8 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
+    new_create_name,
     require_asyncio,
     safe_credential_reason,
     stop_shielded,
@@ -244,6 +246,8 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
             Defaults to Modal's maximum, 24 hours.
         idle_timeout: Seconds without activity after which Modal terminates a newly created
             sandbox; `None` (the default) never terminates it for being idle.
+        allow_internet_access: Whether a newly created sandbox can reach the network; `False` sets Modal's
+            `block_network`.
         working_dir: Absolute directory commands start in and relative paths resolve against,
             applied to every command, including in an attached sandbox. `None` (the default) is
             `/root` on the default image, otherwise the image's own working directory.
@@ -264,6 +268,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         create_app_if_missing: bool = True,
         sandbox_timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         idle_timeout: int | None = None,
+        allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
@@ -279,6 +284,8 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         # Checked here, as `ModalSandbox` does, so a bad value fails before any app lookup or image build.
         if idle_timeout is not None and (type(idle_timeout) is not int or idle_timeout < 1):
             raise ValueError('idle_timeout must be a positive integer or None')
+        if type(allow_internet_access) is not bool:
+            raise ValueError('allow_internet_access must be a bool')
         _check_image(image)
         check_env_types(env)
         self._ref = ref if sandbox is None else WorkspaceRef(provider='modal', id=sandbox.object_id)
@@ -289,6 +296,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         self._create_app_if_missing = create_app_if_missing
         self._sandbox_timeout = sandbox_timeout
         self._idle_timeout = idle_timeout
+        self._block_network = not allow_internet_access
         self._working_dir = absolute_path('working_dir', working_dir)
         self._display = x11_display(
             self._run_argv,
@@ -342,27 +350,28 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
             if (sandbox := self._sandbox) is not None:
                 # `get_sandbox` returns a stored handle itself and starts this only when no acquisition is pending.
                 return sandbox  # pragma: no cover
-            await _import_modal()
             ref = self._ref
-            if ref is not None:
-                sandbox = await self._attach(ref.id)
-            else:
-                sandbox = await self._create()
-                # Logged at creation, so the ID survives whatever later ends the run.
-                logger.info('Created Modal sandbox %s', sandbox.object_id)
-                if not self._waiters:
-                    # Every caller was cancelled while Modal created it, so no `finally` or error hook
-                    # saw a ref to terminate; this log is the only record of a sandbox that bills. A
-                    # caller still counted here resumes only after the ref below is recorded, as nothing
-                    # in between awaits, so its own cleanup finds it.
-                    logger.warning(
-                        'Created Modal sandbox %s after every caller waiting for it was cancelled; it keeps '
-                        'running until its `sandbox_timeout` ends it unless you terminate it with '
-                        "`ModalSandbox().destroy(WorkspaceRef(provider='modal', id=...))`",
-                        sandbox.object_id,
-                    )
-            self._sandbox = sandbox
-            self._ref = WorkspaceRef(provider='modal', id=sandbox.object_id)
+            with lifecycle_span(self, 'modal', attach=ref is not None):
+                await _import_modal()
+                if ref is not None:
+                    sandbox = await self._attach(ref.id)
+                else:
+                    sandbox = await self._create()
+                    # Logged at creation, so the ID survives whatever later ends the run.
+                    logger.info('Created Modal sandbox %s', sandbox.object_id)
+                    if not self._waiters:
+                        # Every caller was cancelled while Modal created it, so no `finally` or error hook
+                        # saw a ref to terminate; this log is the only record of a sandbox that bills. A
+                        # caller still counted here resumes only after the ref below is recorded, as nothing
+                        # in between awaits, so its own cleanup finds it.
+                        logger.warning(
+                            'Created Modal sandbox %s after every caller waiting for it was cancelled; it keeps '
+                            'running until its `sandbox_timeout` ends it unless you terminate it with '
+                            "`ModalSandbox().destroy(WorkspaceRef(provider='modal', id=...))`",
+                            sandbox.object_id,
+                        )
+                self._sandbox = sandbox
+                self._ref = WorkspaceRef(provider='modal', id=sandbox.object_id)
             return sandbox
 
     @property
@@ -502,7 +511,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         sandbox: modal.Sandbox | None = None
         create_attempted = False
         if self._create_name is None:
-            self._create_name = f'pydantic-ai-{uuid4().hex}'
+            self._create_name = new_create_name()
         name = self._create_name
         try:
             # Shielded so that a caller cancelled mid-create still gets the sandbox Modal made:
@@ -533,6 +542,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
                     env=variables,
                     timeout=self._sandbox_timeout,
                     idle_timeout=self._idle_timeout,
+                    block_network=self._block_network,
                     client=self._client,
                 )
         except Exception as error:
@@ -990,6 +1000,13 @@ async def _failure(sandbox: modal.Sandbox, error: Exception, context: str, path:
 
 def _create_failure(error: Exception) -> WorkspaceUnavailableError | None:
     """Translate a failed sandbox create, or `None` to let it propagate."""
+    import modal
+
+    if isinstance(error, modal.exception.AlreadyExistsError):
+        # A durable `ensure` names its sandbox from its create token, which every attempt shares, so an
+        # earlier attempt holds the name, and the lookup that would reattach to it failed or timed out.
+        # Left unmapped, so a durable engine retries instead of ending the run.
+        return None
     message = f'Could not start Modal sandbox: {error}'
     mapped = _translate(error, context=message, unavailable=message)
     # SDK releases disagree on whether image build errors live in modal.exception.

@@ -168,7 +168,7 @@ async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backen
         ),
         pytest.param('tool_name', {'tool_name': 'delegate_task'}, {'tool_name': 'ask_specialist'}, id='tool_name'),
         pytest.param('forward_usage', {'forward_usage': False}, {'forward_usage': True}, id='forward_usage'),
-        pytest.param('tool_retries', {'tool_retries': 5}, {'tool_retries': 2}, id='tool_retries'),
+        pytest.param('max_retries', {'max_retries': 5}, {'max_retries': 2}, id='max_retries'),
         pytest.param('contain_errors', {'contain_errors': True}, {'contain_errors': False}, id='contain_errors'),
         # `None` disables disk loading entirely. The generic merge reads `None` as "not stated" and
         # would take the other value, re-enabling it in *either* order -- so an explicit disable
@@ -182,16 +182,8 @@ async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backen
         ),
         pytest.param(
             'shared_capabilities',
-            {
-                'shared_capabilities': [
-                    SummarizingCompaction(model=TestModel(settings={'temperature': 0.0}), max_messages=10)
-                ]
-            },
-            {
-                'shared_capabilities': [
-                    SummarizingCompaction(model=TestModel(settings={'temperature': 1.0}), max_messages=10)
-                ]
-            },
+            {'shared_capabilities': [SummarizingCompaction(model=TestModel(settings={'temperature': 0.0}))]},
+            {'shared_capabilities': [SummarizingCompaction(model=TestModel(settings={'temperature': 1.0}))]},
             id='shared_capabilities_model_settings',
         ),
     ],

@@ -37,7 +37,7 @@ pip/uv-add "pydantic-ai-harness[anthropic]"
 
 Use your model provider's extra instead of `anthropic`. Set `ANTHROPIC_API_KEY`, and have Docker running.
 
-```python {title="computer_use.py" test="skip"}
+```python {title="computer_use.py" test="skip - starts a Docker desktop container"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import ComputerUse, DockerContainer
 
@@ -70,7 +70,7 @@ tool.
 | Kubernetes | [`KubernetesSandbox(warm_pool=..., desktop=True)`](kubernetes-sandbox.md#give-the-agent-a-desktop) |
 | Modal | [`ModalSandbox(desktop=True)`](modal-sandbox.md#give-the-agent-a-desktop) |
 | OpenSandbox | [`OpenSandbox(image=..., desktop=True)`](opensandbox-sandbox.md#give-the-agent-a-desktop) |
-| Render | [`RenderSandbox(desktop=True)`](render-sandbox.md#give-the-agent-a-desktop) |
+| Render | [`RenderSandbox(desktop=True)`](render-sandboxes.md#give-the-agent-a-desktop) |
 | smolvm | [`SmolSandbox(desktop=True)`](smol-sandbox.md#give-the-agent-a-desktop) |
 
 For any other workspace, see [Your own display](#your-own-display).
@@ -102,7 +102,7 @@ The model controls a real screen, and anything it clicks or types happens. Run i
 the task needs. To approve each call that does more than look at the screen, raise `ApprovalRequired` from a
 [`before_tool_execute` hook](../hooks.md):
 
-```python {title="computer_use_ask_before_acting.py" test="skip" lint="skip"}
+```python {title="computer_use_ask_before_acting.py" lint="skip"}
 from pydantic_ai import ApprovalRequired
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.computer_use import COMPUTER_KIND
@@ -125,31 +125,30 @@ A Gemini agent without a way to resolve the approval fails at the first flagged 
 [Google](../models/google.md#actions-that-need-approval) for the handler to add.
 
 !!! warning "An `ApprovalReviewer` can confirm flagged actions for you"
-    An [`ApprovalReviewer`](approval-reviewer.md) whose `tools` select the `computer` tool, which the default `'all'`
-    does, also answers the approvals Gemini asked a person for. When its model approves, Gemini is told that the action
-    was confirmed, although no person saw it. When `ComputerUse` runs on Gemini, give the reviewer a `tools` list that
-    leaves `computer` out, so flagged actions still reach a person.
+    An [`ApprovalReviewer`](approval-reviewer.md) whose `tools` include `computer` (true for the default `'all'`) also
+    answers approvals Gemini flagged for a person. If its model approves, Gemini is told the action was confirmed even
+    though no person saw it. On Gemini, give the `ApprovalReviewer` a `tools` list that excludes `computer`, so flagged
+    actions still reach a person.
 
 A read-only workspace gets no `computer` tool, since actions on the screen can change anything the workspace holds.
 
 ## Events
 
-`ComputerUse` sends two [capability events](../capabilities/overview.md#capability-events) in the
-`computer_use` namespace, so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
+`ComputerUse` emits two [capability events](../capabilities/overview.md#capability-events) in the `computer_use`
+namespace so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
 
 - [`ActionsPerformedEvent`][pydantic_ai_harness.computer_use.ActionsPerformedEvent]: a call finished with a screenshot.
-  Its `result` is the call's [`ComputerResult`][pydantic_ai.computer_use.ComputerResult].
-- [`DisplayRestartedEvent`][pydantic_ai_harness.computer_use.DisplayRestartedEvent]: the display restarted, so the
-  windows open on it are gone. It comes just before the `ActionsPerformedEvent` of the call whose result has
-  `display_restarted` set: the call that restarted the display, or the next call on the same backend object that
-  succeeds. The model isn't told: it sees the new screen in the screenshot.
+  `result` is the call's [`ComputerResult`][pydantic_ai.computer_use.ComputerResult].
+- [`DisplayRestartedEvent`][pydantic_ai_harness.computer_use.DisplayRestartedEvent]: the display restarted and open
+  windows are gone. Emitted just before `ActionsPerformedEvent` when the result sets `display_restarted` (the call that
+  restarted the display, or the next succeeding call on the same backend object). The model isn't told; it sees the new
+  screen in the screenshot.
 
-Every sandbox above but boxd reports restarts; your own display doesn't. Because the pending restart lives on the
-backend object, in a durable run (where each step builds a fresh backend) only a restart started during a succeeding
-`computer` call is reported, not one started by a shell command or a failed attempt. Daytona additionally needs the
-same backend object to have seen the desktop running before, so in a durable run it reports only a restart during a
-`computer` call. An image built from a snapshot of an X11 sandbox whose display already ran reports a restart on its
-first call.
+Every sandbox above except boxd reports restarts; custom displays don't. Because the pending restart lives on the
+backend object, durable runs (fresh backend per step) report only restarts during a succeeding `computer` call, not
+those from a shell command or failed attempt. Daytona also requires the same backend object to have seen the desktop
+running, so durable runs report only restarts during a `computer` call. An image built from a snapshot of an X11 sandbox
+whose display already ran reports a restart on its first call.
 
 ## Durable execution
 
@@ -162,7 +161,7 @@ before it was recorded can run again. On Temporal, set these on `TemporalDurabil
   default retries without limit).
 - `model_activity_config=ActivityConfig(retry_policy=RetryPolicy())`, and `toolset_activity_config` for other tools:
   this gives them back the retries the line above takes away.
-- [External storage](../durable_execution/temporal.md#large-payloads): after a few steps, the screenshots pass
+- [External storage](temporal.md#large-payloads): after a few steps, the screenshots pass
   Temporal's 2 MB payload limit.
 
 ## Your own display
@@ -194,6 +193,14 @@ For the `zoom` and `cursor_position` actions, also implement
 - When one `computer` call in a model response fails, the response's later `computer` calls don't run, and the model
   is told so.
 - A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
+
+## Telemetry
+
+Core's tool-call spans record each `computer` call. `ComputerUse` adds one span of its own, for starting the display.
+
+- **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
+- **`computer_use display start`** (span). The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes, usually while the tool is prepared, outside any tool call. The span covers that start, and a restart after the display was lost, on a sandbox backend's display. `pydantic_ai.computer_use.display_restarted` is `true` when the start replaced a display that ran before, so the windows open on it are gone. A failed start marks the span as an error, with `error.type` set to the exception's class. It records no content. A backend object checks for the display on its first use, so a durable run, whose steps each get their own backend, opens one span per durable step that uses the screen; when the display already runs, that check is quick and `display_restarted` is `false`. A start that a shell command causes is inside that command's span instead, and a display of your own that doesn't build on the harness's display starter records nothing.
+- **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
 
 ## API reference
 

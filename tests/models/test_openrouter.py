@@ -436,7 +436,7 @@ async def test_openrouter_video_url_force_download() -> None:
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 
-    with patch('pydantic_ai.models.openrouter.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openrouter._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:video/mp4;base64,AAAA',
             'data_type': 'mp4',
@@ -471,11 +471,11 @@ async def test_openrouter_video_url_force_download() -> None:
 
 
 async def test_openrouter_video_url_no_force_download() -> None:
-    """Test that `force_download=False` does not call `download_item` for `VideoUrl`."""
+    """Test that `force_download=False` does not call `_download_item` for `VideoUrl`."""
     provider = OpenRouterProvider(api_key='test-key')
     model = OpenRouterModel('google/gemini-3-flash-preview', provider=provider)
 
-    with patch('pydantic_ai.models.openrouter.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.openrouter._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -1825,8 +1825,8 @@ async def test_openrouter_mid_conversation_system_prompt_rendering(
     """Each route family renders the same history its own way.
 
     A unit test because the claim is the exact message order sent, which a recorded test only checks when re-recorded.
-    OpenAI routes keep the system message where it was authored. Anthropic routes keep it native only right before
-    generation, so it moves past the user message after it. Other routes get the `<system>`-wrapped fallback.
+    OpenAI routes keep the system message where it was authored. On Anthropic routes it goes right before generation,
+    as on Anthropic's API, so it moves past the user message after it. Other routes get the `<system>`-wrapped fallback.
     """
     client = MockOpenAI.create_mock(_openrouter_completion('Done.'))
     model = OpenRouterModel(model_name, provider=OpenRouterProvider(openai_client=client))
@@ -1842,9 +1842,9 @@ async def test_openrouter_native_mid_conversation_system_prompt(
 ) -> None:
     """A mid-conversation system prompt goes out as a `system` message, and the model acts on it.
 
-    The withdrawal is one both models ignore when the same text arrives as a user message, measured through OpenRouter
-    (0 of 4 on each). On the Anthropic route the message moves past the user prompt that follows it, the only place
-    OpenRouter keeps it native there.
+    The withdrawal is one both models ignore when the same text arrives as a user message (0 of 4 on each, measured
+    through OpenRouter). On the Anthropic route the message moves past the user prompt that follows it, as on
+    Anthropic's own API.
     """
     provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
     model = OpenRouterModel(model_name, provider=provider)
@@ -1912,6 +1912,7 @@ async def test_openrouter_anthropic_system_message_moves_past_tool_results(allow
             ('system', 'Answer in French.'),
             ('assistant', 'Trouvé.'),
             ('user', 'Thanks.'),
+            ('system', 'The following tool(s) are no longer available: `lookup`'),
         ]
     )
 

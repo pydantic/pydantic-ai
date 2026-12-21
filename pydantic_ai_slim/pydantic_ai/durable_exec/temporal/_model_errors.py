@@ -15,7 +15,7 @@ encoded, fails as Temporal's `ActivityError` as before.
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, cast
@@ -165,6 +165,21 @@ def _next_retry_delay(error: ModelAPIError) -> timedelta | None:
     maximum_interval = policy.maximum_interval or policy.initial_interval * 100
     delay = model_error_retry_after(error, maximum=maximum_interval.total_seconds())
     return None if delay is None else timedelta(seconds=delay)
+
+
+def shortest_next_retry_delay(errors: Sequence[BaseException]) -> timedelta | None:
+    """The delay before retrying a failure made up of `errors`, all retryable: the shortest any provider asked for.
+
+    Only when every error is a model error with a `retry_after`, as an error without one, like a 503 with no
+    `Retry-After`, might not recur on the retry policy's own backoff. Each delay is capped as `_next_retry_delay` caps it.
+    """
+    delays: list[timedelta] = []
+    for error in errors:
+        delay = _next_retry_delay(error) if isinstance(error, ModelAPIError) else None
+        if delay is None:
+            return None
+        delays.append(delay)
+    return min(delays, default=None)
 
 
 _ERROR_CATEGORIES = (

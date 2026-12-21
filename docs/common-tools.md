@@ -24,7 +24,7 @@ pip/uv-add "pydantic-ai-slim[duckduckgo]"
 
 Here's an example of how you can use the DuckDuckGo search tool with an agent:
 
-```py {title="duckduckgo_search.py" test="skip"}
+```py {title="duckduckgo_search.py"}
 from pydantic_ai import Agent
 from pydantic_ai.common_tools.duckduckgo import duckduckgo_search_tool
 
@@ -104,7 +104,7 @@ pip/uv-add "pydantic-ai-slim[web-fetch]"
 
 Here's an example of how you can use the web fetch tool with an agent:
 
-```py {title="web_fetch.py" test="skip"}
+```py {title="web_fetch.py"}
 from pydantic_ai import Agent
 from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 
@@ -116,6 +116,7 @@ agent = Agent(
 
 result = agent.run_sync('What is on https://ai.pydantic.dev?')
 print(result.output)
+#> Pydantic AI is a Python agent framework for building AI applications.
 ```
 
 !!! tip "Automatic fallback via WebFetch capability"
@@ -139,6 +140,58 @@ JSON is indented in a worker thread, only as far as the returned text needs. Wit
     on the same origin (scheme, host, and port) or upgrades from `http` to `https` on the same host
     on the default ports; they are stripped on any other redirect.
 
+### Signing each request
+
+Some sites ask automated clients to sign their requests. [Web Bot Auth](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/), for example, has the client sign each request's host with an [HTTP message signature](https://www.rfc-editor.org/rfc/rfc9421), which the site checks against the client's published key. A signature like that has to be computed for each request, including each redirect, so it can't go in `headers`.
+
+Pass a function as `per_request_headers` instead. The tool calls it before each request it sends, redirects included, with an [`OutgoingRequest`][pydantic_ai.models.OutgoingRequest] whose URL names the request's host, and adds the headers it returns to that request only. The function can be sync or async.
+
+This one signs each request with Web Bot Auth, using an Ed25519 key whose public half you serve in a key directory. Install `cryptography`, and set `WEB_BOT_AUTH_PRIVATE_KEY` to the key's hex-encoded private bytes and `WEB_BOT_AUTH_KEY_ID` to its JWK thumbprint:
+
+```py {title="web_bot_auth.py" test="skip - needs a private key and a hosted key directory"}
+import base64
+import os
+import time
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from pydantic_ai import Agent
+from pydantic_ai.common_tools.web_fetch import web_fetch_tool
+from pydantic_ai.models import OutgoingRequest
+
+key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(os.environ['WEB_BOT_AUTH_PRIVATE_KEY']))
+KEY_ID = os.environ['WEB_BOT_AUTH_KEY_ID']  # the public key's JWK thumbprint
+SIGNATURE_AGENT = '"https://bot.example/.well-known/http-message-signatures-directory"'
+
+
+def sign_web_bot_auth(request: OutgoingRequest) -> dict[str, str]:
+    created = int(time.time())
+    params = (
+        '("@authority" "signature-agent";key="sig1")'
+        f';created={created};expires={created + 60};keyid="{KEY_ID}";alg="ed25519";tag="web-bot-auth"'
+    )
+    signature_base = (
+        f'"@authority": {request.headers["Host"]}\n'
+        f'"signature-agent";key="sig1": {SIGNATURE_AGENT}\n'
+        f'"@signature-params": {params}'
+    )
+    signature = base64.b64encode(key.sign(signature_base.encode())).decode()
+    return {
+        'Signature-Agent': f'sig1={SIGNATURE_AGENT}',
+        'Signature-Input': f'sig1={params}',
+        'Signature': f'sig1=:{signature}:',
+    }
+
+
+agent = Agent('{{ openai:medium }}', tools=[web_fetch_tool(per_request_headers=sign_web_bot_auth)])
+```
+
+The request's `Host` header is its host as the signature's `@authority` needs it: lowercase, with a non-default port and without the default one. The example sends `Signature-Agent` in the dictionary form the current draft requires. [Cloudflare's verifier](https://developers.cloudflare.com/bots/reference/bot-verification/web-bot-auth/#signature-agent-header) documents the earlier string form instead: send `Signature-Agent` as the quoted URL alone, and cover it as `"signature-agent"` without `;key="sig1"`, in both `Signature-Input` and the signature base.
+
+The function can't set `Host`, which the tool always sets to the host the URL names, so returning one raises a `UserError`. That includes `request.headers | {...}`, which copies the request's `Host` into the result: return only the headers to add. From the first redirect that leaves the origin on, other than an `http` to `https` upgrade on the same host and default ports, the `Authorization`, `Cookie` and `Proxy-Authorization` headers it returns are dropped, as they are from `headers`. Any other header it returns goes to whatever host the request names, so check `request.url` before adding a credential to it. A `ValueError` or httpx error the function raises reaches the model as a retry that carries its message, in which the value in an `Illegal header value` or `Invalid header value` error from the HTTP client is replaced with `[redacted]`; any other exception, a returned `Host` or a return value that isn't a mapping included, ends the run.
+
+To use the tool with the [`WebFetch`][pydantic_ai.capabilities.WebFetch] capability, pass it as `local=` and set `native=False`, since a provider's native fetch doesn't call the function. Pass any `allowed_domains` and `blocked_domains` to `web_fetch_tool` itself.
+
 ## Tavily Search Tool
 
 !!! info
@@ -161,7 +214,7 @@ pip/uv-add "pydantic-ai-slim[tavily]"
 
 Here's an example of how you can use the Tavily search tool with an agent:
 
-```py {title="tavily_search.py" test="skip"}
+```py {title="tavily_search.py"}
 import os
 
 from pydantic_ai import Agent
@@ -241,7 +294,7 @@ Here are some recent papers about transformer architectures from arxiv.org:
     pip/uv-add "pydantic-ai-harness[exa]"
     ```
 
-    ```py {title="exa_search.py" test="skip"}
+    ```py {title="exa_search.py"}
     from pydantic_ai_harness.exa import ExaSearch
 
     from pydantic_ai import Agent
@@ -250,4 +303,5 @@ Here are some recent papers about transformer architectures from arxiv.org:
 
     result = agent.run_sync('What are the latest developments in quantum computing?')
     print(result.output)
+    #> Recent work focuses on error-corrected logical qubits.
     ```

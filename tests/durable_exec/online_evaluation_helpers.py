@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
-from pydantic_evals.evaluators import Evaluator, EvaluatorContext
+from pydantic_evals.evaluators import EvaluationReason, Evaluator, EvaluatorContext
 from pydantic_evals.online import SamplingContext
 
 
@@ -34,3 +34,11 @@ def seen() -> list[tuple[str, str | None, object]]:
 
 def failing_sample_rate(ctx: SamplingContext) -> bool:
     raise RuntimeError('sampling failed')
+
+
+@dataclass
+class QuoteInputs(Evaluator):
+    """Explains its score with the run's inputs, which `include_content=False` keeps out of telemetry."""
+
+    def evaluate(self, ctx: EvaluatorContext) -> EvaluationReason:
+        return EvaluationReason(value=True, reason=f'judged {ctx.inputs}')

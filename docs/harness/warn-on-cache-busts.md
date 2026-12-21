@@ -142,6 +142,10 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
 - **History rewritten by a history processor can warn.** Harness compaction strategies (such as `ClearToolResults` or `SummarizingCompaction`) rewrite messages the provider already cached, which moves the prefix like any other rewrite; only provider-native compaction, recognized by its `CompactionPart`, is classified `compacted`. Silence the warning around the runs where compaction is expected, as shown above.
 - **Marks are in-process memory.** They are held on the capability instance, so a conversation continued through a different instance, a different process, or a different worker starts from a clean mark; nothing is persisted or shared.
 
+## Telemetry
+
+`WarnOnCacheBusts` emits no spans of its own. It reads each response's cache usage, which core records on the model request span, and reports a collapse as a Python warning: `CacheBustWarning` for an unexpected or unknown reason, and `CacheNotEnabledWarning` when a request long enough to cache goes to a model whose prompt caching isn't configured. It adds no events or callbacks, and makes no model or network calls.
+
 ## API reference
 
 - [`pydantic_ai_harness.warn_on_cache_busts` source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/warn_on_cache_busts/)

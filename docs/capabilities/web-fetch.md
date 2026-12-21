@@ -29,7 +29,7 @@ web_fetch = WebFetch(native=WebFetchTool(allowed_domains=['pydantic.dev']), loca
 
 When you set `allowed_domains`, `blocked_domains`, or `max_uses` on the capability and also pass a native tool, [set the same value on both](overview.md#restrictions-and-native).
 
-```python {title="web_fetch.py" test="skip" lint="skip"}
+```python {title="web_fetch.py" lint="skip"}
 from pydantic_ai.capabilities import WebFetch
 
 # Native-only — raises on models without native web fetch
