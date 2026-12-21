@@ -397,6 +397,7 @@ class SessionPlugins(Generic[DepsT]):
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] = []
         self._holds = 0
         self._turning = False
+        self._closing = False
         self.enabled = enabled
         self._agent_includes = agent_includes
         self._agent_yields = agent_yields
@@ -911,6 +912,8 @@ class SessionPlugins(Generic[DepsT]):
         entry.error = None
         self._process.built_from(loaded, module)
         await self._unload_included(entry, loaded)
+        if loaded.model_providers:
+            await self._refresh_model_filter()
         if process:
             await self._process.share(name, loaded, origin=self)
 
@@ -1039,6 +1042,18 @@ class SessionPlugins(Generic[DepsT]):
         entry.error = None
         self._process.claim(name, self)
         await self._unload_included(entry, loaded)
+        if loaded.model_providers:
+            await self._refresh_model_filter()
+
+    async def _refresh_model_filter(self) -> None:
+        """Re-filter `CoderPlugin`'s delegate model menu when loaded plugin model providers change."""
+        from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
+
+        for name, loaded in list(self._loaded.items()):
+            if isinstance(loaded.plugin, CoderPlugin) and await loaded.plugin.refresh_offered_models():
+                updated = replace(loaded, capabilities=tuple(loaded.plugin.get_capabilities()))
+                self._loaded[name] = updated
+                self._entries[name].loaded = updated
 
     async def join_shared(self, name: str, loaded: LoadedPlugin[DepsT]) -> None:
         """`attach`, printing a failure on this session's console instead of raising it."""
@@ -1148,6 +1163,8 @@ class SessionPlugins(Generic[DepsT]):
             return
         # Dropped first, so a concurrent unload finds nothing left to end.
         self._drop(entry)
+        if loaded.model_providers and not self._closing:
+            await self._refresh_model_filter()
         if not self.retire(name, loaded, reason=reason):
             await self.end(name, loaded, reason=reason)
 
@@ -1257,11 +1274,15 @@ class SessionPlugins(Generic[DepsT]):
 
         Once no live session remains, the process-scoped plugins end too.
         """
-        for name in reversed(list(self._loaded)):
-            if self._is_shared(name):
-                self.detach(name, self._loaded[name])
-            else:
-                await self.unload(name, reason=reason)
+        self._closing = True
+        try:
+            for name in reversed(list(self._loaded)):
+                if self._is_shared(name):
+                    self.detach(name, self._loaded[name])
+                else:
+                    await self.unload(name, reason=reason)
+        finally:
+            self._closing = False
         self._process.leave(self)
         if not self._process.sessions:
             await self._process.close(reason, origin=self)

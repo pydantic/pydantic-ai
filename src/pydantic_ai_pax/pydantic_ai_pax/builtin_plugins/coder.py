@@ -557,6 +557,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self._skill_notices: tuple[str, ...] = ()
         self._skill_commands: SkillCommands[DepsT] | None = None
         self._saved_models: tuple[str, ...] = ()
+        self._plugin_providers: frozenset[str] = frozenset()
         self._cache_monitor: WarnOnCacheBusts[DepsT] | None = (
             WarnOnCacheBusts[DepsT](warn=False, id=CACHE_NOTICES_CAPABILITY_ID) if settings.cache_notices else None
         )
@@ -653,6 +654,17 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         )
         return pool_accounts, listed_accounts, configured_chains
 
+    def _current_plugin_providers(self) -> frozenset[str]:
+        plugins: object = self.host.plugins
+        return frozenset(plugins.model_providers()) if isinstance(plugins, SessionPlugins) else frozenset()
+
+    async def refresh_offered_models(self) -> bool:
+        """Re-filter saved delegate models once loaded plugin model providers change."""
+        if self._current_plugin_providers() == self._plugin_providers:
+            return False
+        self._saved_models = await self._offered_models()
+        return True
+
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
@@ -662,13 +674,11 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
+        plugin_providers = self._current_plugin_providers()
+        self._plugin_providers = plugin_providers
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
         pool_accounts, listed_accounts, configured_chains = self._model_filter_options()
-        plugins: object = self.host.plugins
-        plugin_providers: frozenset[str] = (
-            frozenset(plugins.model_providers()) if isinstance(plugins, SessionPlugins) else frozenset()
-        )
 
         def load_usable() -> list[str]:
             store = SettingsStore(database)

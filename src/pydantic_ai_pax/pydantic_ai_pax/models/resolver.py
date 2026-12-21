@@ -111,14 +111,6 @@ def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str,
     return None
 
 
-def _is_plugin_account(store: SettingsStore, ref: ModelRef) -> bool:
-    """Whether `ref` names a profile backed by a plugin sign-in in `store`."""
-    return ref.profile not in (None, DEFAULT, ALL) and any(
-        row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
-        for row in store.accounts()
-    )
-
-
 def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str, keys: Collection[str]) -> bool:
     """Whether the single account named by `ref` has stored, env, or model-level credentials."""
     from pydantic_ai_pax.config.credential_store import has_credentials
@@ -134,7 +126,10 @@ def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str, 
         if ref.provider in (*LOGINS, *CONNECTIONS):
             return has_credentials(account=ref.provider)
         return True
-    return has_credentials(account=account(ref.provider, ref.profile)) or _is_plugin_account(store, ref)
+    return has_credentials(account=account(ref.provider, ref.profile)) or any(
+        row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
+        for row in store.accounts()
+    )
 
 
 def _pooling(
@@ -217,7 +212,7 @@ def model_has_credentials(
         built['base_url'] = ''
     if built:
         try:
-            _check_built(ref.provider, built, plugin=ref.provider in plugin_providers or _is_plugin_account(store, ref))
+            _check_built(ref.provider, built, plugin=ref.provider in plugin_providers)
         except UserError:
             return False
     if (

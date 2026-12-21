@@ -914,22 +914,29 @@ async def test_delegate_without_options_or_fallback_keeps_model_defaults_off(tmp
 
 class _AcmeModelPlugin(Plugin[NoSettings, object]):
     def get_model_providers(self) -> list[ModelProvider]:
-        return [ModelProvider(prefix='acme', models=('fast',), resolve=lambda name: TestModel())]
+        return [
+            ModelProvider(prefix='acme', models=('fast',), resolve=lambda name: TestModel()),
+            ModelProvider(prefix='claude-code', models=('sonnet',), resolve=lambda name: TestModel()),
+        ]
 
 
 async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp_path: Path) -> None:
     """Plugin models with a saved `base_url` or `api_key` are omitted from `delegate_task`, as the resolver refuses them.
 
-    Not a VCR test: exercises local `SessionPlugins` loading, `FunctionModel` tool-schema assembly, and
-    saved-model filtering against an isolated settings database without making provider requests.
+    Also verifies normal startup order (`coder` loaded before user plugins) and that a stale `plugin_login` row
+    for a core provider does not hide a valid core model once no plugin owns that prefix. Not a VCR test:
+    exercises local `SessionPlugins` loading, `FunctionModel` tool-schema assembly, and saved-model filtering
+    against an isolated settings database without making provider requests.
     """
     api_keys.save_key(name='WORK_KEY', value='work-secret')
     store = SettingsStore(tmp_path / 'config.db')
     store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    store.add_account(StoredAccount(provider='openai', profile='stale', plugin_login='old-plugin'))
     store.save_model_settings('claude-code@work:sonnet-url', {'base_url': 'https://llm.test/v1'})
     store.save_model_settings('claude-code@work:sonnet-key', {'api_key': 'WORK_KEY'})
     store.save_model_settings('acme:with-url', {'base_url': 'https://llm.test/v1'})
     store.save_model_settings('acme:with-key', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('openai@stale:gpt-5', {'api_key': 'WORK_KEY'})
     store.save_chain(name='plugin-url', models=['fixture:active', 'acme:with-url'])
     for name in (
         'fixture:active',
@@ -940,45 +947,57 @@ async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp
         'acme:with-url',
         'acme:with-key',
         'chain:plugin-url',
+        'openai@stale:gpt-5',
     ):
         store.add_model(name=name)
 
+    # Load `coder` BEFORE `acme`, matching normal startup order where built-ins load before user plugins.
     loader = SessionPlugins[object](
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent()),
         builtin=(
-            PluginSettings(id='acme', factory=f'{__name__}:{_AcmeModelPlugin.__name__}'),
             PluginSettings(
                 id='coder',
                 factory='pydantic_ai_pax.builtin_plugins.coder',
                 settings={'repo_context': False, 'skill_folders': [], 'agent_folders': [], 'sub_agents': True},
             ),
+            PluginSettings(id='acme', factory=f'{__name__}:{_AcmeModelPlugin.__name__}'),
         ),
         default_model_name=lambda: _async_value('fixture:active'),
     )
     await loader.load_all()
     try:
-        schemas: list[dict[str, JsonValue]] = []
 
-        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
-            schemas.append(delegation.parameters_json_schema['properties']['model'])
-            return ModelResponse(parts=[TextPart('done')])
+        async def offered_enum() -> list[str]:
+            schemas: list[dict[str, JsonValue]] = []
 
-        agent = Agent(FunctionModel(parent), deps_type=object, capabilities=loader.capabilities())
-        await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
-        assert len(schemas) == 1
-        assert schemas[0]['enum'] == [
+            def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+                schemas.append(delegation.parameters_json_schema['properties']['model'])
+                return ModelResponse(parts=[TextPart('done')])
+
+            agent = Agent(FunctionModel(parent), deps_type=object, capabilities=loader.capabilities())
+            await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+            assert len(schemas) == 1
+            enum = schemas[0]['enum']
+            assert isinstance(enum, list)
+            return [item for item in enum if isinstance(item, str)]
+
+        assert await offered_enum() == [
             'acme:fast',
             'claude-code@work:sonnet',
             'fixture:active',
+            'openai@stale:gpt-5',
         ]
+        # Unloading the model-provider plugin refreshes the filter too.
+        await loader.unload('acme')
+        assert 'acme:with-url' in await offered_enum()
     finally:
         await loader.close('exit')
 
-    # A plugin provider shadowing a core prefix (`openai`) also refuses both `base_url` and `api_key`.
+    # Direct predicate check: passing `plugin_providers` refuses both `base_url` and `api_key`.
     store.save_model_settings('openai:shadow-url', {'base_url': 'https://llm.test/v1'})
     store.save_model_settings('openai:shadow-key', {'api_key': 'WORK_KEY'})
     assert model_has_credentials(store, 'openai:shadow-url')
