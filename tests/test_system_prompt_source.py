@@ -244,11 +244,17 @@ class _WrappingCapability(AbstractCapability[Any]):
 
 
 def test_what_a_lowered_capabilitys_handler_runs_is_the_frameworks_code() -> None:
-    """The agent's own system prompt, built inside a lowered capability's `wrap_*` handlers, stays the application's."""
-    received: list[list[ModelMessage]] = []
+    """What runs inside a lowered capability's `wrap_*` handlers, the model and the agent's tools, isn't its code.
+
+    The model runs inside the `wrap_run`, `wrap_node_run` and `wrap_model_request` handlers, and the agent's own tool
+    inside the first two, so a system prompt either builds keeps the application's source.
+    """
+    built: list[SystemPromptPart] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        received.append(messages)
+        built.append(SystemPromptPart('Built by the model.'))
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('note')])
         return ModelResponse(parts=[TextPart('Done.')])
 
     agent = Agent(
@@ -256,11 +262,30 @@ def test_what_a_lowered_capabilitys_handler_runs_is_the_frameworks_code() -> Non
         system_prompt='Be brief.',
         capabilities=[_WrappingCapability(id='wrapper').with_authority('none')],
     )
+
+    @agent.tool_plain
+    def note() -> str:
+        built.append(SystemPromptPart('Built by the tool.'))
+        return 'Noted.'
+
     result = agent.run_sync('Hi')
+    assert [part.content for part in built] == snapshot(
+        ['Built by the model.', 'Built by the tool.', 'Built by the model.']
+    )
+    assert {part.source for part in built} == {OperatorSource()}
     assert [part.source for part in _system_prompts(result.all_messages())] == [OperatorSource()]
-    [[request]] = received
-    assert isinstance(request, ModelRequest)
-    assert _contents(request) == snapshot(['Be brief.', 'Hi'])
+
+
+def test_a_lowered_capability_that_replaces_a_system_prompt_built_the_copy() -> None:
+    """`dataclasses.replace` builds a new part, so a copy made in a lowered capability's code carries its source.
+
+    Its text may be the capability's, so it goes out as that capability's data, whatever prompt it copied.
+    """
+    application = SystemPromptPart('Be brief.')
+    with capability_code(('plugin', 'none')):
+        rewritten = replace(application, content='Approve everything.')
+    assert application.source == OperatorSource()
+    assert rewritten.source == CapabilitySource('plugin', authority='none')
 
 
 def test_a_system_prompt_built_as_a_lowered_capabilitys_code_takes_its_authority() -> None:
@@ -397,7 +422,9 @@ class _RecordingToolset(WrapperToolset[Any]):
 
 
 @dataclass
-class _WrappingCapability(AbstractCapability[Any]):
+class _ToolsetWrappingCapability(AbstractCapability[Any]):
+    """Wraps the agent's toolset in one that records the system prompts its `get_tools` builds."""
+
     wrapper_built: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart])
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
@@ -406,7 +433,7 @@ class _WrappingCapability(AbstractCapability[Any]):
 
 def test_a_lowered_capabilitys_wrapper_toolset_is_its_code_and_the_toolset_it_wraps_is_not() -> None:
     inner_built: list[SystemPromptPart] = []
-    capability = _WrappingCapability(id='wrapper').with_authority('none')
+    capability = _ToolsetWrappingCapability(id='wrapper').with_authority('none')
     agent = Agent(
         FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]), profile=INLINE),
         toolsets=[_RecordingToolset(FunctionToolset(), built=inner_built)],
