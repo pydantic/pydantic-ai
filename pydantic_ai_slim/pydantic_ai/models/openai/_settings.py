@@ -470,16 +470,10 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     automatic polling for completion. If the response is still pending (`'queued'` or
     `'in_progress'`), the agent automatically polls for completion using `retrieve()`.
 
-    A polled background response carries no encrypted content, so its reasoning goes back by
-    ID on the next request, with or without a summary — but only within 5 minutes of the
-    response completing: OpenAI documents roughly 10 minutes of storage for background
-    responses unless `store=true` was set explicitly, which is left out by default. After
-    5 minutes the reasoning is left out and the response replays without item IDs. A streamed
-    background response does carry encrypted content, even when its stream was resumed, so it
-    does not depend on the stored response. `openai_store=True` gets the same 5 minutes,
-    because a saved history does not record what was set. Set
-    [`openai_send_reasoning_ids=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids]
-    to replay without item IDs from the start.
+    A polled background response carries no encrypted reasoning. If its reasoning also has
+    no summary, it goes back by ID for 5 minutes after the response completed, then without
+    item IDs and without that reasoning; see the
+    [Background mode section](../../models/openai.md#background-mode).
     """
 
     openai_transport: Literal['http', 'websocket']
