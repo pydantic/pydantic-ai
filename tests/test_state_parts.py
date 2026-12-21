@@ -911,8 +911,25 @@ def test_state_without_a_capability_has_no_owner_in_telemetry():
     state = StatePart(key='page', content='checkout', source=UserSource())
     settings = InstrumentationSettings(include_content=False)
     messages = settings.messages_to_otel_messages([ModelRequest(parts=[state])])
+    identity = {
+        'part_kind': 'capability',
+        'kind': state.kind,
+        'capability_id': None,
+        'source': {'source_kind': 'user', 'authority': 'user'},
+        'authority': 'user',
+    }
     assert messages == [
-        {'role': 'user', 'parts': [{'type': 'text', 'capability_kind': state.kind, 'state_statement': 'baseline'}]}
+        {
+            'role': 'user',
+            'parts': [
+                {
+                    'type': 'text',
+                    'capability_kind': state.kind,
+                    'state_statement': 'baseline',
+                    'pydantic_ai.part': identity,
+                }
+            ],
+        }
     ]
 
 
@@ -1502,7 +1519,19 @@ async def test_custom_state_change_from_manual_history_survives_reload():
     assert 'change="custom">quantity: 2 -> 3' in received.texts()[-2]
     settings = InstrumentationSettings(include_content=False)
     assert settings.messages_to_otel_messages([ModelRequest(parts=[current])])[0]['parts'] == [
-        dict(type='text', capability_id='warehouse', capability_kind=current.kind, state_statement='delta')
+        {
+            'type': 'text',
+            'capability_id': 'warehouse',
+            'capability_kind': current.kind,
+            'state_statement': 'delta',
+            'pydantic_ai.part': {
+                'part_kind': 'capability',
+                'kind': current.kind,
+                'capability_id': 'warehouse',
+                'source': {'source_kind': 'user', 'authority': 'user'},
+                'authority': 'user',
+            },
+        }
     ]
     # Without the statement it's against, or against a redacted one, the change isn't sent: the full value is.
     for parts in ([current], [first, replace(current, content='redacted:4')]):
