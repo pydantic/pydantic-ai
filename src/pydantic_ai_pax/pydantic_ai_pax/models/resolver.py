@@ -1,7 +1,7 @@
 """Model names to models: provider integrations loaded on demand, accounts, profiles, and `chain:` fallbacks."""
 
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
@@ -91,14 +91,19 @@ def _saved_base_url(store: SettingsStore, name: str) -> str | None:
     return None
 
 
-def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str) -> bool | None:
-    """Whether the `/keys` entry `key` saved for `name` runs it, or `None` when it still needs its connection."""
+def saved_key_names() -> frozenset[str]:
+    """The names of the `/keys` entries, read once; none when the key store can't be read."""
     from pydantic_ai_pax.config.api_keys import load_keys
 
     try:
-        if key not in load_keys():
-            return False
+        return frozenset(load_keys())
     except UserError:
+        return frozenset()
+
+
+def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str, keys: Collection[str]) -> bool | None:
+    """Whether the `/keys` entry `key` saved for `name` runs it, or `None` when it still needs its connection."""
+    if key not in keys:
         return False
     # A compatible connection's model still needs the connection's endpoint unless it saves its own.
     if ref.provider == 'openrouter' or ref.provider not in CONNECTIONS or _saved_base_url(store, name) is not None:
@@ -106,13 +111,13 @@ def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str)
     return None
 
 
-def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str) -> bool:
+def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str, keys: Collection[str]) -> bool:
     """Whether the single account named by `ref` has stored, env, or model-level credentials."""
     from pydantic_ai_pax.config.credential_store import has_credentials
     from pydantic_ai_pax.models.profiles import account
 
     if (key := _saved_api_key(store, name)) is not None and ref.provider not in LOGINS:
-        keyed = _saved_key_runs(store, ref, name=name, key=key)
+        keyed = _saved_key_runs(store, ref, name=name, key=key, keys=keys)
         if keyed is not None:
             return keyed
     if ref.profile in (None, DEFAULT):
@@ -164,14 +169,17 @@ def model_has_credentials(
     pool_accounts: bool = False,
     listed_accounts: Sequence[AccountSettings] = (),
     chains: Mapping[str, Sequence[str]] | None = None,
+    keys: Collection[str] | None = None,
 ) -> bool:
     """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
 
     Shares `ModelResolver`'s account pooling, saved-setting lookups and refusals, without building a model.
+    `keys` are the `/keys` entry names, as `saved_key_names` reads them once for a pass over many models.
     """
     from pydantic_ai_pax.models.chains import chain_name
 
     all_chains = store.chains() if chains is None else chains
+    keys = saved_key_names() if keys is None else keys
     try:
         _check_saved(store, name)
     except (UserError, ValueError):
@@ -181,7 +189,12 @@ def model_has_credentials(
         members = all_chains.get(chain)
         return bool(members) and all(
             model_has_credentials(
-                store, member, pool_accounts=pool_accounts, listed_accounts=listed_accounts, chains=all_chains
+                store,
+                member,
+                pool_accounts=pool_accounts,
+                listed_accounts=listed_accounts,
+                chains=all_chains,
+                keys=keys,
             )
             for member in members
         )
@@ -200,7 +213,7 @@ def model_has_credentials(
         pooled := _pool_has_credentials(store, ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
     ) is not None:
         return pooled
-    return _account_has_credentials(store, ref, name=name)
+    return _account_has_credentials(store, ref, name=name, keys=keys)
 
 
 class CodexProviderHold:
@@ -340,9 +353,11 @@ class ModelResolver:
         """`expand`, keeping in `probed` the plugin account models built to check they can run."""
         from pydantic_ai_pax.models.chains import chain_name
 
-        if (store := self.store) is not None:
+        chain = chain_name(name)
+        # Only a chain or an `@*` name can be refused for what `/model settings` saved for it.
+        if (store := self.store) is not None and (chain is not None or _parse(name).profile == ALL):
             await to_thread.run_sync(partial(_check_saved, store, name), abandon_on_cancel=True)
-        if (chain := chain_name(name)) is not None:
+        if chain is not None:
             return [member for model in self._chain(chain) for member in await self._expand(model, probed)]
         ref = _parse(name)
         members = await self._accounts(ref, probed)

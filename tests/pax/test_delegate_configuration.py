@@ -33,7 +33,7 @@ from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, api_keys, credential_store
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
@@ -748,20 +748,43 @@ def test_delegate_model_credentials_fail_closed(monkeypatch: pytest.MonkeyPatch,
     assert not model_has_credentials(store, 'openai@work:gpt-keyed')
 
 
+def test_delegate_model_credentials_follow_pooling_and_plugin_logins(tmp_path: Path) -> None:
+    """A pooled unprofiled name needs two signed-in accounts, and a plugin `/login` account counts as signed in.
+
+    Not a VCR test: checks the local credential predicate without provider requests.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    credential_store.save_credentials(account='openai-codex@signed-in', value='tok')
+    # With one signed-in account the resolver runs the name on the signed-out default account.
+    assert not model_has_credentials(store, 'openai-codex:gpt-x', pool_accounts=True)
+    credential_store.save_credentials(account='openai-codex@backup', value='tok')
+    assert model_has_credentials(store, 'openai-codex:gpt-x', pool_accounts=True)
+
+    assert not model_has_credentials(store, 'claude-code@work:sonnet')
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    assert model_has_credentials(store, 'claude-code@work:sonnet')
+
+
 async def _async_value(value: str | None) -> str | None:
     return value
 
 
-@pytest.mark.parametrize(('agent_name', 'with_options'), [('Explore', False), ('Explore', True), ('self', False)])
+@pytest.mark.parametrize(
+    ('agent_name', 'with_options', 'override'),
+    [('Explore', False, False), ('Explore', True, False), ('self', False, False), ('Explore', False, True)],
+)
 async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error(
-    tmp_path: Path, agent_name: str, with_options: bool
+    tmp_path: Path, agent_name: str, with_options: bool, override: bool
 ) -> None:
     """When the parent runs on a fallback chain, delegates inheriting its model fall back on quota errors.
+
+    With `override`, the turn runs on another chain than the session's, and the delegate follows the turn's chain.
 
     Not a VCR test: local `FunctionModel` streams drive the quota failure and fallback chain without provider requests.
     """
     primary_calls = 0
     backup_calls = 0
+    other_calls = 0
     parent_step = 0
 
     async def primary_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -783,9 +806,19 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
         backup_calls += 1
         yield 'explored on backup'
 
+    async def other_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal other_calls
+        other_calls += 1
+        yield 'explored on the session chain'
+
     primary = FunctionModel(stream_function=primary_stream, model_name='fixture:primary')
     backup = FunctionModel(stream_function=backup_stream, model_name='fixture:backup')
-    models: dict[str, Model] = {'fixture:primary': primary, 'fixture:backup': backup}
+    other = FunctionModel(stream_function=other_stream, model_name='fixture:other')
+    models: dict[str, Model] = {'fixture:primary': primary, 'fixture:backup': backup, 'fixture:other': other}
+    chains = {
+        'chain:primary-then-backup': ['fixture:primary', 'fixture:backup'],
+        'chain:primary-then-other': ['fixture:primary', 'fixture:other'],
+    }
 
     async def resolve_model(name: str) -> Model | str:
         return models[name]
@@ -810,18 +843,16 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
         workspace=tmp_path,
         plugins=plugin.get_capabilities(),
     )
-    session.model = 'chain:primary-then-backup'
+    session.model = 'chain:primary-then-other' if override else 'chain:primary-then-backup'
     session.resolve_model = resolve_model
-    session.expand_model = lambda name: (
-        ['fixture:primary', 'fixture:backup'] if name == 'chain:primary-then-backup' else [name]
-    )
+    session.expand_model = lambda name: chains.get(name, [name])
     async with DelegationTasks(agents=specialists()).opened() as owner:
         session.delegations = owner
-        result = await session.prompt('delegate now')
+        result = await session.prompt('delegate now', model='chain:primary-then-backup' if override else None)
 
     assert result.output == 'parent finished'
     assert primary_calls == 3
-    assert backup_calls == 1
+    assert (backup_calls, other_calls) == (1, 0)
     assert any(
         'explored on backup' in str(part.content)
         for message in result.all_messages()

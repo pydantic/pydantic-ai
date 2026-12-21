@@ -670,9 +670,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             saved = store.models()
             if not saved:
                 return []
-            from pydantic_ai_pax.models.resolver import model_has_credentials
+            from pydantic_ai_pax.models.resolver import model_has_credentials, saved_key_names
 
             all_chains = {**store.chains(), **configured_chains}
+            keys = saved_key_names()
             return [
                 name
                 for name in saved
@@ -683,6 +684,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     pool_accounts=pool_accounts,
                     listed_accounts=listed_accounts,
                     chains=all_chains,
+                    keys=keys,
                 )
             ]
 
