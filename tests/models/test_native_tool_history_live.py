@@ -26,6 +26,7 @@ from pydantic_ai import (
     Agent,
     ModelMessage,
     ModelResponse,
+    ModelResponsePart,
     NativeToolCallPart,
     NativeToolReturnPart,
     ToolCallPart,
@@ -93,7 +94,7 @@ def with_fixed_tool_call_ids(history: list[ModelMessage]) -> list[ModelMessage]:
     """
     ids: dict[str, str] = {}
 
-    def fixed(part: Any) -> Any:
+    def fixed(part: ModelResponsePart) -> ModelResponsePart:
         if isinstance(part, NativeToolCallPart | NativeToolReturnPart):
             return replace(part, tool_call_id=ids.setdefault(part.tool_call_id, f'search_{len(ids) + 1}'))
         return part
