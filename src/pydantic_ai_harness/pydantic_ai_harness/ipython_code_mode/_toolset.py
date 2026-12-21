@@ -20,7 +20,6 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai.workspaces import UnavailableWorkspace
-from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     RunEndingError,
@@ -35,8 +34,7 @@ from pydantic_ai_harness._code_tools import (
     strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
-from pydantic_ai_harness._workspace import HOST_PROVIDERS, innermost_backend, is_unattached
-from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
+from pydantic_ai_harness._workspace import HOST_PROVIDERS, confines_commands, innermost_backend, is_unattached
 from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
@@ -274,7 +272,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                     f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. {reason} '
                     'Use `CodeMode` to run code in a sandbox instead.'
                 )
-        elif any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace)):
+        elif confines_commands(workspace):
             raise UserError(
                 '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a bubblewrapped workspace: '
                 'the kernel would run on the host outside bubblewrap. Use it with a local, writable workspace or no '
