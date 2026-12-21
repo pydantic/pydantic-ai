@@ -33,6 +33,7 @@ from typing import TypeVar
 
 import anyio.from_thread
 import anyio.to_thread
+from typing_extensions import TypeVarTuple, Unpack
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -104,6 +105,7 @@ from pydantic_ai_harness.step_persistence._messages import keyed_messages, resto
 from pydantic_ai_harness.step_persistence._store import snapshot_references
 
 T = TypeVar('T')
+_Args = TypeVarTuple('_Args')
 
 _logger = logging.getLogger(__name__)
 
@@ -304,7 +306,7 @@ _SCHEMA_OBJECTS = (
 )
 
 _MAX_REMEMBERED_KEYS = 200_000
-"""How many keys of stored messages one source keeps in memory before starting over.
+"""How many keys of stored messages one refresh or reload keeps in memory before starting over.
 
 Each message counts once, plus once per part hash: a request that collects a part per event holds thousands of
 them, at roughly 80 bytes each, so counting messages alone would not bound the memory. Starting over is cheap, since
@@ -312,7 +314,7 @@ them, at roughly 80 bytes each, so counting messages alone would not bound the m
 """
 
 _MAX_PARTS_BYTES = 16_000_000
-"""How much stored JSON the decoded parts one source keeps, for the next version of their message, add up to.
+"""How much stored JSON the decoded parts one refresh or reload keeps, for the next version of their message, add up to.
 
 The decoded parts and their words take a few times that. The cache pays off for requests that collect many small
 parts, so it is weighed in bytes, not parts.
@@ -325,7 +327,7 @@ _PART_KEY_CHARS = 16
 """Hex characters of each part hash the index keeps: 64 bits, so two distinct parts share one only by chance."""
 
 _MAX_LAYOUTS = 500_000
-"""How many part keys the layouts one source keeps hold in total, to put decoded messages together again.
+"""How many part keys the layouts one refresh or reload keeps hold in total, to put decoded messages together again.
 
 Counted in parts, not messages: a request that collects a part per event holds thousands of them.
 """
@@ -1033,7 +1035,7 @@ class _SqliteSearchIndex:
         self._every_run = anyio.Lock()
         """Held by a refresh of every run, so two of them on one source do not index the whole store twice at once."""
 
-    async def _in_worker(self, func: Callable[..., T], *args: object) -> T:
+    async def _in_worker(self, func: Callable[[Unpack[_Args]], T], *args: Unpack[_Args]) -> T:
         return await anyio.to_thread.run_sync(func, *args, limiter=self._workers)
 
     @contextmanager
