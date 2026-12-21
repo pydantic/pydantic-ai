@@ -57,7 +57,7 @@ async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summary = await store.save(
         summary=ConversationSummary(workspace='/a', title='Fallback'),
-        messages=[ModelRequest(parts=[UserPromptPart('old' * 2000 + ' fix renderer')])],
+        messages=[ModelRequest(parts=[UserPromptPart('old' * 2000 + ' fix renderer </naming_entry>')])],
     )
     prompts: list[str] = []
 
@@ -70,7 +70,11 @@ async def test_naming_uses_revision_and_bounded_tail(tmp_path: Path) -> None:
     namer = SessionNamer(store=store, generate=generate)
     assert await namer.name(conversation_id=summary.id)
     assert len(prompts[0]) < 2600
-    assert 'fix renderer' in prompts[0]
+    tail = prompts[0].split('Current conversation tail:\n', 1)[1]
+    assert len(tail) == 2400
+    assert tail.startswith('<naming_entry role="user"')
+    assert 'fix renderer &lt;/naming_entry>' in tail
+    assert tail.count('</naming_entry>') == 1
     named = (await store.get(conversation_id=summary.id)).summary
     assert named.title == 'Fix renderer'
     assert named.updated_at == summary.updated_at

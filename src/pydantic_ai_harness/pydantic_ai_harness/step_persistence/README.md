@@ -610,8 +610,10 @@ a `{table}_instructions` table: an owner must create it (or run the store once
 as an owner), and the app role needs `SELECT`/`INSERT` on it, or its first
 operation fails. Earlier releases can't read the new rows, so don't downgrade
 a store a newer release wrote to. Old rows keep their history until pruned or
-their conversation is deleted, and SQLite keeps freed space until you run
-`VACUUM`.
+their conversation is deleted; `SqliteStepStore.compact_inline_snapshots()`
+stores that history, and the long instructions of messages stored before 0.81,
+once, as new rows do. Each row is rewritten in its own short transaction, so
+other writers keep going. SQLite keeps freed space until you run `VACUUM`.
 
 `PostgresStepStore` and `MongoStepStore` also store each message once
 (`{table}_messages`, `snapshot_messages`) and each distinct long instructions

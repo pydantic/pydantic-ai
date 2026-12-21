@@ -438,6 +438,18 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         self._in_flight_announcements.clear()
         return request_context
 
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A tool it takes off the list stays callable through `run_code`, so leaving the list isn't a withdrawal.
+        return True
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # Its wrapper restricts nothing: every tool it takes off the list stays callable through `run_code`. So until a
+        # deferred instance loads, core skips it and the agent's tools are offered as they are without it. A subclass
+        # that overrides `get_wrapper_toolset` may restrict tools, so its wrapper applies before the load.
+        return type(self).get_wrapper_toolset is CodeMode.get_wrapper_toolset
+
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """Wrap the agent's assembled toolset, splitting it into native + sandboxed subsets if needed."""
         if self.eager:

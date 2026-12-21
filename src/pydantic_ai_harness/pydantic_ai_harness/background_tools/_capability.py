@@ -16,6 +16,7 @@ import pydantic_core
 from pydantic import ValidationError
 
 from pydantic_ai._instrumentation import exception_type_name, record_exception, set_error_status
+from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import ScopedTask, cancel_and_drain, in_cancelled_anyio_scope
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -29,6 +30,7 @@ from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelRetry,
+    SkipToolExecution,
     ToolFailed,
     ToolFailedError,
     ToolRetryError,
@@ -43,6 +45,7 @@ from pydantic_ai.tools import (
     DeferredToolRequests,
     RunContext,
     ToolDefinition,
+    ToolDenied,
     ToolSelector,
     matches_tool_selector,
 )
@@ -217,7 +220,7 @@ _RETRIED_ERRORS = (ToolRetryError, ModelRetry, ValidationError)
 _FAILED_ERRORS = (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed)
 """Errors a background task reports to the model as a failed result that is not retried."""
 
-_OutcomeLabel = Literal['success', 'retried', 'failed', 'interrupted', 'error']
+_OutcomeLabel = Literal['success', 'retried', 'failed', 'denied', 'interrupted', 'error']
 """How a background call ended, recorded as `pydantic_ai.background_tools.outcome`."""
 
 _OUTCOME_ATTR = 'pydantic_ai.background_tools.outcome'
@@ -228,6 +231,9 @@ def _outcome_of_error(error: BaseException) -> _OutcomeLabel:
 
     The names are `ToolReturnPart.outcome`'s, plus `error` for an exception that ends the run.
     """
+    if isinstance(error, SkipToolExecution):
+        # The skip's result is delivered like a successful call's, so it does not end the run.
+        return 'denied' if isinstance(error.result, ToolDenied) else 'success'
     if isinstance(error, _RETRIED_ERRORS):
         return 'retried'
     if isinstance(error, _FAILED_ERRORS):
@@ -281,16 +287,25 @@ def _format_background_failure(tool_name: str, task_id: str, error: _SignalledEr
         else:
             content = error.tool_failed.content
         message = content if isinstance(content, str) and content else type(error).__name__
-    return make_background_result(tool_name, task_id, message, failed=True)
+    return make_background_result(tool_name, task_id, message, outcome='failed')
 
 
 def _format_background_cancelled(tool_name: str, task_id: str, reason: str | None = None) -> BackgroundToolResultPart:
     """Describe a cancelled detached background call to the model as a failed result."""
     message = reason or f"Tool '{tool_name}' was cancelled before it finished."
-    return make_background_result(tool_name, task_id, message, failed=True)
+    return make_background_result(tool_name, task_id, message, outcome='failed')
 
 
-def _format_background_result(tool_name: str, task_id: str, result: Any) -> BackgroundToolResultPart:
+def _skipped_delivery(result: Any) -> tuple[Any, Literal['failed', 'denied'] | None]:
+    """A skip's result and frame outcome as core delivers them: a `ToolDenied`'s message with `'denied'`."""
+    if isinstance(result, ToolDenied):
+        return result.message, 'denied'
+    return result, None
+
+
+def _format_background_result(
+    tool_name: str, task_id: str, result: Any, *, outcome: Literal['failed', 'denied'] | None = None
+) -> BackgroundToolResultPart:
     """The call's result as model-visible content: the return value, its files, then any `ToolReturn.content`."""
     if isinstance(result, ToolReturn):
         return_value: object = result.return_value
@@ -317,7 +332,7 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
         else:
             merged.append(item)
     body = merged[0] if len(merged) == 1 and isinstance(merged[0], str) else merged
-    return make_background_result(tool_name, task_id, body, metadata=metadata)
+    return make_background_result(tool_name, task_id, body, metadata=metadata, outcome=outcome)
 
 
 async def _propagate_requested_cancellation() -> None:
@@ -416,8 +431,16 @@ async def _run_detached_call(
             outcome = ('failed', _format_background_failure(tool_name, task_id, exc), None)
         except anyio.get_cancelled_exc_class():
             outcome = ('cancelled', _format_background_cancelled(tool_name, task_id, adopted.cancel_reason), None)
+        except SkipToolExecution as exc:
+            # As in `_background_run._call`: a hook skipped the call, so deliver its result as core does for a
+            # skip, recording the call in the skip catch whatever stage raised it.
+            record_tool_call(ctx.usage)
+            skipped, frame_outcome = _skipped_delivery(exc.result)
+            outcome = ('ok', _format_background_result(tool_name, task_id, skipped, outcome=frame_outcome), None)
         except Exception as exc:
-            part = make_background_result(tool_name, task_id, f'Tool failed with {type(exc).__name__}.', failed=True)
+            part = make_background_result(
+                tool_name, task_id, f'Tool failed with {type(exc).__name__}.', outcome='failed'
+            )
             outcome = ('error', part, exc)
         else:
             outcome = ('ok', _format_background_result(tool_name, task_id, result), None)
@@ -503,11 +526,12 @@ class RunningCall:
 class BackgroundCallCompletion:
     """Outcome of a tool call detached through `RunningCalls(on_complete=...)`.
 
-    `outcome` is `'ok'` on a normal return, `'failed'` on a tool-signalled failure (such as
-    `ModelRetry` or `ToolFailed`), `'cancelled'` when cancelled, and `'error'` on an unhandled
-    exception (including failures raised after the originating run ends when a run-scoped toolset
-    or `wrap_run` cleanup closes its resources). In all failure modes, `part` is a failed
-    `BackgroundToolResultPart`; for `'error'`, its text names only the exception type.
+    `outcome` is `'ok'` on a normal return or on a hook skip delivered as the call's result; for a
+    `ToolDenied` skip, `part` carries the denial message with `part.outcome == 'denied'`. It is `'failed'`
+    on a tool-signalled failure (such as `ModelRetry` or `ToolFailed`), `'cancelled'` when cancelled, and
+    `'error'` on an unhandled exception (including failures raised after the originating run ends when a
+    run-scoped toolset or `wrap_run` cleanup closes its resources). In all failure modes, `part` is a
+    failed `BackgroundToolResultPart`; for `'error'`, its text names only the exception type.
     """
 
     call_id: str
@@ -1174,6 +1198,18 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             _backgrounded_call.set(call)
             try:
                 result = await execute()
+            except SkipToolExecution as exc:
+                # A hook skipped the call, so its body never ran for core to count it. Count it here, as core
+                # does for a skip; the run's finally still releases the reservation, leaving one count.
+                record_tool_call(ctx.usage)
+                skipped, outcome = _skipped_delivery(exc.result)
+                completion = _Completion(
+                    tool_name,
+                    ctx.max_retries,
+                    _format_background_result(tool_name, task_id, skipped, outcome=outcome),
+                    dispatched,
+                    succeeded=True,
+                )
             except ToolRetryError as exc:
                 # Core charged the tool body's `ModelRetry` to the issuing step, whose count the next step may
                 # already have carried over. `_settle` charges it on delivery instead, so it counts exactly once.
@@ -1210,23 +1246,30 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 )
             self._completed.append(completion)
 
-        async def _run() -> None:
-            # Any other error is the work's own failure, which ends the run as it would for a sequential tool: the
-            # registry raises it. It's raised from outside the group, which would wrap it in an `ExceptionGroup`.
-            errors: list[BaseException] = []
+        return partial(self._run_background_call, ctx, _call, work_id, tool_name)
 
-            try:
-                await _run_call(ctx, partial(_collect_failure, _call, errors))
-            finally:
-                # Core counts a successful call when the tool body returns, replacing this reservation.
-                self._release(ctx, work_id)
-                # Checked here, so a failure the call raised still ends the run if the task is cancelled before the
-                # group exits, as a pending model response cancels the calls still live.
-                if errors:
-                    self._failed = True
-                    _raise_failure(tool_name, errors[0])
+    async def _run_background_call(
+        self,
+        ctx: RunContext[AgentDepsT],
+        call: Callable[[], Awaitable[None]],
+        work_id: str,
+        tool_name: str,
+    ) -> None:
+        """Run one background call, releasing its reservation and re-raising a run-ending failure after it."""
+        # Any other error is the work's own failure, which ends the run as it would for a sequential tool: the
+        # registry raises it. It's raised from outside the group, which would wrap it in an `ExceptionGroup`.
+        errors: list[BaseException] = []
 
-        return _run
+        try:
+            await _run_call(ctx, partial(_collect_failure, call, errors))
+        finally:
+            # Core counts a successful call when the tool body returns, replacing this reservation.
+            self._release(ctx, work_id)
+            # Checked here, so a failure the call raised still ends the run if the task is cancelled before the
+            # group exits, as a pending model response cancels the calls still live.
+            if errors:
+                self._failed = True
+                _raise_failure(tool_name, errors[0])
 
     async def after_node_run(
         self,

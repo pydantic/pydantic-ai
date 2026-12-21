@@ -20,7 +20,7 @@ from pydantic_ai import AgentInstructions, SourcedInstruction, _agent_graph
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._utils import Some
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.agent import Agent, AgentInstructions as AgentModuleAgentInstructions
+from pydantic_ai.agent import Agent, AgentInstructions as AgentModuleAgentInstructions, WrapperAgent
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import (
     AgentInstructions as CapabilitiesAgentInstructions,
@@ -60,7 +60,10 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    Authority,
     CapabilityEvent,
+    CapabilitySource,
+    InstructionDeltaPart,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
     ModelMessage,
@@ -2460,7 +2463,7 @@ async def test_prefix_tools_inherits_wrapped_metadata_for_registration():
 
 
 async def test_prefix_tools_can_override_metadata():
-    """A wrapper with explicit metadata becomes its own registered capability."""
+    """A wrapper with explicit metadata becomes its own registered capability, still deferred like what it wraps."""
     wrapped = Toolset(FunctionToolset(), id='leaf-tools', description='Leaf tool bundle.', defer_loading=True)
     cap = PrefixTools(
         wrapped=wrapped,
@@ -2477,8 +2480,9 @@ async def test_prefix_tools_can_override_metadata():
     assert cap.id == 'prefixed-leaf-tools'
     assert cap.description == 'Prefixed leaf tools.'
     assert capability_map == {'prefixed-leaf-tools': cap}
-    assert 'prefixed-leaf-tools' in available_ids
-    assert cap.defer_loading is False
+    # `defer_loading=False` doesn't reveal the wrapped capability's tools before it's loaded.
+    assert 'prefixed-leaf-tools' not in available_ids
+    assert cap.defer_loading is True
     assert visited == [cap]
 
 
@@ -2503,15 +2507,48 @@ async def test_prefix_tools_registration_inherits_or_overrides_wrapper_metadata(
     assert prefixed.defer_loading is True
     assert prefixed.get_description() == 'GitHub MCP server.'
 
-    # An explicit id makes the wrapper its own capability: it no longer inherits the wrapped
-    # capability's id or deferral, though it still falls back to its description.
+    # An explicit id makes the wrapper its own capability under that id, but it carries the wrapped
+    # capability's deferral over, so the wrapped tools still wait for a load. It still falls back to
+    # the wrapped capability's description.
     explicit_id = PrefixTools(github, prefix='github', id='github_prefixed')
     registered, available_ids = await _registered_capability_context(explicit_id)
 
     assert registered['github_prefixed'] is explicit_id
-    assert 'github_prefixed' in available_ids
-    assert explicit_id.defer_loading is False
+    assert 'github_prefixed' not in available_ids
+    assert explicit_id.defer_loading is True
     assert explicit_id.get_description() == 'GitHub MCP server.'
+
+
+@pytest.mark.parametrize('group', [False, True], ids=['capability', 'group'])
+async def test_wrapper_with_its_own_id_over_a_deferred_capability_stays_deferred(group: bool) -> None:
+    """A wrapper given its own `id` over a deferred capability or group loads under that `id`, not before.
+
+    It used to be always on, so the wrapped capability's tools reached the first request without a
+    `load_capability` call (#16731).
+    """
+
+    def lookup_refund_policy(order_id: str) -> str:
+        return f'{order_id}: refund allowed'  # pragma: no cover
+
+    refunds = Capability[object](id='refunds', tools=[lookup_refund_policy], defer_loading=not group)
+    wrapped = (
+        CombinedCapability[object]([refunds], id='refunds-group', description='Refunds.', defer_loading=True)
+        if group
+        else refunds
+    )
+    cap = PrefixTools(wrapped, prefix='refunds', id='prefixed-refunds')
+    seen: list[list[str]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(sorted(tool.name for tool in info.function_tools))
+        if len(seen) == 1:
+            return ModelResponse(parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'prefixed-refunds'})])
+        return make_text_response('done')
+
+    await Agent(FunctionModel(model_fn), capabilities=[cap]).run('Can I get a refund?')
+
+    assert cap.defer_loading is True
+    assert seen == [['load_capability'], ['load_capability', 'refunds_lookup_refund_policy']]
 
 
 async def test_wrapper_over_deferred_capability_preserves_deferral_end_to_end() -> None:
@@ -5044,7 +5081,12 @@ async def test_override_capabilities_take_precedence_over_spec_capabilities() ->
 
 
 async def test_override_capabilities_binds_only_the_capabilities_it_adds() -> None:
-    """Capabilities the agent already bound pass through `override(capabilities=...)` without a second `for_agent`."""
+    """Capabilities the agent already bound pass through `override(capabilities=...)` without a second `for_agent`.
+
+    So do an enclosing override's, in a nested override built from `effective_root_capability.capabilities`, which
+    is the innermost override's tree while `root_capability` stays the agent's own. A `WrapperAgent` reports its
+    wrapped agent's tree.
+    """
     bound_for: list[str] = []
 
     @dataclass
@@ -5059,16 +5101,90 @@ async def test_override_capabilities_binds_only_the_capabilities_it_adds() -> No
             return self.label
 
     agent = Agent(TestModel(), capabilities=[Binds(label='configured', id='configured')])
+    wrapper = WrapperAgent(agent)
     assert bound_for == ['configured']
-    configured = agent.root_capability.capabilities
+    root = agent.root_capability
+    assert agent.effective_root_capability is root
+    assert wrapper.effective_root_capability is root
 
-    with agent.override(capabilities=[*configured, Binds(label='added', id='added')]):
+    with agent.override(capabilities=[*root.capabilities, Binds(label='added', id='added')]):
         assert bound_for == ['configured', 'added']
         result = await agent.run('Hello')
+        outer_tree = agent.effective_root_capability
+        assert outer_tree is not root
+        assert agent.root_capability is root
+        assert wrapper.effective_root_capability is outer_tree
 
-    request = result.all_messages()[0]
-    assert isinstance(request, ModelRequest)
-    assert request.instructions == 'configured\n\nadded'
+        with agent.override(capabilities=[*outer_tree.capabilities, Binds(label='nested', id='nested')]):
+            assert bound_for == ['configured', 'added', 'nested']
+            nested_result = await agent.run('Hello')
+            assert agent.effective_root_capability is not outer_tree
+            assert agent.root_capability is root
+            assert wrapper.effective_root_capability is agent.effective_root_capability
+
+        assert agent.effective_root_capability is outer_tree
+
+        # A nested list that adds nothing binds nothing.
+        with agent.override(capabilities=[*agent.effective_root_capability.capabilities]):
+            await agent.run('Hello')
+        assert bound_for == ['configured', 'added', 'nested']
+
+    assert agent.effective_root_capability is root
+    assert wrapper.effective_root_capability is root
+
+    instructions: list[str | None] = []
+    for run_result in (result, nested_result):
+        request = run_result.all_messages()[0]
+        assert isinstance(request, ModelRequest)
+        instructions.append(request.instructions)
+    assert instructions == snapshot(['configured\n\nadded', 'configured\n\nadded\n\nnested'])
+
+
+@pytest.mark.parametrize('authority', ['none', 'user'])
+async def test_nested_override_keeps_an_enclosing_overrides_lowered_capability_lowered(authority: Authority) -> None:
+    """An enclosing override's lowered capability keeps its authority in a nested override built from `effective_root_capability.capabilities`.
+
+    Its instructions stay out of the instruction prefix and are stated in history with the same `CapabilitySource`,
+    while the operator capability beside it keeps its instructions in the prefix.
+    """
+    bound_for: list[str] = []
+
+    @dataclass
+    class Binds(AbstractCapability[object]):
+        label: str = ''
+
+        def for_agent(self, agent: AbstractAgent[object, Any]) -> AbstractCapability[object]:
+            bound_for.append(self.label)
+            return replace(self)
+
+        def get_instructions(self) -> str:
+            return self.label
+
+    agent = Agent(TestModel())
+    outer_capabilities = [
+        Binds(label='Lowered note.', id='lowered').with_authority(authority),
+        Binds(label='Operator note.', id='operator'),
+    ]
+    with agent.override(capabilities=outer_capabilities):
+        result = await agent.run('Hello')
+        nested_capabilities = [*agent.effective_root_capability.capabilities, Binds(label='Nested note.', id='nested')]
+        with agent.override(capabilities=nested_capabilities):
+            nested_result = await agent.run('Hello')
+    assert bound_for == ['Lowered note.', 'Operator note.', 'Nested note.']
+
+    for run_result, expected_instructions in (
+        (result, 'Operator note.'),
+        (nested_result, 'Operator note.\n\nNested note.'),
+    ):
+        requests = [message for message in run_result.all_messages() if isinstance(message, ModelRequest)]
+        assert not any('Lowered note.' in (request.instructions or '') for request in requests)
+        assert [request.instructions for request in requests] == [expected_instructions]
+        assert [
+            (part.content, part.source)
+            for request in requests
+            for part in request.parts
+            if isinstance(part, InstructionDeltaPart)
+        ] == [('Lowered note.', CapabilitySource('lowered', authority=authority))]
 
 
 async def test_an_answer_given_during_the_run_passes_the_tools_result_hooks() -> None:

@@ -569,7 +569,7 @@ async def test_escape_stays_behind_a_held_key_that_may_take_it(monkeypatch: pyte
 
 
 @pytest.mark.parametrize('key', ['ctrl-c', 'escape'])
-@pytest.mark.parametrize('overlay', ['key setup', 'delivery choice', 'queue panel', 'question'])
+@pytest.mark.parametrize('overlay', ['key setup', 'queue panel', 'question'])
 async def test_interrupt_keys_wait_for_a_pending_paste_behind_an_open_overlay(
     monkeypatch: pytest.MonkeyPatch, overlay: str, key: str
 ) -> None:
@@ -582,7 +582,6 @@ async def test_interrupt_keys_wait_for_a_pending_paste_behind_an_open_overlay(
         release = _slow_clipboard(monkeypatch, image)
         owner, attribute, value = {
             'key setup': (live.calibration, 'test', KeyTest()),
-            'delivery choice': (live.delivery, 'active', True),
             'queue panel': (live.queue_panel, 'open', True),
             'question': (live.questions, 'focused', True),
         }[overlay]
@@ -1768,19 +1767,13 @@ async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
         assert live.calibration.input_action(live.bindings().key('steer')) == 'no active steering target'
         live.calibration.unrecognized('\x1b[99~')  # No key test open: nothing to report.
         live.busy_delivery = lambda: 'next-checkpoint'
-        # Idle (not editing, nothing queued): checkpoint delivery must not consume the draft.
-        assert not live.delivery.checkpoint(
-            'steer me', draft=live.buffer, active_turn=False, editing=False, has_queued=False
-        )
-        assert live.buffer.text == '' and live.queued_prompts() == []
         live.submit('first')
         live.submit('second')
+        # Idle: there is no run to steer into, so Send just sends, whatever is queued.
         live.buffer.replace('steer me')
-        assert live.send_route() == 'choose'
+        assert live.send_route() == 'send'
         first, second = live.queued_prompts()
         live.edit_queue_entry(first)
-        assert live.send_route() == 'choose-save'
-        live.busy_delivery = lambda: 'after-turn'
         assert live.send_route() == 'save'
         live.edit_queue_entry(second)  # Editing another ends the first edit.
         live.stop_editing()
@@ -1794,10 +1787,7 @@ async def test_idle_descriptions_and_queue_actions_without_a_turn() -> None:
         await anyio.lowlevel.checkpoint()
         live.feed('s')  # No turn runs, so nothing steers.
         assert live.notice == 'Cannot steer this input now. Commands and shell lines never steer.'
-        # A delivery choice ignores keys that are not its own, and holds the draft through a wakeup.
-        live.delivery.choose()
-        await anyio.lowlevel.checkpoint()
-        live.feed('x')
+        # The draft stays through a wakeup.
         for entry in live.queued_prompts():
             live.discard(entry)
         live.wake()

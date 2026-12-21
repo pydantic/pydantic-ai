@@ -62,6 +62,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     `TemporalAgent`, raises `UserError` at construction.
     """
 
+    telemetry_namespace = 'cdp_browser'
+
     _: KW_ONLY
 
     headless: bool = True

@@ -35,17 +35,17 @@ from ._cancel import current_run_clock
 from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
-from ._deferred_capabilities import is_deferred
+from ._deferred_capabilities import CodeUnloadedCache, is_deferred
 from ._enqueue import (
     EnqueueContent,
     EnqueueGuard,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
     QueueChangeMethod,
     delivers_unit_events_live,
     hand_built_capability_speech,
+    record_hook_enqueue,
     recorded_unit_side_effects,
     remove_pending,
     set_pending_priority,
@@ -55,6 +55,7 @@ from ._run_durability import RunDurability
 from ._telemetry import RunInstrumentation, SpanReference
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
+from .messages import PendingMessagePlacement
 
 _DurableOperationDispatch = Callable[
     ['RunContext[Any]', tuple[Any, ...], dict[str, Any]],
@@ -69,7 +70,7 @@ if TYPE_CHECKING:
     from .durable_exec._base import BaseDurabilityCapability
     from .durable_exec._toolset import RunHeldToolset
     from .in_flight import InFlightRegistry
-    from .models import AbstractModel
+    from .models import AbstractModel, ModelRequestParameters
     from .realtime import RealtimeModelSettings, RealtimeSession
     from .settings import ModelSettings
     from .tool_manager import ToolManager
@@ -396,6 +397,21 @@ class RunContext(Generic[RunContextAgentDepsT]):
     [`RealtimeModelSettings`][pydantic_ai.realtime.RealtimeModelSettings] the session was opened
     with, for the whole session (realtime settings are fixed at connect time).
     """
+    model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False)
+    """The parameters of the model request in progress, read-only. Set only while
+    [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] runs for a request step, and
+    `None` elsewhere, including when a realtime session processes the history it was seeded with.
+
+    With [`model`][pydantic_ai.tools.RunContext.model] and
+    [`model_settings`][pydantic_ai.tools.RunContext.model_settings] it describes the request the history is
+    processed for, before any [`before_model_request`][pydantic_ai.capabilities.AbstractCapability.before_model_request]
+    hook has changed it. Treat it as read-only: it's the object the request is built from, so a change made here
+    would change the request.
+
+    In a `process_history` that is itself a [`durable_operation`][pydantic_ai.capabilities.durable_operation], an
+    engine that serializes the run context into the durable unit, such as Temporal, doesn't carry it, so reading it
+    there raises a [`UserError`][pydantic_ai.exceptions.UserError].
+    """
     workspace: Workspace = field(default_factory=no_workspace)
     """The run's [`Workspace`](../workspace.md): the one passed as `workspace=`, else the first a capability supplies.
 
@@ -513,6 +529,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     recreated for each agent run and reconstructed identically on durable replay/recovery — not on
     the process-shared toolset instance, so whether a wrapper schedules its `get_tools` activity/step
     depends only on the run's own history and stays replay-deterministic.
+    """
+
+    _code_unloaded_cache: CodeUnloadedCache = field(default_factory=CodeUnloadedCache, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The capabilities unloaded from code in `messages`, folded once per history for the step this context belongs to
+    and the copies made from it; read through `context_code_unloaded_capability_ids`.
     """
 
     tool_manager: ToolManager[RunContextAgentDepsT] | None = None
@@ -1545,6 +1568,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     system prompts keep `'append'`, since a model with sealed system blocks reads a
                     request's own system prompts after the user's words, and so does plain user content,
                     which ahead of the user's prompt would read as the user speaking.
+                A [`StatePart`][pydantic_ai.messages.StatePart] can be placed `'before_prompt'` too. This
+                argument decides where an enqueued one lands; its own
+                [`placement`][pydantic_ai.messages.StatePart.placement] applies to the statements recorded from
+                `get_state()` and the `state` decorators.
 
         Returns:
             The `enqueue_id` of the queued message, echoed on the
@@ -1567,6 +1594,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             priority=priority,
             placement=placement,
             _tool_call=None if self.tool_call_id is None else (self.tool_call_id, self.run_step),
+            _stated=lambda: self._enqueue_attribution()[0] is not None,
         )
         if pending is None:
             return None
@@ -1643,6 +1671,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         capability_id, hand_built = self._stamp_as_caller(pending)
         queue = self.pending_messages
         assert queue is not None
+        record_hook_enqueue(queue, pending.enqueue_id)
         if call_order is not None and isinstance(queue, PendingMessageQueue):
             queue.append_in_call_order(pending, call_order)
         else:
@@ -1672,8 +1701,49 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if capability_id is not None:
             # Stamped before it's queued: once queued, a run on another thread may deliver it at once, and it must
             # never reach the model with more authority than the capability has.
-            pending.messages = stamp_capability_parts(pending.messages, capability_id, ceiling)
+            pending.messages = stamp_capability_parts(
+                self._without_borrowed_authority(pending.messages, capability_id), capability_id, ceiling
+            )
         return capability_id, hand_built
+
+    def _without_borrowed_authority(
+        self, messages: list[_messages.ModelMessage], capability_id: str
+    ) -> list[_messages.ModelMessage]:
+        """`messages` with a copy of a source-less statement from the run's history kept at no authority.
+
+        A `StatePart` without a `source` takes the capability's when it's stamped. One put in history without a source
+        was sent with no authority, so a capability that enqueues a copy of it, with its `record_id`, doesn't give it
+        the capability's. The history is read only when there's such a part.
+        """
+        if not any(
+            isinstance(part, _messages.StatePart) and _messages._is_unsourced(part)  # pyright: ignore[reportPrivateUsage]
+            for message in messages
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+        ):
+            return messages
+        stored = {
+            part.record_id
+            for message in self.messages
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+            if isinstance(part, _messages.StatePart) and _messages._is_unsourced(part)  # pyright: ignore[reportPrivateUsage]
+        }
+        source = _messages.CapabilitySource(capability_id, authority='none')
+        return [
+            replace(
+                message,
+                parts=[
+                    replace(part, source=source)
+                    if isinstance(part, _messages.StatePart) and part.record_id in stored
+                    else part
+                    for part in message.parts
+                ],
+            )
+            if isinstance(message, _messages.ModelRequest)
+            else message
+            for message in messages
+        ]
 
     def request_compaction(
         self,
@@ -1847,21 +1917,78 @@ class RunContext(Generic[RunContextAgentDepsT]):
         # Inside a durable unit, the guarded context refuses it.
         return load_capability(capability, self._in_unit())
 
+    def unload_capability(
+        self, capability: str | AbstractCapability[RunContextAgentDepsT], *, reloadable: bool = True
+    ) -> bool:
+        """Unload a loaded [on-demand capability](../capabilities/on-demand.md#unloading-from-code) on the model request that follows.
+
+        The mirror of [`load_capability`][pydantic_ai.tools.RunContext.load_capability], callable from the same places.
+        The unload is recorded in message history as a
+        [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart] naming the capability in `unloaded`,
+        preceded by an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] withdrawing the instructions
+        it stated, if any, and followed by a
+        [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] recording its tools as removed.
+        It takes effect on the model request that follows: the capability's instructions are withdrawn, the model is
+        told in a note that it was unloaded, its tools are refused with an error, and its model settings and hooks stop
+        applying. Its tools keep the definitions the model was last given, as its `prepare_tools` left them: the record
+        holds what that hook changed in them, internally and a hash to check them against. Nothing already in
+        history is edited, so the unload survives
+        [resuming the conversation](../capabilities/on-demand.md#resumable-across-runs) and the cached prefix stays
+        intact.
+
+        With `reloadable=True`, the capability stays in the catalog, and the model can load it again with
+        `load_capability`. With `reloadable=False`, it leaves the catalog and `load_capability` refuses it. Either way,
+        the application can load it again with [`load_capability`][pydantic_ai.tools.RunContext.load_capability],
+        which also makes it reloadable again; a load records its tools as added again.
+
+        Only a deferred capability can be unloaded. The unload rides along with the model request and never causes one.
+        Regenerating from an earlier turn starts from that point's history, so an unload recorded in a later turn is
+        dropped, like any state read from history.
+
+        Args:
+            capability: The capability to unload: its `id` in this run, or the capability instance itself.
+            reloadable: Whether the model can load the capability again. If `False`, only the application can.
+
+        Returns:
+            `True` if the unload was queued, or `False` if there's nothing to unload: the capability isn't loaded,
+            its unload is already queued, or the model's own `load_capability` call in the response being handled is
+            loading it and it isn't loaded yet. Unloading a capability whose load is still queued cancels the load
+            instead, and returns `True`.
+
+        Raises:
+            UserError: If the capability isn't registered in this run, if it isn't deferred (an always-on capability,
+                or a member of a deferred group, which unloads with the group), or if this context can't change
+                loaded capabilities: where no model request follows (such as `after_model_request` on a final
+                response, or `after_run`), from an output tool, in a realtime session, or inside a durable
+                execution activity, step, or task. Also from `before_run` or `before_model_request` when the request
+                only continues a suspended response, or from `after_model_request` on a suspended response, which an
+                unload can't take effect on: unload it from the next step.
+        """
+        # Imported here: the loader module imports `RunContext`.
+        from .toolsets._deferred_capability_loader import unload_capability
+
+        # Inside a durable unit, the guarded context refuses it.
+        return unload_capability(capability, self._in_unit(), reloadable=reloadable)
+
     def cancel(self) -> None:
         """Cancel the agent run this context belongs to.
 
         Safe to call from anywhere a `RunContext` is available — tools, `event_stream_handler`s,
         and capability hooks. This *requests* cancellation: it returns normally, and the calling
         code keeps running until its next `await`, where the cancellation is delivered — so the
-        caller can still do cleanup, but its return value (e.g. a tool's result) is discarded. The
-        run then stops what it is doing (the in-flight model request is torn down, sibling tool
-        tasks are cancelled and drained, a suspended server-side job is best-effort cancelled) and
-        ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], preserving everything that
+        caller can still do cleanup, but its return value (e.g. a tool's result) is discarded
+        whether or not it awaits. A caller that returns without awaiting finishes normally, and
+        the model request or tool call it would reach next in that task isn't dispatched. The run
+        then stops what it is doing (the in-flight model request is torn down, sibling tool tasks
+        are cancelled and drained, a suspended server-side job is best-effort cancelled) and ends
+        with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled], preserving everything that
         completed before the cancellation took effect in message history. Idempotent; a no-op once
         the run has finished. Cancellation is terminal: capability hooks may observe it and clean
-        up, but cannot recover the run to success. Cancellation cannot forcibly stop synchronous
-        code running in a worker thread; it may continue and perform side effects, although its
-        result is discarded.
+        up, but cannot recover the run to success. Tasks the caller starts itself aren't cancelled
+        by it. Work started with [`in_flight.start()`][pydantic_ai.in_flight.InFlightRegistry.start]
+        keeps running until the ending run cancels or drains it. Cancellation cannot forcibly stop
+        synchronous code running in a worker thread; it may continue and perform side effects,
+        although its result is discarded.
 
         Raises:
             UserError: If this `RunContext` isn't backed by a running agent (e.g. the synthetic
@@ -1880,7 +2007,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 'or capability hooks) in the same process as the run itself. '
                 'This `RunContext` has no run to cancel.'
             )
-        cancellation.cancel()
+        cancellation.cancel_from_run_work()
 
     @property
     def in_flight(self) -> InFlightRegistry:
@@ -2081,15 +2208,26 @@ _TOOL_FUNCTION_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 """The run context that was current when the running tool function was called, if any; see `current_enclosing_runs`."""
 
 
+CALLER_BLOCK_RUN_VAR: ContextVar[RunContext[Any] | None] = ContextVar('pydantic_ai.caller_block_run', default=None)
+"""The run whose `iter()` or `run_stream()` block the code holding this context is in, rather than a step of the run.
+
+Tasks created in the block inherit it. `run_step_scope` clears it for a step."""
+
+
 def current_enclosing_runs() -> tuple[RunContext[Any], ...]:
     """The contexts of the runs a run started now is started in, outermost first: the current one and its own.
 
-    A run a tool function starts, such as a sub-agent it delegates to, is started in none of them: it may send its
-    requests to another model or provider, which a credential the enclosing runs' capabilities add must not reach.
+    A run started by a run's own steps and hooks is started in it. A run a tool function starts, such as a
+    sub-agent it delegates to, is started in none of them, and neither is one the application starts in the caller's
+    block of an `iter()` or `run_stream()`, in a task created there, or after that run (it is started only in the runs
+    that run was started in, so a hook's own nested run keeps its hook's run): it may send its requests to
+    another model or provider, which a credential the enclosing runs' capabilities add must not reach.
     """
     current = _CURRENT_RUN_CONTEXT.get()
     if current is None or _in_tool_function(current, _TOOL_FUNCTION_RUN_CONTEXT.get()):
         return ()
+    if current is CALLER_BLOCK_RUN_VAR.get():
+        return current._enclosing_runs  # pyright: ignore[reportPrivateUsage]
     return (*current._enclosing_runs, current)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -2202,7 +2340,11 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
             # The run's own values: mark the step as this run's, for scopes nested in it and for keeping its values.
             run_values.applied = True
             applied += [(RUN_STEP_VALUES_VAR, run_values), (_APPLIED_STEP_VALUES, run_values)]
-    values = [*applied, (_CURRENT_RUN_CONTEXT, run_context)] if run_context is not None else applied
+    values = (
+        [*applied, (_CURRENT_RUN_CONTEXT, run_context), (CALLER_BLOCK_RUN_VAR, None)]
+        if run_context is not None
+        else applied
+    )
     entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
         yield
