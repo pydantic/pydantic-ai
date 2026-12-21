@@ -126,7 +126,9 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return repo
 
 
-ORCHESTRATOR_MESSAGE = re.compile(r'<peer_message sender="orchestrator" id="\w+">(.*?)</peer_message>', re.DOTALL)
+ORCHESTRATOR_MESSAGE = re.compile(
+    r'<pyai:data kind="peers\.message" sender="orchestrator"[^>]*>(.*?)</pyai:data>', re.DOTALL
+)
 
 
 def prompt_of(messages: Sequence[ModelMessage]) -> str:
@@ -138,13 +140,15 @@ def prompt_of(messages: Sequence[ModelMessage]) -> str:
             if not isinstance(part, UserPromptPart):
                 continue
             if isinstance(part.content, str):
-                if not part.content.startswith('<system>'):  # The frame's note, beside the framed message.
-                    return part.content
+                text = part.content
+            else:
+                text = ''.join(item.content for item in part.content if isinstance(item, TextContent))
+            if framed := ORCHESTRATOR_MESSAGE.search(text):
+                return framed.group(1)
+            if text.startswith('<system>'):  # A note Pax or a frame sends beside a prompt.
                 continue
-            text = ''.join(item.content for item in part.content if isinstance(item, TextContent))
-            framed = ORCHESTRATOR_MESSAGE.search(text)
-            assert framed is not None, "the only framed prompt here is the orchestrator's message"
-            return framed.group(1)
+            assert isinstance(part.content, str), f"the only framed prompt here is the orchestrator's message: {text}"
+            return text
     raise AssertionError('no prompt')  # pragma: no cover
 
 
