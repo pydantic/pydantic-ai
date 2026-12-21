@@ -50,8 +50,8 @@ class Interrupts:
 
     @property
     def visible(self) -> bool:
-        """Whether the newest active operation should show the working/interrupting rule."""
-        return bool(self._runs) and self._runs[-1].visible
+        """Whether the newest active operation shows the working rule; an `active` override with no run counts as shown."""
+        return self.active and (not self._runs or self._runs[-1].visible)
 
     @property
     def interrupting(self) -> bool:
