@@ -544,7 +544,9 @@ class _ShellFilesystem(SupportsFilesystem):
         root = await cast(WorkspaceBackend, self._backend).working_dir()
         # Refuse an ancestor before invoking `rm -rf`; never let removal of `.` destroy the environment.
         target = posixpath.join(await self.realpath(posixpath.dirname(path)), posixpath.basename(path))
-        if root == target or root.startswith(target.rstrip('/') + '/'):
+        # Case-folded: a filesystem that ignores case (the macOS default) also names the root `<base>/WS` as
+        # `<base>/ws`. On a case-sensitive one this also refuses a distinct directory that differs only in case.
+        if is_within(root.casefold(), target.casefold()):
             raise ValueError('cannot remove the workspace root or its ancestor')
         quoted_path = shlex.quote(path)
         result = await self._backend.run(
@@ -1091,8 +1093,11 @@ class Workspace(WorkspaceBackend):
         # Resolve the parents, not the entries, as `remove` does: a symlink at `src` is checked where it is.
         real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
         real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
-        # `normcase` folds case on Windows, whose filesystems ignore it, so no other spelling of the root gets past.
-        if is_within(paths.normcase(await self.working_dir()), paths.normcase(real_source), sep=paths.sep):
+        # Case-folded, not only `normcase`d (which folds on Windows alone): the macOS default filesystem ignores case
+        # too, so no other spelling of the root gets past. On a case-sensitive one this also refuses a distinct
+        # directory that differs only in case, as `_is_onto_or_into` accepts.
+        root = paths.normcase(await self.working_dir()).casefold()
+        if is_within(root, paths.normcase(real_source).casefold(), sep=paths.sep):
             raise ValueError(f'cannot {verb} the workspace root or its ancestor')
         if self._is_onto_or_into(real_destination, real_source):
             raise ValueError(f'cannot {verb} {source!r} onto or into itself')

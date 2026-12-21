@@ -2447,6 +2447,34 @@ async def test_shell_remove_refuses_canonical_root_via_alias(tmp_path: Path) -> 
 
 
 @posix_only
+async def test_shell_remove_refuses_the_root_in_any_case(tmp_path: Path) -> None:
+    """A filesystem that ignores case (the macOS default) also names a root at `<base>/ws` as `<base>/WS` (#17416)."""
+    base = tmp_path.resolve()
+    root = base / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(root)))
+    for path in (base / 'WS', base.parent / base.name.upper()):
+        with pytest.raises(ValueError, match='workspace root'):
+            await workspace.remove(str(path))
+    assert (root / 'safe').read_bytes() == b'safe'
+
+
+@posix_only
+async def test_move_and_copy_refuse_the_root_in_any_case(tmp_path: Path) -> None:
+    """`normcase` folds case on Windows only, but the macOS default filesystem ignores case too."""
+    base = tmp_path.resolve()
+    root = base / 'ws'
+    root.mkdir()
+    (root / 'safe').write_bytes(b'safe')
+    workspace = Workspace(LocalWorkspaceBackend(root))
+    for operation in (workspace.move, workspace.copy):
+        with pytest.raises(ValueError, match='the workspace root or its ancestor'):
+            await operation(str(base / 'WS'), str(base / 'elsewhere'))
+    assert (root / 'safe').read_bytes() == b'safe'
+
+
+@posix_only
 async def test_shell_remove_symlink_to_root_only_removes_link(tmp_path: Path) -> None:
     root = tmp_path / 'root'
     root.mkdir()
