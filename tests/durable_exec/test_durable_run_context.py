@@ -1921,10 +1921,10 @@ def plain_after_validator_secret(choice: _AfterValidatorSecret) -> str:
     ],
 )
 @pytest.mark.parametrize('round_trip', [False, True])
-async def test_dump_json_function_args_masks_a_labelled_secret_the_call_would_fail_with_today(
+async def test_dump_json_function_args_masks_a_labelled_secret_where_validating_runs_user_code(
     function: Callable[..., str], kind: str, round_trip: bool
 ):
-    """Such a labelled secret stays masked, with the warning: revealing it would make the call fail where it runs today.
+    """Such a labelled secret stays masked, with the warning: the argument can't be sent back as the tool would read it.
 
     Not a VCR test: no model request is involved.
     """
@@ -1941,7 +1941,7 @@ async def test_dump_json_function_args_masks_a_labelled_secret_the_call_would_fa
     assert shipped['choice']['key'] == '**********'
 
 
-async def test_the_same_validator_on_a_plain_secret_still_fails_where_it_runs_today():
+async def test_the_same_validator_on_a_plain_secret_is_unchanged():
     """A plain secret beside such a validator keeps `main`'s behaviour unchanged.
 
     Not a VCR test: no model request is involved.
@@ -1957,6 +1957,43 @@ async def test_the_same_validator_on_a_plain_secret_still_fails_where_it_runs_to
     params = ToolsetCallToolParams('plain_after_validator_secret', tool_args=shipped, ctx=ctx, tool=tool)
     with pytest.raises(ValidationError):
         await revalidate_function_call(toolset, params, engine_spec=SPEC)
+
+
+class _ForbidComputedChoice(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: Literal['forbidm'] = 'forbidm'
+    key: SecretStr
+
+    @computed_field
+    @property
+    def size(self) -> int:
+        return 1
+
+
+def forbid_computed_choice(
+    choice: Annotated[_ForbidComputedChoice, Tag('forbidm')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_forbid_choice_with_a_computed_field_masked(round_trip: bool):
+    """A choice forbidding extras with a computed field keeps the whole argument masked, with the warning.
+
+    The argument can't be sent back as the tool would read it, so it goes out exactly as `main` sends it.
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([forbid_computed_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['forbid_computed_choice']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'forbidm', 'key': 'dummy'}})
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice'] is validated['choice']
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == {'choice': {'kind': 'forbidm', 'key': '**********', 'size': 1}}
 
 
 class _UnserializableSecretValue:

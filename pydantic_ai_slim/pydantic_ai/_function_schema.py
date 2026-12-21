@@ -136,8 +136,8 @@ class FunctionSchema:
     """The `labelled_secret_parameters` left wholly masked, as `main` sends them, with the warning.
 
     A labelled choice of such a parameter holds a `Json` value or a secret whose inner schema has a serializer of
-    its own, like an encoded secret, or validating its type runs code that isn't Pydantic's own: revealing such
-    a secret would make the call fail where it runs today, so the argument stays as `main` sends it.
+    its own, like an encoded secret, or validating its type runs code that isn't Pydantic's own: the argument
+    can't be sent back as the tool would read it, so it stays as `main` sends it.
     """
     unrevealed_labelled_secret_kwargs: bool = False
     """`unrevealed_labelled_secret_parameters` for the arguments `**kwargs` takes."""
@@ -1405,11 +1405,28 @@ def _is_unrevealed_labelled_schema(arguments: _ArgumentSchemas, schema: Any) -> 
 
 
 def _is_unrevealed_schema_node(arguments: _ArgumentSchemas, node: dict[str, Any]) -> bool:
-    if node.get('type') == 'json' or _runs_user_code(node):
+    if node.get('type') == 'json' or _runs_user_code(node) or _forbids_extra_with_computed(arguments, node):
         return True
     if not _is_secret_schema(node):
         return False
     return arguments.contains(node, partial(_is_unrevealed_secret_inner_node, node), labelled=True)
+
+
+def _has_computed_fields(node: dict[str, Any]) -> bool:
+    """Whether `node` declares computed fields."""
+    return isinstance(node.get('computed_fields'), list) and bool(node['computed_fields'])
+
+
+def _forbids_extra_with_computed(arguments: _ArgumentSchemas, node: dict[str, Any]) -> bool:
+    """Whether `node` is a model, dataclass or `TypedDict` forbidding extras that declares a computed field."""
+    if node.get('type') not in ('model', 'dataclass', 'typed-dict'):
+        return False
+    config = node.get('config')
+    if not is_str_dict(config):
+        return False
+    if config.get('extra_fields_behavior') != 'forbid' and config.get('extra_behavior') != 'forbid':
+        return False
+    return arguments.contains(node, _has_computed_fields, labelled=True)
 
 
 def _is_unrevealed_secret_inner_node(secret_node: dict[str, Any], inner: dict[str, Any]) -> bool:
@@ -1428,8 +1445,9 @@ def _labelled_secret_arguments(
     though one that does finds one. Its bytes stay masked where a config in its schema reads them as `base64`
     or `hex`, which `_secret_bytes_mode` does not follow unions to find. It is left wholly unrevealed where a
     labelled choice holds a `Json` value, a secret whose inner schema has a serializer or a case change of its
-    own, or anywhere validating its type runs code that isn't Pydantic's own: revealing such a secret would
-    make the call fail where it runs today, so it stays masked as it was sent before labelled choices were searched.
+    own, a model, dataclass or `TypedDict` forbidding extras with a computed field, or anywhere validating its
+    type runs code that isn't Pydantic's own: the argument can't be sent back as the tool would read it, so it
+    stays masked as it was sent before labelled choices were searched.
     """
     labelled_parameters = frozenset(
         name
