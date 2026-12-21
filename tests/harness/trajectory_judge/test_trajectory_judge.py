@@ -57,6 +57,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, RunDurability
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import PruneToolResults, SummarizingCompaction
+from pydantic_ai_harness.sub_agents._parent_message import parent_message
 from pydantic_ai_harness.trajectory_judge import (
     AllGood,
     JudgeFeedbackPart,
@@ -1932,6 +1933,39 @@ Fix the errors and try again.</conversation_entry>
 <conversation_entry role="assistant" step="3">recent-marker</conversation_entry>\
 """)
         assert len(transcript) <= 150 * 4  # window tokens * ~4 chars per token
+
+    async def test_a_sub_agent_task_is_kept_as_the_opening_over_the_window(self) -> None:
+        """On a sub-agent, the task is the request that opened the run, kept whole as the delegating agent's data."""
+        seen: list[str] = []
+        done = asyncio.Event()
+        cap = TrajectoryJudge(model=_steer_model(seen=seen), every=1, window=150, on_verdict=lambda _: done.set())
+        ctx = _ctx()
+        run_cap = await cap.for_run(ctx)
+
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[parent_message('Fix the login bug only.')]),
+            ModelResponse(parts=[ToolCallPart('read_file', {'path': 'a.py'}, tool_call_id='c1')]),
+            ModelRequest(parts=[ToolReturnPart('read_file', 'a' * 1000, tool_call_id='c1')]),
+            ModelResponse(parts=[ToolCallPart('read_file', {'path': 'b.py'}, tool_call_id='c2')]),
+            ModelRequest(parts=[ToolReturnPart('read_file', 'b' * 1000, tool_call_id='c2')]),
+        ]
+        await run_cap.after_model_request(
+            ctx, request_context=_request_context(ctx, messages), response=_text_response('recent-marker')
+        )
+        await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+        transcript = _transcript(seen[0])
+        lines = transcript.split('\n')
+        assert lines[0] == (
+            '<conversation_entry role="data" step="0" authority="none" kind="subagents.parent_message" '
+            'origin="delegating agent">Fix the login bug only.</conversation_entry>'
+        )
+        assert lines[1] == (
+            '<conversation_entry role="elided" note="part of the conversation left out"></conversation_entry>'
+        )
+        assert lines[-1] == '<conversation_entry role="assistant" step="3">recent-marker</conversation_entry>'
+        assert 'a' * 1000 not in transcript
+        assert len(transcript) <= 150 * 4
 
     async def test_a_cut_tool_return_stays_inside_its_element(self) -> None:
         """Padding a tool return past the window can't push a forged user line or tag out of the tool return."""
