@@ -2154,7 +2154,9 @@ automated wake-ups (timers, background task reports, background shell job comple
 and peer messages) pause instead of immediately restarting the agent; Pax lists any
 still-running background tasks or shell jobs and shows waiting items in the footer
 (`Waiting while paused: ... Enter continues.`). Press Enter on an empty draft to run
-waiting wake-ups, or type a prompt to resume normally. Esc does not request
+waiting wake-ups, or type a prompt to resume normally. Without the full-screen
+composer, or while wake-ups are paused after an error, only a prompt resumes, and the
+line says `Send a prompt to continue.` instead. Esc does not request
 exit, even when pressed repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
 than passing it to the agent turn; its behavior depends on that interface.

@@ -1243,6 +1243,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _wakes_held_by_interrupt: bool = field(default=False, init=False, repr=False)
     """Whether automated wake-ups wait for the user after an interrupted turn."""
     _held_wake: bool = field(default=False, init=False, repr=False)
+    _held_notice: str = field(default='', init=False, repr=False)
+    """The held-wake line last printed without an editor, so a later wake does not repeat it."""
     """Whether a plugin wake-up was held while `_wakes_held_by_interrupt` was active."""
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
@@ -2031,6 +2033,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             or self.shell_jobs.waiting(self.session.summary.id)
         ):
             editor.wake()
+        if self._wakes_held_by_interrupt:
+            self._show_held_wakes()
 
     async def show_live(self, conversation_id: str) -> str | None:
         """Show in the terminal the other live session holding `conversation_id`; `None` when none does.
@@ -2309,8 +2313,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             await self.session.dismiss_pending_deferred()
         return 'exit' if exiting else None
 
+    def _enter_continues(self) -> bool:
+        """Whether empty Enter can run what waits: only an editor reads it, and a failure hold yields to peers alone."""
+        return self.editor is not None and (not self._wakes_held or bool(self.session.peer_input.pending))
+
     def _continue_held_wakes(self) -> bool:
-        if not self._wakes_held_by_interrupt or not self._waiting_wake_summary():
+        if not (self._wakes_held_by_interrupt and self._waiting_wake_summary() and self._enter_continues()):
             return False
         self._wakes_held_by_interrupt = False
         if self._held_wake or self.session.peer_input.pending:
@@ -2335,15 +2343,18 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _show_held_wakes(self) -> None:
         if not (summary := self._waiting_wake_summary()):
             return
-        message = f'Waiting while paused: {summary}. Enter continues.'
+        resume = 'Enter continues.' if self._enter_continues() else 'Send a prompt to continue.'
+        message = f'Waiting while paused: {summary}. {resume}'
         if self.editor is not None:
             self.editor.notice = message
             self.editor.paint()
-        else:
+        elif message != self._held_notice:
+            self._held_notice = message
             _report_muted(message, self.console)
 
     def _hold_wakes_after_interrupt(self) -> None:
         self._wakes_held_by_interrupt = True
+        self._held_notice = ''
         cid = self.session.summary.id
         running: list[str] = []
         bg_tasks = sum(1 for r in self.tasks.records() if r.background and r.status == 'running')

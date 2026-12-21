@@ -22,11 +22,12 @@ from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts, _drain  # pyright: ignore[reportPrivateUsage]
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_live_prompt import editor
 from tests.pax.test_tasks import task
+from tests.pax.test_timers import _wait_until_idle  # pyright: ignore[reportPrivateUsage]
 
 
 def wakeup_fd() -> int:
@@ -452,21 +453,6 @@ async def test_escape_cancellation_does_not_arm_exit() -> None:
     assert not interrupts.press()
 
 
-async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
-    idle = anyio.Event()
-
-    def _check() -> None:
-        if not shell.turning and not shell.handling:
-            idle.set()
-
-    unsubscribe = shell.process.live.subscribe(_check)
-    try:
-        _check()
-        await idle.wait()
-    finally:
-        unsubscribe()
-
-
 async def test_empty_enter_continues_held_wakes_and_peer_messages_after_interrupt(tmp_path: Path) -> None:
     """Wake-ups and peer messages wait after Esc, running background tasks are listed, and empty Enter resumes them.
 
@@ -590,7 +576,7 @@ async def test_empty_enter_continues_held_wakes_and_peer_messages_after_interrup
 
 
 async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_path: Path) -> None:
-    """A peer message held after Esc still runs on empty Enter when an earlier failed turn also holds wake-ups."""
+    """Under a failure hold, empty Enter after Esc runs a held peer message but not a held wake-up."""
     streaming = anyio.Event()
     resumed_peer = anyio.Event()
     calls = 0
@@ -646,10 +632,21 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
                 live.feed('escape')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await _wait_until_idle(shell)
+                # Under the failure hold, a held wake-up waits for a prompt: Enter is not offered and does nothing.
+                shell.wake()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while 'automated wake-up' not in live.notice:
+                        await anyio.lowlevel.checkpoint()
+                assert live.notice.endswith('Send a prompt to continue.')
+                live.feed('enter')
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 2
                 assert shell.send_message('peer hello', sender='bob') == 'queued'
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     while 'peer message' not in live.notice:
                         await anyio.lowlevel.checkpoint()
+                assert live.notice.endswith('Enter continues.')
                 live.feed('enter')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await resumed_peer.wait()

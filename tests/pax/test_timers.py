@@ -893,6 +893,9 @@ async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_pro
             for _ in range(200):
                 await anyio.lowlevel.checkpoint()
             assert calls == 1
+            # Without an editor only a prompt resumes, and later wakes don't repeat the line.
+            assert output.getvalue().count('Send a prompt to continue.') == 2
+            assert 'Enter continues' not in output.getvalue()
             assert plugin.timers.waiting(conversation_id=conversation_id)
             # Next user prompt delivers held items and lifts the interrupt hold.
             shell.send_input('carry on')
