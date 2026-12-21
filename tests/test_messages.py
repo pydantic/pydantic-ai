@@ -5083,6 +5083,8 @@ def test_tool_return_json_dump_forwards_dump_settings():
         'displayName': 'ANN',
     }
     assert part_content_of(include={'content': {'api_key'}}) == {'apiKey': 'sk-1'}
+    # pydantic-core accepts frozenset selections; forwarding must not crash on them.
+    assert part_content_of(include={'content': frozenset({'api_key'})}) == {'apiKey': 'sk-1'}
     assert 'maybeNote' not in content_of(exclude_none=True)
     assert 'tier' not in content_of(exclude_defaults=True)
     assert 'unsetNote' not in content_of(exclude_unset=True)
