@@ -15756,7 +15756,7 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
                 'timestamp': IsInt(),
                 'threadId': thread_id,
                 'runId': (run_id := IsSameStr()),
-                'protocolVersion': '1.0',
+                **run_started_protocol_version(),
             },
             {
                 'type': 'TEXT_MESSAGE_START',
@@ -15780,7 +15780,7 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
                 'timestamp': IsInt(),
                 'threadId': thread_id,
                 'runId': run_id,
-                'outcome': {'type': 'success'},
+                **run_finished_outcome(),
             },
         ]
     )
