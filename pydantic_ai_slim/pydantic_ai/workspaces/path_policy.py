@@ -13,6 +13,10 @@ from .workspace import Workspace, WrapperWorkspace
 
 __all__ = ('PathPolicyWorkspace',)
 
+# A drive letter alone, as in `c:notes`, counts too: on Windows that's relative to the drive's own current directory,
+# not to the working directory, so it would never match.
+_ABSOLUTE_OR_HOME_PATTERN = re.compile(r'~|[/\\]|[A-Za-z]:')
+
 
 class PathPolicyWorkspace(WrapperWorkspace):
     """A [`Workspace`][pydantic_ai.workspaces.Workspace] that hides denied paths and refuses writes to read-only ones.
@@ -67,10 +71,11 @@ class PathPolicyWorkspace(WrapperWorkspace):
             allowed=tuple(allowed_patterns), denied=tuple(denied_patterns), read_only=tuple(read_only_patterns)
         )
         for pattern in (*self._patterns.denied, *self._patterns.allowed, *self._patterns.read_only):
-            if not pattern or re.match(r'~|[/\\]|[A-Za-z]:', pattern):
+            if not pattern or _ABSOLUTE_OR_HOME_PATTERN.match(pattern):
                 raise UserError(
                     f'Path patterns are globs relative to the working directory, so they cannot be empty, absolute, '
-                    f'or start with `~`: got {pattern!r}. Use `**/` to match outside the working directory.'
+                    f'or start with `~` or a drive such as `C:`: got {pattern!r}. Use `**/` to match outside the '
+                    f'working directory.'
                 )
 
     def durable_policy(self) -> tuple[object, ...]:
@@ -96,7 +101,7 @@ class PathPolicyWorkspace(WrapperWorkspace):
         self._check(locations, is_dir=True)
         try:
             entry = await self.wrapped.stat(resolved)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             # Answer a missing file the policy would refuse as a refusal, so `stat` doesn't tell which exist.
             self._check(locations)
             raise

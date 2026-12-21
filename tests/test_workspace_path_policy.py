@@ -119,6 +119,9 @@ async def test_only_allowed_files_are_seen(root: Path) -> None:
         await workspace.stat('src/notes.txt')
     with pytest.raises(PermissionError, match='does not match any allowed pattern'):
         await workspace.stat('src/missing.md')
+    # A path below a file is refused too, so `stat` doesn't tell that the file exists.
+    with pytest.raises(PermissionError, match='does not match any allowed pattern'):
+        await workspace.stat('src/notes.txt/x')
     with pytest.raises(FileNotFoundError):
         await workspace.stat('src/pkg/missing.py')
     # Listing a file or a missing path is refused alike outside `allowed`, so it doesn't tell which exist.
@@ -282,10 +285,10 @@ def test_patterns_are_part_of_the_durable_policy(root: Path) -> None:
     )
 
 
-@pytest.mark.parametrize('pattern', ['', '~/.ssh', '/secrets', '\\\\server\\share', 'C:/data'])
+@pytest.mark.parametrize('pattern', ['', '~/.ssh', '/secrets', '\\\\server\\share', 'C:/data', 'c:notes'])
 @posix_only
 def test_an_empty_absolute_or_home_relative_pattern_is_refused(root: Path, pattern: str) -> None:
-    with pytest.raises(UserError, match='cannot be empty, absolute, or start with `~`'):
+    with pytest.raises(UserError, match='cannot be empty, absolute, or start with `~` or a drive such as `C:`'):
         _policy(root, denied_patterns=(pattern,))
 
 
