@@ -276,7 +276,7 @@ def test_duplicate_skips_unreadable_saved_chains_and_unparseable_live_models(tmp
     store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("INSERT INTO model_chains VALUES ('broken', 'not json')")
-    store.duplicate_model(source='openai:src', name='openai:copy', live_models=['not a model'])
+    store.duplicate_model(source='openai:src', name='openai:copy', live_models=['openai@Invalid:copy'])
     assert 'openai:copy' in store.models()
 
 

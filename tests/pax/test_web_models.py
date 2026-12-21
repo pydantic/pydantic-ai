@@ -119,8 +119,10 @@ def test_the_models_source_summary_skips_the_display_label(tmp_path: Path) -> No
     context.store.save_model_settings('openai:labelled', {'display_name': 'Labelled'})
     source = ModelsSource(context)
     row = next(row for row in source.rows() if row.key == 'openai:labelled')
+    assert row.label == 'Labelled (openai:labelled)'
     assert source.current(row) == 'Defaults'
     context.store.save_model_settings('openai:labelled', {'display_name': 'Labelled', 'thinking': 'high'})
+    assert row.label == 'Labelled (openai:labelled)'
     assert source.current(row) == 'Thinking'
 
 
