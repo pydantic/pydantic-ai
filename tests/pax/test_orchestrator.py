@@ -123,11 +123,12 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def prompt_of(messages: Sequence[ModelMessage]) -> str:
+    """The last prompt part, past any note Pax sends before it, such as the one after an interrupt."""
     return next(
         part.content
         for message in reversed(messages)
         if isinstance(message, ModelRequest)
-        for part in message.parts
+        for part in reversed(message.parts)
         if isinstance(part, UserPromptPart) and isinstance(part.content, str)
     )
 
