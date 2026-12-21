@@ -17,7 +17,7 @@ from pydantic_ai_harness.peers._types import (
     MAX_PENDING,
     DeliveryStatus,
     PeerDelivery,
-    PeerInbox,
+    PeerInbox,  # pyright: ignore[reportDeprecated]
     PeerMessage,
 )
 
@@ -32,7 +32,7 @@ class _SavedInbox:
 _SAVED = TypeAdapter(_SavedInbox)
 
 
-class LocalPeerInbox(PeerInbox):
+class LocalPeerInbox(PeerInbox):  # pyright: ignore[reportDeprecated]
     """Incoming peer messages, in memory or in an atomically replaced JSON file.
 
     Bind one inbox to one recipient. The application supplies a path scoped to that recipient;

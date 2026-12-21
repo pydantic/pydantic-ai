@@ -20,7 +20,6 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ExternalToolset, FunctionToolset
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from pydantic_ai_pax import chat
 from pydantic_ai_pax.cli import cli, headless
 from pydantic_ai_pax.config import PluginSettings
@@ -109,7 +108,6 @@ def test_tool_names_are_unknown_when_a_function_builds_tools_per_run() -> None:
 @pytest.mark.parametrize(
     'unknown',
     [
-        pytest.param(Peers(network=InMemoryPeerNetwork()), id='toolset-built-once-bound'),
         pytest.param(Unbound(), id='get-toolset-raises'),
         pytest.param(Capability(toolsets=[FunctionToolset([whois]).prefixed('lookup')]), id='prefixed'),
         pytest.param(Capability(toolsets=[FunctionToolset([whois]).renamed({'domain_info': 'whois'})]), id='renamed'),

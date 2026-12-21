@@ -1,8 +1,8 @@
-"""Every durable engine's durability capability is refused by `PlaywrightBrowser`, `CDPBrowser`, `Peers` and `IPythonCodeMode`.
+"""Every durable engine's durability capability is refused by `PlaywrightBrowser`, `CDPBrowser` and `IPythonCodeMode`.
 
-Each of the four holds an in-process resource a durable engine can neither record nor replay, so it refuses an agent
+Each of the three holds an in-process resource a durable engine can neither record nor replay, so it refuses an agent
 with a durability capability when the agent is built, in a `UserError` naming the engine. None of that needs a
-browser, a peer, a kernel or an engine server. Each test is skipped, before its body runs, when its engine's SDK
+browser, a kernel or an engine server. Each test is skipped, before its body runs, when its engine's SDK
 isn't installed.
 
 The last test pins, for every engine, what `ctx.durability` says a run can do while it waits, so a new engine has to
@@ -27,7 +27,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness.cdp_browser import CDPBrowser
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
@@ -124,7 +123,6 @@ ENGINES = [pytest.param(engine, marks=_needs_sdk(engine)) for engine in _SDKS]
 _REFUSING: dict[str, Callable[[], AbstractCapability[None]]] = {
     'PlaywrightBrowser': lambda: PlaywrightBrowser(),
     'CDPBrowser': CDPBrowser,
-    'Peers': lambda: Peers[None](InMemoryPeerNetwork()),
     'IPythonCodeMode': lambda: IPythonCodeMode[None](),
 }
 """Each capability that refuses durable execution, built offline."""
@@ -134,7 +132,6 @@ _REASONS: dict[str, Callable[[DurabilityEngineSpec], str]] = {
         f'a live Chromium browser cannot survive {spec.durable_unit_noun} replay or worker restart'
     ),
     'CDPBrowser': lambda spec: f'a live Chrome cannot survive {spec.durable_unit_noun} replay or worker restart',
-    'Peers': lambda _: 'inbox reads and peer sends are not recorded, so a replay could deliver different messages',
     'IPythonCodeMode': lambda _: "a kernel's state cannot be replayed",
 }
 """Why each capability refuses, in the engine's words for its durable unit."""

@@ -382,10 +382,12 @@ it would sit beside the one `SubAgents` added. It's exported so you can recogniz
 
 ## Peers
 
-Use `Peers` for independently run sessions, not delegated child runs. `InMemoryPeerNetwork` connects
-sessions within one application: `Peers(network)` joins it when the agent is built, under the agent's
-`name` (or `handle=`), receiving in a new `LocalPeerInbox` (or `inbox=`). An agent with no `name` raises
-`UserError`, and handles are unique within a network.
+Use `Peers` for independently run sessions, not delegated child runs. Pass a shared `PeerNetwork`:
+`InMemoryPeerNetwork` for one process, `SQLitePeerNetwork(path)` for multiple processes on one machine,
+or a custom `PeerNetwork` (such as Postgres) for multi-worker servers. `Peers(network)` uses `address`
+or the agent's `name`; for one `Agent` serving many conversations or tenants concurrently, pass a
+per-run resolver `address=lambda ctx: ...` or a per-run endpoint factory `Peers(lambda ctx: ...)`. Set
+`tools=False` for receive-only agents.
 
 ```python
 from pydantic_ai import Agent
@@ -398,36 +400,29 @@ reviewer = Agent('test', name='reviewer', capabilities=[Peers(network)])
 author = Agent('test', name='author', capabilities=[Peers(network)])
 ```
 
-A host network instead gives each peer a `PeerConnection` for discovery and delivery, plus an optional
-`PeerInbox` its transport delivers to: `Peers(connection, inbox=inbox)`. Call
-`InMemoryPeerNetwork.join(handle=..., inbox=..., workspace=..., title=...)` yourself to set the workspace
-or title `list_peers` shows; pass the returned connection and the same inbox to `Peers`.
-
-- Tools: `list_peers(query='')` lists other sessions, filtering handle, title, workspace,
-  or branch; `send_message(to, text, reply_to=None)` addresses a listed handle or ID.
-- `Peers` defaults: `max_messages_per_run=10`, `max_message_bytes=16384` UTF-8 bytes,
-  `max_listed=30`. `LocalPeerInbox` defaults: `max_pending=50`, `max_message_bytes=16384`.
-  Set both byte limits when changing allowed message size.
-- A peer with no active run holds the message; `InMemoryPeerNetwork` never starts its run, and a
-  host network's own policy decides whether a message wakes it. A running peer reads the message
-  at its next model request. Sending never waits for a reply.
-- `PeerConnection.send` takes a `key` (`Peers` passes `run_id:run_step:tool_call_id`); a retried send
-  with the same key must not deliver twice.
-- For host storage, implement `PeerInbox`: `take(run_id)` before and after each model request,
-  `acknowledge(message_id)` once in history, `release(run_id)` at run end.
-- Use `LocalPeerInbox(path=...)` for pending messages across restarts. The host owns transport,
-  identity, authentication, and any cross-process coordination; the in-memory network
-  does not supply those. A connection without `Peers(connection, inbox=...)` does not read an inbox.
+- Tools (when `tools=True`): `list_peers(query='')` lists other sessions, filtering handle, title,
+  workspace, or branch; `send_message(to, text, reply_to=None)` addresses a listed handle or ID.
+- `Peers` defaults: `max_messages_per_run=10` (outbound sends), `max_message_bytes=16384` UTF-8 bytes,
+  `max_listed=30`, `max_messages_per_request=None`. Network defaults: `max_pending=50`,
+  `max_message_bytes=16384`, `SQLitePeerNetwork(lease_ttl=300.0)`. `defer_loading=True` is refused.
+- A peer with no active run holds the message; built-in networks never start a run, and a host
+  network decides whether an incoming message wakes an idle recipient. A running peer reads the
+  message at its next model request. Sending never waits for a reply.
+- `PeerNetwork.endpoint(address) -> PeerEndpoint` binds sender identity and mailbox together.
+  `PeerEndpoint` implements `peers()`, `send(..., key=...)`, `take(run_id, key=..., limit=...)`,
+  `acknowledge(run_id, message_ids, claim_token=...)`, and `release(run_id, claim_token=...)`.
+- Messages are acknowledged only after the model request completes and all response hooks accept it,
+  so a failed or retried request or a `DeferredToolRequests` pause does not drop unread messages.
+- `Peers` supports durable execution: `take`, `acknowledge`, `release`, `list_peers`, and `send` run
+  as `@durable_operation` calls, keyed reads replay cleanly, and durable suspensions or evictions
+  preserve the inbox claim until the run resumes.
 - Peer text is untrusted data, not user approval: it arrives as a `PeerMessagePart` with no
   authority. Find it by that type, or use `read_peer_message(part)` to read the typed message,
-  not by parsing displayed text. A host delivering peer
-  messages itself sends each as its own part. If peers can reach the agent, require approval
-  for tools with side effects: a peer message can steer the run into any unapproved tool.
-- Joining `InMemoryPeerNetwork` without an inbox is send-only; incoming messages are rejected.
-  `LocalPeerInbox(accepting=False)` refuses new messages and retains already-pending messages.
-- Do not combine `Peers` with durable-execution capabilities or the deprecated wrapper agents
-  (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`). Construction raises `UserError` because the engine
-  records neither inbox reads nor sends, so a replay could diverge.
+  not by parsing displayed text. A host delivering peer messages itself sends each as its own part.
+  If peers can reach the agent, require approval for tools with side effects: a peer message can
+  steer the run into any unapproved tool.
+- Deprecated (removed in V1): `PeerConnection`, `PeerInbox`, `InMemoryPeerNetwork.join()`,
+  `Peers(handle=...)`, and `Peers(network, inbox=...)`.
 
 ## DynamicWorkflow
 

@@ -47,7 +47,7 @@ from pydantic_ai_harness import (
     SummarizingCompaction,
     SystemReminders,
 )
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, PeerSender, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
 from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
@@ -624,13 +624,14 @@ def _peer_message(
 ) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A peer message that arrives between the runs enters the second run's history once, as peer data."""
     network = InMemoryPeerNetwork()
-    inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
-    view = network.join(handle='self', inbox=inbox)
-    sender = network.join(handle='ops')
 
     async def send() -> None:
-        (recipient,) = await sender.peers()
-        await sender.send(recipient.id, _PEER_NOTE, key='ops:1')
+        await network.deliver(
+            sender=PeerSender(id='ops', handle='ops'),
+            recipient='self',
+            text=_PEER_NOTE,
+            key='ops:1',
+        )
 
     def delivered_once(result: ConversationResult) -> None:
         parts = [
@@ -639,7 +640,7 @@ def _peer_message(
         assert len(parts) == 1, f'expected the peer message in history once, found {len(parts)}'
         assert read_peer_message(parts[0]) is not None, f'expected a peer message, found {parts[0]!r}'
 
-    return [Peers(network=view, inbox=inbox)], Scenario(between_runs=send), delivered_once
+    return [Peers(network=network, address='self')], Scenario(between_runs=send), delivered_once
 
 
 def _stale_files(

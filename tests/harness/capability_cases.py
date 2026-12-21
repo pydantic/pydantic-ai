@@ -1871,11 +1871,11 @@ CASES: dict[str, CapabilityCase] = {
         Narrows(
             'one peer network per id; merging two networks would widen who receives messages',
             lambda cls: (
-                cls(network=InMemoryPeerNetwork().join(handle='a')),
-                cls(network=InMemoryPeerNetwork().join(handle='b')),
+                cls(network=InMemoryPeerNetwork(), address='a'),
+                cls(network=InMemoryPeerNetwork(), address='b'),
             ),
         ),
-        build=lambda _: Peers(network=InMemoryPeerNetwork().join(handle='a')),
+        build=lambda _: Peers(network=InMemoryPeerNetwork(), address='a'),
     ),
     'Timers': CapabilityCase(
         Narrows(

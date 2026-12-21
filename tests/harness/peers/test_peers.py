@@ -1,5 +1,7 @@
 """Peer messages cross an agent-run boundary without becoming the receiving user's words."""
 
+# pyright: reportDeprecated=false
+
 from __future__ import annotations
 
 import gc
@@ -49,13 +51,6 @@ from pydantic_ai_harness.peers import (
     PeerSender,
     read_peer_message,
 )
-from tests.harness._legacy_durable_wrappers import (
-    LEGACY_DURABLE_WRAPPERS,
-    LEGACY_WRAPPER_NOUNS,
-    LegacyDurableWrapper,
-    wrap_in_legacy_durable_agent,
-)
-from tests.harness._recording_durability import RecordingDurability
 
 
 def message(text: str = 'hello', *, id: str = 'first') -> PeerMessage:
@@ -193,6 +188,7 @@ class ScriptedNetwork:
         return result
 
 
+@pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')
 class TestPeers:
     async def test_lists_and_sends_from_an_agent(self) -> None:
         network = InMemoryPeerNetwork()
@@ -1040,28 +1036,6 @@ class TestPeers:
         assert await inbox.pending() == []
         assert await LocalPeerInbox(path=path).pending() == []
 
-    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
-    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
-        agent = Agent(TestModel(), name='peers_legacy', capabilities=[Peers(InMemoryPeerNetwork())])
-        engine, _, _ = LEGACY_WRAPPER_NOUNS[wrapper]
-        with pytest.raises(
-            UserError,
-            match=(
-                f'`Peers` does not support durable execution with {engine}, so the deprecated `{wrapper}` cannot '
-                'wrap an agent '
-                'that uses it: inbox reads and peer sends are not recorded, so a replay could deliver different '
-                'messages'
-            ),
-        ):
-            wrap_in_legacy_durable_agent(wrapper, agent)
-
-    def test_a_refused_durable_agent_leaves_its_network_handle_free(self) -> None:
-        """The agent refuses `Peers` before it binds, so it never joins the network."""
-        network = InMemoryPeerNetwork()
-        with pytest.raises(UserError, match='`Peers` does not support durable execution'):
-            Agent(TestModel(), name='peers', capabilities=[Peers(network), RecordingDurability()])
-        Agent(TestModel(), name='peers', capabilities=[Peers(network)])
-
     async def test_accepting_flag_controls_new_messages_without_discarding_pending(self) -> None:
         inbox = LocalPeerInbox(accepting=False)
         first = message()
@@ -1127,7 +1101,7 @@ class TestPeers:
 
     def test_network_join_needs_a_unique_handle(self) -> None:
         network = InMemoryPeerNetwork()
-        with pytest.raises(UserError, match=re.escape('give the agent a `name`, or pass `Peers(network, handle=...)`')):
+        with pytest.raises(UserError, match=re.escape('needs a static `address`, a per-run `address=` resolver')):
             Agent(text_model(), capabilities=[Peers(network)])
         Agent(text_model(), name='bob', capabilities=[Peers(network)])
         with pytest.raises(UserError, match="Peer handle 'bob' is already in use"):
@@ -1145,7 +1119,7 @@ class TestPeers:
                 raise NotImplementedError
 
         connection = InMemoryPeerNetwork().join(handle='a')
-        with pytest.raises(UserError, match=re.escape('a host connection has its own')):
+        with pytest.raises(UserError, match=re.escape('a host `PeerConnection` has its own')):
             Agent(text_model(), capabilities=[Peers(connection, handle='b')])  # pyright: ignore[reportArgumentType]
         with pytest.raises(UserError, match=re.escape('delivers to a `LocalPeerInbox`')):
             Agent(text_model(), name='b', capabilities=[Peers(InMemoryPeerNetwork(), inbox=ProtocolOnlyInbox())])  # pyright: ignore[reportCallIssue,reportArgumentType]

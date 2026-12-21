@@ -1,11 +1,13 @@
-"""The data peers exchange, and the connection and inbox protocols a host implements to connect them."""
+"""The data peers exchange, and the network and endpoint protocols a host implements to connect them."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
+
+from typing_extensions import deprecated
 
 PeerStatus = Literal['idle', 'running', 'waiting']
 """Host-reported activity: no run, an active run, or a run waiting for user input or approval."""
@@ -20,12 +22,16 @@ MAX_PENDING = 50
 """Default inbox capacity, shared with transports that bound their incoming queues."""
 
 
+class PeerBusyError(Exception):
+    """Raised by `PeerEndpoint.take` when another run holds an active claim and contention is rejected."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class PeerInfo:
     """A peer visible to the agent. `id` addresses it; `handle` is its short display name."""
 
     id: str
-    """Address accepted by `PeerConnection.send`, unique among reachable peers."""
+    """Address accepted by `PeerEndpoint.send`, unique among reachable peers."""
     handle: str
     """Short host-assigned name, also accepted by the agent's `send_message` tool."""
     title: str = ''
@@ -89,10 +95,23 @@ class PeerDelivery:
     """Messages awaiting acknowledgement in the recipient's inbox after this operation."""
 
 
-class PeerConnection(Protocol):
-    """One peer's connection to a network: it lists the other peers and sends as this peer.
+@dataclass(frozen=True, kw_only=True)
+class PeerTakeResult:
+    """One recorded batch returned by `PeerEndpoint.take`, with an optional fencing token."""
 
-    The host implements transport and authenticates senders.
+    messages: Sequence[PeerMessage] = ()
+    """The ordered messages for this read key."""
+    claim_token: str | None = None
+    """Opaque fencing token (such as `run_id:epoch`) verified on `acknowledge` and `release`."""
+
+
+@runtime_checkable
+class PeerEndpoint(Protocol):
+    """One authenticated address's bound handle for peer discovery, sending, and inbox reading.
+
+    The host constructs an endpoint through `PeerNetwork.endpoint(address)` (or a per-run factory
+    passed to `Peers`), binding sender identity and recipient mailbox together so a run can only
+    read its own inbox and send as itself.
     """
 
     async def peers(self) -> Sequence[PeerInfo]:
@@ -100,7 +119,7 @@ class PeerConnection(Protocol):
         ...
 
     async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
-        """Build a message from this peer to `PeerInfo.id` and deliver it.
+        """Build a message from this endpoint's authenticated sender to `recipient` and deliver it.
 
         `key` identifies this send: a retried send with the same key must not deliver a second message.
         `Peers` passes `run_id:run_step:tool_call_id` of the tool call that sends it.
@@ -108,19 +127,69 @@ class PeerConnection(Protocol):
         """
         ...
 
+    async def take(self, run_id: str, *, key: str, limit: int | None = None) -> PeerTakeResult:
+        """Claim this address's inbox for `run_id` and return the recorded batch for `(run_id, key)`.
 
+        The first call for a given `(run_id, key)` selects up to `limit` untaken, unacknowledged messages
+        (oldest first) and atomically records that batch, including an empty batch. Retrying the same
+        `(run_id, key)` after a crash returns the exact same ordered messages. While another run holds
+        an unexpired claim, return an empty batch (or raise `PeerBusyError` if configured to reject contention).
+        """
+        ...
+
+    async def acknowledge(self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None) -> None:
+        """Mark `message_ids` acknowledged if `run_id` and `claim_token` still own the inbox."""
+        ...
+
+    async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
+        """End `run_id`'s claim if `claim_token` still owns the inbox; unacknowledged messages stay pending."""
+        ...
+
+
+@runtime_checkable
+class PeerNetwork(Protocol):
+    """A shared peer network that returns one bound `PeerEndpoint` per authenticated address.
+
+    One `Agent` can serve many conversations or tenants concurrently by resolving each run's
+    address through `Peers(network, address=...)` and calling `network.endpoint(address)`.
+    """
+
+    def endpoint(self, address: str) -> PeerEndpoint:
+        """Return a `PeerEndpoint` bound to `address` (sender identity, discovery, send, and inbox)."""
+        ...
+
+
+@deprecated(
+    '`PeerConnection` is deprecated; implement `PeerNetwork` and `PeerEndpoint` instead. It will be removed in V1.',
+    category=None,
+)
+class PeerConnection(Protocol):
+    """Deprecated: implement `PeerNetwork` and `PeerEndpoint` instead.
+
+    One peer's connection to a network: it lists the other peers and sends as this peer.
+    """
+
+    async def peers(self) -> Sequence[PeerInfo]:
+        """Other reachable peers, never this one, most relevant first."""
+        ...
+
+    async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
+        """Build a message from this peer to `PeerInfo.id` and deliver it."""
+        ...
+
+
+@deprecated(
+    '`PeerInbox` is deprecated; implement `PeerNetwork` and `PeerEndpoint` instead. It will be removed in V1.',
+    category=None,
+)
 class PeerInbox(Protocol):
-    """A recipient's held messages, as `Peers` reads them during a run. The host stores and admits them.
+    """Deprecated: implement `PeerNetwork` and `PeerEndpoint` instead.
 
-    One run reads an inbox at a time. `Peers` takes new messages before and after each model request,
-    and acknowledges each one once it has entered the conversation history.
+    A recipient's held messages, as `Peers` reads them during a run.
     """
 
     async def take(self, run_id: str) -> Sequence[PeerMessage]:
-        """Messages held for the reading run that it has not taken yet, oldest first.
-
-        The first call claims the inbox for `run_id`. While another run holds it, return nothing.
-        """
+        """Messages held for the reading run that it has not taken yet, oldest first."""
         ...
 
     async def acknowledge(self, message_id: str) -> None:
