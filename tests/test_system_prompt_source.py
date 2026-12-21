@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,9 +20,10 @@ import pytest
 
 from pydantic_ai import Agent, ModelRequestNode, RunContext
 from pydantic_ai._capability_code import capability_code, operator_scope
-from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, Capability, CompactionRequest, CompactionResult, Hooks
 from pydantic_ai.messages import (
     CapabilitySource,
+    CompactionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -36,6 +37,7 @@ from pydantic_ai.messages import (
     UserSource,
     sanitize_messages,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 
@@ -286,6 +288,34 @@ def test_a_lowered_system_prompt_round_trips_with_its_source() -> None:
     [loaded] = ModelMessagesTypeAdapter.validate_json(dumped)
     assert isinstance(loaded, ModelRequest)
     assert loaded.parts == [part]
+
+
+@dataclass
+class _ScopedCompactor(AbstractCapability[Any]):
+    """Asks for a compaction only it handles, and builds a system prompt while it compacts."""
+
+    built: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart])
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if not self.built:
+            ctx.request_compaction(capability=self)
+        return request_context
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult:
+        self.built.append(SystemPromptPart('Summarized.'))
+        last = request.messages[-1]
+        assert isinstance(last, ModelRequest)
+        part = CompactionPart(content='Earlier turns.')
+        return CompactionResult(messages=[replace(last, parts=[part, *last.parts])], part=part, handler='scoped')
+
+
+def test_a_lowered_capabilitys_scoped_compaction_is_its_code() -> None:
+    compactor = _ScopedCompactor(id='compactor')
+    _run(compactor.with_authority('none'))
+    # `with_authority` makes a copy, which shares the list it builds into.
+    assert [part.source for part in compactor.built] == [CapabilitySource('compactor', authority='none')]
 
 
 def _respond_never(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
