@@ -1120,6 +1120,9 @@ async def test_a_configured_root_that_links_out_of_a_lowered_path_keeps_its_targ
         await ws.load_text(str(uploads / 'agent.md'), configured_roots=['vendor/skills'], require='operator'),
         RefusedText,
     )
+    # Nor when the root is reached through another link first: each link on the way counts.
+    (root / 'alias').symlink_to(root / 'vendor')
+    assert await ws.authority_of(str(uploads / 'agent.md'), configured_roots=['alias/skills']) == 'none'
 
 
 @posix_only

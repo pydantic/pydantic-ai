@@ -835,16 +835,22 @@ class Workspace(WorkspaceBackend):
     ) -> dict[str, Authority]:
         """An outermost layer that puts each configured root in the workspace, where it's written and where it leads.
 
-        Each gets the level `layers` give where it's written, so naming a root never raises a level: a root that is a
-        link inside a lowered path doesn't lift its target to `'operator'`, also when the target is read by its own path.
+        Each gets the lowest level `layers` give where it's written, where it leads and at each link on the way, so
+        naming a root never raises a level: a root reached through a link in a lowered path doesn't lift its target to
+        `'operator'`, also when the target is read by its own path.
         """
+        zones = [root, *(key for _, path_authority in layers for key in path_authority)]
         entries: list[tuple[str, Authority]] = []
         for configured_root in configured_roots:
             written = await self.resolve(configured_root, base=root)
-            level = lowest_authority(layer_authority(written, layer, sep=self.paths.sep) for layer in layers)
-            entries.append((written, level))
-            if (target := await self.realpath(written)) != written:
-                entries.append((target, level))
+            target = await self.realpath(written)
+            locations = [written, target]
+            if target != written:
+                locations.extend(await self._links_on_the_way(written, zones))
+            level = lowest_authority(
+                layer_authority(location, layer, sep=self.paths.sep) for location in locations for layer in layers
+            )
+            entries.extend((location, level) for location in {written, target})
         return merge_path_authority(entries)
 
     async def _authority_at(self, written: str, target: str, root: str, layers: list[AuthorityLayer]) -> Authority:
@@ -855,18 +861,27 @@ class Workspace(WorkspaceBackend):
             return 'none'
         locations = [target]
         if target != written:
-            # A symlink is on the way: walk the path to find each link, and count where it is, not only where it
-            # leads. A link outside the workspace, such as a system directory above it, isn't the workspace's.
-            drive, rest = paths.splitdrive(written)
-            parent = drive + paths.sep
-            for part in rest.split(paths.sep)[1:]:
-                location = paths.join(parent, part)
-                parent = await self.realpath(location)
-                if parent != location and any(is_within(location, zone, sep=paths.sep) for zone in zones):
-                    locations.append(location)
+            # A symlink is on the way: count where each link is, not only where it leads.
+            locations.extend(await self._links_on_the_way(written, zones))
         return lowest_authority(
             layer_authority(location, layer, sep=paths.sep) for location in locations for layer in layers
         )
+
+    async def _links_on_the_way(self, written: str, zones: Sequence[str]) -> list[str]:
+        """Each symlink on the way to `written` that is in one of `zones`.
+
+        A link outside them, such as a system directory above the workspace, isn't the workspace's.
+        """
+        paths = self.paths
+        drive, rest = paths.splitdrive(written)
+        parent = drive + paths.sep
+        links: list[str] = []
+        for part in rest.split(paths.sep)[1:]:
+            location = paths.join(parent, part)
+            parent = await self.realpath(location)
+            if parent != location and any(is_within(location, zone, sep=paths.sep) for zone in zones):
+                links.append(location)
+        return links
 
     async def _lowest_authority_under(self, directory: str) -> Authority:
         """See [`lowest_authority_under`][pydantic_ai.workspaces.lowest_authority_under]."""
