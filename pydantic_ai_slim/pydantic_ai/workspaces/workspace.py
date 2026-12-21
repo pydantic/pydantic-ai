@@ -838,22 +838,22 @@ class Workspace(WorkspaceBackend):
     ) -> dict[str, Authority]:
         """An outermost layer that puts each configured root in the workspace, where it's written and where it leads.
 
-        Each gets the lowest level `layers` give where it's written, where it leads and at each link on the way, so
-        naming a root never raises a level: a root reached through a link in a lowered path doesn't lift its target to
-        `'operator'`, also when the target is read by its own path.
+        Where it's written, a root is at `'operator'`, so `layers` alone set the level of each path in it. A root that
+        leads elsewhere caps its target at the lowest level `layers` give where it's written, where it leads and at each
+        link on the way: a root reached through a link in a lowered path doesn't lift its target to `'operator'`, also
+        when the target is read by its own path.
         """
         zones = [root, *(key for _, path_authority in layers for key in path_authority)]
         entries: list[tuple[str, Authority]] = []
         for configured_root in configured_roots:
             written = await self.resolve(configured_root, base=root)
-            target = await self.realpath(written)
-            locations = [written, target]
-            if target != written:
-                locations.extend(await self._links_on_the_way(written, zones))
-            level = lowest_authority(
-                layer_authority(location, layer, sep=self.paths.sep) for location in locations for layer in layers
-            )
-            entries.extend((location, level) for location in {written, target})
+            entries.append((written, 'operator'))
+            if (target := await self.realpath(written)) != written:
+                locations = [written, target, *await self._links_on_the_way(written, zones)]
+                level = lowest_authority(
+                    layer_authority(location, layer, sep=self.paths.sep) for location in locations for layer in layers
+                )
+                entries.append((target, level))
         return merge_path_authority(entries)
 
     async def _authority_at(self, written: str, target: str, root: str, layers: list[AuthorityLayer]) -> Authority:

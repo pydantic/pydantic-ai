@@ -1092,6 +1092,16 @@ async def test_a_configured_root_outside_the_working_directory_gets_the_workspac
 
 
 @posix_only
+async def test_a_mapping_entry_in_a_configured_root_keeps_its_level(authority_root: Path) -> None:
+    root = authority_root
+    agents = str(root.parent / 'AGENTS.md')
+    ws = _authority_workspace(root, {'.': 'none', agents: 'operator'})
+
+    assert await ws.authority_of(agents, configured_roots=[str(root.parent)]) == 'operator'
+    assert await ws.authority_of(str(root.parent / 'other.md'), configured_roots=[str(root.parent)]) == 'none'
+
+
+@posix_only
 async def test_a_link_out_of_a_configured_root_gets_no_more_than_the_link(authority_root: Path) -> None:
     root = authority_root
     library = root.parent / 'skills'
