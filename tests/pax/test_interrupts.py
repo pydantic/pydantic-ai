@@ -1,15 +1,33 @@
-"""SIGINT cancels operations without cancelling the interactive application."""
+"""SIGINT cancels operations without cancelling the interactive application.
+
+Not VCR tests: they drive `Interrupts` and local `FunctionModel` turns directly with no provider request.
+"""
 
 import asyncio
 import signal
 import socket
 import sys
 import threading
+from collections.abc import AsyncIterator
+from io import StringIO
+from pathlib import Path
 
 import anyio
 import pytest
+from rich.console import Console
 
+from pydantic_ai import Agent, ModelMessage, ModelRequest, UserError
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts, _drain  # pyright: ignore[reportPrivateUsage]
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_live_prompt import editor
+from tests.pax.test_tasks import task
+from tests.pax.test_timers import _wait_until_idle  # pyright: ignore[reportPrivateUsage]
 
 
 def wakeup_fd() -> int:
@@ -433,3 +451,301 @@ async def test_escape_cancellation_does_not_arm_exit() -> None:
     assert not interrupts.active
     assert not interrupts.exit_requested
     assert not interrupts.press()
+
+
+async def test_empty_enter_continues_held_wakes_and_peer_messages_after_interrupt(tmp_path: Path) -> None:
+    """Wake-ups and peer messages wait after Esc, running background tasks are listed, and empty Enter resumes them.
+
+    A held task report reaching the model is `test_tasks.py::test_cancelling_a_turn_leaves_its_background_child_running`.
+
+    Not a VCR test: drives local `FunctionModel` turns and shell/editor events with no provider request.
+    """
+    streaming = anyio.Event()
+    resumed_report = anyio.Event()
+    streaming_two = anyio.Event()
+    resumed_peer = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        if calls == 2:
+            yield 'handled report'
+            resumed_report.set()
+            return
+        if calls == 3:
+            yield 'working again '
+            streaming_two.set()
+            await anyio.sleep_forever()
+        yield 'handled peer'
+        resumed_peer.set()
+
+    output = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+    cid = shell.session.summary.id
+    running_bg = task(task_id='a' * 32, conversation_id=cid)
+    running_bg.background = True
+    shell.tasks.owner.records[running_bg.id] = running_bg
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                shell.wake()
+                for _ in range(200):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 1
+                assert 'Still running in background:' in output.getvalue()
+                assert 'automated wake-up' in live.notice
+                # Empty Enter resumes the held wake-up.
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await resumed_report.wait()
+                await _wait_until_idle(shell)
+                # Empty Enter when nothing is held does not start another turn.
+                live.feed('enter')
+                for _ in range(50):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 2
+
+                # Interrupt a second turn with no waiting tasks, then deliver a peer message via empty Enter.
+                live.buffer.replace('second')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming_two.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                # Empty Enter while paused with nothing waiting is a no-op.
+                live.feed('enter')
+                for _ in range(50):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 3
+                # Peer message arriving while paused is queued and waits for empty Enter.
+                assert shell.send_message('peer hello', sender='bob') == 'queued'
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 3
+                assert 'peer message' in live.notice
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await resumed_peer.wait()
+                await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+
+    assert calls == 4
+    peers = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert ('bob', 'peer hello') in peers
+
+
+async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_path: Path) -> None:
+    """Under a failure hold, empty Enter after Esc runs a held peer message but not a held wake-up."""
+    streaming = anyio.Event()
+    resumed_peer = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise UserError('bad setup')
+        if calls == 2:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        yield 'handled peer'
+        resumed_peer.set()
+
+    output = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('fails')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while calls < 1:
+                        await anyio.lowlevel.checkpoint()
+                    await _wait_until_idle(shell)
+                assert 'bad setup' in output.getvalue()
+                assert 'Automatic wake-ups are paused' in output.getvalue()
+                live.buffer.replace('second')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                # Under the failure hold, a held wake-up waits for a prompt: Enter is not offered and does nothing.
+                shell.wake()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while 'automated wake-up' not in live.notice:
+                        await anyio.lowlevel.checkpoint()
+                assert live.notice.endswith('Send a prompt to continue.')
+                live.feed('enter')
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 2
+                assert shell.send_message('peer hello', sender='bob') == 'queued'
+                assert not shell.idle, 'a held peer message keeps the session from closing as idle'
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while 'peer message' not in live.notice:
+                        await anyio.lowlevel.checkpoint()
+                assert live.notice.endswith('Enter continues.')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await resumed_peer.wait()
+                    await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+    assert calls == 3
+    peers = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert peers == [('bob', 'peer hello')]
+
+
+async def test_held_wake_stays_with_its_conversation_after_new(tmp_path: Path) -> None:
+    """The hold after Esc belongs to its conversation: after `/new`, empty Enter starts no turn and peers start one.
+
+    Not a VCR test: drives local `FunctionModel` turns and shell/editor events with no provider request.
+    """
+    streaming = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'working '
+        streaming.set()
+        await anyio.sleep_forever()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                shell.wake()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while 'automated wake-up' not in live.notice:
+                        await anyio.lowlevel.checkpoint()
+                held_for = shell.session.summary.id
+                live.buffer.replace('/new')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while shell.session.summary.id == held_for:  # pragma: lax no cover
+                        await anyio.lowlevel.checkpoint()
+                    await _wait_until_idle(shell)
+                assert 'automated wake-up' not in live.notice
+                turns: list[bool] = []
+                unsubscribe = shell.process.live.subscribe(lambda: turns.append(shell.turning))
+                live.feed('enter')
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                unsubscribe()
+                assert not any(turns) and calls == 1
+                # The hold was the interrupted conversation's: this one, once it has history, takes a peer at once.
+                live.buffer.replace('!true')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while not shell.session.messages:  # pragma: lax no cover
+                        await anyio.lowlevel.checkpoint()
+                    await _wait_until_idle(shell)
+                assert shell.send_message('hello', sender='bob') == 'started'
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while calls < 2:  # pragma: lax no cover
+                        await anyio.lowlevel.checkpoint()
+                assert shell.interrupts.cancel(exit_on_repeat=False)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')

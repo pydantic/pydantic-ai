@@ -1,0 +1,83 @@
+"""Minimal Freehand coding plugin: one `shell` tool, self-managed `transcript.json`, and a per-turn status meter.
+
+An opt-in alternative to `coder` (off by default). Enabling `freehand` replaces `coder` and
+`compaction` so the model has only `shell` and manages its own context through `transcript.json`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai_harness.freehand import Freehand
+from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT
+from pydantic_ai_pax.plugins import DepsT, FieldRow, ModelFieldSource, Plugin, SettingsMenu
+
+
+class FreehandSettings(BaseModel):
+    """Validated preferences for the built-in `freehand` plugin."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+
+    instructions: str | None = Field(
+        default=None,
+        description='Add these instructions after the default Freehand runtime description.',
+    )
+    meter: bool = Field(
+        default=True,
+        description='Include a per-turn status meter with context size, tokens, cost, and elapsed time.',
+    )
+    default_timeout: float = Field(
+        default=MAX_FOREGROUND_WAIT,
+        gt=0,
+        description='Default foreground timeout in seconds for shell commands.',
+    )
+
+
+_SETTINGS_ROWS: tuple[FieldRow, ...] = (
+    FieldRow(
+        key='instructions',
+        label='Instructions',
+        description='Add these instructions after the default Freehand runtime description.',
+        default='(none)',
+    ),
+    FieldRow(
+        key='meter',
+        label='Turn meter',
+        description='Include a per-turn status meter with context size, tokens, cost, and elapsed time.',
+        default='true',
+        choices=('true', 'false'),
+    ),
+    FieldRow(
+        key='default_timeout',
+        label='Default timeout',
+        description='Default foreground timeout in seconds for shell commands.',
+        default=str(MAX_FOREGROUND_WAIT),
+    ),
+)
+
+
+class FreehandPlugin(Plugin[FreehandSettings, DepsT]):
+    """Provide the minimal `Freehand` harness as an opt-in alternative to `coder`."""
+
+    def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
+        settings = self.settings
+        return (
+            Freehand[DepsT](
+                instructions=settings.instructions,
+                meter=settings.meter,
+                default_timeout=settings.default_timeout,
+            ),
+        )
+
+    def settings_menu(self) -> SettingsMenu:
+        return SettingsMenu(
+            source=ModelFieldSource(
+                self.host,
+                FreehandSettings,
+                title='Freehand settings',
+                rows=_SETTINGS_ROWS,
+            )
+        )
