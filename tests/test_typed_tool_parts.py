@@ -393,6 +393,89 @@ def test_aliased_content_reloads_typed_from_either_key_form() -> None:
     assert isinstance(old_part, AliasedReturnPart)
 
 
+def test_default_config_field_name_history_stays_untyped() -> None:
+    """A pre-fix field-name history of a default-config aliased model (`validate_by_alias=True`,
+    `validate_by_name=False`) loads exactly as it did before the alias dump: untyped.
+    """
+    from pydantic import ConfigDict
+    from pydantic.alias_generators import to_camel
+
+    class DefaultOrder(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel)
+        order_id: int
+        customer_name: str
+
+    default_kind = ToolKind('test', 'alias-default', content=DefaultOrder)
+
+    class DefaultReturnPart(ToolReturnPart[DefaultOrder], kind=default_kind):
+        pass
+
+    old_form = ToolReturnPart(
+        'get_order', {'order_id': 1, 'customer_name': 'Ann'}, tool_call_id='c1', tool_kind='test.alias-default'
+    )
+    narrowed = ToolReturnPart.narrow_type(old_form)
+    assert not isinstance(narrowed, DefaultReturnPart)
+    assert narrowed.model_response_str() == '{"order_id":1,"customer_name":"Ann"}'
+
+
+def test_alias_retry_reaches_nested_models() -> None:
+    """The `by_alias` retry's runtime flag reaches nested models and overrides their config, so
+    alias-keyed nested content validates against a nested shape that validates by field name.
+    """
+    from pydantic import ConfigDict
+    from pydantic.alias_generators import to_camel
+
+    class Inner(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
+        inner_id: int
+
+    class Outer(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
+        order_id: int
+        inner: Inner
+
+    nested_kind = ToolKind('test', 'alias-nested', content=Outer)
+
+    class NestedReturnPart(ToolReturnPart[Outer], kind=nested_kind):
+        pass
+
+    original = ToolReturnPart(
+        'get_order', Outer(order_id=1, inner=Inner(inner_id=2)), tool_call_id='c1', tool_kind='test.alias-nested'
+    )
+    reloaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[original])])
+    )
+    (part,) = reloaded[0].parts
+    assert isinstance(part, NestedReturnPart)
+    assert part.typed_content == Outer(order_id=1, inner=Inner(inner_id=2))
+
+
+def test_json_string_content_validates_by_alias() -> None:
+    """`typed_content` of a part whose content is a JSON string keyed by aliases validates
+    against a shape that validates by field name, through the `by_alias` JSON retry.
+    """
+    from pydantic import ConfigDict
+    from pydantic.alias_generators import to_camel
+
+    class JsonOrder(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
+        order_id: int
+        customer_name: str
+
+    json_kind = ToolKind('test', 'alias-jsonstring', content=JsonOrder)
+
+    class JsonReturnPart(ToolReturnPart[JsonOrder], kind=json_kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_order', '{"orderId":1,"customerName":"Ann"}', tool_call_id='c1', tool_kind='test.alias-jsonstring'
+        )
+    )
+    assert isinstance(part, JsonReturnPart)
+    assert part.typed_content == JsonOrder(order_id=1, customer_name='Ann')
+
+
 def test_a_kind_without_a_declared_shape_is_promoted_as_is() -> None:
     response = ModelResponse(parts=[ToolCallPart('audit', '{"anything": true}', tool_kind='test.audit')])
     (call,) = response.parts

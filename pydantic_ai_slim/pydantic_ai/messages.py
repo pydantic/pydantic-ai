@@ -2361,15 +2361,17 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
             pass
         try:
             # Stored content may carry serialization aliases (the form a JSON history dump now
-            # writes) or field names (the form older histories hold), while the declared shape
-            # validates by whichever one its config picks. Accept either key form on this retry;
-            # nested models follow their own config through the same flags.
-            return adapter.validate_python(content, by_alias=True, by_name=True)
+            # writes) while the declared shape validates by field name. The runtime flags reach
+            # nested models through the shared validation state and override their config, so
+            # this one retry accepts alias-keyed content at every level. Field-name content is
+            # left to the plain path above, so histories stored before the alias dump load
+            # exactly as they did.
+            return adapter.validate_python(content, by_alias=True)
         except pydantic.ValidationError:
             pass
         if isinstance(content, str):
             try:
-                return adapter.validate_json(content)
+                return adapter.validate_json(content, by_alias=True)
             except pydantic.ValidationError:
                 pass
         return None
