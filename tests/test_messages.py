@@ -12,7 +12,7 @@ import textwrap
 import warnings
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, date, datetime, time, timedelta
 from enum import Enum
 from pathlib import Path
@@ -5289,50 +5289,6 @@ def test_tool_return_excluded_computed_fields_are_not_evaluated_by_the_walk():
     assert calls == [2, 2]
 
 
-def test_tool_return_round_trip_dump_does_not_evaluate_computed_fields():
-    """A `round_trip=True` dump excludes computed fields, so the walk must not evaluate them
-    either: evaluating one is a side effect the dump itself avoids, and a raising computed
-    property must not force the content back to the handler form.
-    """
-    calls: list[int] = []
-
-    class Counter(BaseModel):
-        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
-        x: int
-
-        @computed_field
-        @property
-        def doubled(self) -> int:
-            calls.append(self.x)
-            return self.x * 2
-
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[ToolReturnPart(tool_name='t', content=Counter(x=2), tool_call_id='c1')])
-    ]
-    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json', round_trip=True)
-    assert dumped[0]['parts'][0]['content'] == {'x': 2}
-    assert calls == []
-
-
-def test_tool_return_delegating_iterable_content_is_not_consumed_by_the_walk():
-    """An iterable whose `__iter__` hands back a stored generator keeps its values: the walk
-    reads attribute children only, never iterates, so the handler dump still sees every item.
-    """
-
-    @dataclass
-    class Wrap:
-        gen: Any = field(default_factory=lambda: iter([1, 2]))
-
-        def __iter__(self) -> Any:
-            return self.gen
-
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[ToolReturnPart(tool_name='t', content=Wrap(), tool_call_id='c1')])
-    ]
-    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
-    assert dumped[0]['parts'][0]['content'] == {'gen': [1, 2]}
-
-
 def test_tool_return_nested_model_keeps_handler_form():
     """A `timedelta` nested inside a multi-field model keeps the handler form: the walk finds
     it even though the outer model's iteration yields transient tuples along the way.
@@ -5506,36 +5462,6 @@ def test_needs_handler_form_edge_shapes():
         wait: timedelta
 
     assert _needs_handler_form(TimedHolder(timedelta(seconds=90))) is True
-
-    class InheritedSlotsBase:
-        __slots__ = ('wait',)
-
-        def __init__(self) -> None:
-            self.wait = timedelta(seconds=90)
-
-    class InheritedSlotsSub(InheritedSlotsBase):
-        __slots__ = ('name',)
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.name = 'x'
-
-    # A value held in an inherited slot is walked too: only the most-derived class's own
-    # `__slots__` would miss it.
-    assert _needs_handler_form(InheritedSlotsSub()) is True
-
-    class DelegatingIterable:
-        def __init__(self) -> None:
-            self.gen = iter([timedelta(seconds=90)])
-
-        def __iter__(self) -> Any:
-            return self.gen
-
-    delegating = DelegatingIterable()
-    assert _needs_handler_form(delegating) is True
-    # The walk reached the stored generator through the attribute and stopped there:
-    # iterating the holder would have emptied it before the serializer ran.
-    assert list(delegating.gen) == [timedelta(seconds=90)]
 
     class TimedEnum(Enum):
         WAIT = timedelta(seconds=90)

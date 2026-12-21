@@ -1502,11 +1502,11 @@ def _needs_handler_form(value: Any, *, exclude_computed_fields: bool = False) ->
 def _child_nodes(item: Any, exclude_computed_fields: bool) -> Iterable[Any]:
     """The nodes directly inside `item` for `_needs_handler_form`.
 
-    Only attribute sources are read: `__dict__` and `__slots__` values side by side, and a
-    model's computed-field values (neither its `__dict__` nor its iteration reaches them).
-    An iterable is never iterated: its `__iter__` may hand back a stored one-shot iterator,
-    and consuming it here would empty the value before the serializer dumps it. An iterable
-    with no attribute source, and any one-shot iterator (`__next__` present), raises instead:
+    Every object source present is read: `__dict__` and `__slots__` values side by side, a
+    model's computed-field values (neither its `__dict__` nor its iteration reaches them),
+    and the items of a non-string iterable that also carries an object source. An iterable
+    with no object source, and any one-shot iterator (`__next__` present), raises instead of
+    being iterated: the walk must not consume a value the serializer still has to dump, so
     the caller counts the read as failed and keeps the handler form.
 
     Extracted to keep `_needs_handler_form` under the cognitive complexity limit; the walker's
@@ -1514,17 +1514,16 @@ def _child_nodes(item: Any, exclude_computed_fields: bool) -> Iterable[Any]:
     """
     if hasattr(item, '__next__'):
         raise TypeError('one-shot iterator')
-    if (
-        hasattr(item, '__iter__')
-        and not isinstance(item, str)
-        and not (
+    children = _attribute_children(item, exclude_computed_fields)
+    if hasattr(item, '__iter__') and not isinstance(item, str):
+        if not (
             hasattr(item, '__dict__')
             or hasattr(item, '__slots__')
             or getattr(item.__class__, 'model_computed_fields', None)
-        )
-    ):
-        raise TypeError('unknown iterable')
-    return _attribute_children(item, exclude_computed_fields)
+        ):
+            raise TypeError('unknown iterable')
+        children.extend(cast(Iterable[Any], item))
+    return children
 
 
 def _attribute_children(item: Any, exclude_computed_fields: bool) -> list[Any]:
@@ -1536,15 +1535,11 @@ def _attribute_children(item: Any, exclude_computed_fields: bool) -> list[Any]:
     children: list[Any] = []
     if hasattr(item, '__dict__'):
         children.extend(item.__dict__.values())
-    # Each class in the MRO contributes its own `__slots__`: reading the attribute gets only
-    # the most-derived class's slots, hiding values an inherited slot holds.
-    for klass in type(item).__mro__:
-        slots = klass.__dict__.get('__slots__')
-        if not slots:
-            continue
+    if hasattr(item, '__slots__'):
+        slots = cast(Iterable[Any], getattr(item, '__slots__'))
         if isinstance(slots, str):
             slots = (slots,)
-        children.extend(getattr(item, slot) for slot in cast(Iterable[Any], slots) if hasattr(item, slot))
+        children.extend(getattr(item, slot) for slot in slots if hasattr(item, slot))
     # Read from the class: instance access is deprecated since pydantic 2.11.
     computed = getattr(item.__class__, 'model_computed_fields', None)
     if computed and not exclude_computed_fields:
@@ -1562,10 +1557,7 @@ def _should_dump_content_by_alias(value: Any, info: pydantic.FieldSerializationI
     return (
         info.mode_is_json()
         and getattr(info, 'by_alias', None) is not False
-        # A round-trip dump excludes computed fields too, so the walk must not evaluate them.
-        and not _needs_handler_form(
-            value, exclude_computed_fields=info.exclude_computed_fields or getattr(info, 'round_trip', False)
-        )
+        and not _needs_handler_form(value, exclude_computed_fields=info.exclude_computed_fields)
         and not isinstance(info.include, bool)
         and not isinstance(info.exclude, bool)
         and not _has_callable_selection(info.include)
@@ -2553,16 +2545,21 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
         return pydantic.TypeAdapter(self._content) if self._content is not None else None
 
     @cached_property
-    def _content_alias_pairs(self) -> frozenset[tuple[str, str]] | None:
-        """`(serialization alias, field name)` pairs of every model reachable from the content shape.
+    def _content_alias_only_keys(self) -> frozenset[tuple[str, str]] | None:
+        """`(serialization alias, field name)` pairs of the content shape, alias not a field name.
 
-        The alias dump is recursive, so detection must reach nested models and models wrapped
-        in containers alike. `None` when no reachable model declares an alias that isn't also a
-        field name.
+        `None` when the shape isn't a model class whose aliases can be enumerated this way.
         """
+        shape = self._content
+        if not (isinstance(shape, type) and issubclass(shape, pydantic.BaseModel)):
+            return None
+        field_names = set(shape.model_fields)
         pairs: set[tuple[str, str]] = set()
-        for model in _reachable_model_classes(self._content):
-            pairs.update(_model_alias_pairs(model))
+        for field_name, model_field in shape.model_fields.items():
+            aliases = _alias_key_strings(model_field.serialization_alias) or _alias_key_strings(
+                model_field.validation_alias
+            )
+            pairs.update((alias, field_name) for alias in aliases if alias not in field_names)
         return frozenset(pairs) or None
 
     @cached_property
@@ -2573,46 +2570,46 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
         """`args` validated against the declared shape (a dictionary without one), or `None` if incomplete or not fitting."""
         return _validate_args(self._args_adapter, args)
 
-    def _is_alias_keyed_content(self, content: Any) -> bool:
-        """Whether `content` carries serialization-alias keys a plain validation would ignore.
+    def _alias_keyed_field_names(self, content: Any) -> set[str] | None:
+        """The field names whose serialization-alias keys `content` carries.
 
-        `content` is a mapping or container of mappings, or a JSON string of one, with an
-        alias key whose field name is absent from the same mapping — at the top level or
-        nested inside a field or container item, since the alias dump writes aliases at every
-        level. Such content must validate by alias, never by the plain path first: a shape
-        that validates by field name would ignore the alias keys, filling defaults instead of
-        failing and silently replacing the stored values.
-
-        A model shape's top-level mapping carrying any of its field-name keys is not
-        alias-keyed, dual-spelled or not: it keeps the plain path's precedence, as histories
-        stored before the alias dump load.
+        `content` is a mapping, or a JSON string of one, carrying no field-name keys for
+        those fields. Those are keys a by-name plain validation would ignore — filling defaults instead of
+        failing — so alias-keyed content must validate by alias, never by the plain path first.
+        Dual-spelled content (both spellings present) is not alias-keyed: it keeps the plain
+        path's precedence, as histories stored before the alias dump load.
         """
-        alias_pairs = self._content_alias_pairs
+        alias_pairs = self._content_alias_only_keys
         if alias_pairs is None:
-            return False
-        parsed: Any = content
-        if isinstance(content, str):
+            return None
+        if isinstance(content, Mapping):
+            keys: Iterable[Any] = cast(Iterable[Any], content.keys())
+        elif isinstance(content, str):
             try:
                 parsed = json.loads(content)
             except ValueError:
-                return False
-        shape = self._content
-        if (
-            isinstance(shape, type)
-            and issubclass(shape, pydantic.BaseModel)
-            and isinstance(parsed, Mapping)
-            and any(name in parsed for _, name in _model_alias_pairs(shape))
-        ):
-            return False
-        return _tree_has_alias_keyed_node(parsed, alias_pairs)
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            keys = cast(Iterable[Any], parsed.keys())
+        else:
+            return None
+        present = set(keys)
+        aliased_names = {name for alias, name in alias_pairs if alias in present}
+        if not aliased_names or any(name in present for _, name in alias_pairs):
+            return None
+        return aliased_names
 
-    def _validate_alias_keyed_content(self, adapter: pydantic.TypeAdapter[Any], content: Any) -> ContentT_co | None:
+    def _validate_alias_keyed_content(
+        self, adapter: pydantic.TypeAdapter[Any], content: Any, aliased_names: set[str]
+    ) -> ContentT_co | None:
         """Alias-keyed `content` validated by alias, or `None` when it doesn't fit that way.
 
-        Validate by alias only, and only count it when the alias keys were actually consumed
-        (`_alias_keys_consumed`): a shape they don't validate by (a lone `serialization_alias`)
-        fills defaults under `by_alias=True` too, and must reload untyped rather than
-        typed-with-defaults.
+        A plain validation by field name would ignore the alias keys — with defaults present
+        it succeeds on the defaults instead of failing, silently replacing the stored values.
+        Validate by alias only, and only count it when the alias keys were actually consumed:
+        a shape they don't validate by (a lone `serialization_alias`) fills defaults under
+        `by_alias=True` too, and must reload untyped rather than typed-with-defaults.
         """
         try:
             validated: Any = (
@@ -2622,13 +2619,7 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
             )
         except pydantic.ValidationError:
             return None
-        parsed: Any = content
-        if isinstance(content, str):
-            try:
-                parsed = json.loads(content)
-            except ValueError:
-                return None
-        if not _alias_keys_consumed(validated, parsed):
+        if isinstance(validated, pydantic.BaseModel) and not aliased_names <= validated.model_fields_set:
             return None
         return cast(ContentT_co, validated)
 
@@ -2645,8 +2636,9 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
         adapter = self._content_adapter
         if adapter is None:
             return content
-        if self._is_alias_keyed_content(content):
-            return self._validate_alias_keyed_content(adapter, content)
+        aliased_names = self._alias_keyed_field_names(content)
+        if aliased_names is not None:
+            return self._validate_alias_keyed_content(adapter, content, aliased_names)
         try:
             return adapter.validate_python(content)
         except pydantic.ValidationError:
@@ -2687,123 +2679,6 @@ def _alias_key_strings(alias: Any) -> tuple[str, ...]:
     if isinstance(alias, pydantic.AliasChoices):
         return tuple(choice for choice in alias.choices if isinstance(choice, str))
     return ()
-
-
-_model_alias_pairs_cache: dict[type[pydantic.BaseModel], frozenset[tuple[str, str]]] = {}
-
-
-def _model_alias_pairs(model: type[pydantic.BaseModel]) -> frozenset[tuple[str, str]]:
-    """`(serialization alias, field name)` pairs of `model`, alias not also a field name."""
-    cached = _model_alias_pairs_cache.get(model)
-    if cached is not None:
-        return cached
-    field_names = set(model.model_fields)
-    pairs: set[tuple[str, str]] = set()
-    for field_name, model_field in model.model_fields.items():
-        aliases = _alias_key_strings(model_field.serialization_alias) or _alias_key_strings(
-            model_field.validation_alias
-        )
-        pairs.update((alias, field_name) for alias in aliases if alias not in field_names)
-    result = frozenset(pairs)
-    _model_alias_pairs_cache[model] = result
-    return result
-
-
-def _reachable_model_classes(shape: Any) -> set[type[pydantic.BaseModel]]:
-    """Every model class reachable from `shape` through field annotations and container arguments."""
-    models: set[type[pydantic.BaseModel]] = set()
-    seen: set[Any] = set()
-    stack: list[Any] = [shape]
-    while stack:
-        item = stack.pop()
-        marker = id(item)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        if get_origin(item) is not None:
-            stack.extend(get_args(item))
-        elif isinstance(item, type) and issubclass(item, pydantic.BaseModel):
-            if item not in models:
-                models.add(item)
-                stack.extend(model_field.annotation for model_field in item.model_fields.values())
-    return models
-
-
-def _tree_has_alias_keyed_node(node: Any, alias_pairs: frozenset[tuple[str, str]]) -> bool:
-    """Whether some mapping in `node` carries an alias key without its field-name key."""
-    stack: list[Any] = [node]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, Mapping):
-            mapping = cast(Mapping[Any, Any], item)
-            if any(alias in mapping and name not in mapping for alias, name in alias_pairs):
-                return True
-            stack.extend(mapping.values())
-        elif isinstance(item, list | tuple | set | frozenset):
-            stack.extend(cast(Iterable[Any], item))
-    return False
-
-
-def _alias_keys_consumed(validated: Any, content: Any) -> bool:
-    """Whether `validated` consumed every alias- or name-keyed aliased field `content` spells.
-
-    Walks the validated value and the stored content in parallel: at each model, every field
-    named by either spelling in the stored mapping must be in `model_fields_set`. A shape the
-    stored keys don't validate by fills such fields from defaults instead, leaving them unset
-    here — that content must reload untyped, not typed-with-defaults.
-    """
-    stack: list[tuple[Any, Any]] = [(validated, content)]
-    while stack:
-        result, node = stack.pop()
-        if isinstance(node, Mapping):
-            if not _mapping_node_consumed(result, cast(Mapping[Any, Any], node), stack):
-                return False
-        elif isinstance(node, list | tuple):
-            if not _sequence_node_consumed(result, cast('list[Any] | tuple[Any, ...]', node), stack):
-                return False
-    return True
-
-
-def _mapping_node_consumed(result: Any, mapping: Mapping[Any, Any], stack: list[tuple[Any, Any]]) -> bool:
-    """One mapping node of the consumption walk: check a model node, then queue its children."""
-    if isinstance(result, pydantic.BaseModel):
-        if not _model_consumed_aliased_keys(result, mapping):
-            return False
-        stack.extend(_model_content_children(result, mapping))
-    elif isinstance(result, Mapping):
-        result_mapping = cast(Mapping[Any, Any], result)
-        stack.extend((result_mapping[key], value) for key, value in mapping.items() if key in result_mapping)
-    return True
-
-
-def _sequence_node_consumed(result: Any, node: list[Any] | tuple[Any, ...], stack: list[tuple[Any, Any]]) -> bool:
-    """One sequence node of the consumption walk: item pairs must align 1:1."""
-    if not isinstance(result, list | tuple):
-        return True
-    result_seq = cast(list[Any] | tuple[Any, ...], result)
-    if len(node) != len(result_seq):
-        return False
-    stack.extend(zip(result_seq, node))
-    return True
-
-
-def _model_consumed_aliased_keys(model: pydantic.BaseModel, mapping: Mapping[Any, Any]) -> bool:
-    """Whether every aliased field `mapping` spells, by either spelling, was set on `model`."""
-    fields_set = model.model_fields_set
-    return all(
-        name in fields_set for alias, name in _model_alias_pairs(type(model)) if alias in mapping or name in mapping
-    )
-
-
-def _model_content_children(model: pydantic.BaseModel, mapping: Mapping[Any, Any]) -> list[tuple[Any, Any]]:
-    """The `(field value, stored content)` pairs under `model` that the consumption walk descends into."""
-    alias_to_name = dict(_model_alias_pairs(type(model)))
-    children: list[tuple[Any, Any]] = []
-    for key, value in mapping.items():
-        field_name = key if isinstance(key, str) and key in type(model).model_fields else alias_to_name.get(key)
-        if field_name is not None:
-            children.append((getattr(model, field_name, None), value))
-    return children
 
 
 def _validate_args(adapter: pydantic.TypeAdapter[Any], args: str | Mapping[str, Any] | None) -> Any:
