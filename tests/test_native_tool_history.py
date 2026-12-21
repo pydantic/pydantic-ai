@@ -392,6 +392,22 @@ def test_every_kind_of_native_tool_part_from_another_provider_becomes_a_function
     )
 
 
+def test_a_result_that_is_not_the_shape_its_kind_stores_is_sent_as_it_is():
+    """A web search result that's a string rather than a list or dict of results is sent as that string, as JSON."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(
+            parts=[*native_exchange('anthropic', 'web_search', {'query': 'q'}, 'Search failed.', tool_call_id='s')],
+            provider_name='anthropic',
+        ),
+    ]
+    returns = received_by_function_model(history)[2]
+    assert isinstance(returns, ModelRequest)
+    assert [(part.tool_name, part.content) for part in returns.parts if isinstance(part, ToolReturnPart)] == snapshot(
+        [('web_search', '"Search failed."')]
+    )
+
+
 def test_own_unattributed_and_tool_search_parts_are_not_converted():
     """The model's own parts and parts without a provider stay as they are, and tool search is translated."""
     history: list[ModelMessage] = [
