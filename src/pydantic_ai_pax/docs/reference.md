@@ -2149,7 +2149,10 @@ editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
 before pressing Up comes back.
-Tool cleanup finishes before the next queued message starts. Esc does not request
+Tool cleanup finishes before the next queued message starts. The next request then
+tells the model, in Pax's own words, that you interrupted its previous turn, not to
+continue that work unless you ask, and to check the effects of tool calls that were
+running before it retries any. Esc does not request
 exit, even when pressed repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
 than passing it to the agent turn; its behavior depends on that interface.

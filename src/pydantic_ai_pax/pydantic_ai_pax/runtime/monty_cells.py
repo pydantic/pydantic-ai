@@ -9,17 +9,19 @@ model what the user ran as a `MontyCellPart`, since its variables are in Monty n
 
 import json
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    CapabilityPart,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PendingMessagePlacement,
     TextPart,
     ToolCallPart,
     ToolResultSource,
@@ -60,16 +62,17 @@ class MontyCellPart(
 
 
 @dataclass
-class MontyCellNotes(AbstractCapability[AgentDepsT]):
-    """Sends the cells `take` returns before a run's prompt; a turn that fails before its first request keeps them."""
+class PromptNotes(AbstractCapability[AgentDepsT]):
+    """Sends the notes `take` returns before a run's prompt; a turn that fails before its first request keeps them."""
 
-    take: Callable[[], list[MontyCellPart]]
+    take: Callable[[], Sequence[CapabilityPart]]
+    placement: PendingMessagePlacement = 'before_prompt'
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if cells := self.take():
-            ctx.enqueue(*cells, placement='before_prompt')
+        if notes := self.take():
+            ctx.enqueue(*notes, placement=self.placement)
         return request_context
 
 

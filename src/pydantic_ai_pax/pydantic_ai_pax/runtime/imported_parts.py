@@ -339,6 +339,23 @@ class ImportNotePart(InstructionCapabilityPart, namespace='pax', name='import_no
     moment: Literal['start', 'end', 'compaction']
 
 
+INTERRUPT_NOTE = (
+    'The user interrupted your previous turn. Do not continue that work unless they ask you to. Tool calls that were '
+    'running may have partly run: check their effects before retrying any of them.'
+)
+"""What the model is told before the next run's prompt once the user stopped a turn."""
+
+
+@dataclass(kw_only=True)
+class InterruptNotePart(InstructionCapabilityPart, namespace='pax', name='interrupt_note'):
+    """Pax's note that the user stopped the turn before this request."""
+
+
+def interrupt_note(at: datetime) -> InterruptNotePart:
+    """The interrupt note, in Pax's own words."""
+    return InterruptNotePart(content=OperatorText(INTERRUPT_NOTE), source=OperatorSource(), timestamp=at)
+
+
 def import_note(content: str, *, moment: Literal['start', 'end', 'compaction'], at: datetime) -> ImportNotePart:
     """`content` as Pax's own words, from the application: the session ID in it is not text anyone else wrote."""
     return ImportNotePart(content=OperatorText(content), source=OperatorSource(), moment=moment, timestamp=at)

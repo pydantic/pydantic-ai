@@ -20,6 +20,7 @@ from contextlib import (
 from contextvars import ContextVar
 from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path, PurePath
 from typing import Generic, Literal, TypeVar, cast
@@ -122,8 +123,9 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.imported_history import with_imported_parts
+from pydantic_ai_pax.runtime.imported_parts import InterruptNotePart, interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
-from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
+from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellPart, PromptNotes
 from pydantic_ai_pax.runtime.peer_input import PeerInput
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingCheckpoint,
@@ -1847,6 +1849,8 @@ class Session(Generic[DepsT, OutputT]):
 
         Their calls got a result saying so, and never run again."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
+        self._interrupted: str | None = None
+        """The conversation the user last interrupted, until its next run tells the model."""
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.typed_prompt: str | Sequence[UserContent] | None = None
         """What the user typed for the running prompt and steered it with, nothing Pax added; `None` outside one."""
@@ -3059,6 +3063,14 @@ class Session(Generic[DepsT, OutputT]):
         """The root of the agent's own workspace the last run set up for `folder`, which the footer can't resolve."""
         return self._set_up_root[1] if self._set_up_root and self._set_up_root[0] == folder else None
 
+    def note_user_interrupt(self) -> None:
+        """Tell the model, before this conversation's next prompt, that the user stopped the turn."""
+        self._interrupted = self.summary.id
+
+    def _take_interrupt_note(self) -> list[InterruptNotePart]:
+        self._interrupted = None
+        return [interrupt_note(datetime.now(UTC))]
+
     def _take_monty_notes(self) -> list[MontyCellPart]:
         """The cells run in this conversation since the last prompt; others are dropped."""
         notes = [note for conversation_id, note in self._monty_notes if conversation_id == self.summary.id]
@@ -3315,7 +3327,9 @@ class Session(Generic[DepsT, OutputT]):
                         capabilities.insert(0, _SplitBatchedPrompt[DepsT](list(prompt_parts)))
                     if content is not None and self._monty_notes:
                         # Monty holds what the user's cells did; tell the model before this prompt.
-                        capabilities.append(MontyCellNotes(self._take_monty_notes))
+                        capabilities.append(PromptNotes(self._take_monty_notes))
+                    if self._interrupted == self.summary.id:
+                        capabilities.append(PromptNotes(self._take_interrupt_note, placement='append'))
                     self._checkpoint.tracking = True
                     result = await self._run_prompt_turn(
                         content,

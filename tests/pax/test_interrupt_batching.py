@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from io import StringIO
 from pathlib import Path
+from typing import TypeGuard
 
 import anyio
 import pytest
@@ -37,6 +38,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
+from pydantic_ai_pax.runtime.imported_parts import INTERRUPT_NOTE, InterruptNotePart
 from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -87,10 +89,15 @@ async def _bound_editor(shell: SessionRuntime[None, str]) -> AsyncGenerator[Live
             shell.bind(None)
 
 
+def _typed(part: object) -> TypeGuard[UserPromptPart]:
+    """A prompt part the user typed, not the interrupt note the model is sent after Esc."""
+    return isinstance(part, UserPromptPart) and INTERRUPT_NOTE not in str(part.content)
+
+
 def _last_user_parts(messages: Sequence[ModelMessage]) -> list[UserPromptPart]:
     """The `UserPromptPart`s of the final `ModelRequest` in `messages`."""
     request = next(m for m in reversed(messages) if isinstance(m, ModelRequest))
-    return [part for part in request.parts if isinstance(part, UserPromptPart)]
+    return [part for part in request.parts if _typed(part)]
 
 
 def _all_user_contents(messages: Sequence[ModelMessage]) -> list[object]:
@@ -99,7 +106,7 @@ def _all_user_contents(messages: Sequence[ModelMessage]) -> list[object]:
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if _typed(part)
     ]
 
 
@@ -145,10 +152,9 @@ async def test_three_queued_plain_prompts_after_escape_deliver_in_one_request(tm
     batched_request = next(
         m
         for m in shell.session.messages
-        if isinstance(m, ModelRequest)
-        and any(isinstance(p, UserPromptPart) and p.content == 'marker-one' for p in m.parts)
+        if isinstance(m, ModelRequest) and any(_typed(p) and p.content == 'marker-one' for p in m.parts)
     )
-    assert [p.content for p in batched_request.parts if isinstance(p, UserPromptPart)] == [
+    assert [p.content for p in batched_request.parts if _typed(p)] == [
         'marker-one',
         'marker-two',
         'marker-three',
@@ -554,7 +560,7 @@ async def test_interrupt_batching_never_promotes_peer_data_to_user_instructions(
         for message in shell.session.messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if _typed(part)
     ]
     history_peer_parts = [
         (part.sender, part.content)
@@ -573,7 +579,7 @@ async def test_interrupt_batching_never_promotes_peer_data_to_user_instructions(
         for message in captured_second
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart)
+        if _typed(part)
     ]
     assert wire_user_parts[1:4] == ['user-one', 'user-two', 'user-three']
     assert 'peer note only' not in wire_user_parts[:4]
@@ -1124,7 +1130,7 @@ async def test_batched_prompt_over_pending_deferred_requests_delivers_and_persis
     assert any(
         isinstance(part, ToolReturnPart) and part.tool_call_id == 'call-deferred-1' for part in seen_requests[0].parts
     )
-    assert [part.content for part in seen_requests[0].parts if isinstance(part, UserPromptPart)] == [
+    assert [part.content for part in seen_requests[0].parts if _typed(part)] == [
         'first',
         'second',
         'third',
@@ -1132,9 +1138,9 @@ async def test_batched_prompt_over_pending_deferred_requests_delivers_and_persis
     persisted_request = next(
         m
         for m in session.messages
-        if isinstance(m, ModelRequest) and any(isinstance(p, UserPromptPart) and p.content == 'first' for p in m.parts)
+        if isinstance(m, ModelRequest) and any(_typed(p) and p.content == 'first' for p in m.parts)
     )
-    assert [part.content for part in persisted_request.parts if isinstance(part, UserPromptPart)] == [
+    assert [part.content for part in persisted_request.parts if _typed(part)] == [
         'first',
         'second',
         'third',
@@ -1603,3 +1609,45 @@ async def test_batched_entry_mutated_while_turn_start_awaits_emits_cancelled_tur
             ('completed', 'first'),
             ('completed', 'third'),
         ]
+
+
+async def test_user_interrupt_tells_the_model_on_the_next_request(tmp_path: Path) -> None:
+    """After Esc, the next request carries one note that the user stopped the turn, and the store keeps it."""
+    streaming = anyio.Event()
+    done = anyio.Event()
+    seen: list[list[ModelMessage]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        if len(seen) == 1:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        yield 'ok'
+        done.set()
+
+    def parts(messages: Sequence[ModelMessage]) -> list[object]:
+        return [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
+
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await streaming.wait()
+            _queue(live, 'next')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await done.wait()
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    sent = [part for part in parts(seen[1]) if isinstance(part, UserPromptPart) and not _typed(part)]
+    assert len(sent) == 1
+    assert _last_user_parts(seen[1])[0].content == 'next'
+    assert shell.session.conversations is not None
+    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
+    assert [part.content for part in parts(reopened.messages) if isinstance(part, InterruptNotePart)] == [
+        INTERRUPT_NOTE
+    ]
