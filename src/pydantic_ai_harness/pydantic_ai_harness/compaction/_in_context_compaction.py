@@ -10,6 +10,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
 from typing import Literal
 
+from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
@@ -426,7 +427,9 @@ async def _counted_over_limit(
     parameters: ModelRequestParameters,
 ) -> UsageLimitExceeded | None:
     """The limit *sent*'s counted input tokens exceed, for this request or added to the run's usage, or `None`."""
-    counted = await model.count_tokens(sent, settings, parameters)
+    # The request sent afterwards warns about settings the model ignores, so counting doesn't warn again, as in core.
+    with suppress_unsupported_setting_warnings():
+        counted = await model.count_tokens(sent, settings, parameters)
     usage = deepcopy(nested_usage(ctx).usage)
     usage.incr(counted)
     try:
