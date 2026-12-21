@@ -1181,6 +1181,13 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         other client class, the `AsyncAnthropic` subclasses included, keeps `AnthropicJsonSchemaTransformer`, and so
         does a provider whose profile sets another transformer. `profile` drops it again when the resolved
         `supports_json_schema_output` is off.
+
+        `anthropic_supports_fast_speed` is turned off for Claude Opus 5.6 on the plain `AsyncAnthropic` client
+        itself, not through the Gateway: Anthropic documents fast mode for Opus 5.6 on Claude Models on Google
+        Cloud first, and the Claude API rejects `speed: 'fast'` on it (400, verified live, with and without the
+        `fast-mode-2026-02-01` beta), where Opus 5.5 accepts it. Every other client class, the Google Cloud
+        subclass included, keeps the shared profile's value, as do the Bedrock and OpenRouter surfaces that
+        share `anthropic_model_profile()` and never pass through here.
         """
         client = self._provider.client
         if 'deprecation' in profile and isinstance(client, _OWN_DEPRECATION_SCHEDULE_CLIENTS):
@@ -1192,6 +1199,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 and not is_gateway_provider(self._provider)
             ),
         )
+        profile = self._without_fast_mode_for_opus_5_6(profile)
         if 'anthropic_count_tokens_accepts_server_tools' not in profile:
             profile = merge_profile(
                 profile,
@@ -1269,6 +1277,22 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 # https://github.com/pydantic/pydantic-ai/issues/14062
                 AnthropicModelProfile(restricts_tool_call_id_characters=type(client) is AsyncAnthropic),
             )
+        return profile
+
+    def _without_fast_mode_for_opus_5_6(self, profile: ModelProfile) -> ModelProfile:
+        """Turn fast mode off for Claude Opus 5.6 on the direct Claude API client only.
+
+        The Claude API rejects `speed: 'fast'` on Opus 5.6 (verified live) where it accepts it on Opus 5.5,
+        while Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first. The plain
+        `AsyncAnthropic` client not routed through the Gateway is the direct Claude API; every other client
+        class, the Google Cloud subclass included, keeps the shared profile's value.
+        """
+        if (
+            type(self.client) is AsyncAnthropic
+            and not is_gateway_provider(self._provider)
+            and self._model_name.startswith('claude-opus-5-6')
+        ):
+            return merge_profile(profile, AnthropicModelProfile(anthropic_supports_fast_speed=False))
         return profile
 
     def _classifies_schema_too_complex(self) -> bool:

@@ -105,10 +105,12 @@ class AnthropicModelProfile(ModelProfile, total=False):
     anthropic_supports_fast_speed: bool
     """Whether the model supports fast inference speed (`anthropic_speed='fast'`). Default: `False`.
 
-    Currently Claude Opus 4.6, 4.7, 4.8, 5, and 5.5, Fable 5.2, and Mythos 5.2 support fast mode. Claude Opus 5.6
-    rejects `speed: 'fast'` on the Claude API (verified live), where Anthropic documents fast mode as available
-    on Claude Models on Google Cloud first; it is therefore left off here. See the Anthropic docs
-    for the latest list.
+    Currently Claude Opus 4.6, 4.7, 4.8, 5, 5.5, and 5.6, Fable 5.2, and Mythos 5.2 support fast mode. Claude Opus
+    5.6 rejects `speed: 'fast'` on the Claude API itself (verified live, with and without the
+    `fast-mode-2026-02-01` beta), where Anthropic documents fast mode for it on Claude Models on Google Cloud
+    first; `AnthropicModel._instance_profile_defaults` turns the flag off for the plain `AsyncAnthropic`
+    client only, so the Google Cloud, Bedrock, Gateway, and OpenRouter surfaces keep it as they have it for
+    Opus 5.5. See the Anthropic docs for the latest list.
     """
 
     anthropic_supports_adaptive_thinking: bool
@@ -466,9 +468,6 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
     # https://docs.claude.com/en/docs/build-with-claude/structured-outputs#example-usage
 
     supports_json_schema_output = model_name.startswith(models_that_support_json_schema_output)
-    # Claude Opus 5.6 matches `claude-opus-5` but rejects `speed: 'fast'` on the Claude API (400, verified live,
-    # with and without the `fast-mode-2026-02-01` beta), where Opus 5.5 accepts it: fast mode is documented for
-    # Opus 5.6 on Claude Models on Google Cloud first, and the Claude API later.
     anthropic_supports_fast_speed = model_name.startswith(
         (
             'claude-opus-4-6',
@@ -478,7 +477,7 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
             'claude-fable-5-2',
             'claude-mythos-5-2',
         )
-    ) and not model_name.startswith('claude-opus-5-6')
+    )
 
     # Sonnet 4.6+, Opus 4.6+, and Haiku 5.5 support adaptive thinking; older models use budget-based.
     supports_adaptive = model_name.startswith(
