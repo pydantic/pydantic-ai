@@ -144,8 +144,8 @@ class PtyRun:
     Until the command goes full screen, its output goes to `capture` and keys go to it, except Ctrl+C,
     which calls `interrupt` so Pax interrupts the command as it does any other. Once it goes full
     screen, `full_terminal()` takes Pax's display off the screen and the relay passes everything through.
-    Without `keys`, keys stay with Pax's editor; a command going full screen or reading a password waits, with
-    `wants_terminal` set, until `take_terminal`.
+    Without `keys`, keys stay with Pax's editor: a command going full screen waits, with `wants_terminal` set, until
+    `take_terminal`, and one reading a password gets them only inside `keys_relayed`.
     """
 
     def __init__(
@@ -199,11 +199,23 @@ class PtyRun:
             self._relay_keys()
 
     def _relay_keys(self) -> None:
+        self._stack.enter_context(self.keys_relayed())
+
+    @contextlib.contextmanager
+    def keys_relayed(self) -> Generator[None]:
+        """Send typed keys to the command, with Pax's terminal in raw mode, while still capturing its output."""
         from prompt_toolkit.input.vt100 import raw_mode
 
-        self._stack.enter_context(raw_mode(self.terminal.input))
-        self._loop.add_reader(self.terminal.input, self._key)
-        self._stack.callback(self._loop.remove_reader, self.terminal.input)
+        with raw_mode(self.terminal.input):
+            self._loop.add_reader(self.terminal.input, self._key)
+            try:
+                yield
+            finally:
+                self._loop.remove_reader(self.terminal.input)
+
+    def reading_secret(self) -> bool:
+        """Whether the command reads a line with echo off, as a password prompt does."""
+        return self.leader >= 0 and _reads_secret(self.leader)
 
     def discard_screen(self) -> None:
         """Keep reading a full-screen command that cannot have the terminal, dropping its output."""
@@ -269,19 +281,13 @@ class PtyRun:
             if self.keys:
                 self._hand_over(data, full.start())
             else:
-                self._want_terminal(data, full.start())
-        elif not self.keys and _reads_secret(self.leader):
-            # A password prompt: what is typed must reach the command, unechoed, not the editor.
-            self._want_terminal(data, len(data))
+                # Captured up to the switch; the rest waits, and nothing more is read, until `take_terminal`.
+                self.capture(self._text.feed(data[: full.start()], final=True))
+                self._held = data[full.start() :]
+                asyncio.get_running_loop().remove_reader(self.leader)
+                self.wants_terminal.set()
         else:
             self.capture(self._text.feed(data))
-
-    def _want_terminal(self, data: bytes, start: int) -> None:
-        """Capture `data` up to `start` and hold the rest, reading no more until `take_terminal`."""
-        self.capture(self._text.feed(data[:start], final=True))
-        self._held = data[start:]
-        asyncio.get_running_loop().remove_reader(self.leader)
-        self.wants_terminal.set()
 
     def _hand_over(self, data: bytes, start: int) -> None:
         self.capture(self._text.feed(data[:start], final=True))

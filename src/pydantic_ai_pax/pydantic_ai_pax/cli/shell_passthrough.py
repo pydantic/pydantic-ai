@@ -55,6 +55,10 @@ HELP = (
 _INTERRUPT_GRACE = 0.25
 _OUTPUT_DRAIN_GRACE = 0.1
 _MAX_OUTPUT_CHARS = 100_000
+_FOOTER_LINES = 10
+"""Output lines shown when a `!` line that ran out of the transcript ends."""
+_SECRET_POLL = 0.1
+"""Seconds between checks whether a `!` line beside the editor reads a password."""
 
 
 # What a captured `!` line sends, shown under its command so the transcript says what the model gets.
@@ -188,7 +192,7 @@ async def run_shell_command(
     interrupts: Interrupts,
     cwd: Path,
     line: BangLine | None = None,
-    released: Callable[[], AbstractAsyncContextManager[None] | None] | None = None,
+    released: Callable[[], AbstractAsyncContextManager[bool]] | None = None,
 ) -> list[ModelRequestPart]:
     """Run locally in `cwd`, the session's directory, and return parts for the next model request.
 
@@ -198,8 +202,8 @@ async def run_shell_command(
     (`run_in_terminal`). Ctrl+C cancels only this command, not Pax; cancellation terminates the
     shell's process tree.
 
-    With `line`, the editor stays live: keys stay with it, `line` stops the command, and a full-screen
-    program or a password prompt gets the terminal inside `released`, or none if it gives none.
+    With `line`, the editor stays live: keys stay with it and `line` stops the command. A password prompt gets the
+    keys, and a full-screen program the terminal, inside `released`, when it grants them.
     """
     if command.startswith('!'):
         return await run_in_terminal(command[1:].strip(), console=console, cwd=cwd)
@@ -246,7 +250,7 @@ async def run_shell_command(
             output.pipe_connection_lost(1, None)
     if output.needs_newline and (line is None or line.echo):
         console.print()
-    _footer(console, command, line)
+    _footer(console, command, line, output.stdout.getvalue() + output.stderr.getvalue())
     if pty is not None and pty.handed_over:
         console.print('Full-screen command: only its exit status is saved', style=theme.color(theme.MUTED))
         status = _report(console, error=error, completed=completed, exit_code=output.exit_code, started=started)
@@ -314,7 +318,7 @@ async def run_workspace_command(
                     highlight=False,
                     soft_wrap=True,
                 )
-    _footer(console, command, line)
+    _footer(console, command, line, stdout + stderr)
     status = _report(console, error=error, completed=completed, exit_code=exit_code, started=started)
     return _captured(
         command,
@@ -333,44 +337,57 @@ def _header(console: Console, command: str, line: BangLine | None, note: str) ->
         console.print(_SENT, style=theme.color(theme.MUTED), highlight=False)
 
 
-def _footer(console: Console, command: str, line: BangLine | None) -> None:
-    """Name a line that ran out of the transcript, in the background or during a turn, above how it ended."""
-    if line is not None and not line.echo:
-        console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
-        console.print(
-            'Ran in the background; command and output saved for the next prompt', style=theme.color(theme.MUTED)
-        )
-        console.print(_SENT, style=theme.color(theme.MUTED), highlight=False)
+def _footer(console: Console, command: str, line: BangLine | None, output: str) -> None:
+    """Name a line that ran out of the transcript, with its last output lines, above how it ended."""
+    if line is None or line.echo:
+        return
+    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
+    if tail := output.rstrip('\n').splitlines()[-_FOOTER_LINES:]:
+        console.print(terminal_text('\n'.join(tail)), markup=False, highlight=False, soft_wrap=True)
+    where = 'in the background' if line.backgrounded else 'during the turn'
+    console.print(f'Ran {where}; command and output saved for the next prompt', style=theme.color(theme.MUTED))
+    console.print(_SENT, style=theme.color(theme.MUTED), highlight=False)
 
 
 async def _terminal_on_demand(
-    pty: PtyRun,
-    line: BangLine,
-    released: Callable[[], AbstractAsyncContextManager[None] | None],
-    finished: anyio.Event,
+    pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
 ) -> None:
-    """Give a foreground line that goes full screen, or reads a password, the terminal until the command ends."""
-    async with anyio.create_task_group() as race:
-
-        async def stop() -> None:
+    """Give a foreground line the keys while it reads a password, and the terminal once it goes full screen."""
+    while not finished.is_set():
+        if pty.wants_terminal.is_set():
+            return await _take_screen(pty, line, released, finished)
+        # Checked on the clock, not on output: a prompt may go to stderr, or be followed by none.
+        if pty.reading_secret() and not line.backgrounded:
+            await _relay_secret(pty, released, finished)
+        with anyio.move_on_after(_SECRET_POLL):
             await finished.wait()
-            race.cancel_scope.cancel()
 
-        race.start_soon(stop)
-        await pty.wants_terminal.wait()
-        race.cancel_scope.cancel()
-    if finished.is_set():
-        return
-    # Another session may show on the terminal now: then, as in the background, there is none to take.
-    if (hold := None if line.backgrounded else released()) is None:
-        pty.discard_screen()
-        return
-    async with hold:
+
+async def _take_screen(
+    pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
+) -> None:
+    """Hand a full-screen command the terminal until it ends, or drop its screen when there is none to take."""
+    if line.backgrounded:
+        return pty.discard_screen()
+    async with released() as granted:
+        # Its session is no longer on the terminal.
+        if not granted:
+            return pty.discard_screen()
         try:
             pty.take_terminal()
             await finished.wait()
         finally:
             pty.close()
+
+
+async def _relay_secret(
+    pty: PtyRun, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
+) -> None:
+    """Send typed keys to the command while it reads a password, with the editor stepped aside."""
+    async with released() as granted:
+        with pty.keys_relayed() if granted else contextlib.nullcontext():
+            while pty.reading_secret() and not finished.is_set():
+                await anyio.sleep(_SECRET_POLL)
 
 
 def _truncated() -> str:
