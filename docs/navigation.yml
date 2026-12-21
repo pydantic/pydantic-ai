@@ -1214,6 +1214,11 @@ navigation:
           - page: "Medical Agent Delegation"
             path: "examples/medical-agent-delegation.md"
             slug: "examples/complex-workflows/medical-agent-delegation"
+          - page: "Escrow Payment"
+            path: "examples/escrow-payment.md"
+            slug: "examples/complex-workflows/escrow-payment"
+            aliases:
+              - "examples/escrow-payment"
       - page: "Business Applications"
         path: "examples/slack-lead-qualifier.md"
         slug: "examples/slack-lead-qualifier"
