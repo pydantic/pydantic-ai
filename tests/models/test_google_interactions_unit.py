@@ -399,32 +399,54 @@ def test_interactions_thinking_levels_match_google_model(
     ],
 )
 def test_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_sampling_params: bool):
-    """Google Cloud documents the sampling parameters ignored only from Gemini 3.6 Flash on."""
+    """Google Cloud documents the sampling parameters ignored only from Gemini 3.6 Flash on.
+
+    Unit test: pins profile resolution by model name and route; no request is sent, so there is
+    nothing a cassette could record.
+    """
     provider = GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='test-key')
     model = GoogleInteractionsModel(model_name, provider=provider)
     assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
 
 
 @pytest.mark.parametrize(
-    ('model_name', 'google_cloud', 'sent'),
+    ('model_name', 'sent'),
     [
-        ('gemini-3.5-flash', True, True),
-        ('gemini-3.5-flash-lite', True, True),
-        ('gemini-3.6-flash', True, False),
+        ('gemini-3.5-flash', True),
+        ('gemini-3.5-flash-lite', True),
+        ('gemini-3.6-flash', False),
     ],
 )
-def test_sampling_params_cloud_generation_config(model_name: str, google_cloud: bool, sent: bool):
-    """The generation-config builder keeps sending on Google Cloud for the 3.5 models and omits from 3.6 on."""
-    model = GoogleInteractionsModel(model_name, provider=GoogleCloudProvider(api_key='test-key'))
-    config = model._generation_config(  # pyright: ignore[reportPrivateUsage]
-        {'temperature': 0.5, 'top_p': 0.9}, ModelRequestParameters()
+async def test_sampling_params_cloud_generation_config(
+    model_name: str, sent: bool, mock_google: MockGoogle, allow_model_requests: None
+):
+    """On Google Cloud the 3.5 models keep sending the sampling parameters; from 3.6 on they are omitted.
+
+    Driven through `model_request` with the mock transport, so the cells pin the request that
+    leaves the model rather than the builder alone. No recording was made for this test, so a
+    mock transport answers instead of a cassette.
+    """
+    model = GoogleInteractionsModel(
+        model_name,
+        provider=GoogleCloudProvider(
+            api_key='test-key',
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle), timeout=30),
+        ),
     )
+    await model_request(
+        model,
+        [ModelRequest.user_text_prompt('Hello')],
+        model_settings={'temperature': 0.5, 'top_p': 0.9},
+    )
+
+    raw_generation_config = mock_google.requests[-1].get('generation_config')
+    generation_config = raw_generation_config if isinstance(raw_generation_config, dict) else {}
     if sent:
-        assert config.get('temperature') == 0.5
-        assert config.get('top_p') == 0.9
+        assert generation_config.get('temperature') == 0.5
+        assert generation_config.get('top_p') == 0.9
     else:
-        assert 'temperature' not in config
-        assert 'top_p' not in config
+        assert 'temperature' not in generation_config
+        assert 'top_p' not in generation_config
 
 
 @pytest.mark.parametrize(

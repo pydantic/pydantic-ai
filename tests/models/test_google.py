@@ -116,6 +116,7 @@ from ..parts_from_messages import part_types_from_messages
 from .citation_utils import IsCitationList
 
 with try_import() as imports_successful:
+    from google.auth.credentials import AnonymousCredentials
     from google.genai import Client, errors
     from google.genai.types import (
         Blob,
@@ -1113,7 +1114,11 @@ def test_google_cloud_penalty_support_by_model(model_name: str, supports_penalti
 )
 def test_google_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_sampling_params: bool):
     """Google Cloud documents the sampling parameters ignored only from Gemini 3.6 Flash on, so the
-    Gemini 3.5 models keep sending them there; the Gemini API documents them ignored for both."""
+    Gemini 3.5 models keep sending them there; the Gemini API documents them ignored for both.
+
+    Unit test: pins profile resolution by model name and route; no request is sent, so there is
+    nothing a cassette could record.
+    """
     provider: GoogleProvider | GoogleCloudProvider = (
         GoogleCloudProvider(client=Client(vertexai=True, project='p', location='global'))
         if google_cloud
@@ -8056,19 +8061,24 @@ async def test_google_sampling_params_omitted_on_documented_models(
 @pytest.mark.parametrize(
     ('model_name', 'sent'),
     [
-        # Google Cloud documents the parameters ignored only from Gemini 3.6 Flash on, so the
-        # config builder (the one code path every GoogleModel request shape goes through) keeps
-        # sending them for the 3.5 models there. A Vertex client carries no mock transport, so
-        # these cells pin the builder the HTTP seam cannot reach.
+        # Google Cloud documents the parameters ignored only from Gemini 3.6 Flash on.
         ('gemini-3.5-flash', True),
         ('gemini-3.5-flash-lite', True),
         ('gemini-3.6-flash', False),
     ],
 )
 async def test_google_sampling_params_cloud_config_builder(model_name: str, sent: bool):
+    """On Google Cloud the 3.5 models keep sending the sampling parameters; from 3.6 on they are omitted.
+
+    These cells pin the config builder (the one code path every GoogleModel request shape goes
+    through) rather than the HTTP seam: a Vertex client's async HTTP client is built lazily by the
+    SDK and does not take an injected mock transport in this cassette-marked file, and anonymous
+    credentials fail refresh before any transport runs. Unit test: no request leaves the process,
+    so there is nothing a cassette could record.
+    """
     model = GoogleModel(
         model_name,
-        provider=GoogleCloudProvider(client=Client(vertexai=True, project='p', location='global')),
+        provider=GoogleCloudProvider(credentials=AnonymousCredentials(), project='p', location='global'),
     )
     _, config = await model._build_content_and_config(  # pyright: ignore[reportPrivateUsage]
         [ModelRequest.user_text_prompt('Hello')],
