@@ -118,6 +118,8 @@ class Status:
     """Whether omitted response usage makes the retained-history cost a lower bound."""
     streamed_chars: int = 0
     activity: str = 'ready'
+    interrupting: str | None = None
+    """The cleanup stage while a turn stops after Esc, `''` before one is named; `None` otherwise."""
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
@@ -223,8 +225,13 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
+    def set_interrupting(self, stage: str | None) -> None:
+        """Hold `activity` on the interrupt and its cleanup `stage`, or release it with `None`."""
+        self.interrupting = stage
+        self.activity = 'ready' if stage is None else f'interrupting: {stage}' if stage else 'interrupting'
+
     def _set_live_activity(self, activity: str) -> None:
-        if not self.activity.startswith('interrupting'):
+        if self.interrupting is None:
             self.activity = activity
 
     def _observe_part_start(self, part: ModelResponsePart) -> None:

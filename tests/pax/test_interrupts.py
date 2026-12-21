@@ -619,9 +619,10 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
     assert shell.status.activity == 'ready'
 
 
-@pytest.mark.parametrize('activity', ['interrupting', 'interrupting: saving turn'])
-def test_status_observe_preserves_interrupting_activity(activity: str) -> None:
-    status = Status(activity=activity)
+@pytest.mark.parametrize(('stage', 'activity'), [('', 'interrupting'), ('saving turn', 'interrupting: saving turn')])
+def test_status_observe_preserves_interrupting_activity(stage: str, activity: str) -> None:
+    status = Status()
+    status.set_interrupting(stage)
     call = ToolCallPart('shell', {}, tool_call_id='c')
     for event in (
         PartStartEvent(index=0, part=TextPart('chunk')),
@@ -631,3 +632,6 @@ def test_status_observe_preserves_interrupting_activity(activity: str) -> None:
     ):
         status.observe(event)
         assert status.activity == activity
+    status.set_interrupting(None)
+    status.observe(PartStartEvent(index=2, part=TextPart('more')))
+    assert status.activity == 'responding'

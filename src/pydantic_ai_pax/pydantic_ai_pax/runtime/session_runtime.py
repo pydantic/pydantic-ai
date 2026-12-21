@@ -2575,10 +2575,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def _interrupt_changed(self) -> None:
         if self.interrupts.interrupting:
-            stage = self.interrupts.stage
-            self.status.activity = f'interrupting: {stage}' if stage else 'interrupting'
-        elif self.status.activity.startswith('interrupting'):
-            self.status.activity = 'ready'
+            self.status.set_interrupting(self.interrupts.stage)
+        elif self.status.interrupting is not None:
+            self.status.set_interrupting(None)
         self.live_session.changed()
         if self.editor is not None:
             if not self.interrupts.interrupting and self.editor.notice.startswith('Still interrupting'):
