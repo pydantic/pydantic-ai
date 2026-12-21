@@ -369,9 +369,10 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
         falls back to `~/.aws/config` and `~/.aws/credentials`, where `aws configure`
         would read or overwrite the real AWS settings of the user running the agent.
         The home directory points there too, so the CLI doesn't read the user's `~/.aws/cli/alias`,
-        whose `!` aliases run a shell command. An `aws` that starts from the real home directory,
-        a `pip --user` install or an asdf or mise shim, keeps finding its files there through
-        variables the CLI never reads the alias file from.
+        whose `!` aliases run a shell command. A `pip --user` install, or an asdf or mise shim, keeps
+        finding its files in the real home directory through variables the CLI never reads the alias
+        file from. A shim still misses a version set only in `~/.tool-versions` unless the working
+        directory is under the home directory.
         """
         env = {key: value for key, value in os.environ.items() if not key.startswith('AWS_')}
         home = os.path.expanduser('~')
