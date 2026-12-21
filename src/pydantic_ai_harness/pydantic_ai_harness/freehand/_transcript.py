@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -422,6 +423,7 @@ def _rebuild_sanitized_message(
     return replace(
         message,
         parts=[part for _, part in merged_resp],
+        model_id=None,
         provider_details=None,
         provider_response_id=None,
         workspace_ref=None,
@@ -784,8 +786,35 @@ def _with_revert_note(messages: Sequence[ModelMessage], display_path: str, error
     return reverted
 
 
-def _parse_edited_messages(raw: bytes) -> tuple[list[ModelMessage] | None, str | None, str | None]:
-    """Check JSON depth and validate `raw` once via `ModelMessagesTypeAdapter`."""
+def _raw_item_parts_len(item: Mapping[object, object]) -> int:
+    parts = item.get('parts')
+    return len(parts) if isinstance(parts, list) else 0  # pyright: ignore[reportUnknownArgumentType]
+
+
+def _check_raw_json_bounds(parsed: object, trusted_prefix: Sequence[ModelMessage]) -> str | None:
+    """Reject JSON message arrays exceeding message or part count caps before Pydantic model construction."""
+    if not isinstance(parsed, list):
+        return None
+    items: list[object] = parsed  # pyright: ignore[reportUnknownVariableType]
+    max_messages = max(_MAX_EDITED_MESSAGES, len(trusted_prefix))
+    if len(items) > max_messages:
+        return f'edited transcript exceeds maximum message count ({len(items)} > {max_messages})'
+    max_parts = max(_MAX_EDITED_PARTS, sum(len(message.parts) for message in trusted_prefix))
+    part_count = sum(
+        _raw_item_parts_len(item)  # pyright: ignore[reportUnknownArgumentType]
+        for item in items
+        if isinstance(item, Mapping)
+    )
+    if part_count > max_parts:
+        return f'edited transcript exceeds maximum part count ({part_count} > {max_parts})'
+    return None
+
+
+def _parse_edited_messages(
+    raw: bytes,
+    trusted_prefix: Sequence[ModelMessage],
+) -> tuple[list[ModelMessage] | None, str | None, str | None]:
+    """Check JSON depth and message/part bounds before constructing `ModelMessage` objects."""
     if _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
         return (
             None,
@@ -793,21 +822,15 @@ def _parse_edited_messages(raw: bytes) -> tuple[list[ModelMessage] | None, str |
             f'edited transcript JSON nesting exceeds maximum depth ({_MAX_EDITED_JSON_DEPTH})',
         )
     try:
+        raw_parsed: object = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        return None, 'validation_error', str(error)
+    if (bound_error := _check_raw_json_bounds(raw_parsed, trusted_prefix)) is not None:
+        return None, 'invalid_structure', bound_error
+    try:
         return ModelMessagesTypeAdapter.validate_json(raw), None, None
     except ValidationError as error:
         return None, 'validation_error', error.errors()[0]['msg']
-
-
-def _check_edited_bounds(edited: Sequence[ModelMessage], trusted_prefix: Sequence[ModelMessage]) -> str | None:
-    """Reject edited transcripts that exceed message or part count caps relative to trusted history."""
-    max_messages = max(_MAX_EDITED_MESSAGES, len(trusted_prefix))
-    if len(edited) > max_messages:
-        return f'edited transcript exceeds maximum message count ({len(edited)} > {max_messages})'
-    max_parts = max(_MAX_EDITED_PARTS, sum(len(message.parts) for message in trusted_prefix))
-    edited_parts = sum(len(message.parts) for message in edited)
-    if edited_parts > max_parts:
-        return f'edited transcript exceeds maximum part count ({edited_parts} > {max_parts})'
-    return None
 
 
 @dataclass
@@ -949,14 +972,12 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
         trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
         if parsed is None:
-            edited, reason, detail = _parse_edited_messages(raw)
+            edited, reason, detail = _parse_edited_messages(raw, trusted_prefix)
             if edited is None:
                 assert reason is not None and detail is not None
                 return self._reject_edit(ctx, state, messages, disk_sha, display_path, reason, detail)
         else:
             edited = parsed
-        if (bound_error := _check_edited_bounds(edited, trusted_prefix)) is not None:
-            return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', bound_error)
 
         if (problem := _validate_edited_messages(edited, tail)) is not None:
             return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
@@ -1044,7 +1065,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
-        on_disk, reason, detail = _parse_edited_messages(raw)
+        on_disk, reason, detail = _parse_edited_messages(raw, messages)
         if on_disk is None:
             assert reason is not None and detail is not None
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)

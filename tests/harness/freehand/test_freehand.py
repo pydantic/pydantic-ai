@@ -12,7 +12,6 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -788,6 +787,7 @@ class TestFreehandEditableTranscript:
                     },
                     {
                         'kind': 'response',
+                        'model_id': 'fallback-candidate',
                         'provider_name': 'anthropic',
                         'provider_response_id': 'resp_other_session',
                         'provider_details': {'container_id': 'cntr_other_session'},
@@ -836,6 +836,7 @@ class TestFreehandEditableTranscript:
         assert doc_urls[0].url == 'http://127.0.0.1:8080/internal'
         assert doc_urls[0].force_download is False
         assert isinstance(raw_msgs[1], ModelResponse)
+        assert raw_msgs[1].model_id is None
         assert raw_msgs[1].provider_details is None
         assert raw_msgs[1].provider_response_id is None
         assert 'freehand.edited_transcript' in '\n'.join(_rendered_texts([observed_requests[1][0]]))
@@ -1975,6 +1976,25 @@ class TestFreehandEditableTranscript:
         assert len(notes_parts) == 1
         assert 'maximum part count' in notes_parts[0]
 
+        # Valid JSON that is not a message array fails Pydantic validation cleanly.
+        step6 = 0
+
+        def respond_non_list(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step6
+            step6 += 1
+            if step6 == 1:
+                (tmp_path / 'non_list.json').write_text('{"not": "a list"}', encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo non_list'})])
+            return ModelResponse(parts=[TextPart('kept_non_list')])
+
+        agent_non_list = Agent(
+            FunctionModel(respond_non_list),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='non_list.json', meter=False)],
+        )
+        res_non_list = await agent_non_list.run('original')
+        assert res_non_list.output == 'kept_non_list'
+        assert 'could not be loaded' in _note_texts(res_non_list.all_messages())[0]
+
     @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX symlinks')
     async def test_custom_transcript_path_refuses_symlinks_on_posix(self, tmp_path: Path) -> None:
         checkout = tmp_path / 'checkout'
@@ -2201,6 +2221,7 @@ class TestFreehandEditableTranscript:
                     TextPart('trusted answer', id='msg_1'),
                     ToolCallPart('shell', {'command': 'echo keep'}, tool_call_id='keep_1', id='fc_1'),
                 ],
+                model_id='model-keep',
                 provider_name='anthropic',
                 provider_details={'container': {'id': 'cnt_keep'}},
                 provider_response_id='resp_keep',
@@ -2223,6 +2244,7 @@ class TestFreehandEditableTranscript:
                     TextPart('original text 3', id='msg_3'),
                     ToolCallPart('shell', {'command': 'echo orig3'}, tool_call_id='call_3', id='fc_3'),
                 ],
+                model_id='model-mod',
                 provider_name='anthropic',
                 provider_details={'container': {'id': 'cnt_mod'}},
                 provider_response_id='resp_mod',
@@ -2246,6 +2268,7 @@ class TestFreehandEditableTranscript:
         # Exchange 2 response is restored verbatim: native tools, part IDs, provider_details, response ID, metadata.
         untouched_resp = raw_msgs[1]
         assert isinstance(untouched_resp, ModelResponse)
+        assert untouched_resp.model_id == 'model-keep'
         assert untouched_resp.provider_details == {'container': {'id': 'cnt_keep'}}
         assert untouched_resp.provider_response_id == 'resp_keep'
         assert untouched_resp.metadata == {'resp_secret': 'kept'}
@@ -2271,6 +2294,7 @@ class TestFreehandEditableTranscript:
         # and modified part IDs, and preserving the paired modified ToolCallPart.
         modified_resp = raw_msgs[3]
         assert isinstance(modified_resp, ModelResponse)
+        assert modified_resp.model_id is None
         assert modified_resp.provider_details is None
         assert modified_resp.provider_response_id is None
         assert isinstance(modified_resp.parts[0], ThinkingPart)
@@ -2470,10 +2494,10 @@ class _DeterministicShellToolset(WrapperToolset[object]):
     async def call_tool(
         self,
         name: str,
-        tool_args: dict[str, Any],
+        tool_args: dict[str, object],
         ctx: RunContext[object],
         tool: ToolsetTool[object],
-    ) -> Any:
+    ) -> str:
         assert name == 'shell'
         cmd = str(tool_args['command'])
         path = self.transcript_path or f'.pydantic-ai-harness/freehand/{ctx.conversation_id}/transcript.json'
