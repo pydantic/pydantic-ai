@@ -1453,23 +1453,24 @@ def _contains_bytes(value: Any) -> bool:
     serializer pins.
     """
     seen: set[int] = set()
-    stack = [value]
+    stack: list[Any] = [value]
     while stack:
         item = stack.pop()
         if isinstance(item, bytes | bytearray):
             return True
         if id(item) in seen:
             continue
-        if isinstance(item, dict):
+        item_type: type[Any] = type(item)
+        if item_type is dict:
             seen.add(id(item))
             stack.extend(item.keys())
             stack.extend(item.values())
-        elif isinstance(item, list | tuple | set | frozenset):
+        elif item_type in (list, tuple, set, frozenset):
             seen.add(id(item))
             stack.extend(item)
         elif hasattr(item, '__dict__'):
             seen.add(id(item))
-            stack.extend(vars(item).values())
+            stack.extend(item.__dict__.values())
     return False
 
 
