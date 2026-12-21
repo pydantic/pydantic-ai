@@ -135,12 +135,16 @@ was. Settings every session shares, such as `/set display.*`, still change them 
 the next prompt, exactly as `/model NAME` does: the session switches, the terminal's status row and
 the composer show it, and it is saved as the default. Each saved model and fallback chain has a row
 that opens its settings beneath it, the rows `/model settings NAME` edits, so effort and Codex speed
-changed here are what `/effort` and `/fast` read; the current model's opens first. **Add a
+changed here are what `/effort` and `/fast` read; the current model's opens first. A saved model's row
+shows its display label next to its ID when one is set. **Add a
 model** asks for a provider and one of its catalog models, then the account when the provider has
-several, as `/model add` does; GitHub Copilot, OpenRouter, and compatible servers, which sign in or ask for an
+several, as `/model add` does; **Custom model...**, offered first, creates a model absent from the
+catalog from a provider, a model ID and an optional display label, and its endpoint and API-key
+settings are then edited in the new model's settings row, as the web flow does not open settings for
+it automatically. GitHub Copilot, OpenRouter, and compatible servers, which sign in or ask for an
 address first, are added from the terminal. **Remove a model** deletes one after asking, keeping the
 current model, the saved default, and the naming and decision models. Creating, editing, and renaming fallback chains stays in the
-terminal's `/model chains`. `/effort` typed in the composer opens a dialog with the active model's
+terminal's `/model chains`, and duplicating a model is terminal-only for now. `/effort` typed in the composer opens a dialog with the active model's
 settings, effort among them, and `/fast` still sets the Codex speed.
 
 <!-- From #10457 -->

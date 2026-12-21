@@ -1092,7 +1092,7 @@ list, to enter a model absent from the catalog. The wizard asks for a provider,
 its exact model ID (without the provider prefix), and an optional display label.
 Esc before the label is accepted saves nothing. After creation, the terminal
 opens settings for the endpoint, API key, and request parameters, then selects
-the model when you leave settings. Existing catalog and inline-name paths still work.
+the model when you leave settings.
 
 In `/model`, **Ctrl+E** opens an ordinary model's settings and **Ctrl+R** edits its
 display label. **Ctrl+Y** copies an ordinary model's saved settings to a new model
