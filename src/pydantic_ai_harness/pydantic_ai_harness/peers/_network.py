@@ -54,7 +54,6 @@ class _Mailbox:
     claimed_at: float | None = None
     taken_by: dict[str, str] = field(default_factory=dict[str, str])
     batches: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict[tuple[str, str], tuple[str, ...]])
-    acked_ids: set[str] = field(default_factory=set[str])
 
     def expected_token(self) -> str | None:
         if self.owner_run_id is None:
@@ -89,13 +88,13 @@ class _InMemoryEndpoint:
 class _LegacyJoinedConnection:
     """Deprecated `PeerConnection` view returned by `InMemoryPeerNetwork.join()`."""
 
-    endpoint: PeerEndpoint
+    _endpoint: PeerEndpoint
 
     async def peers(self) -> Sequence[PeerInfo]:
-        return await self.endpoint.peers()
+        return await self._endpoint.peers()
 
     async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
-        return await self.endpoint.send(recipient, text, key=key, reply_to=reply_to)
+        return await self._endpoint.send(recipient, text, key=key, reply_to=reply_to)
 
 
 class InMemoryPeerNetwork:
@@ -122,11 +121,27 @@ class InMemoryPeerNetwork:
             raise UserError('`lease_ttl` must be positive.')
         self._members: dict[str, _Mailbox] = {}
         self._by_handle: dict[str, str] = {}
+        self._acked: dict[tuple[str, str], None] = {}
         self._allow_discover = allow_discover
         self._allow_send = allow_send
         self._lease_ttl = lease_ttl
         self._max_pending = max_pending
         self._max_message_bytes = max_message_bytes
+
+    def _record_acked(self, address: str, message_id: str) -> None:
+        self._acked[(address, message_id)] = None
+        limit = self._max_pending * 4
+        while len(self._acked) > limit:
+            self._acked.pop(next(iter(self._acked)))
+
+    async def _prune_mailbox_if_idle(self, address: str, member: _Mailbox) -> None:
+        if (
+            not member.registered
+            and member.owner_run_id is None
+            and not await member.inbox.pending()
+            and self._members.get(address) is member
+        ):
+            del self._members[address]
 
     def _new_inbox(self, *, accepting: bool = True) -> LocalPeerInbox:
         return LocalPeerInbox(
@@ -271,6 +286,7 @@ class InMemoryPeerNetwork:
             member.claimed_at = None
             member.taken_by.clear()
             member.batches.clear()
+            await self._prune_mailbox_if_idle(address, member)
 
     @deprecated(
         '`InMemoryPeerNetwork.join()` is deprecated; use `Peers(network, address=...)` or '
@@ -287,7 +303,7 @@ class InMemoryPeerNetwork:
     ) -> PeerConnection:  # pyright: ignore[reportDeprecated]
         """Deprecated: use `Peers(network, address=...)` or `network.register()` / `network.endpoint()` instead."""
         return _LegacyJoinedConnection(
-            endpoint=self._join_internal(handle=handle, inbox=inbox, workspace=workspace, title=title)
+            _endpoint=self._join_internal(handle=handle, inbox=inbox, workspace=workspace, title=title)
         )
 
     def _join_internal(
@@ -321,7 +337,8 @@ class InMemoryPeerNetwork:
             for msg in waiting:
                 await member.inbox.acknowledge(msg.id)
                 member.taken_by.pop(msg.id, None)
-                member.acked_ids.add(msg.id)
+                self._record_acked(address, msg.id)
+            await self._prune_mailbox_if_idle(address, member)
             return len(waiting)
 
     async def deliver(
@@ -352,7 +369,7 @@ class InMemoryPeerNetwork:
 
     async def _receive(self, member: _Mailbox, message: PeerMessage) -> PeerDelivery:
         async with member.lock:
-            if message.id in member.acked_ids:
+            if (message.recipient, message.id) in self._acked:
                 return PeerDelivery(
                     message_id=message.id,
                     status='delivered',
@@ -484,7 +501,7 @@ class InMemoryPeerNetwork:
             for mid in message_ids:
                 await member.inbox.acknowledge(mid)
                 member.taken_by.pop(mid, None)
-                member.acked_ids.add(mid)
+                self._record_acked(address, mid)
 
     async def _release(self, address: str, run_id: str, *, claim_token: str | None = None) -> None:
         member = self._members.get(address)
@@ -500,3 +517,4 @@ class InMemoryPeerNetwork:
                 member.taken_by.pop(mid, None)
             for bk in [bk for bk in member.batches if bk[0] == run_id]:
                 member.batches.pop(bk, None)
+            await self._prune_mailbox_if_idle(address, member)

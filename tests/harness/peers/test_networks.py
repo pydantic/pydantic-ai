@@ -950,3 +950,114 @@ async def test_tokenless_endpoint_and_cancel_safety(monkeypatch: pytest.MonkeyPa
     await reuse_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='reusable', text='after-unreg', key='k1')
     reuse_res = await reused.run('hi')
     assert _peer_texts(reuse_res.all_messages()) == ['a:after-unreg']
+
+
+async def test_sqlite_static_auto_registration_custom_network_dispatch_and_bounded_dedup(tmp_path: Path) -> None:
+    # Two agents built with Peers(SQLitePeerNetwork(...)) without manual register() discover and message each other
+    db = tmp_path / 'auto.sqlite'
+    net = SQLitePeerNetwork(db)
+    # Pre-deliver to bob before Agent('bob') is built to cover upgrading an unregistered mailbox row
+    await net.deliver(sender=PeerSender(id='host', handle='host'), recipient='bob', text='early', key='k0')
+
+    alice_calls = {'n': 0}
+
+    def alice_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        alice_calls['n'] += 1
+        if alice_calls['n'] == 1:
+            return ModelResponse(parts=[ToolCallPart('list_peers', {}, tool_call_id='tc1')])
+        if alice_calls['n'] == 2:
+            return ModelResponse(
+                parts=[ToolCallPart('send_message', {'to': 'bob', 'text': 'hello-sqlite'}, tool_call_id='tc2')]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    alice = Agent(
+        FunctionModel(alice_model, stream_function=_stream_fn(alice_model)),
+        name='alice',
+        capabilities=[Peers(net)],
+    )
+    bob = Agent(
+        FunctionModel(
+            lambda m, i: ModelResponse(parts=[TextPart('got-it')]),
+            stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('got-it')])),
+        ),
+        name='bob',
+        capabilities=[Peers(net)],
+    )
+    # Re-building an agent for an already-registered static address preserves host metadata
+    await net.update('alice', title='Keep title')
+    Agent(FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])), name='alice', capabilities=[Peers(net)])
+    assert (await net.endpoint('bob').peers())[0].title == 'Keep title'
+
+    # Static registration refuses colliding with another peer's handle on first network access
+    await net.register('other-id', handle='taken-handle')
+    Agent(
+        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
+        name='taken-handle',
+        capabilities=[Peers(net)],
+    )
+    with pytest.raises(UserError, match='already in use'):
+        await net.pending('taken-handle')
+
+    await alice.run('find and message bob')
+    bob_res = await bob.run('check')
+    assert _peer_texts(bob_res.all_messages()) == ['host:early', 'alice:hello-sqlite']
+
+    # Shape-based dispatch: a PeerNetwork that also exposes a host-level `peers()` method is not treated as legacy
+    class _HostNetworkWithPeersMethod:
+        def __init__(self, inner: InMemoryPeerNetwork) -> None:
+            self._inner = inner
+
+        def endpoint(self, address: str) -> PeerEndpoint:
+            return self._inner.endpoint(address)
+
+        async def peers(self) -> list[PeerInfo]:  # pragma: no cover
+            return []
+
+    inner = InMemoryPeerNetwork()
+    await inner.deliver(sender=PeerSender(id='s', handle='s'), recipient='worker', text='ok-dispatch', key='k1')
+    wrapped_agent = Agent(
+        FunctionModel(
+            lambda m, i: ModelResponse(parts=[TextPart('ok')]),
+            stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
+        ),
+        name='worker',
+        capabilities=[Peers(_HostNetworkWithPeersMethod(inner), tools=False)],
+    )
+    wrapped_res = await wrapped_agent.run('go')
+    assert _peer_texts(wrapped_res.all_messages()) == ['s:ok-dispatch']
+
+    # Invalid object raises UserError instead of silently falling back to legacy
+    with pytest.raises(UserError, match='`Peers` requires a `PeerNetwork`'):
+        Peers(object())  # type: ignore[call-overload]
+
+    # Reusing an unregistered address on InMemoryPeerNetwork with a pending message preserves the message
+    pre_mem = InMemoryPeerNetwork()
+    await pre_mem.deliver(sender=PeerSender(id='s', handle='s'), recipient='pre-alice', text='before-reg', key='k0')
+    await pre_mem.register('pre-alice')
+    assert [m.text for m in await pre_mem.pending('pre-alice')] == ['before-reg']
+
+    # Bounded dedup & mailbox reclamation on both InMemoryPeerNetwork and SQLitePeerNetwork (max_pending=2 -> window 8)
+    for kind in ('memory', 'sqlite'):
+        bounded = _make_network(kind, tmp_path / f'bounded-{kind}', max_pending=2)
+        ep = bounded.endpoint('ephemeral')
+        for idx in range(10):
+            await bounded.deliver(
+                sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text=f'm{idx}', key=f'k{idx}'
+            )
+            batch = await ep.take(f'R{idx}', key='1')
+            await ep.acknowledge(f'R{idx}', [m.id for m in batch.messages], claim_token=batch.claim_token)
+            await ep.release(f'R{idx}', claim_token=batch.claim_token)
+        if isinstance(bounded, InMemoryPeerNetwork):
+            assert len(bounded._acked) <= 8  # pyright: ignore[reportPrivateUsage]
+            assert 'ephemeral' not in bounded._members  # pyright: ignore[reportPrivateUsage]
+        else:
+
+            def _count_rows(sqlite_net: SQLitePeerNetwork = bounded) -> int:
+                with sqlite_net._open_conn() as conn:  # pyright: ignore[reportPrivateUsage]
+                    row = conn.execute(
+                        'SELECT COUNT(*) AS c FROM peer_messages WHERE recipient = ?', ('ephemeral',)
+                    ).fetchone()
+                    return int(row['c'])
+
+            assert await anyio.to_thread.run_sync(_count_rows) <= 8

@@ -242,6 +242,21 @@ class SQLitePeerNetwork:
         self._max_message_bytes = max_message_bytes
         self._initialized = False
         self._init_lock = threading.Lock()
+        self._pending_static: dict[str, None] = {}
+
+    def _queue_static_registration(self, address: str) -> None:
+        """Record a static agent address without doing blocking I/O; flushed on first worker-thread DB open."""
+        with self._init_lock:
+            self._pending_static[address] = None
+
+    def _flush_pending_static(self, conn: sqlite3.Connection) -> None:
+        with self._init_lock:
+            if not self._pending_static:
+                return
+            addresses = list(self._pending_static)
+            self._pending_static.clear()
+        for address in addresses:
+            self._register_static_conn(conn, address)
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -265,6 +280,7 @@ class SQLitePeerNetwork:
         _verify_private_file(self._path)
         conn = _connect(self._path, init_wal=False)
         try:
+            self._flush_pending_static(conn)
             yield conn
         finally:
             conn.close()
@@ -276,6 +292,39 @@ class SQLitePeerNetwork:
     def endpoint(self, address: str) -> PeerEndpoint:
         """Return a `PeerEndpoint` bound to `address`. Pure and non-blocking."""
         return _SQLiteEndpoint(network=self, address=address)
+
+    @staticmethod
+    def _register_static_conn(conn: sqlite3.Connection, address: str) -> None:
+        """Idempotently register a static `Peers(sqlite_network)` agent address without clobbering host metadata."""
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            existing = conn.execute(
+                'SELECT registered FROM peer_addresses WHERE address = ?',
+                (address,),
+            ).fetchone()
+            if existing is not None and int(existing['registered']):
+                conn.execute('COMMIT')
+                return
+            conflict = conn.execute(
+                'SELECT address FROM peer_addresses WHERE handle = ? AND registered = 1 AND address != ?',
+                (address, address),
+            ).fetchone()
+            if conflict is not None:
+                raise UserError(f'Peer handle {address!r} is already in use.')
+            if existing is not None:
+                conn.execute(
+                    'UPDATE peer_addresses SET handle = ?, registered = 1, accepting = 1 WHERE address = ?',
+                    (address, address),
+                )
+            else:
+                conn.execute(
+                    'INSERT INTO peer_addresses (address, handle, registered, accepting) VALUES (?, ?, 1, 1)',
+                    (address, address),
+                )
+            conn.execute('COMMIT')
+        except BaseException:
+            conn.execute('ROLLBACK')
+            raise
 
     async def register(
         self,
@@ -843,13 +892,26 @@ class SQLitePeerNetwork:
                     conn.execute('COMMIT')
                     return
                 placeholders = ','.join('?' for _ in message_ids)
-                # Scrub acknowledged message text while keeping (recipient, message_id) for send idempotency.
+                # Scrub acknowledged message text while keeping a bounded dedup window of recent IDs.
                 conn.execute(
                     f"""
                     UPDATE peer_messages SET acked_at = ?, text = ''
                     WHERE recipient = ? AND message_id IN ({placeholders}) AND acked_at IS NULL
                     """,
                     [datetime.now(UTC).isoformat(), address, *message_ids],
+                )
+                conn.execute(
+                    """
+                    DELETE FROM peer_messages
+                    WHERE recipient = ? AND acked_at IS NOT NULL
+                      AND seq NOT IN (
+                          SELECT seq FROM peer_messages
+                          WHERE recipient = ? AND acked_at IS NOT NULL
+                          ORDER BY seq DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (address, address, self._max_pending * 4),
                 )
                 conn.execute('COMMIT')
             except BaseException:  # pragma: no cover

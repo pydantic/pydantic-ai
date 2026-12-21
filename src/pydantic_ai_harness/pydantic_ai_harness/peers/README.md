@@ -76,11 +76,13 @@ assistant = Agent(
 )
 ```
 
+Because dynamic addresses are only known per run, `Peers` does not pre-register them when the agent is built. Call `await network.register(addr, ...)` to make a conversation discoverable in `list_peers` and reachable via `send_message`, or call `await network.deliver(...)` to queue host-delivered messages directly to an unregistered address.
+
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=False`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions.
 
 ## Multi-process and custom networks
 
-`SQLitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks), stale claims from crashed processes are reaped automatically after `lease_ttl` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk:
+`SQLitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode. Like `InMemoryPeerNetwork`, passing a static `Peers(network)` automatically registers the agent's address on first network access (without overwriting metadata already set by `register()`); separate processes that want to be discoverable before their first run can call `await network.register(...)` on startup. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks and writable shared directories), stale claims from crashed processes are reaped automatically after `lease_ttl` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
 
 ```python
 from pydantic_ai import Agent
@@ -88,7 +90,8 @@ from pydantic_ai_harness import Peers
 from pydantic_ai_harness.peers import SQLitePeerNetwork
 
 network = SQLitePeerNetwork('/path/to/private/peers.sqlite')
-worker = Agent('anthropic:claude-opus-5-5', name='worker', capabilities=[Peers(network)])
+alice = Agent('anthropic:claude-opus-5-5', name='alice', capabilities=[Peers(network)])
+bob = Agent('anthropic:claude-opus-5-5', name='bob', capabilities=[Peers(network)])
 ```
 
 Both `InMemoryPeerNetwork` and `SQLitePeerNetwork` share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata, status, and `accepting` updates), `unregister(...)`, `deliver(...)`, `pending(...)`, and `clear(...)`. Both also accept `allow_discover` and `allow_send` callbacks and `lease_ttl`.
@@ -104,9 +107,11 @@ For multi-worker servers across machines (such as a Postgres-backed service), im
 
 Pass `max_messages_per_request` on `Peers` to bound how many peer messages enter a single model request.
 
-### Deprecations
+### Deprecations and compatibility impact
 
 The older split types `PeerConnection` and `PeerInbox`, along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in V1. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SQLitePeerNetwork` instead.
+
+**Compatibility impact (0.x):** `PeerNetwork` previously acted as a deprecated alias for `PeerConnection`. It now names the new `endpoint(address) -> PeerEndpoint` protocol. Code that still imported `PeerNetwork` expecting `PeerConnection` (`peers()` / `send()`) should import `PeerConnection` temporarily (deprecated) or migrate to the new `PeerNetwork` / `PeerEndpoint` protocols.
 
 ### Wire format
 

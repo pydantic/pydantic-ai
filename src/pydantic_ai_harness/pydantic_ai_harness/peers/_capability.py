@@ -28,6 +28,7 @@ from pydantic_ai_harness._workspace_provider import reject_defer_loading
 from pydantic_ai_harness.peers._inbox import LocalPeerInbox
 from pydantic_ai_harness.peers._message import make_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
+from pydantic_ai_harness.peers._sqlite import SQLitePeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     PeerConnection,
@@ -290,16 +291,18 @@ class Peers(AbstractCapability[AgentDepsT]):
         if self.handle is not None and self.address is not None:
             raise UserError('Pass `address=...`, not both `address=` and deprecated `handle=`.')
 
-        is_network = isinstance(self.network, PeerNetwork) and not hasattr(self.network, 'peers')
-        is_endpoint = isinstance(self.network, PeerEndpoint)
-        if callable(self.network) and not is_network and not is_endpoint:
-            self._init_factory()
-        elif is_endpoint:
+        if isinstance(self.network, PeerEndpoint):
             self._init_endpoint()
-        elif is_network:
+        elif isinstance(self.network, PeerNetwork):
             self._init_network()
-        else:
+        elif callable(self.network):
+            self._init_factory()
+        elif callable(getattr(self.network, 'send', None)):
             self._init_legacy()
+        else:
+            raise UserError(
+                '`Peers` requires a `PeerNetwork`, `PeerEndpoint`, endpoint factory, or deprecated `PeerConnection`.'
+            )
 
     def _init_endpoint(self) -> None:
         if self.address is not None or self.handle is not None or self.inbox is not None:
@@ -400,6 +403,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         copied._bound_static_address = static_addr
         if isinstance(self._resolved_network, InMemoryPeerNetwork):
             copied._register_in_memory(self._resolved_network, static_addr, agent)
+        elif isinstance(self._resolved_network, SQLitePeerNetwork):
+            self._resolved_network._queue_static_registration(static_addr)  # pyright: ignore[reportPrivateUsage]
         return copied
 
     def _clone_with_internals(self) -> Peers[AgentDepsT]:
