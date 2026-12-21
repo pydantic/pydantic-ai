@@ -889,7 +889,12 @@ _(This example is complete, it can be run "as is")_
     for binary data and it round-trips exactly, in this adapter and in any model of your own. In JSON, a tool
     return that's a model with serialization aliases is stored under those aliases, so a reloaded history
     sends the model the same keys it saw in the original run; a JSON history stored before that was fixed
-    keeps the field-name keys it was written with.
+    keeps the field-name keys it was written with. One shape reloads untyped: a typed tool kind whose
+    content model has a field whose serialization alias isn't a name it validates by (a
+    `serialization_alias` alone, say) comes back as a plain `ToolReturnPart` whose `typed_content` is
+    the stored mapping rather than the validated model, its content and text unchanged. Add the serialization alias to the names the field validates by to
+    keep it typed, next to the ones it already has:
+    `order_id: int = Field(serialization_alias='orderId', validation_alias=AliasChoices('order_id', 'orderId'))`.
 
     Citations are saved with the messages, and some are sent back to the provider that produced them. See
     [citations in message history](citations.md#citations-in-message-history).

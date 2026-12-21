@@ -476,6 +476,66 @@ def test_json_string_content_validates_by_alias() -> None:
     assert part.typed_content == JsonOrder(order_id=1, customer_name='Ann')
 
 
+def test_serialization_alias_only_content_reloads_untyped_with_alias_text() -> None:
+    """Accepted shape: a content model whose fields validate by field name but serialize by
+    serialization alias reloads from a new JSON history as a plain part whose `typed_content`
+    is the stored mapping, not the validated model, while the text sent to the model keeps
+    the aliases.
+    """
+    from pydantic import Field
+
+    class SerOnlyOrder(BaseModel):
+        order_id: int = Field(serialization_alias='orderId')
+        customer_name: str = Field(serialization_alias='customerName')
+
+    ser_kind = ToolKind('test', 'alias-seronly', content=SerOnlyOrder)
+
+    class SerOnlyReturnPart(ToolReturnPart[SerOnlyOrder], kind=ser_kind):
+        pass
+
+    original = ToolReturnPart(
+        'get_order', SerOnlyOrder(order_id=1, customer_name='Ann'), tool_call_id='c1', tool_kind='test.alias-seronly'
+    )
+    reloaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[original])])
+    )
+    (part,) = reloaded[0].parts
+    assert type(part) is ToolReturnPart
+    assert not isinstance(part, SerOnlyReturnPart)
+    assert part.typed_content == {'orderId': 1, 'customerName': 'Ann'}
+    assert not isinstance(part.typed_content, SerOnlyOrder)
+    assert part.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
+
+
+def test_serialization_alias_migration_shape_reloads_typed() -> None:
+    """Adding the serialization alias to the names a field validates by (`AliasChoices`) makes
+    the same shape reload typed from a new JSON history, aliases intact.
+    """
+    from pydantic import AliasChoices, Field
+
+    class MigratedOrder(BaseModel):
+        order_id: int = Field(serialization_alias='orderId', validation_alias=AliasChoices('order_id', 'orderId'))
+        customer_name: str = Field(
+            serialization_alias='customerName', validation_alias=AliasChoices('customer_name', 'customerName')
+        )
+
+    migrated_kind = ToolKind('test', 'alias-migrated', content=MigratedOrder)
+
+    class MigratedReturnPart(ToolReturnPart[MigratedOrder], kind=migrated_kind):
+        pass
+
+    original = ToolReturnPart(
+        'get_order', MigratedOrder(order_id=1, customer_name='Ann'), tool_call_id='c1', tool_kind='test.alias-migrated'
+    )
+    reloaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[original])])
+    )
+    (part,) = reloaded[0].parts
+    assert isinstance(part, MigratedReturnPart)
+    assert part.typed_content == MigratedOrder(order_id=1, customer_name='Ann')
+    assert part.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
+
+
 def test_a_kind_without_a_declared_shape_is_promoted_as_is() -> None:
     response = ModelResponse(parts=[ToolCallPart('audit', '{"anything": true}', tool_kind='test.audit')])
     (call,) = response.parts
