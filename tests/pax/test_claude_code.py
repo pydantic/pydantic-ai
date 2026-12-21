@@ -566,3 +566,75 @@ def test_model_uses_core_claude_agent_provider(monkeypatch) -> None:
     assert calls['settings'] == {'claude_agent_config_dir': claude_code.profile_config_dir('work')}
     claude_code.model('claude-agent:claude-opus-5-5')
     assert calls['settings'] is None
+
+
+def test_sign_out_of_claude_agent_logs_claude_code_out(tmp_path, monkeypatch) -> None:
+    from pydantic_ai_pax.config.settings_store import StoredAccount
+    from pydantic_ai_pax.models.accounts import Account, sign_out
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-agent', profile=None, plugin_login='claude-agent'))
+    calls = []
+    monkeypatch.setattr(claude_code, 'logout', lambda profile=None: calls.append(profile) or 'Signed out.')
+    item = Account(provider='claude-agent', profile=None, label=None, plugin_login='claude-agent', signed_in=True)
+    assert sign_out(store, item) == 'Signed out.'
+    assert calls == [None]
+
+
+def test_sign_out_of_claude_agent_reports_a_logout_failure(tmp_path, monkeypatch) -> None:
+    from pydantic_ai_pax.config.settings_store import StoredAccount
+    from pydantic_ai_pax.models.accounts import Account, sign_out
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-agent', profile=None, plugin_login='claude-agent'))
+
+    def failing(profile=None):
+        raise UserError('cannot log out')
+
+    monkeypatch.setattr(claude_code, 'logout', failing)
+    item = Account(provider='claude-agent', profile=None, label=None, plugin_login='claude-agent', signed_in=True)
+    assert sign_out(store, item) == 'Removed claude-agent from the list. cannot log out'
+
+
+def test_check_installed_accepts_claude_agent_when_the_sdk_is_there(monkeypatch) -> None:
+    from pydantic_ai_pax.models import model_catalog
+
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', ModuleType('claude_agent_sdk'))
+    monkeypatch.setitem(
+        sys.modules, 'pydantic_ai.providers.claude_agent', ModuleType('pydantic_ai.providers.claude_agent')
+    )
+    model_catalog.check_installed('claude-agent:claude-opus-5-5')
+
+
+def test_check_installed_says_how_to_install_the_claude_agent_sdk(monkeypatch) -> None:
+    from pydantic_ai_pax.models import model_catalog
+
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
+    with pytest.raises(ValueError, match='login claude-agent'):
+        model_catalog.check_installed('claude-agent:claude-opus-5-5')
+
+
+def test_model_has_credentials_knows_a_claude_agent_account(tmp_path) -> None:
+    from pydantic_ai_pax.config.settings_store import StoredAccount
+    from pydantic_ai_pax.models.resolver import model_has_credentials
+
+    store = SettingsStore(tmp_path / 'config.db')
+    assert not model_has_credentials(store, 'claude-agent:claude-opus-5-5')
+    store.add_account(StoredAccount(provider='openai-codex', profile=None))
+    store.add_account(StoredAccount(provider='claude-agent', profile='work', plugin_login='claude-agent'))
+    assert not model_has_credentials(store, 'claude-agent:claude-opus-5-5')
+    store.add_account(StoredAccount(provider='claude-agent', profile=None, plugin_login='claude-agent'))
+    assert model_has_credentials(store, 'claude-agent:claude-opus-5-5')
+
+
+async def test_resolver_builds_a_claude_agent_model(monkeypatch) -> None:
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai_pax.models.resolver import ModelResolver
+
+    built = TestModel()
+    calls = []
+    monkeypatch.setattr(claude_code, 'model', lambda name: calls.append(name) or built)
+    resolver = ModelResolver(console=Console(file=io.StringIO()))
+    model = await resolver.resolve('claude-agent:claude-opus-5-5')
+    assert model is built
+    assert calls == ['claude-agent:claude-opus-5-5']
