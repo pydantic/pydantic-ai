@@ -169,8 +169,8 @@ class Shell(AbstractCapability[AgentDepsT]):
     For secrets that differ per run, such as each user's own token, pass a function of the run context, sync or
     async, that returns the mapping. It is called on each tool call, so keep it cheap (read `ctx.deps`, say) and give
     it the same values throughout a run: a background command's output is masked with the values of the call that
-    reads it. Under durable execution it is also called in the durable unit, from the run context that unit
-    rebuilds. A function cannot be supplied through a serializable spec.
+    reads it. It runs with the tool call, so on Temporal it runs in the activity, from the run context rebuilt
+    there. A function cannot be supplied through a serializable spec.
     """
 
     tools: Sequence[str] = RUN_SCOPED_TOOL_NAMES

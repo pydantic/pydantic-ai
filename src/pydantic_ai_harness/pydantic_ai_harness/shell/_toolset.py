@@ -395,7 +395,11 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
     def _call_secrets(self) -> _Secrets:
         """The secrets of the tool call running now; a tool method called outside `call_tool` gets a mapping's."""
         secrets = _CALL_SECRETS.get()
-        return self._secrets if secrets is None else secrets
+        if secrets is None:
+            # Without the call's secrets, a command would run without its token and its output would go unmasked.
+            assert self._secret_env_func is None, 'A `secret_env` function is resolved only inside `call_tool`.'
+            return self._secrets
+        return secrets
 
     def _resolve_env(self) -> dict[str, str] | None:
         """The variables handed to the workspace for each command, on top of its own environment.

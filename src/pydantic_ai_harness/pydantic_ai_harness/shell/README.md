@@ -248,8 +248,8 @@ agent = Agent('anthropic:claude-opus-5-5', deps_type=Deps, capabilities=[Shell(s
 The function is called on each tool call, so keep it cheap, and return the same values for the
 whole run: when a run checks on a background command, its output is masked with that run's values.
 Runs that share one agent each get their own secrets. Under [durable execution](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/)
-the function is called inside the durable unit that runs the tool, such as a Temporal activity, with
-the run context rebuilt there. A function can't be set from an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/).
+the function runs with the tool call, so on Temporal it runs in the activity, with the run context
+rebuilt there: read only what that context carries, such as `ctx.deps`. A function can't be set from an [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/).
 
 Masking replaces exact occurrences of each value in what the tools return. It guards against a
 secret printed by accident, not against a command that transforms it (`base64`, `rev`, `cut`, JSON
