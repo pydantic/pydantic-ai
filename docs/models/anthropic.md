@@ -240,7 +240,6 @@ The Claude API only accepts tool call IDs made of ASCII letters, digits, `_` and
 
 To keep these histories working, `AnthropicModel` sets [`restricts_tool_call_id_characters`][pydantic_ai.profiles.ModelProfile.restricts_tool_call_id_characters] for the plain `AsyncAnthropic` client, which also serves the [Pydantic AI Gateway](../gateway.md). Before each request, an ID with another character in it is replaced with a stable hash of it, and every other ID is sent unchanged. The stored message history keeps the original IDs. Every other client, `AsyncAnthropicAWS` (Claude Platform on AWS), both Bedrock clients (`AsyncAnthropicBedrockMantle` and `AsyncAnthropicBedrock`), `AsyncAnthropicVertex`, `AsyncAnthropicFoundry` and `AsyncAnthropicGoogleCloud`, hasn't been verified to reject these IDs, so it sends them as stored; pass `profile={'restricts_tool_call_id_characters': True}` to `AnthropicModel` for one that does.
 
-
 ## Task Budgets (Beta)
 
 Anthropic's [task budgets](https://platform.claude.com/docs/en/build-with-claude/task-budgets) let you give Claude an advisory token budget for a full agentic loop — including thinking, tool calls, tool results, and output — so the model can pace itself and finish gracefully as the budget is consumed. Configure them with [`AnthropicModelSettings.anthropic_task_budget`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_task_budget], which takes an [`AnthropicTaskBudget`][pydantic_ai.models.anthropic.AnthropicTaskBudget] payload and maps to `output_config.task_budget`.

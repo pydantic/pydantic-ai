@@ -3677,6 +3677,12 @@ def test_invalid_tool_name_hint_wordings(message: str):
             _INVALID_NAME_TOOL_DEFS,
             id='tool-schema',
         ),
+        pytest.param(
+            400,
+            "Invalid 'tools[0].function.parameters.properties.name': string does not match pattern.",
+            _INVALID_NAME_TOOL_DEFS,
+            id='tool-schema-property-name',
+        ),
         pytest.param(400, "Invalid 'tool_choice.function.name'", _INVALID_NAME_TOOL_DEFS, id='tool-choice'),
         pytest.param(
             400,
