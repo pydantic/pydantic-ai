@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator, Callable
 from importlib.util import find_spec
 from pathlib import Path
@@ -268,6 +269,7 @@ async def test_inline_function_durability_marks_tools_sequential() -> None:
     assert seen_sequential == [True]
 
 
+@pytest.mark.xdist_group(name='harness-dbos')
 @pytest.mark.skipif(find_spec('dbos') is None, reason='`dbos` not installed')
 async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -282,10 +284,6 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
     await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='acme:c1', text='ACME', key='k1')
     await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='beta:c1', text='BETA', key='k2')
 
-    DBOS.destroy(destroy_registry=True)
-    cfg: DBOSConfig = {'name': 'test_peers_dbos', 'system_database_url': f'sqlite:///{dbos_db}'}
-    DBOS(config=cfg)
-
     def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('ok')])
 
@@ -299,19 +297,21 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
         ],
     )
 
-    @DBOS.workflow()
+    @DBOS.workflow(name=f'test_peers_dbos_run_tenant_{uuid.uuid4().hex}')
     async def run_tenant(tenant: str, conv_id: str) -> list[str]:
         res = await agent.run('hi', deps=tenant, conversation_id=conv_id)
         return _peer_texts(res.all_messages())
 
+    cfg: DBOSConfig = {'name': 'test_peers_dbos', 'system_database_url': f'sqlite:///{dbos_db}'}
+    DBOS(config=cfg)
     DBOS.launch()
     try:
-        with SetWorkflowID('wf-peers-acme'):
+        with SetWorkflowID(f'wf-peers-acme-{uuid.uuid4().hex}'):
             r1 = await run_tenant('acme', 'c1')
-        with SetWorkflowID('wf-peers-beta'):
+        with SetWorkflowID(f'wf-peers-beta-{uuid.uuid4().hex}'):
             r2 = await run_tenant('beta', 'c1')
     finally:
-        DBOS.destroy(destroy_registry=True)
+        DBOS.destroy()
 
     assert r1 == ['s:ACME']
     assert r2 == ['s:BETA']
