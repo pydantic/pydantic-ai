@@ -929,6 +929,17 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         ],
         'PENDING: `history_processor` never reaches it: the run calls its `ProcessHistory` directly',
     ),
+    **dict.fromkeys(
+        [
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._adopt_edit',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._reject_edit',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript._try_adopt_pending_edit_on_resume',
+            'pydantic_ai_harness.freehand._transcript._EditableTranscript.process_history',
+            'pydantic_ai_harness.freehand._transcript._strip_request_scoped_parts',
+            'pydantic_ai_harness.freehand._transcript._with_revert_note',
+        ],
+        _PENDING,
+    ),
 }
 """Each function that returns a history without being a registered transformation, with why.
 
