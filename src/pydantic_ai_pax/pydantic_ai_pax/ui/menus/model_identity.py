@@ -26,14 +26,13 @@ def model_id_problem(
     model: str,
     model_id: str,
     *,
-    previous: str | None = None,
     validate: Callable[[str], object] = lambda model: None,
 ) -> str | None:
     """Validate a request ID and its destination before the authoritative transaction checks."""
     if not model_id.strip() or terminal_text(model_id, keep='') != model_id or any(char.isspace() for char in model_id):
         return 'Enter the provider model ID without spaces or control characters.'
-    if model != previous and (model in store.models() or store.model_settings(model)):
-        return f'{model} already has a saved entry or settings. Edit it with /model settings.'
+    if model in store.models() or store.model_settings(model):
+        return f'{model!r} already has a saved entry or settings. Edit it with /model settings.'
     try:
         validate(model)
     except ValueError as exc:

@@ -4,27 +4,28 @@ from collections.abc import Iterable, Mapping
 
 from pydantic import JsonValue
 
-MODEL_REFERENCES = ('model', 'run.decision_model', 'sessions.naming_model', 'models.chains')
-"""Preferences that refer to saved model IDs."""
+MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
+"""Preferences naming a saved model or chain, which removing it would leave dangling."""
+
+MODEL_REFERENCES = (*MODEL_PREFERENCES, 'models.chains')
+"""Preferences that refer to saved model IDs, chains included."""
 
 
-def plugin_model_references(settings: JsonValue) -> dict[str, str]:
-    """Known plugin model selections by field path."""
+def _plugin_model_references(settings: JsonValue) -> set[str]:
+    """Known plugin model selections."""
     if not isinstance(settings, dict):
-        return {}
-    models: dict[str, str] = {}
+        return set()
+    models: set[str] = set()
     if isinstance(model := settings.get('model'), str):
-        models['model'] = model
+        models.add(model)
     if isinstance(summary := settings.get('summarization_model'), str):
-        models['summarization_model'] = summary
+        models.add(summary)
     for field in ('delegate_models', 'sub_agent_models'):
         if isinstance(delegates := settings.get(field), dict):
             models.update(
-                {
-                    f'{field}[{name}].model': model
-                    for name, option in delegates.items()
-                    if isinstance(option, dict) and isinstance(model := option.get('model'), str)
-                }
+                model
+                for option in delegates.values()
+                if isinstance(option, dict) and isinstance(model := option.get('model'), str)
             )
     return models
 
@@ -38,5 +39,5 @@ def model_references(values: Mapping[str, JsonValue], *, plugins: Iterable[JsonV
             if isinstance(members, list):
                 models.update(member for member in members if isinstance(member, str))
     for settings in plugins:
-        models.update(plugin_model_references(settings).values())
+        models.update(_plugin_model_references(settings))
     return models

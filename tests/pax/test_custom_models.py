@@ -3,17 +3,21 @@
 Unit tests, not VCR tests: they drive local menus and the settings store directly and make no model request.
 """
 
+import importlib
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import UnionType
+from typing import Union, get_args, get_origin
 
 import pytest
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.model_references import model_references
+from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS
+from pydantic_ai_pax.config.model_references import _plugin_model_references, model_references  # pyright: ignore[reportPrivateUsage] -- same package
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.ui.menus import model_menu
@@ -243,8 +247,11 @@ async def test_custom_model_after_returning_from_settings(
     )
     result = await model_menu.open_add_model_menu(context, console=QUIET, runners=script.runners)
     assert context.settings.model == ('openai:old' if cancel else 'openai:after-settings')
-    assert ('openai:after-settings' in context.store.models()) is not cancel
-    assert 'Saved model' in result if not cancel else result == 'No changes.'
+    assert ('openai:after-settings' in context.store.models()) == (not cancel)
+    if cancel:
+        assert result == 'No changes.'
+    else:
+        assert 'Saved model' in result
 
 
 def test_model_reference_inventory_ignores_unknown_shapes_and_history() -> None:
@@ -265,6 +272,46 @@ def test_model_reference_inventory_ignores_unknown_shapes_and_history() -> None:
         },
     ]
     assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four', 'five', 'six'}
+
+
+def test_every_builtin_plugin_model_field_is_in_the_duplicate_reference_inventory() -> None:
+    sentinel = 'sentinel:model'
+
+    def is_str_annotation(annotation: object) -> bool:
+        if annotation is str:
+            return True
+        return get_origin(annotation) in (Union, UnionType) and str in get_args(annotation)
+
+    def has_model_field(model: type[BaseModel]) -> bool:
+        field = model.model_fields.get('model')
+        return field is not None and is_str_annotation(field.annotation)
+
+    samples: list[JsonValue] = []
+    for plugin in DEFAULT_PLUGINS:
+        module = importlib.import_module(plugin.factory)
+        classes = [
+            value
+            for value in vars(module).values()
+            if isinstance(value, type) and issubclass(value, BaseModel) and value.__module__ == module.__name__
+        ]
+        for settings_model in classes:
+            for name, field in settings_model.model_fields.items():
+                annotation = field.annotation
+                if 'model' in name and is_str_annotation(annotation):
+                    samples.append({name: sentinel})
+                elif get_origin(annotation) is dict and len(get_args(annotation)) == 2:
+                    value_type = get_args(annotation)[1]
+                    if (
+                        isinstance(value_type, type)
+                        and issubclass(value_type, BaseModel)
+                        and has_model_field(value_type)
+                    ):
+                        samples.append({name: {'w': {'model': sentinel}}})
+                elif isinstance(annotation, type) and issubclass(annotation, BaseModel) and has_model_field(annotation):
+                    samples.append({name: {'model': sentinel}})
+    assert len(samples) >= 3
+    for sample in samples:
+        assert sentinel in _plugin_model_references(sample)
 
 
 def test_add_model_with_settings_refuses_a_taken_name(tmp_path: Path) -> None:

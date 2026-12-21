@@ -97,12 +97,12 @@ what exists once on the first and what each session has on the second (see "Per 
 | `ui/menus/trust_prompt.py` | compact two-line inline first-run trust prompt (`TrustPrompt`, `ask_trust`: `Trust <folder>? Yes / No` plus one dim detail line, defaulting to No; Esc and Ctrl+C keep it untrusted for the session without saving; bypasses `TranscriptOutput` so erased frames never enter the transcript) |
 | `ui/menus/update_menu.py` | `/update`'s menu, which bare `/update` opens and the web UI shows as Settings > About: the running version with whether a newer one is out, whose action confirms, then closes the menu (`CloseMenu`) and enters `/update now`, and the `updates.channel` row of `/set` |
 | `ui/menus/text_editor.py` | multi-line editing for menus: `$VISUAL`/`$EDITOR` (shared with the `/mcp` form), else a built-in prompt_toolkit editor |
-| `ui/menus/model_menu.py` | `/model add`: provider discovery, `run_model_flow`, and `add_model` through `Dialogs`; `ModelSettingsSource` and `model_settings_menu`, display label, provider model ID, request settings, and saved-key selection and creation for `/model settings`, `Tab` in `/model add`, `/effort`'s web menu, and `/model`'s |
+| `ui/menus/model_menu.py` | `/model add`: provider discovery, `run_model_flow`, and `add_model` through `Dialogs`; `ModelSettingsSource` and `model_settings_menu`, display label, request settings, and saved-key selection and creation for `/model settings`, `Tab` in `/model add`, `/effort`'s web menu, and `/model`'s |
 | `ui/menus/decision_menu.py` | `/model decision` and the `/model` picker's **Decision model** row: pick a preset, type a custom name (then its `/model settings`), or unset `run.decision_model` |
 | `ui/menus/background_picker.py` | Ctrl+B picker when a foreground tool call and other work can move to the background (`build_background_menu`, `open_background_picker`) |
 | `ui/menus/model_picker.py` | `/model`: selection, completion, and confirmed deletion of saved models and chains, and `/model chains`; protects the current model, saved default, and naming and decision models; `models_menu` (`ModelsSource`, `remove_model`), the menu bare `/model` declares for the web UI |
 | `ui/menus/chain_menu.py` | The `/model` picker's chain editors: new chain, models and their order (`edit_chain`), and `rename_chain` |
-| `config/model_references.py` | Known saved and live model references, and provider-ID changes that preserve unknown settings |
+| `config/model_references.py` | Known saved and live model references, including plugin model pins |
 | `ui/menus/model_identity.py` | Cosmetic display labels and shared model-ID validation for the wizard and editor |
 | `ui/menus/custom_model_menu.py` | Custom-model wizard shared by terminal and web dialogs: provider, provider model ID, and optional display label |
 | `models/model_catalog.py` | model sources (genai-prices today) merged by `catalog()` |

@@ -12,16 +12,17 @@ from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
-from pydantic_ai_pax.config.settings_store import MODEL_PREFERENCES
+from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
-from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
+from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.model_identity import model_id_problem, model_label
+from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, edit_model_settings
 from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -338,11 +339,8 @@ async def _edited_model(context: CommandContext, value: object, runners: Runners
 
 
 async def _edit_model(context: CommandContext, request: EditModel, runners: Runners) -> tuple[str, list[str]]:
-    from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-    from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, edit_model_settings
-
     if not request.label_only:
-        return await edit_model_settings(context, request.name, runners)
+        return request.name, await edit_model_settings(context, request.name, runners)
     source = ModelSettingsSource(context.store, request.name)
     row = next(row for row in source.rows() if row.key == 'display_name')
     label = await TerminalDialogs(runners).text(
@@ -361,8 +359,6 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
     Cancelling the name prompt, or a name another session took first, creates nothing and
     leaves the source selected. Deletion protection never blocks copying a model.
     """
-    from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
-    from pydantic_ai_pax.ui.menus.model_menu import edit_model_settings
 
     def problem(text: str) -> str | None:
         try:
@@ -393,13 +389,13 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
                 context.store.duplicate_model,
                 source=request.name,
                 name=name,
-                live_models=context.live_model_references(),
+                live_models=context._live_model_references(),  # pyright: ignore[reportPrivateUsage] -- same package
             )
         )
     except ValueError as exc:
         return request.name, [str(exc)]
-    focus, edited = await edit_model_settings(context, name, runners)
-    return focus, [f'Duplicated {request.name} as {name}.', *edited]
+    edited = await edit_model_settings(context, name, runners)
+    return name, [f'Duplicated {request.name} as {name}.', *edited]
 
 
 async def _selection(context: CommandContext, value: object, *, console: Console, runners: Runners) -> list[str]:

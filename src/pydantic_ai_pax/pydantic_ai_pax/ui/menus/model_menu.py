@@ -33,6 +33,7 @@ from pydantic_ai_pax.models.model_settings import (
 )
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, provider_of
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
 from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
@@ -63,12 +64,7 @@ class ModelSettingsSource:
     """One model's overrides, from `ModelSettingsForm`, saved in the store."""
 
     def __init__(
-        self,
-        store: SettingsStore,
-        model: str,
-        *,
-        settings_as: str | None = None,
-        offer_keys: bool = False,
+        self, store: SettingsStore, model: str, *, settings_as: str | None = None, offer_keys: bool = False
     ) -> None:
         """Edits are saved under `model`, offering and validating the controls of `settings_as` (default `model`).
 
@@ -477,12 +473,10 @@ async def open_add_model_menu(
 async def _create_and_configure(
     context: CommandContext, request: '_CreateCustom', runners: Runners, messages: list[str]
 ) -> str | None:
-    from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
-
     name = await create_custom_model(context, TerminalDialogs(runners), provider=request.provider)
     if name is None:
         return None
-    name, edited = await edit_model_settings(context, name, runners)
+    edited = await edit_model_settings(context, name, runners)
     messages += edited
     messages.append(context.set_setting(['model', name]))
     return '\n'.join(messages)
@@ -491,10 +485,10 @@ async def _create_and_configure(
 async def _edit_and_browse(
     context: CommandContext, request: '_OpenSettings', runners: Runners, messages: list[str]
 ) -> str | None:
-    name, edited = await edit_model_settings(context, request.model, runners)
+    edited = await edit_model_settings(context, request.model, runners)
     messages += edited
     refreshed = ModelMenu(context, provider=request.menu.provider, discovered=request.menu.discovered)
-    return '\n'.join(messages) if await _browse(refreshed, runners, messages, focus=name) else None
+    return '\n'.join(messages) if await _browse(refreshed, runners, messages, focus=request.model) else None
 
 
 async def _connect(
@@ -529,7 +523,7 @@ async def _browse(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
             if await _create_and_configure(menu.context, request, runners, messages) is not None:
                 return True
         except _OpenSettings as request:
-            focus, edited = await edit_model_settings(menu.context, request.model, runners)
+            edited = await edit_model_settings(menu.context, request.model, runners)
             messages += edited
             menu = ModelMenu(menu.context, provider=menu.provider, discovered=menu.discovered)
 
@@ -574,7 +568,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
             title='Add a model: provider',
             options=[
                 Option(
-                    value='custom',
+                    value=_AddModel.CUSTOM.value,
                     label='Custom model...',
                     description='Enter a provider and model ID not listed in the catalog.',
                 ),
@@ -585,9 +579,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
         )
         if picked is None:
             return []
-        if picked == 'custom':
-            from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
-
+        if picked == _AddModel.CUSTOM.value:
             name = await create_custom_model(context, dialogs)
             if name is None:
                 continue
@@ -657,12 +649,7 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
     return '\n'.join(messages) or 'No changes.'
 
 
-def model_settings_menu(
-    store: SettingsStore,
-    model: str,
-    *,
-    settings_as: str | None = None,
-) -> SettingsMenu:
+def model_settings_menu(store: SettingsStore, model: str, *, settings_as: str | None = None) -> SettingsMenu:
     """One model's settings, as `/model settings NAME`, the `/model add` list's `Tab`, and the web UI show them.
 
     Edits save under `model`, offering and validating the controls of `settings_as` (default `model`).
@@ -672,18 +659,16 @@ def model_settings_menu(
         source=source,
         actions={
             'api_key': key_action(partial(_select_api_key, source)),
-            'custom_params': lambda dialogs: edit_custom_params(dialogs, store=store, model=source.model),
+            'custom_params': partial(edit_custom_params, store=store, model=model),
         },
         searchable=False,
     )
 
 
-async def edit_model_settings(context: CommandContext, name: str, runners: Runners = TERMINAL) -> tuple[str, list[str]]:
-    """Configure a model and return its ID, keeping the next picker on that entry."""
+async def edit_model_settings(context: CommandContext, name: str, runners: Runners = TERMINAL) -> list[str]:
+    """Configure a model and return the editors' messages."""
     menu = model_settings_menu(context.store, name, settings_as=context.settings_model(name))
-    messages = await run_settings_menu(menu, runners)
-    assert isinstance(menu.source, ModelSettingsSource)
-    return menu.source.model, messages
+    return await run_settings_menu(menu, runners)
 
 
 async def _select_api_key(source: ModelSettingsSource, dialogs: Dialogs) -> str:
@@ -774,5 +759,5 @@ async def _pick_model_settings(context: CommandContext, runners: Runners) -> lis
         current = result.item.value
         if current not in configurable_models(context):
             return messages
-        current, edited = await edit_model_settings(context, current, runners)
+        edited = await edit_model_settings(context, current, runners)
         messages += edited

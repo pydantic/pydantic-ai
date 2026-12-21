@@ -2987,7 +2987,7 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
     await second.close('exit')
 
 
-def test_legacy_model_identity_edits_preserve_saved_overrides(tmp_path: Path) -> None:
+def test_legacy_model_label_edits_preserve_saved_overrides(tmp_path: Path) -> None:
     path = tmp_path / 'config.db'
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute('CREATE TABLE models (name TEXT PRIMARY KEY)')

@@ -612,7 +612,7 @@ async def test_duplicate_refuses_when_another_sessions_model_would_change_endpoi
         store=context.store,
         apply_setting=lambda key, settings: None,
     )
-    context.model_contexts = lambda: [other]
+    context._model_contexts = lambda: [other]  # pyright: ignore[reportPrivateUsage] -- same package
     # The other session's model reaches the store only through its startup sync; drop that
     # entry so the reference exists only in the other session's live settings.
     assert context.store.remove_model(name='openai@work:dest')
@@ -698,7 +698,7 @@ async def test_duplicate_model_carries_inherited_connection_settings(tmp_path: P
     )
     result = await model_command(context, [], console=QUIET, runners=script.runners)
     assert 'Duplicated openai@work:my-vllm as openai@work:my-vllm-2.' in result
-    # base_url inherits from the plain row; api_key does not cross profiles, matching rename.
+    # base_url inherits from the plain row; api_key does not cross profiles.
     assert context.store.model_settings('openai@work:my-vllm-2') == {'base_url': 'https://vllm.internal/v1'}
 
 
@@ -711,7 +711,7 @@ async def test_duplicate_model_refuses_a_destination_inheriting_a_different_endp
         texts=[typed('openai@work:dest')],
     )
     result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'Cannot duplicate openai@work:src' in result and 'inherits a different base_url' in result
+    assert "Cannot duplicate 'openai@work:src'" in result and 'inherits a different base_url' in result
     assert 'openai@work:dest' not in context.store.models()
     assert context.store.model_settings('openai@work:dest') == {}
 

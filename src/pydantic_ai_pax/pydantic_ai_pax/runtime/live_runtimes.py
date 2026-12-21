@@ -139,7 +139,7 @@ class LiveRuntimes(JoinedSessions):
         if runtime.live_session.id in self._live:
             return
         runtime.context.saved = lambda key: self._saved(runtime, key)
-        runtime.context.model_contexts = lambda: [
+        runtime.context._model_contexts = lambda: [  # pyright: ignore[reportPrivateUsage] -- same package
             live.runtime.context for live in list(self._live.values()) if live.runtime is not runtime
         ]
         self._live[runtime.live_session.id] = _Live(runtime=runtime, active=self.clock(), ready=not self._building)

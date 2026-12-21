@@ -58,7 +58,7 @@ class CommandContext:
     Differs for a plugin's `settings_from`, and for a chain, which shows its first model's; when a chain runs,
     its overrides apply to every model, and each model gets its own family's defaults.
     """
-    model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
+    _model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
     """Other live contexts sharing this model store, read when duplicate checks live references."""
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
@@ -74,7 +74,7 @@ class CommandContext:
     def __post_init__(self) -> None:
         """Keep the configured model selectable, including preferences saved before the model list existed."""
         if self.settings.model:
-            self.store.ensure_model(self.settings.model)
+            self.store.add_model(name=self.settings.model)
 
     def from_project(self, key: str) -> bool:
         """Whether the project file sets `key`, so a saved value only lasts for this session."""
@@ -89,7 +89,7 @@ class CommandContext:
         self.project = project
         self.settings = settings
         if settings.model:
-            self.store.ensure_model(settings.model)
+            self.store.add_model(name=settings.model)
         for key in SETTING_FIELDS:
             self.apply_setting(key, settings)
 
@@ -171,7 +171,7 @@ class CommandContext:
                 updated.pop(field, None)
             self.settings = Settings.model_validate(updated)
             if key == 'model' and self.settings.model:
-                self.store.ensure_model(self.settings.model)
+                self.store.add_model(name=self.settings.model)
             self.apply_setting(key, self.settings)
 
     def setting(self, key: str) -> JsonValue:
@@ -237,10 +237,10 @@ class CommandContext:
 
         return chains(self.store, self.settings)
 
-    def live_model_references(self) -> set[str]:
+    def _live_model_references(self) -> set[str]:
         """Every model ID referenced by this session, the other live sessions, or their projects."""
         referenced: set[str] = set()
-        for context in (self, *self.model_contexts()):
+        for context in (self, *self._model_contexts()):
             referenced.update(model_references(context.project.overrides))
             referenced.update(
                 model_references(

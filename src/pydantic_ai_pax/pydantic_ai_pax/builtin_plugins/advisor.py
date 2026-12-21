@@ -105,7 +105,9 @@ class _SavedSettingsModel(WrapperModel):
 
     def __init__(self, wrapped: Model, *, saved: ModelSettings) -> None:
         super().__init__(wrapped)
-        self.saved = saved
+        filtered: ModelSettings = {**saved}
+        filtered.pop('display_name', None)
+        self.saved = filtered
 
     @property
     def settings(self) -> ModelSettings | None:

@@ -14,7 +14,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
-from pydantic_ai_pax.config.model_references import MODEL_REFERENCES, model_references
+from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES, MODEL_REFERENCES, model_references
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
 from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, connection_candidates, parse_model, with_profile
@@ -44,8 +44,6 @@ _LOGFIRE_SERVICE_NAME = 'logfire-service-name'
 _PLAYWRIGHT_BROWSER_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.browser(?::\w+)?')
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
-MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
-"""Preferences naming a saved model or chain, which removing or renaming it would leave dangling."""
 _LEGACY_BINDING_ACTIONS: tuple[Literal['send', 'steer', 'newline'], ...] = ('send', 'steer', 'newline')
 _LEGACY_BINDING_DEFAULTS: dict[str, str] = {'send': 'enter', 'steer': 'alt-enter', 'newline': 'shift-enter'}
 _LEGACY_BINDABLE_KEYS: frozenset[str] = frozenset(
@@ -180,7 +178,7 @@ class SettingsStore:
         with self._connect() as connection:
             version = connection.execute('PRAGMA user_version').fetchone()[0]
             if version not in (0, 1):
-                raise ValueError(f'Unsupported settings schema version: {version}')
+                raise ValueError(f'Unsupported settings schema version: {version!r}')
             connection.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
             connection.execute('CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
             connection.execute(
@@ -333,7 +331,7 @@ class SettingsStore:
             if settings is not None:
                 connection.execute('BEGIN IMMEDIATE')
                 if _name_taken(connection, name):
-                    raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
+                    raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
                 if settings:
                     connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
@@ -343,23 +341,29 @@ class SettingsStore:
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             if _name_taken(connection, name):
-                raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
-            settings = _carried_model_settings(connection, old=source, new=name)
-            dependents = _model_connections(connection, old=source, new=name, live_models=live_models)
+                raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
+            settings = _stored_model_settings(connection, source)
+            before = _model_connection_settings(connection, source, settings)
+            carried = _model_connection_settings(connection, name, settings)
+            for key in ('base_url', 'api_key'):
+                if before.get(key) == carried.get(key):
+                    continue
+                if key not in before:
+                    raise ValueError(
+                        f'Cannot duplicate {source!r}: {name!r} inherits a different {key}. '
+                        'Set explicit connection settings first. Nothing was changed.'
+                    )
+                settings[key] = before[key]
+            dependents = _model_connections(connection, source=source, name=name, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             if settings:
                 connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
             for model, before in dependents.items():
                 if _model_connection_settings(connection, model, _stored_model_settings(connection, model)) != before:
                     raise ValueError(
-                        f'Cannot duplicate {source}: dependent model {model!r} would use different connection '
+                        f'Cannot duplicate {source!r}: dependent model {model!r} would use different connection '
                         'settings. Set explicit endpoint and API-key references for it first. Nothing was changed.'
                     )
-
-    def ensure_model(self, name: str) -> None:
-        """Insert a bare `models` entry for startup sync."""
-        with self._connect() as connection:
-            connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
 
     def remove_model(self, *, name: str) -> bool:
         """Forget a model and its overrides; return `False` if a saved `model`, naming or decision model names it."""
@@ -789,30 +793,15 @@ def _model_connection_settings(
     return settings
 
 
-def _carried_model_settings(connection: sqlite3.Connection, *, old: str, new: str) -> dict[str, JsonValue]:
-    """Carry inherited saved connection bindings to a duplicate's own overrides."""
-    settings = _stored_model_settings(connection, old)
-    before = _model_connection_settings(connection, old, settings)
-    after = _model_connection_settings(connection, new, settings)
-    for key in ('base_url', 'api_key'):
-        if before.get(key) == after.get(key):
-            continue
-        if key not in before:
-            raise ValueError(
-                f'Cannot duplicate {old}: {new} inherits a different {key}. Set explicit connection settings first. Nothing was changed.'
-            )
-        settings[key] = before[key]
-    return settings
-
-
 def _model_connections(
-    connection: sqlite3.Connection, *, old: str, new: str, live_models: Iterable[str]
+    connection: sqlite3.Connection, *, source: str, name: str, live_models: Iterable[str]
 ) -> dict[str, dict[str, str]]:
-    """Snapshot other saved or live models whose inherited connection bindings a move can affect."""
+    """Snapshot other saved or live models whose inherited connection bindings duplicating can affect."""
+    placeholders = ', '.join('?' * len(MODEL_REFERENCES))
     values = {
         key: _JSON.validate_json(raw)
         for key, raw in connection.execute(
-            'SELECT key, value_json FROM settings WHERE key IN (?, ?, ?, ?)', MODEL_REFERENCES
+            f'SELECT key, value_json FROM settings WHERE key IN ({placeholders})', MODEL_REFERENCES
         )
     }
     models = set(live_models)
@@ -835,12 +824,12 @@ def _model_connections(
             continue
     models.update(
         with_profile(base_model(model), DEFAULT)
-        for model in models - {old, new}
+        for model in models - {source, name}
         if model.partition(':')[0].endswith(f'@{ALL}')
     )
     connections: dict[str, dict[str, str]] = {}
-    for model in models - {old, new}:
-        if base_model(model) not in (base_model(old), base_model(new)):
+    for model in models - {source, name}:
+        if base_model(model) not in (base_model(source), base_model(name)):
             continue
         try:
             parse_model(model)
