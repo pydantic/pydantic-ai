@@ -10,17 +10,16 @@ import asyncio
 import dataclasses
 import json
 import re
-import warnings
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Any, Literal, Self, cast
+from typing import Any, Self, cast
 
 import anyio
 import pytest
-from pydantic import BaseModel, ConfigDict, Json, SecretStr, Tag, ValidationError, computed_field
+from pydantic import BaseModel, ConfigDict, Json, ValidationError, computed_field
 
 from pydantic_ai import (
     Agent,
@@ -223,8 +222,6 @@ class Scenario:
     run: Standalone[Prompt, dict[str, Any]]
     calls: list[str]
     workflows: list[Any]
-    agent: Agent[None, str] | None = None
-    tool_fn: Callable[..., Awaitable[str]] | None = None
 
 
 @dataclass
@@ -280,7 +277,6 @@ class App:
     content_flags: dict[bool, ContentFlagScenario]
     cut_short: Scenario
     replay_patch: Scenario
-    labelled_secret_replay: Scenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -398,7 +394,6 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         },
         cut_short=_build_cut_short(hatchet),
         replay_patch=_build_replay_patch(hatchet),
-        labelled_secret_replay=_build_labelled_secret_replay(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -423,7 +418,6 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
         *app.cut_short.workflows,
         *app.replay_patch.workflows,
-        *app.labelled_secret_replay.workflows,
     ]
     return app, workflows
 
@@ -1489,66 +1483,6 @@ async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkey
     assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
         (entry.node_id, entry.kind.value) for entry in log
     ]
-
-
-async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dump(app: App):
-    """A run recorded with the mask replays on code that dumps the value, and a fresh run sends the value.
-
-    The recorded run's tool was built with tuples not descended, so its call carried the mask and its schema
-    never asks for the patch. The upgrade swaps in the schema the fixed search builds; the gated dump then
-    stays off on replay (no marker was recorded) and is on for a fresh run. Not a VCR test: the model is a
-    `FunctionModel`.
-    """
-    from pydantic_ai._function_schema import function_schema
-    from pydantic_ai.tools import GenerateToolJsonSchema
-
-    scenario = app.labelled_secret_replay
-    assert scenario.agent is not None and scenario.tool_fn is not None
-    tool = scenario.agent._function_toolset.tools['store_labelled_secret']  # pyright: ignore[reportPrivateUsage]
-    schema = tool.function_schema
-    ref = await start(scenario.run, 'labelled secret replay')
-    await finished_in_olap(app.hatchet, ref.workflow_run_id)
-    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        first = await ref.aio_result()
-    assert first == {'output': 'done'}
-    assert scenario.calls == ['tool:**********']
-
-    upgraded = function_schema(scenario.tool_fn, GenerateToolJsonSchema)
-    tool.function_schema = upgraded
-    try:
-        details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
-        (task_run,) = details.task_runs.values()
-        log = await durable_event_log(app.hatchet, task_run.external_id)
-        await app.hatchet.runs.aio_reset_durable_task(
-            task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
-        )
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
-        assert outputs['pydantic_ai_test_labelled_secret_replay'] == first
-        assert scenario.calls == ['tool:**********']
-        # The journal already holds the mask, so the calls above cannot tell a honoured gate from an ignored
-        # one; the entry set can: replay records no marker for the patch it declined.
-        after = await durable_event_log(app.hatchet, task_run.external_id)
-        assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
-            (entry.node_id, entry.kind.value) for entry in log
-        ]
-
-        upgraded.warned_of_masked_secret = False
-        fresh = await start(scenario.run, 'labelled secret fresh')
-        await finished_in_olap(app.hatchet, fresh.workflow_run_id)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            assert await fresh.aio_result() == {'output': 'done'}
-        assert scenario.calls == ['tool:**********', 'tool:dummy-replay-secret']
-        fresh_details = await app.hatchet.runs.aio_get_details(fresh.workflow_run_id)
-        (fresh_task_run,) = fresh_details.task_runs.values()
-        fresh_log = await durable_event_log(app.hatchet, fresh_task_run.external_id)
-        # A fresh run asks for the patch at its start and records its marker: one entry more than the recorded
-        # run, ahead of the model request the first gated tool call follows.
-        assert len(fresh_log) == len(log) + 1
-        fresh_kinds = [entry.kind.value for entry in sorted(fresh_log, key=lambda entry: entry.node_id)]
-        assert fresh_kinds[1] == 'MEMO' and fresh_kinds.index('RUN') > 1
-    finally:
-        tool.function_schema = schema
 
 
 async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App, monkeypatch: pytest.MonkeyPatch):
@@ -2624,74 +2558,6 @@ EARLIER_PATCH = 'pydantic_ai_test:earlier_change'
 REPLAY_PATCH = 'pydantic_ai_test:gated_change'
 # Released before Hatchet versioning, so runs recorded before then took it without a marker.
 RELEASED_PATCH = 'pydantic_ai:compacted_size'
-
-
-class LabelledSecretA(BaseModel):
-    kind: Literal['a'] = 'a'
-    key: SecretStr
-
-
-class LabelledSecretB(BaseModel):
-    kind: Literal['b'] = 'b'
-    key: SecretStr
-
-
-def _build_labelled_secret_replay(hatchet: Hatchet) -> Scenario:
-    """A run recorded with the pre-fix schema search, whose tool takes a secret in a labelled-union choice.
-
-    The agent is built with the merge-base `_contains_schema` (lists and dicts only), so the recorded run's
-    tool call carries the mask, as a run recorded before the fix did.
-    """
-    import pydantic_ai._function_schema as fs
-
-    calls: list[str] = []
-
-    def never_tuple(obj: object) -> bool:
-        # The pre-fix search descended lists and dicts only, never a labelled union's `(schema, label)` tuples.
-        return False
-
-    async def store_labelled_secret(
-        choice: Annotated[LabelledSecretA, Tag('a')] | Annotated[LabelledSecretB, Tag('b')],
-    ) -> str:
-        calls.append(f'tool:{choice.key.get_secret_value()}')
-        return 'ok'
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    'store_labelled_secret',
-                    {'choice': {'kind': 'b', 'key': 'dummy-replay-secret'}},
-                    tool_call_id='c1',
-                )
-            ]
-        )
-
-    patched_is_tuple, fs.is_tuple = fs.is_tuple, never_tuple
-    try:
-        durability = HatchetDurability[None](hatchet)
-        agent = Agent(
-            FunctionModel(respond), name='labelled_secret_replay', deps_type=type(None), capabilities=[durability]
-        )
-        agent.tool_plain(store_labelled_secret)
-    finally:
-        fs.is_tuple = patched_is_tuple
-
-    @hatchet.durable_task(
-        name='pydantic_ai_test_labelled_secret_replay', input_validator=Prompt, idempotency=one_run_per_prompt()
-    )
-    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
-        # The replay's gated-off dump warns that the secret stays masked, as it was recorded; the suite's
-        # warnings-as-errors would otherwise fail the replayed task on it.
-        with warnings.catch_warnings():
-            warnings.filterwarnings('ignore', message='.*in place of the secret at `choice`', category=UserWarning)
-            return {'output': (await agent.run(input.prompt)).output}
-
-    return Scenario(
-        run=run, calls=calls, workflows=[run, *durability.workflows], agent=agent, tool_fn=store_labelled_secret
-    )
 
 
 def _build_replay_patch(hatchet: Hatchet) -> Scenario:

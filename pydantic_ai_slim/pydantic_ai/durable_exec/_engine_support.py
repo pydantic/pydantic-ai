@@ -26,8 +26,6 @@ def dump_function_call_args(
     toolset: FunctionToolset[Any],
     tool: ToolsetTool[Any],
     tool_args: dict[str, Any],
-    *,
-    gate_secret_dumps: bool = True,
 ) -> dict[str, Any]:
     """The arguments the shared dispatch hands a function tool call's parameter transport.
 
@@ -45,18 +43,7 @@ def dump_function_call_args(
         tool_args,
         by_alias=transports._function_args_by_alias,  # pyright: ignore[reportPrivateUsage]
         round_trip=transports._function_args_round_trip,  # pyright: ignore[reportPrivateUsage]
-        gate_secret_dumps=gate_secret_dumps,
     )
-
-
-def gated_secret_dump(toolset: FunctionToolset[Any], tool: ToolsetTool[Any]) -> bool:
-    """Whether dumping this tool's arguments is held back by the replay gate where the patch is off.
-
-    The shared dispatch asks a replay patch for such a tool before dumping, so a run recorded before the patch
-    replays its tool calls with the old arguments. Other tools never ask, recording no patch marker.
-    """
-    function_schema = _validating_function_schema(toolset, tool)
-    return function_schema is not None and function_schema.has_gated_secret_dump
 
 
 def revalidate_function_args(
@@ -87,7 +74,6 @@ def dump_json_function_args(
     *,
     by_alias: bool | None,
     round_trip: bool = False,
-    gate_secret_dumps: bool = True,
 ) -> dict[str, Any]:
     """Prepare a function tool's validated arguments to cross a durable boundary as JSON.
 
@@ -112,9 +98,7 @@ def dump_json_function_args(
     return (
         tool_args
         if function_schema is None
-        else function_schema.dump_json_parameters(
-            tool_args, by_alias=by_alias, round_trip=round_trip, gate_secret_dumps=gate_secret_dumps
-        )
+        else function_schema.dump_json_parameters(tool_args, by_alias=by_alias, round_trip=round_trip)
     )
 
 

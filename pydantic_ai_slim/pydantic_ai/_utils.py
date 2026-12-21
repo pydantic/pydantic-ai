@@ -1405,14 +1405,9 @@ def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
     return all(isinstance(key, str) for key in value)  # pyright: ignore[reportUnknownVariableType]
 
 
-def is_list(obj: object) -> TypeGuard[list[Any]]:
+def is_list(obj: Any) -> TypeGuard[list[Any]]:
     """Check if obj is a list, narrowing the type to `list[Any]`."""
     return isinstance(obj, list)
-
-
-def is_tuple(obj: object) -> TypeGuard[tuple[Any, ...]]:
-    """Check if obj is a tuple, narrowing the type to `tuple[Any, ...]`."""
-    return isinstance(obj, tuple)
 
 
 def is_google_files_api_url(url: str) -> bool:

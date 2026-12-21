@@ -50,7 +50,6 @@ from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     AgentNode,
     CapabilityOrdering,
-    DurableTraits,
     ValidatedToolArgs,
     WrapModelRequestHandler,
     WrapRunHandler,
@@ -126,7 +125,7 @@ from ._capability_operation import (
     operation_capability,
     recover_capability,
 )
-from ._engine_support import dump_function_call_args, gated_secret_dump
+from ._engine_support import dump_function_call_args
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -158,7 +157,6 @@ from ._operation_backend import (
     DurableOperationBackend,
     RegisteredOperationBackend,
 )
-from ._patches import replay_patched
 from ._runtime_toolsets import (
     all_tools_opt_out,
     cancellation_token_unsupported_error,
@@ -437,17 +435,6 @@ REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
 A history recorded before ended the run on that output, and its end-of-run drain sent the queued content in another
 model request. The same units follow, but the request carries a refusal in place of the accepted output, so engines
 with a patch primitive (Temporal, DBOS) refuse only where it is set. Probed only when the refusal would apply.
-"""
-
-UNION_SECRET_DUMP_PATCH = 'pydantic_ai:union_secret_dump'
-"""Patch ID marking durable histories in which a tool argument's secret dump changed with labelled-union secrets.
-
-That is, secrets revealed inside labelled-union choices, secret bytes encoded as a union choice or a definition
-reads them where none was found before, and secret bytes masked where labelled-union choices disagree. A history
-recorded before sent the masked or raw form, so its tool call's recorded input holds that. Engines with a patch
-primitive (Temporal, DBOS, Hatchet, pgtask, aws_lambda, absurd) dump only where it is set, so a replay of such a
-history hands the tool call the input it recorded. Asked at the start of a run whose toolsets contain a gated
-tool, before the run can first suspend, and again at a gated tool's call where the answer is already recorded.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
@@ -1430,29 +1417,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         up front (Temporal: worker activities) or decorate them by name (DBOS: `@DBOS.step`).
         """
         self._register_toolsets(agent)
-
-    def durable_traits(self) -> DurableTraits:
-        return DurableTraits(replay_patches=(UNION_SECRET_DUMP_PATCH,))
-
-    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
-        if patch_id != UNION_SECRET_DUMP_PATCH:
-            return super()._needs_replay_patch(ctx, patch_id)
-        if self._agent is None:
-            return False
-        found = False
-
-        def visit(ts: AbstractToolset[AgentDepsT]) -> None:
-            nonlocal found
-            if isinstance(ts, FunctionToolset) and any(
-                tool.function_schema.has_gated_secret_dump for tool in ts.tools.values()
-            ):
-                found = True
-
-        for toolset in self._agent.toolsets:
-            toolset.apply(visit)
-        for registered in self._toolsets_by_id.values():
-            visit(registered.wrapped)
-        return found
 
     @classmethod
     def from_agent(cls, agent: AbstractAgent[Any, Any]) -> Self | None:
@@ -2509,10 +2473,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
-            patched = await replay_patched(ctx, UNION_SECRET_DUMP_PATCH) if gated_secret_dump(toolset, tool) else True
-            tool_args = dump_function_call_args(
-                backend.parameter_transports, toolset, tool, tool_args, gate_secret_dumps=patched
-            )
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -2527,10 +2488,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
-            patched = await replay_patched(ctx, UNION_SECRET_DUMP_PATCH) if gated_secret_dump(toolset, tool) else True
-            tool_args = dump_function_call_args(
-                backend.parameter_transports, toolset, tool, tool_args, gate_secret_dumps=patched
-            )
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
