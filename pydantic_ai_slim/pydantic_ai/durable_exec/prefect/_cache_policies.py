@@ -378,7 +378,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
 
     One independent check per field: an object can have several of them unset at once.
     """
-    unset: set[str] = set()
+    # First, while `obj` is still `object`: the checks below narrow it.
+    unset: set[str] = _unset_newer_request_part_fields(obj)
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # A set stamp stays in the key, since the model task's cached response carries it.
         unset.add('ui_visibility')
@@ -394,7 +395,6 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition):
         unset |= _unset_newer_tool_definition_fields(obj)
-    unset |= _unset_newer_request_part_fields(obj)
     return frozenset(unset)
 
 

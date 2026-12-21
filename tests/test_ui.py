@@ -4919,6 +4919,7 @@ async def test_interrupted_closeout_carries_the_output_tool_kind():
 
     assert closeouts == snapshot([('lookup', None, 'interrupted'), ('submit_report', 'output', 'interrupted')])
 
+
 def test_enqueued_system_prompt_below_operator_stays_on_the_server():
     """A system prompt a capability below `'operator'` built isn't streamed even when the client owns the system
     prompt: sent back, it would come back as the application's."""

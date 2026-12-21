@@ -830,7 +830,7 @@ _SERVER_OWN_SYSTEM_PROMPT = (
 
 _LOWERED_SYSTEM_PROMPT = (
     "a system prompt a capability below `'operator'` built stays on the server, like a capability part, until there's "
-    'a carrier whose trust a client can\'t change (#11029): sent back, it would come back as the application\'s, so '
+    "a carrier whose trust a client can't change (#11029): sent back, it would come back as the application's, so "
     'client-held history loses it; server-held history keeps it'
 )
 

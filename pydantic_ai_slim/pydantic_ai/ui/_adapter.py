@@ -297,9 +297,7 @@ def enqueued_messages_for_client(
             and (
                 not isinstance(part, SystemPromptPart)
                 or (
-                    manage_system_prompt == 'client'
-                    and part.scope != 'request'
-                    and part.source.authority == 'operator'
+                    manage_system_prompt == 'client' and part.scope != 'request' and part.source.authority == 'operator'
                 )
             )
         ]

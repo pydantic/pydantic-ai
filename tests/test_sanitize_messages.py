@@ -2148,6 +2148,7 @@ _USAGE = RequestUsage(
 )
 _AUDIO = BinaryContent(b'audio', media_type='audio/wav', identifier='audio-1', vendor_metadata={'rate': 16000})
 
+
 def _workspace_source(path: str, authority: Authority) -> WorkspaceSource:
     """A `WorkspaceSource` as a stored history holds it: it has no constructor that states its authority."""
     source = WorkspaceSource.__new__(WorkspaceSource)
