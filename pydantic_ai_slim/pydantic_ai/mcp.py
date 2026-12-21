@@ -2427,8 +2427,9 @@ def _sampling_request(
             f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, or in a '
             "durable execution activity, which the run's toolsets aren't attached to, and a capability with "
             f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
-            "Call the server's tools from an agent run without durable execution, and don't open its connection "
-            'outside one, as `async with agent:` does.'
+            "Call the server's tools from an agent run, without durable execution or under DBOS or Prefect, and don't "
+            "open its connection outside one, as `async with agent:` does, or keep the capability at 'operator' if you "
+            'trust the server.'
         )
     pai_messages = _mcp.map_from_mcp_params(params)
     if (

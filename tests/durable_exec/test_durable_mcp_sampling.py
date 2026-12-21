@@ -1,4 +1,4 @@
-"""MCP sampling served inside a durable unit whose run context is rebuilt from its serialized form.
+"""MCP sampling refused inside a durable unit whose run context is rebuilt from its serialized form.
 
 Not VCR tests: what they pin is whether the server's sampling request reaches the sampling model at all, which a
 `FunctionModel` sampling model shows offline without a provider exchange.
