@@ -26,7 +26,9 @@ pip/uv-add "pydantic-ai-slim[mcp]"
     [how the server asks](#how-the-server-asks).
 
     `MCPToolset` drops a cached list of tools, resources or prompts when its handler receives the
-    matching `list_changed` notification, but it never subscribes itself. On the 2026-07-28 protocol, a
+    matching `list_changed` notification, but it never subscribes itself. With a pre-built FastMCP
+    client the handler isn't installed, so caches are only invalidated when the session ends. On the
+    2026-07-28 protocol, a
     server sends a [list change between requests](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#list-changed-notification)
     only to a client that subscribed, so such a change can leave a cached list stale until the session
     ends. To keep a list fresh, turn its caching off —
