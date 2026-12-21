@@ -8073,7 +8073,7 @@ async def test_fallback_content_block_is_skipped(allow_model_requests: None):
 
 
 async def test_multiple_fallback_content_blocks_are_skipped(allow_model_requests: None):
-    """Unit test: a multi-hop fallback response carries one fallback block per hop; each is skipped with a warning."""
+    """Unit test: a live multi-hop fallback response can't be recorded in a cassette; each hop's block is skipped with a warning."""
     c = completion_message(
         [fallback_block(), fallback_block(), BetaTextBlock(text='hello', type='text')],
         BetaUsage(input_tokens=5, output_tokens=10),
