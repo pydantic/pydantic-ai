@@ -115,7 +115,14 @@ class Summarize(AbstractCapability[AgentDepsT]):
 
 
 class _RecordCounted(FunctionModel):
-    """A function model that counts 500 input tokens ahead of a record request, and 10 ahead of any other."""
+    """A function model that counts 500 input tokens ahead of a record request, and 10 ahead of any other.
+
+    With `count_fails`, counting ahead of a record request fails as a provider's counting endpoint can.
+    """
+
+    def __init__(self, function: Recorder, *, count_fails: bool = False) -> None:
+        super().__init__(function)
+        self.count_fails = count_fails
 
     async def count_tokens(
         self,
@@ -124,8 +131,11 @@ class _RecordCounted(FunctionModel):
         model_request_parameters: ModelRequestParameters,
     ) -> RequestUsage:
         last = messages[-1].parts[-1]
-        asks_for_record = isinstance(last, UserPromptPart) and '<compaction>' in str(last.content)
-        return RequestUsage(input_tokens=500 if asks_for_record else 10)
+        if not (isinstance(last, UserPromptPart) and '<compaction>' in str(last.content)):
+            return RequestUsage(input_tokens=10)
+        if self.count_fails:
+            raise ModelAPIError(self.model_name, 'counting failed')
+        return RequestUsage(input_tokens=500)
 
 
 def _rejects_records(response: ModelResponse) -> bool:
@@ -691,33 +701,50 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             )
         assert summarize.calls == 0
 
-    async def test_automatic_leaves_a_record_request_over_a_counted_token_limit_to_the_next_handler(self):
-        """With `count_tokens_before_request`, the record request is counted first and isn't sent over the limit."""
+    @pytest.mark.parametrize(
+        'limits',
+        [
+            pytest.param(UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True), id='per-request'),
+            pytest.param(UsageLimits(input_tokens_limit=300, count_tokens_before_request=True), id='run-total'),
+        ],
+    )
+    async def test_automatic_leaves_a_record_request_over_a_counted_token_limit_to_the_next_handler(
+        self, limits: UsageLimits
+    ):
+        """With `count_tokens_before_request`, the record request is counted first and isn't sent over a limit.
+
+        A limit on the request and one on the run's total both count its tokens.
+        """
         recorder = Recorder()
         summarize = Summarize()
         agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction(), summarize])
 
-        result = await agent.run(
-            'next',
-            message_history=history(),
-            compact={'reason': 'threshold'},
-            usage_limits=UsageLimits(per_request_input_tokens_limit=100, count_tokens_before_request=True),
-        )
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=limits)
 
         assert recorder.compactions == []
         assert [record.handler for record in result.compactions] == ['summarize']
 
-    async def test_manual_is_stopped_by_a_counted_token_limit(self):
+    @pytest.mark.parametrize(
+        ('limits', 'match'),
+        [
+            pytest.param(
+                UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True),
+                'per_request_input_tokens_limit of 300',
+                id='per-request',
+            ),
+            pytest.param(
+                UsageLimits(input_tokens_limit=300, count_tokens_before_request=True),
+                r'Exceeded the input_tokens_limit of 300',
+                id='run-total',
+            ),
+        ],
+    )
+    async def test_manual_is_stopped_by_a_counted_token_limit(self, limits: UsageLimits, match: str):
         recorder = Recorder()
         agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction()])
 
-        with pytest.raises(UsageLimitExceeded, match='per_request_input_tokens_limit of 100'):
-            await agent.run(
-                'next',
-                message_history=history(),
-                compact=True,
-                usage_limits=UsageLimits(per_request_input_tokens_limit=100, count_tokens_before_request=True),
-            )
+        with pytest.raises(UsageLimitExceeded, match=match):
+            await agent.run('next', message_history=history(), compact=True, usage_limits=limits)
         assert recorder.compactions == []
 
     async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
@@ -734,6 +761,36 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert len(recorder.compactions) == 1
         assert [record.handler for record in result.compactions] == ['in_context']
 
+    async def test_automatic_leaves_the_request_to_the_next_handler_when_counting_fails(self):
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(
+            _RecordCounted(recorder, count_fails=True), capabilities=[InContextCompaction(), summarize]
+        )
+
+        result = await agent.run(
+            'next',
+            message_history=history(),
+            compact={'reason': 'threshold'},
+            usage_limits=UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True),
+        )
+
+        assert recorder.compactions == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    async def test_manual_raises_when_counting_fails(self):
+        recorder = Recorder()
+        agent = Agent(_RecordCounted(recorder, count_fails=True), capabilities=[InContextCompaction()])
+
+        with pytest.raises(ModelAPIError, match='counting failed'):
+            await agent.run(
+                'next',
+                message_history=history(),
+                compact=True,
+                usage_limits=UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True),
+            )
+        assert recorder.compactions == []
+
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_a_record_request_over_a_counted_token_limit_on_a_span(self, capfire: CaptureLogfire):
         agent = Agent(_RecordCounted(Recorder()), capabilities=[InContextCompaction(), Summarize()])
@@ -743,7 +800,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             'next',
             message_history=history(),
             compact={'reason': 'threshold'},
-            usage_limits=UsageLimits(per_request_input_tokens_limit=100, count_tokens_before_request=True),
+            usage_limits=UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True),
         )
 
         [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
