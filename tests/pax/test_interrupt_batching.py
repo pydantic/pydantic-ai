@@ -3,6 +3,7 @@
 Not VCR tests: they drive local shell and session batching with `FunctionModel` and make no provider request.
 """
 
+import sqlite3
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from io import StringIO
@@ -11,6 +12,7 @@ from typing import TypeGuard
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
@@ -29,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.peers import PeerMessagePart
@@ -38,7 +41,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
-from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE
+from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE, InterruptNotePart
 from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -848,6 +851,12 @@ _TURN_HOOK_ENDS: list[tuple[str, str]] = []
 _TURN_HOOK_PAUSE: list[tuple[anyio.Event, anyio.Event]] = []
 
 
+async def _turn_settled(shell: SessionRuntime[None, str]) -> None:
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        while shell.turning:  # pragma: lax no cover
+            await anyio.lowlevel.checkpoint()
+
+
 class _TurnHookPlugin(Plugin[_TurnHookSettings]):
     async def on_turn_start(self, event: TurnStart) -> None:
         _TURN_HOOK_STARTS.append(event.text)
@@ -1610,6 +1619,608 @@ async def test_batched_entry_mutated_while_turn_start_awaits_emits_cancelled_tur
             ('completed', 'first'),
             ('completed', 'third'),
         ]
+
+
+def _message_summary(messages: Sequence[ModelMessage]) -> list[tuple[str, str | None, list[object]]]:
+    """`(kind, state, user_prompt_contents)` per message for exact history assertions; `NOTE` is Pax's interrupt note."""
+    return [
+        (
+            message.kind,
+            message.state,
+            [
+                'NOTE' if isinstance(part, InterruptNotePart) else part.content
+                for part in message.parts
+                if isinstance(part, (UserPromptPart, InterruptNotePart))
+            ],
+        )
+        for message in messages
+    ]
+
+
+async def test_cancel_before_model_request_appends_preserves_submitted_prompts(tmp_path: Path) -> None:
+    """Cancelling after `UserPromptNode` populates `previous` but before the new request lands keeps `submitted`."""
+    in_prompt_hook = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield f'reply {calls}'
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.system_prompt(dynamic=True)
+    async def dynamic_prompt() -> str:
+        if calls >= 1:
+            in_prompt_hook.set()
+            await anyio.sleep_forever()
+        return 'system'
+
+    transcript = StringIO()
+    shell = _shell(agent, tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'turn-one')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while calls == 0:  # pragma: lax no cover
+                    await anyio.lowlevel.checkpoint()
+            await _turn_settled(shell)
+            _queue(live, 'queued-one')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await in_prompt_hook.wait()
+            assert shell.interrupts.cancel(exit_on_repeat=False)
+            await _turn_settled(shell)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    expected = snapshot(
+        [
+            ('request', 'complete', ['turn-one']),
+            ('response', 'complete', []),
+            ('request', 'interrupted', ['queued-one', 'NOTE']),
+        ]
+    )
+    assert _message_summary(shell.session.messages) == expected
+    assert shell.session.conversations is not None
+    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
+    assert _message_summary(reopened.messages) == expected
+
+
+async def test_cancel_during_turn_start_hook_preserves_popped_prompt(tmp_path: Path) -> None:
+    """Cancelling while `TurnStart` awaits before `Session.prompt` does not drop the popped prompt."""
+    first_streaming = anyio.Event()
+    hook_waiting = anyio.Event()
+    hook_release = anyio.Event()
+    seen_requests: list[list[object]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        yield 'first '
+        first_streaming.set()
+        await anyio.sleep_forever()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='turn-hook',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'pause', 'target': 'queued-head'},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    _TURN_HOOK_PAUSE.append((hook_waiting, hook_release))
+    try:
+        async with _bound_editor(shell) as live:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(shell.loop)
+                _queue(live, 'start')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await first_streaming.wait()
+                _queue(live, 'queued-head')
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await hook_waiting.wait()
+                assert shell.interrupts.cancel(exit_on_repeat=False)
+                await _turn_settled(shell)
+                live.submit(EOFError())
+    finally:
+        _TURN_HOOK_PAUSE.clear()
+    await shell.close('eof')
+
+    assert _message_summary(shell.session.messages) == snapshot(
+        [
+            ('request', 'complete', ['start']),
+            ('response', 'interrupted', []),
+            ('request', 'interrupted', ['NOTE']),
+            ('request', 'interrupted', ['queued-head']),
+        ]
+    )
+
+
+async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: Path) -> None:
+    """Cancelling while a later batched entry pauses saves the rewritten head and the follow-up already accepted."""
+    first_streaming = anyio.Event()
+    hook_waiting = anyio.Event()
+    hook_release = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        first_streaming.set()
+        await anyio.sleep_forever()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='rewrite-head',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'rewrite', 'target': 'secret-head'},
+            ),
+            PluginSettings(
+                id='pause-third',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'pause', 'target': 'third'},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    _TURN_HOOK_PAUSE.append((hook_waiting, hook_release))
+    try:
+        async with _bound_editor(shell) as live:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(shell.loop)
+                _queue(live, 'start')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await first_streaming.wait()
+                _queue(live, 'secret-head', 'second', 'third')
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await hook_waiting.wait()
+                assert shell.interrupts.cancel(exit_on_repeat=False)
+                for item in list(shell.queue):
+                    shell.remove_queued(item.id)
+                await _turn_settled(shell)
+                live.submit(EOFError())
+    finally:
+        _TURN_HOOK_PAUSE.clear()
+    await shell.close('eof')
+
+    expected: list[tuple[str, str | None, list[object]]] = [
+        ('request', 'complete', ['start']),
+        ('response', 'interrupted', []),
+        ('request', 'interrupted', ['NOTE']),
+        ('request', 'interrupted', ['rewritten secret-head', 'second']),
+    ]
+    assert _message_summary(shell.session.messages) == expected
+    assert shell.session.conversations is not None
+    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
+    assert _message_summary(reopened.messages) == expected
+
+
+async def test_cancel_while_model_override_resolves_keeps_prompt(tmp_path: Path) -> None:
+    """Cancelling while a `$MODEL` word resolves keeps the popped prompt, also in the reopened store."""
+    first_streaming = anyio.Event()
+    resolving = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        first_streaming.set()
+        await anyio.sleep_forever()
+
+    async def resolve_model(name: str) -> str:
+        resolving.set()
+        await anyio.sleep_forever()
+        raise AssertionError  # pragma: no cover
+
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+    shell.session.resolve_model = resolve_model
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, '$custom:alt hi')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await resolving.wait()
+            assert shell.interrupts.cancel(exit_on_repeat=False)
+            await _turn_settled(shell)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    expected: list[tuple[str, str | None, list[object]]] = [
+        ('request', 'complete', ['start']),
+        ('response', 'interrupted', []),
+        ('request', 'interrupted', ['NOTE']),
+        ('request', 'interrupted', ['$custom:alt hi']),
+    ]
+    assert _message_summary(shell.session.messages) == expected
+    assert shell.session.conversations is not None
+    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
+    assert _message_summary(reopened.messages) == expected
+
+
+@pytest.mark.parametrize(
+    ('action', 'paused_text', 'saved'),
+    [('rewrite', 'rewritten secret-head', ['rewritten secret-head']), ('cancel', 'secret-head', [])],
+)
+async def test_cancel_during_later_turn_start_hook_keeps_earlier_hook_outcome(
+    tmp_path: Path, action: str, paused_text: str, saved: list[str]
+) -> None:
+    """Cancelling while a later `TurnStart` hook awaits saves an earlier hook's rewrite, or nothing after its cancel."""
+    first_streaming = anyio.Event()
+    hook_waiting = anyio.Event()
+    hook_release = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        first_streaming.set()
+        await anyio.sleep_forever()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='screen-head',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': action, 'target': 'secret-head'},
+            ),
+            PluginSettings(
+                id='pause-head',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'pause', 'target': paused_text},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    _TURN_HOOK_PAUSE.append((hook_waiting, hook_release))
+    try:
+        async with _bound_editor(shell) as live:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(shell.loop)
+                _queue(live, 'start')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await first_streaming.wait()
+                _queue(live, 'secret-head')
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await hook_waiting.wait()
+                assert shell.interrupts.cancel(exit_on_repeat=False)
+                await _turn_settled(shell)
+                live.submit(EOFError())
+    finally:
+        _TURN_HOOK_PAUSE.clear()
+    await shell.close('eof')
+
+    expected: list[tuple[str, str | None, list[object]]] = [
+        ('request', 'complete', ['start']),
+        ('response', 'interrupted', []),
+        ('request', 'interrupted', ['NOTE']),
+        *([('request', 'interrupted', list[object](saved))] if saved else []),
+    ]
+    assert _message_summary(shell.session.messages) == expected
+    assert shell.session.conversations is not None
+    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
+    assert _message_summary(reopened.messages) == expected
+
+
+async def test_save_cancelled_prompts_keeps_history_when_store_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store error while saving a pre-`Session.prompt` cancel keeps the prompt in memory and does not crash."""
+    first_streaming = anyio.Event()
+    hook_waiting = anyio.Event()
+    hook_release = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        first_streaming.set()
+        await anyio.sleep_forever()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='turn-hook',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'pause', 'target': 'locked-prompt'},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    assert shell.session.conversations is not None
+    original_save = shell.session.conversations.save
+    fail_save = False
+
+    async def flaky_save(**kwargs: object) -> ConversationSummary:
+        if fail_save:
+            raise sqlite3.OperationalError('database is locked')
+        return await original_save(**kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(shell.session.conversations, 'save', flaky_save)
+    _TURN_HOOK_PAUSE.append((hook_waiting, hook_release))
+    try:
+        async with _bound_editor(shell) as live:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(shell.loop)
+                _queue(live, 'start')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await first_streaming.wait()
+                _queue(live, 'locked-prompt')
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await hook_waiting.wait()
+                fail_save = True
+                assert shell.interrupts.cancel(exit_on_repeat=False)
+                await _turn_settled(shell)
+                live.submit(EOFError())
+    finally:
+        _TURN_HOOK_PAUSE.clear()
+    await shell.close('eof')
+
+    assert _message_summary(shell.session.messages) == snapshot(
+        [
+            ('request', 'complete', ['start']),
+            ('response', 'interrupted', []),
+            ('request', 'interrupted', ['NOTE']),
+            ('request', 'interrupted', ['locked-prompt']),
+        ]
+    )
+
+
+async def test_second_escape_right_after_interrupt_shows_handover_and_protects_queued_turn(tmp_path: Path) -> None:
+    """A stray Esc right after a post-interrupt queued turn starts warns instead of cancelling, so the turn completes."""
+    first_streaming = anyio.Event()
+    second_streaming = anyio.Event()
+    release_second = anyio.Event()
+    second_done = anyio.Event()
+    seen_requests: list[list[object]] = []
+    now = [100.0]
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'second '
+        second_streaming.set()
+        await release_second.wait()
+        yield 'done'
+        second_done.set()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        live.clock = lambda: now[0]
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'follow-one', 'follow-two')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_streaming.wait()
+            # Stray Esc 0.5s after the queued turn started warns without cancelling it.
+            now[0] += 0.5
+            live.feed('escape')
+            assert live.notice == 'Sending queued messages. Press Esc again to cancel.'
+            assert shell.turning
+            release_second.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_done.wait()
+            await anyio.lowlevel.checkpoint()
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    output = Text.from_ansi(transcript.getvalue()).plain
+    assert 'Interrupted. Sending 2 queued messages...' in output
+    assert 'Interrupted. Type what to do instead.' not in output
+    assert seen_requests == [['start'], ['follow-one', 'follow-two']]
+
+
+async def test_second_escape_after_warning_or_grace_cancels_queued_turn_and_keeps_prompt(tmp_path: Path) -> None:
+    """Pressing Esc a second time after the grace notice cancels the queued turn and retains its prompt."""
+    first_streaming = anyio.Event()
+    second_streaming = anyio.Event()
+    seen_requests: list[list[object]] = []
+    now = [100.0]
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_requests.append([part.content for part in _last_user_parts(messages)])
+        if len(seen_requests) == 1:
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'second '
+        second_streaming.set()
+        await anyio.sleep_forever()
+
+    transcript = StringIO()
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, transcript)
+    async with _bound_editor(shell) as live:
+        live.clock = lambda: now[0]
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'only-one')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_streaming.wait()
+            now[0] += 0.3
+            live.feed('escape')
+            assert live.notice == 'Sending queued message. Press Esc again to cancel.'
+            assert shell.turning
+            # Pressing Esc again cancels it cleanly and preserves the prompt.
+            live.feed('escape')
+            await _turn_settled(shell)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    output = Text.from_ansi(transcript.getvalue()).plain
+    assert 'Interrupted. Sending 1 queued message...' in output
+    assert _message_summary(shell.session.messages) == snapshot(
+        [
+            ('request', 'complete', ['start']),
+            ('response', 'interrupted', []),
+            ('request', 'interrupted', ['NOTE']),
+            ('request', 'complete', ['only-one']),
+            ('response', 'interrupted', []),
+            ('request', 'interrupted', ['NOTE']),
+        ]
+    )
+
+
+async def test_escape_after_grace_deadline_cancels_on_first_press(tmp_path: Path) -> None:
+    """Once the grace window passes, the first Esc cancels the queued turn immediately and keeps its prompt."""
+    first_streaming = anyio.Event()
+    second_streaming = anyio.Event()
+    now = [100.0]
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        if not first_streaming.is_set():
+            yield 'first '
+            first_streaming.set()
+            await anyio.sleep_forever()
+        yield 'second '
+        second_streaming.set()
+        await anyio.sleep_forever()
+
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+    async with _bound_editor(shell) as live:
+        live.clock = lambda: now[0]
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, 'after-grace')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await second_streaming.wait()
+            # Past the grace deadline: a single Esc cancels immediately with no warning notice.
+            now[0] += 5.0
+            live.feed('escape')
+            assert live.notice == ''
+            await _turn_settled(shell)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert _message_summary(shell.session.messages) == snapshot(
+        [
+            ('request', 'complete', ['start']),
+            ('response', 'interrupted', []),
+            ('request', 'interrupted', ['NOTE']),
+            ('request', 'complete', ['after-grace']),
+            ('response', 'interrupted', []),
+            ('request', 'interrupted', ['NOTE']),
+        ]
+    )
+
+
+async def test_cancel_while_saving_running_turn_head_keeps_submitted_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling while `_begin_turn` saves the running turn head still preserves the submitted prompt."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    session = Session(
+        Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[]))),
+        deps=None,
+        conversations=store,
+        workspace=tmp_path,
+    )
+    in_running_save = anyio.Event()
+    original_save = store.save
+
+    async def slow_running_save(**kwargs: object) -> ConversationSummary:
+        summary = kwargs['summary']
+        assert isinstance(summary, ConversationSummary)
+        if summary.outcome == 'running':
+            in_running_save.set()
+            await anyio.sleep_forever()
+        return await original_save(**kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(store, 'save', slow_running_save)
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(session.prompt, 'in-begin-turn')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await in_running_save.wait()
+            scope.cancel()
+
+    expected = snapshot([('request', 'interrupted', ['in-begin-turn', 'NOTE'])])
+    assert _message_summary(session.messages) == expected
+    reopened = await store.get(conversation_id=session.summary.id)
+    assert _message_summary(reopened.messages) == expected
+
+
+async def test_detaching_the_editor_drops_its_queued_turn_escape_guard(tmp_path: Path) -> None:
+    """A queued-turn Esc guard one session set doesn't swallow the first Esc of the next session the terminal shows."""
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    first = _shell(Agent(TestModel()), tmp_path / 'a', StringIO())
+    second = _shell(Agent(TestModel()), tmp_path / 'b', StringIO())
+    started = anyio.Event()
+
+    async def turn() -> None:
+        started.set()
+        await anyio.sleep_forever()
+
+    async with editor() as (live, _, _):
+        for shell in (first, second):
+            live.interrupts, live.images, live.commands = shell.interrupts, shell.images, shell.commands
+            shell.bind(live)
+            if shell is first:
+                live.guard_queued_escape(count=1)
+                first.bind(None)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(second.interrupts.run, turn())
+                await started.wait()
+                live.feed('escape')
+        assert 'Sending queued' not in live.notice
+        second.bind(None)
+    await first.close('eof')
+    await second.close('eof')
 
 
 def _notes(messages: Sequence[ModelMessage]) -> list[int]:
