@@ -49,6 +49,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationStartedEvent,
@@ -1601,6 +1602,118 @@ async def test_resume_switch_and_loop_startup_wake_for_pending_delegation_report
 
     monkeypatch.setattr(shell, '_read_loop', fake_read_loop)
     assert await shell.loop() == 'exit'
+
+
+async def test_resume_reconciles_and_delivers_orphaned_running_task(tmp_path: Path) -> None:
+    """Resuming a conversation in a running Pax settles a dead-owner task on disk and delivers its interrupted report.
+
+    Not a VCR test: exercises local task persistence and `/resume` delivery with a deterministic function model.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    sessions_db = tmp_path / 'sessions.db'
+    conversations = SqliteSessionStore(database=sessions_db)
+    target_id = 'conv-orphaned-task'
+    await conversations.save(
+        summary=ConversationSummary(id=target_id, title='Orphaned work', workspace=str(tmp_path)),
+        messages=[ModelRequest.user_text_prompt('start background work'), ModelResponse(parts=[TextPart('launched')])],
+    )
+
+    ready = asyncio.Event()
+    delivered = asyncio.Event()
+    seen_reports: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        reports = [text for message in messages if isinstance(message, ModelRequest) for text in task_texts(message)]
+        if reports:
+            seen_reports.extend(reports)
+            delivered.set()
+            yield 'Noted the interrupted task.'
+        else:
+            ready.set()
+            yield 'Ready.'
+
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=[Coder(repo_context=False)],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=100, height=24),
+        settings=None,
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+    )
+
+    task_id = 'e' * 32
+    task_file = tmp_path / 'sessions.db.tasks' / f'{task_id}.json'
+
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+    ):
+        async with anyio.create_task_group() as group:
+            group.start_soon(shell.run)
+            # Wait until `shell.run` has opened the task owner and finished its startup `_load_saved`.
+            pipe.send_text('hello\r')
+            await ready.wait()
+            assert task_id not in shell.tasks.owner.records
+            task_file.parent.mkdir(parents=True, exist_ok=True)
+            task_file.write_text(
+                json.dumps(
+                    {
+                        'id': task_id,
+                        'agent_name': 'self',
+                        'prompt': 'audit repo',
+                        'conversation_id': target_id,
+                        'background': True,
+                        'status': 'running',
+                        'outcome': None,
+                        'delivered': False,
+                        'owner_pid': 2**22 + 12345,
+                    }
+                )
+            )
+            assert shell.editor is not None
+            shell.editor.submit(f'/resume {target_id}')
+            await delivered.wait()
+            assert shell.tasks.owner.records[task_id].outcome == 'cancelled'
+            shell.editor.submit('/exit')
+
+    assert len(seen_reports) == 1
+    assert 'Execution interrupted by process exit' in seen_reports[0]
+    saved = TypeAdapter(DelegationTask).validate_json(task_file.read_bytes())
+    assert (saved.status, saved.outcome, saved.owner_pid, saved.delivered) == ('finished', 'cancelled', None, True)
+
+
+async def test_router_second_session_reconciles_dead_owner_tasks(tmp_path: Path) -> None:
+    """Opening a second live session on an already-open `TaskRouter` reconciles its dead-owner tasks."""
+    router = TaskRouter(directory=tmp_path)
+    first = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'conv-a', router=router)
+    second = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'conv-b', router=router)
+    orphan_id = 'f' * 32
+    async with router.opened(view=first):
+        (tmp_path / f'{orphan_id}.json').write_text(
+            json.dumps(
+                {
+                    'id': orphan_id,
+                    'agent_name': 'self',
+                    'prompt': 'audit',
+                    'conversation_id': 'conv-b',
+                    'background': True,
+                    'status': 'running',
+                    'outcome': None,
+                    'delivered': False,
+                    'owner_pid': 2**22 + 12345,
+                }
+            )
+        )
+        async with router.opened(view=second):
+            assert [record.id for record in router.owner.reports(conversation_id='conv-b')] == [orphan_id]
+            saved = TypeAdapter(DelegationTask).validate_json((tmp_path / f'{orphan_id}.json').read_bytes())
+            assert (saved.status, saved.outcome, saved.owner_pid) == ('finished', 'cancelled', None)
 
 
 async def test_headless_session_without_editor_wakes_and_delivers_background_report(
