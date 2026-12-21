@@ -486,7 +486,12 @@ async def _on_another_share(workspace: Workspace, path: str) -> bool:
     if _LOCAL_DRIVE.fullmatch(share):
         return False
     root = await working_dir(workspace)
-    return root is None or paths.normcase(paths.splitdrive(root)[0]) != paths.normcase(share)
+    return root is None or _share_name(paths, paths.splitdrive(root)[0]) != _share_name(paths, share)
+
+
+def _share_name(paths: WorkspacePaths, drive: str) -> str:
+    """A Windows share's drive in one spelling, so `\\\\?\\UNC\\host\\share` is the same share as `\\\\host\\share`."""
+    return re.sub(r'^\\\\[?.]\\unc\\', r'\\\\', paths.normcase(drive))
 
 
 async def working_dir(workspace: Workspace) -> str | None:

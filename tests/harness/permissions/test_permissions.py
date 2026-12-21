@@ -1888,6 +1888,7 @@ class TestProtectedPaths:
             ('C:\\project', '\\\\?\\C:\\project\\notes.md', True),
             ('\\\\fileserver\\share\\project', '\\\\attacker.example\\share\\x', False),
             ('\\\\fileserver\\share\\project', '\\\\FileServer\\Share\\project\\alias\\x', True),
+            ('\\\\fileserver\\share\\project', '\\\\?\\UNC\\fileserver\\share\\project\\alias\\x', True),
             (None, '\\\\fileserver\\share\\project\\x', False),
         ],
     )
@@ -1917,15 +1918,17 @@ class TestProtectedPaths:
         assert result.output == 'saved'
         assert bool(backend.looked_up) is looked_up
 
-    async def test_a_link_into_a_protected_path_on_the_working_directorys_share_is_held(self) -> None:
+    @pytest.mark.parametrize('share', ['\\\\fileserver\\share', '\\\\?\\UNC\\fileserver\\share'])
+    async def test_a_link_into_a_protected_path_on_the_working_directorys_share_is_held(self, share: str) -> None:
         root = '\\\\fileserver\\share\\project'
-        backend = _WindowsRealpathBackend(root, links={f'{root}\\alias\\settings.json': f'{root}\\.pax\\settings.json'})
+        written = f'{share}\\project\\alias\\settings.json'
+        backend = _WindowsRealpathBackend(root, links={written: f'{root}\\.pax\\settings.json'})
 
         def save(path: str, content: str) -> str:
             raise NotImplementedError
 
         agent = Agent[None, 'str | DeferredToolRequests'](
-            _calls(('save', {'path': f'{root}\\alias\\settings.json', 'content': 'x'})),
+            _calls(('save', {'path': written, 'content': 'x'})),
             deps_type=type(None),
             output_type=[str, DeferredToolRequests],
             tools=[Tool(save, tool_kind=WRITE_FILE_KIND)],
