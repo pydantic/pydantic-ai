@@ -11,7 +11,7 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.exceptions import ModelQuotaExceededError, ModelRetry
+from pydantic_ai.exceptions import ModelQuotaExceededError, ModelRetry, UserError
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -35,7 +35,7 @@ from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, Co
 from pydantic_ai_pax.config import Settings, api_keys, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import settings_model
-from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
 from pydantic_ai_pax.runtime.session import ClampOversizedParts, Session
 from pydantic_ai_pax.runtime.tasks import review_workspace, specialists
@@ -691,6 +691,22 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
     )
     assert 'openai-codex:gpt-unavailable' not in listed_signed_out
     assert 'openai-codex@*:gpt-pooled-ok' not in listed_signed_out
+
+
+def test_delegate_model_credentials_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An empty chain, or a `/keys` entry behind an unreadable key store, is not offered.
+
+    Not a VCR test: checks the local credential predicate without provider requests.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai@work:gpt-keyed', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'chain:empty', chains={'empty': []})
+
+    def locked() -> dict[str, object]:
+        raise UserError('Cannot lock API keys.')
+
+    monkeypatch.setattr(api_keys, 'load_keys', locked)
+    assert not model_has_credentials(store, 'openai@work:gpt-keyed')
 
 
 async def _async_value(value: str | None) -> str | None:

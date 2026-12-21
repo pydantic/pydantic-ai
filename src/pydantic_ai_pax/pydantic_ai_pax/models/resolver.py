@@ -75,7 +75,10 @@ def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str) 
     from pydantic_ai_pax.models.profiles import account
 
     if (key := _saved_api_key(store, name)) is not None and ref.provider not in LOGINS:
-        return key in load_keys()
+        try:
+            return key in load_keys()
+        except UserError:
+            return False
     if ref.profile in (None, DEFAULT):
         if ref.provider == 'github-copilot':
             return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
@@ -120,11 +123,15 @@ def model_has_credentials(
     if (chain := chain_name(name)) is not None:
         # Resolving a chain builds every member, so one unusable member fails it.
         members = all_chains.get(chain)
-        return members is None or all(
-            model_has_credentials(
-                store, member, pool_accounts=pool_accounts, listed_accounts=listed_accounts, chains=all_chains
+        return (
+            members is None
+            or bool(members)
+            and all(
+                model_has_credentials(
+                    store, member, pool_accounts=pool_accounts, listed_accounts=listed_accounts, chains=all_chains
+                )
+                for member in members
             )
-            for member in members
         )
     try:
         ref = parse_model(name)
