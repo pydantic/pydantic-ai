@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.peers import PeerMessagePart
@@ -1650,8 +1651,9 @@ async def test_cancel_before_model_request_appends_preserves_submitted_prompts(t
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(shell.loop)
             _queue(live, 'turn-one')
-            while calls == 0:
-                await anyio.lowlevel.checkpoint()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while calls == 0:  # pragma: lax no cover
+                    await anyio.lowlevel.checkpoint()
             await _turn_settled(shell)
             _queue(live, 'queued-one')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -2169,3 +2171,33 @@ async def test_cancel_while_saving_running_turn_head_keeps_submitted_prompt(
     assert _message_summary(session.messages) == expected
     reopened = await store.get(conversation_id=session.summary.id)
     assert _message_summary(reopened.messages) == expected
+
+
+async def test_detaching_the_editor_drops_its_queued_turn_escape_guard(tmp_path: Path) -> None:
+    """A queued-turn Esc guard one session set doesn't swallow the first Esc of the next session the terminal shows."""
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'b').mkdir()
+    first = _shell(Agent(TestModel()), tmp_path / 'a', StringIO())
+    second = _shell(Agent(TestModel()), tmp_path / 'b', StringIO())
+    started = anyio.Event()
+
+    async def turn() -> None:
+        started.set()
+        await anyio.sleep_forever()
+
+    async with editor() as (live, _, _):
+        for shell in (first, second):
+            live.interrupts, live.images, live.commands = shell.interrupts, shell.images, shell.commands
+            shell.bind(live)
+            if shell is first:
+                live.guard_queued_escape(count=1)
+                first.bind(None)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(second.interrupts.run, turn())
+                await started.wait()
+                live.feed('escape')
+        assert 'Sending queued' not in live.notice
+        second.bind(None)
+    await first.close('eof')
+    await second.close('eof')

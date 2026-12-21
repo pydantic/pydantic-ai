@@ -2151,8 +2151,9 @@ Press Esc or Ctrl+C to cancel the active agent turn without discarding your draf
 Queued messages, slash commands, and `!` shell commands stay queued and run next, in
 the order you queued them. When plain follow-up prompts are queued, Pax prints
 `Interrupted. Sending N queued message(s)...` before starting the next turn, and a
-stray Esc within 1.5 seconds warns instead of cancelling that queued turn. While you edit a queued message, the first Esc stops
-editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does:
+stray Esc within 1.5 seconds warns instead of cancelling that queued turn. While
+you edit a queued message, the first Esc stops editing instead of interrupting.
+Ctrl+C interrupts and ends the edit as Esc does:
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
 before pressing Up comes back.
