@@ -442,7 +442,11 @@ def test_main_rejects_waiver_for_listed_model_name_literal(
     with pytest.raises(SystemExit, match='1'):
         check_api_compatibility.main()
 
-    assert f'::error::Unused API compatibility waiver for v2.32.1: {finding.fingerprint}' in capsys.readouterr().out
+    path = tmp_path / 'waivers' / f'{finding.fingerprint}.json'
+    assert (
+        f'::error::Unused API compatibility waiver in `{path}` against v2.32.1: delete the file.'
+        in capsys.readouterr().out
+    )
 
 
 @pytest.mark.parametrize(
@@ -564,7 +568,7 @@ def test_main_scopes_pax_to_public_plugin_and_app_modules(
     ]
 
 
-def test_main_rejects_unused_waiver_for_current_baseline(
+def test_main_rejects_unused_waivers_the_release_does_not_hold(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
     # An older waiver the baseline release already holds shipped with its change, so it is kept but not
@@ -590,8 +594,14 @@ def test_main_rejects_unused_waiver_for_current_baseline(
         check_api_compatibility.main()
 
     output = capsys.readouterr().out
-    assert f'::error::Unused API compatibility waiver for v2.32.1: {"0" * 64}' in output
-    assert f'::error::Unused API compatibility waiver for v2.32.1: {"1" * 64}' in output
+    assert (
+        f'::error::Unused API compatibility waiver in `waivers/{"0" * 64}.json` against v2.32.1: delete the file.'
+        in output
+    )
+    assert (
+        f'::error::Unused API compatibility waiver in `waivers/{"1" * 64}.json` against v2.31.0: delete the file.'
+        in output
+    )
     assert f'{"2" * 64}' not in output
 
 
