@@ -7801,8 +7801,8 @@ async def test_grounding_streams_and_folds_native_tool_parts() -> None:
 async def test_grounded_history_hands_off_with_native_parts_intact() -> None:
     # The native tool parts from a grounded voice turn survive the `all_messages()` → `agent.run` handoff: the
     # session's history keeps `NativeToolCallPart`/`NativeToolReturnPart` as they are, and `Model.prepare_messages`
-    # sends them to a model that can't replay Gemini's, here a `FunctionModel`, as `<pyai:native_tool_call>` and
-    # `<pyai:native_tool_result>` frames (the `SpeechPart`s become the plain user-prompt / text shapes any model takes).
+    # sends them to a model that can't replay Gemini's, here a `FunctionModel`, as a function tool call and its return
+    # (the `SpeechPart`s become the plain user-prompt / text shapes any model takes).
     conn = FakeRealtimeConnection(
         [
             InputTranscript(text='weather in rome?', is_final=True),
@@ -7835,15 +7835,25 @@ async def test_grounded_history_hands_off_with_native_parts_intact() -> None:
                 parts=[UserPromptPart(content='weather in rome?', timestamp=IsDatetime())], timestamp=IsDatetime()
             ),
             ModelResponse(
+                parts=[ToolCallPart(tool_name='web_search', args={'queries': ['weather rome']}, tool_call_id='g1')],
+                usage=RequestUsage(cost=Decimal('0.0')),
+                model_name='gemini-live-2.5-flash',
+                timestamp=IsDatetime(),
+                finish_reason='stop',
+            ),
+            ModelRequest(
                 parts=[
-                    TextPart(
-                        content='<pyai:native_tool_call provider="google" tool="web_search" id="g1">{"queries":["weather rome"]}</pyai:native_tool_call>'
-                    ),
-                    TextPart(
-                        content='<pyai:native_tool_result provider="google" tool="web_search" id="g1">[{"title":"Example","url":"https://example.com"}]</pyai:native_tool_result>'
-                    ),
-                    TextPart(content='It is sunny in Rome'),
+                    ToolReturnPart(
+                        tool_name='web_search',
+                        content='[{"title":"Example","url":"https://example.com"}]',
+                        tool_call_id='g1',
+                        timestamp=IsDatetime(),
+                    )
                 ],
+                timestamp=IsDatetime(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='It is sunny in Rome')],
                 usage=RequestUsage(cost=Decimal('0.0')),
                 model_name='gemini-live-2.5-flash',
                 timestamp=IsDatetime(),
@@ -7880,7 +7890,8 @@ def _code_execution_parts() -> list[NativeToolCallPart | NativeToolReturnPart]:
 async def test_code_execution_history_hands_off_with_native_parts_intact() -> None:
     # A code-execution voice turn writes the `NativeToolCallPart`/`NativeToolReturnPart` pair into history
     # (ahead of the speech, like the classic `GoogleModel`), and those parts survive the `all_messages()`
-    # → `agent.run` handoff, going as frames to a model that can't replay Gemini's — the same path grounding takes.
+    # → `agent.run` handoff, going as a function tool call to a model that can't replay Gemini's — the same path
+    # grounding takes.
     conn = FakeRealtimeConnection(
         [
             InputTranscript(text='what is 1 + 1?', is_final=True),
@@ -7913,15 +7924,25 @@ async def test_code_execution_history_hands_off_with_native_parts_intact() -> No
                 parts=[UserPromptPart(content='what is 1 + 1?', timestamp=IsDatetime())], timestamp=IsDatetime()
             ),
             ModelResponse(
+                parts=[ToolCallPart(tool_name='code_execution', args={'code': 'print(1 + 1)'}, tool_call_id='c1')],
+                usage=RequestUsage(cost=Decimal('0.0')),
+                model_name='gemini-live-2.5-flash',
+                timestamp=IsDatetime(),
+                finish_reason='stop',
+            ),
+            ModelRequest(
                 parts=[
-                    TextPart(
-                        content='<pyai:native_tool_call provider="google" tool="code_execution" id="c1">{"code":"print(1 + 1)"}</pyai:native_tool_call>'
-                    ),
-                    TextPart(
-                        content='<pyai:native_tool_result provider="google" tool="code_execution" id="c1">{"output":"2\\n","outcome":"OUTCOME_OK"}</pyai:native_tool_result>'
-                    ),
-                    TextPart(content='The answer is 2.'),
+                    ToolReturnPart(
+                        tool_name='code_execution',
+                        content='{"output":"2\\n","outcome":"OUTCOME_OK"}',
+                        tool_call_id='c1',
+                        timestamp=IsDatetime(),
+                    )
                 ],
+                timestamp=IsDatetime(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='The answer is 2.')],
                 usage=RequestUsage(cost=Decimal('0.0')),
                 model_name='gemini-live-2.5-flash',
                 timestamp=IsDatetime(),

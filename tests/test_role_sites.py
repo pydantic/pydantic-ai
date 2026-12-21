@@ -124,10 +124,10 @@ ROLE_SITES: dict[Site, str] = {
         'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
         '(`_retry_feedback_speaks_for_the_harness`)'
     ),
-    (CORE + 'models/__init__.py', 'Model._frame_native_tool_parts', SYSTEM_PART): (
-        "the framework's fixed `NATIVE_TOOL_FRAME_ANNOUNCEMENT` with the first response with another provider's "
-        'native tool frames; a fixed line that quotes no one. The frames themselves are assistant text, or user text '
-        'ahead of the reply on a profile with `mimics_assistant_message_formatting`'
+    (CORE + 'models/__init__.py', 'Model._native_tool_parts_as_tool_calls', SYSTEM_PART): (
+        "the framework's fixed `NATIVE_TOOL_HISTORY_ANNOUNCEMENT` with the first response with another provider's "
+        'native tool calls; a fixed line that quotes no one. The calls themselves are assistant tool calls, and their '
+        'results tool returns'
     ),
     (CORE + 'models/__init__.py', 'Model._insert_inline_announcement#2', SYSTEM_PART): (
         "the framework's own announcement (`lookalike_note_announcement`) next to the first statement of state, where "

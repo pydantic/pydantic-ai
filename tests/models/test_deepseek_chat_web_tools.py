@@ -95,6 +95,13 @@ def _part_shapes(response: ModelResponse) -> list[tuple[str, str | None]]:
     ]
 
 
+def _assistant_and_tool_messages(body: dict[str, JsonValue]) -> list[JsonValue]:
+    """The assistant and tool messages in `body`, which the responses in a history go out as."""
+    messages = body['messages']
+    assert isinstance(messages, list)
+    return [m for m in messages if isinstance(m, dict) and m['role'] in ('assistant', 'tool')]
+
+
 def _assistant_message(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
     messages = body['messages']
     assert isinstance(messages, list)
@@ -695,59 +702,100 @@ async def test_history_steps(
         pytest.param(
             _search_parts('a', step=0, details='edited'),
             snapshot(
-                """\
-<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
-
-<pyai:native_tool_result provider="deepseek" tool="web_search" id="a">[]</pyai:native_tool_result>
-
-Found it.\
-"""
+                [
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'a',
+                                'type': 'function',
+                                'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                            }
+                        ],
+                        'reasoning_content': '',
+                    },
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': '[]'},
+                    {'role': 'assistant', 'content': 'Found it.'},
+                ]
             ),
             id='invalid-details',
         ),
         pytest.param(
             _search_parts('a', step=0, content='edited'),
             snapshot(
-                """\
-<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
-
-<pyai:native_tool_result provider="deepseek" tool="web_search" id="a">"edited"</pyai:native_tool_result>
-
-Found it.\
-"""
+                [
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'a',
+                                'type': 'function',
+                                'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                            }
+                        ],
+                        'reasoning_content': '',
+                    },
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': '"edited"'},
+                    {'role': 'assistant', 'content': 'Found it.'},
+                ]
             ),
             id='invalid-content',
         ),
         pytest.param(
             _search_parts('a', step=0, content={'status': 'edited'}),
             snapshot(
-                """\
-<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
-
-<pyai:native_tool_result provider="deepseek" tool="web_search" id="a">{"status":"edited"}</pyai:native_tool_result>
-
-Found it.\
-"""
+                [
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'a',
+                                'type': 'function',
+                                'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                            }
+                        ],
+                        'reasoning_content': '',
+                    },
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': '{"status":"edited"}'},
+                    {'role': 'assistant', 'content': 'Found it.'},
+                ]
             ),
             id='invalid-status',
         ),
         pytest.param(
             _search_parts('a', step=0)[:1],
             snapshot(
-                """\
-<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
-
-Found it.\
-"""
+                [
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'a',
+                                'type': 'function',
+                                'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                            }
+                        ],
+                        'reasoning_content': '',
+                    },
+                    {'role': 'tool', 'tool_call_id': 'a', 'content': 'No result was recorded.'},
+                    {'role': 'assistant', 'content': 'Found it.'},
+                ]
             ),
             id='no-result',
         ),
     ],
 )
-async def test_history_calls_it_cant_send_back_framed(
-    parts: list[ModelResponsePart], expected: str, request_capture: RequestCapture, allow_model_requests: None
+async def test_history_calls_it_cant_send_back_go_as_function_calls(
+    parts: list[ModelResponsePart],
+    expected: list[JsonValue],
+    request_capture: RequestCapture,
+    allow_model_requests: None,
 ) -> None:
-    """A call with edited data or no result isn't sent back as a DeepSeek call, but as a text frame.
+    """A call with edited data or no result isn't sent back as a DeepSeek call, but as a function tool call.
 
     No recording holds an edited history, so a mock transport answers.
     """
@@ -759,13 +807,13 @@ async def test_history_calls_it_cant_send_back_framed(
         'deepseek-flash', provider=_mock_provider(request_capture, _completion({'content': 'ok'}))
     )
     await Agent(model).run('What did you find?', message_history=history)
-    assert _assistant_message(request_capture.body(CHAT_PATH)) == {'role': 'assistant', 'content': expected}
+    assert _assistant_and_tool_messages(request_capture.body(CHAT_PATH)) == expected
 
 
-async def test_history_calls_from_other_provider_framed(
+async def test_history_calls_from_other_provider_go_as_function_calls(
     request_capture: RequestCapture, allow_model_requests: None
 ) -> None:
-    """A web tool call another provider ran is sent back as a text frame, not as a DeepSeek call.
+    """A web tool call another provider ran is sent back as a function tool call, not as a DeepSeek call.
 
     No recording holds a mixed-provider history, so a mock transport answers.
     """
@@ -778,17 +826,23 @@ async def test_history_calls_from_other_provider_framed(
         'deepseek-flash', provider=_mock_provider(request_capture, _completion({'content': 'ok'}))
     )
     await Agent(model).run('What did you find?', message_history=history)
-    assert _assistant_message(request_capture.body(CHAT_PATH)) == snapshot(
-        {
-            'role': 'assistant',
-            'content': """\
-<pyai:native_tool_call provider="other" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
-
-<pyai:native_tool_result provider="other" tool="web_search" id="a">[]</pyai:native_tool_result>
-
-Found it.\
-""",
-        }
+    assert _assistant_and_tool_messages(request_capture.body(CHAT_PATH)) == snapshot(
+        [
+            {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [
+                    {
+                        'id': 'a',
+                        'type': 'function',
+                        'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                    }
+                ],
+                'reasoning_content': '',
+            },
+            {'role': 'tool', 'tool_call_id': 'a', 'content': '[]'},
+            {'role': 'assistant', 'content': 'Found it.'},
+        ]
     )
 
 
@@ -807,7 +861,7 @@ async def test_without_web_tools(
 ) -> None:
     """`OpenAIChatModel`, and `DeepSeekChatModel` without the profile flag, don't send, map or replay the web tools.
 
-    Neither sends a web tool call back, so both send the call as a text frame. DeepSeek returns no web tool call for
+    Neither sends a web tool call back, so both send it as a function tool call. DeepSeek returns no web tool call for
     a request without the tools, so a mock transport does.
     """
     steps: list[JsonValue] = [{'index': 0, 'calls': [READ_DONE]}]
@@ -837,17 +891,23 @@ async def test_without_web_tools(
     assert isinstance(text.citations[0].anchor, MarkerCitationAnchor)
     body = request_capture.body(CHAT_PATH)
     assert 'tools' not in body
-    assert _assistant_message(body) == snapshot(
-        {
-            'role': 'assistant',
-            'content': """\
-<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
-
-<pyai:native_tool_result provider="deepseek" tool="web_search" id="a">[]</pyai:native_tool_result>
-
-Found it.\
-""",
-        }
+    assert _assistant_and_tool_messages(body) == snapshot(
+        [
+            {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [
+                    {
+                        'id': 'a',
+                        'type': 'function',
+                        'function': {'name': 'web_search', 'arguments': '{"queries":["a"]}'},
+                    }
+                ],
+                'reasoning_content': '',
+            },
+            {'role': 'tool', 'tool_call_id': 'a', 'content': '[]'},
+            {'role': 'assistant', 'content': 'Found it.'},
+        ]
     )
 
 
@@ -1025,7 +1085,7 @@ def test_web_tool_profile_scope() -> None:
 
 
 async def test_history_to_another_provider(request_capture: RequestCapture, allow_model_requests: None) -> None:
-    """A signed DeepSeek read in history goes to another provider as text frames, without its signature.
+    """A signed DeepSeek read in history goes to another provider as a function tool call, without its signature.
 
     The claim is about what the second request carries, so a mock transport stands in for both providers.
     """
@@ -1036,15 +1096,24 @@ async def test_history_to_another_provider(request_capture: RequestCapture, allo
     )
     openai = OpenAIChatModel('gpt-5.4', provider=OpenAIProvider(api_key='test', http_client=request_capture.client))
     await Agent(openai).run('What did the page say?', message_history=result.all_messages())
-    assert _assistant_message(request_capture.body('/v1/chat/completions')) == snapshot(
-        {
-            'role': 'assistant',
-            'content': """\
-<pyai:native_tool_call provider="deepseek" tool="web_fetch" id="read_1">{"url":"https://example.com"}</pyai:native_tool_call>
-
-<pyai:native_tool_result provider="deepseek" tool="web_fetch" id="read_1">{"title":"Example","url":"https://example.com","status":"completed"}</pyai:native_tool_result>
-
-Found it.\
-""",
-        }
+    assert _assistant_and_tool_messages(request_capture.body('/v1/chat/completions')) == snapshot(
+        [
+            {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [
+                    {
+                        'id': 'read_1',
+                        'type': 'function',
+                        'function': {'name': 'web_fetch', 'arguments': '{"url":"https://example.com"}'},
+                    }
+                ],
+            },
+            {
+                'role': 'tool',
+                'tool_call_id': 'read_1',
+                'content': '{"title":"Example","url":"https://example.com","status":"completed"}',
+            },
+            {'role': 'assistant', 'content': 'Found it.'},
+        ]
     )
