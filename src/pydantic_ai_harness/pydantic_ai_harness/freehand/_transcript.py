@@ -209,14 +209,18 @@ def _missing_opening_system_prompts(
     return [part for part in trusted if (part.content, part.dynamic_ref) not in present]
 
 
-def _request_part_key(part: ModelRequestPart, *, from_json: bool = False) -> bytes:
-    """Canonical JSON bytes of `part` as projected to `transcript.json`, ignoring volatile timestamps."""
+def _normalize_request_part_for_key(part: ModelRequestPart) -> ModelRequestPart:
     projected = _strip_request_part_metadata(part)
     if isinstance(
         projected, SystemPromptPart | UserPromptPart | CapabilityPart | BaseToolReturnPart | RetryFeedbackPart
     ):
-        projected = replace(projected, timestamp=_KEY_EPOCH)
-    dumped = _REQUEST_PART_ADAPTER.dump_json(projected)
+        return replace(projected, timestamp=_KEY_EPOCH)
+    return projected
+
+
+def _request_part_key(part: ModelRequestPart, *, from_json: bool = False) -> bytes:
+    """Canonical JSON bytes of `part` as projected to `transcript.json`, ignoring volatile timestamps."""
+    dumped = _REQUEST_PART_ADAPTER.dump_json(_normalize_request_part_for_key(part))
     if from_json:
         return dumped
     return _REQUEST_PART_ADAPTER.dump_json(_strip_request_part_metadata(_REQUEST_PART_ADAPTER.validate_json(dumped)))
@@ -254,8 +258,9 @@ def _response_key(message: ModelResponse, *, from_json: bool = False) -> bytes:
 
 
 def _request_key(message: ModelRequest, *, from_json: bool = False) -> bytes:
-    """Canonical bytes of `message`'s parts as projected to `transcript.json`, ignoring volatile timestamps."""
-    return b'\n'.join(_request_part_key(part, from_json=from_json) for part in message.parts)
+    """Canonical JSON bytes of `message` as projected to `transcript.json`, ignoring volatile part timestamps."""
+    head = _MESSAGE_ADAPTER.dump_json(replace(message, parts=[], metadata=None))
+    return b'\n'.join([head, *(_request_part_key(part, from_json=from_json) for part in message.parts)])
 
 
 def _build_trusted_request_pool(messages: Sequence[ModelMessage]) -> dict[bytes, deque[ModelRequestPart]]:
@@ -437,21 +442,25 @@ def _match_untouched_messages(
     edited: Sequence[ModelMessage],
     trusted: Sequence[ModelMessage],
     trusted_responses: dict[bytes, deque[ModelResponse]],
-) -> dict[int, ModelMessage]:
-    """Map each edited message identical to a trusted one to that trusted message, single-use."""
-    trusted_requests: dict[bytes, deque[ModelRequest]] = {}
-    for message in trusted:
+) -> tuple[dict[int, ModelMessage], set[int]]:
+    """Map each edited message identical to a trusted one to that trusted message, single-use.
+
+    Also returns the positions in `trusted` of the requests matched whole.
+    """
+    trusted_requests: dict[bytes, deque[int]] = {}
+    for trusted_index, message in enumerate(trusted):
         if isinstance(message, ModelRequest):
-            trusted_requests.setdefault(_request_key(message), deque()).append(message)
+            trusted_requests.setdefault(_request_key(message), deque()).append(trusted_index)
     matched: dict[int, ModelMessage] = {}
+    used: set[int] = set()
     for message_index, message in enumerate(edited):
         if isinstance(message, ModelRequest):
-            bucket = trusted_requests.get(_request_key(message, from_json=True))
-        else:
-            bucket = trusted_responses.get(_response_key(message, from_json=True))
-        if bucket:
+            if positions := trusted_requests.get(_request_key(message, from_json=True)):
+                used.add(trusted_index := positions.popleft())
+                matched[message_index] = trusted[trusted_index]
+        elif bucket := trusted_responses.get(_response_key(message, from_json=True)):
             matched[message_index] = bucket.popleft()
-    return matched
+    return matched, used
 
 
 def _sanitize_edited_messages(
@@ -461,9 +470,8 @@ def _sanitize_edited_messages(
     """Sanitize an edited transcript while preserving untouched trusted messages and parts verbatim."""
     stripped_prefix = _strip_request_scoped_parts(trusted_prefix)
     trusted_responses = _build_trusted_response_pool(stripped_prefix)
-    matched = _match_untouched_messages(edited, stripped_prefix, trusted_responses)
-    matched_ids = {id(message) for message in matched.values()}
-    trusted_requests = _build_trusted_request_pool([m for m in stripped_prefix if id(m) not in matched_ids])
+    matched, used = _match_untouched_messages(edited, stripped_prefix, trusted_responses)
+    trusted_requests = _build_trusted_request_pool([m for i, m in enumerate(stripped_prefix) if i not in used])
     trusted_response_parts = _build_remaining_response_part_pool(trusted_responses)
 
     req_kept: dict[int, list[tuple[int, ModelRequestPart]]] = {}

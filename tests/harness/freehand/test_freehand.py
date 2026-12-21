@@ -795,10 +795,14 @@ class TestFreehandEditableTranscript:
     async def test_edited_transcript_keeps_untouched_request_metadata(self, tmp_path: Path) -> None:
         transcript_file = tmp_path / 'transcript.json'
         kept_metadata = {'__pydantic_ai__': {'note': 1}, 'app': 'kept'}
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        # Identical prompts, so only message-level fields tell the trusted requests apart.
         prior_history: list[ModelMessage] = [
-            ModelRequest(parts=[UserPromptPart('DROPPED')], metadata={'app': 'dropped'}),
+            ModelRequest(parts=[UserPromptPart('SAME')], timestamp=start, metadata={'app': 'dropped'}),
             ModelResponse(parts=[TextPart('dropped reply')]),
-            ModelRequest(parts=[UserPromptPart('KEPT')], metadata=kept_metadata),
+            ModelRequest(
+                parts=[UserPromptPart('SAME')], timestamp=start + timedelta(seconds=1), metadata=kept_metadata
+            ),
             ModelResponse(parts=[TextPart('kept reply')]),
         ]
         step = 0
@@ -821,9 +825,9 @@ class TestFreehandEditableTranscript:
         result = await agent.run('continue', message_history=prior_history)
         assert result.output == 'done'
         messages = result.all_messages()
-        assert 'DROPPED' not in str(messages)
-        kept = next(m for m in messages if isinstance(m, ModelRequest) and 'KEPT' in str(m.parts))
-        assert kept.metadata == kept_metadata
+        assert 'dropped reply' not in str(messages)
+        kept = [m for m in messages if isinstance(m, ModelRequest) and 'SAME' in str(m.parts)]
+        assert [m.metadata for m in kept] == [kept_metadata]
 
     async def test_edited_transcript_parses_off_the_event_loop(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
