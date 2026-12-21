@@ -2717,6 +2717,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
+        except get_cancelled_exc_class():
+            # Keep what the hooks that already ran made of the prompt, or nothing if one cancelled it.
+            if start.cancelled:
+                self._unsaved_prompts.clear()
+            else:
+                self._update_unsaved_primary(start.text, images)
+            raise
         if start.cancelled:
             self.console.print(
                 f'Turn cancelled by a plugin: {start.cancel_reason or "no reason given"}',

@@ -843,6 +843,12 @@ _TURN_HOOK_ENDS: list[tuple[str, str]] = []
 _TURN_HOOK_PAUSE: list[tuple[anyio.Event, anyio.Event]] = []
 
 
+async def _turn_settled(shell: SessionRuntime[None, str]) -> None:
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        while shell.turning:  # pragma: lax no cover
+            await anyio.lowlevel.checkpoint()
+
+
 class _TurnHookPlugin(Plugin[_TurnHookSettings]):
     async def on_turn_start(self, event: TurnStart) -> None:
         _TURN_HOOK_STARTS.append(event.text)
@@ -1646,14 +1652,12 @@ async def test_cancel_before_model_request_appends_preserves_submitted_prompts(t
             _queue(live, 'turn-one')
             while calls == 0:
                 await anyio.lowlevel.checkpoint()
-            while shell.turning:
-                await anyio.lowlevel.checkpoint()
+            await _turn_settled(shell)
             _queue(live, 'queued-one')
             with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                 await in_prompt_hook.wait()
             assert shell.interrupts.cancel(exit_on_repeat=False)
-            while shell.turning:
-                await anyio.lowlevel.checkpoint()
+            await _turn_settled(shell)
             live.submit(EOFError())
     await shell.close('eof')
 
@@ -1717,8 +1721,7 @@ async def test_cancel_during_turn_start_hook_preserves_popped_prompt(tmp_path: P
                 assert shell.interrupts.cancel(exit_on_repeat=False)
                 for item in list(shell.queue):
                     shell.remove_queued(item.id)
-                while shell.turning:
-                    await anyio.lowlevel.checkpoint()
+                await _turn_settled(shell)
                 live.submit(EOFError())
     finally:
         _TURN_HOOK_PAUSE.clear()
@@ -1783,8 +1786,7 @@ async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: 
                 assert shell.interrupts.cancel(exit_on_repeat=False)
                 for item in list(shell.queue):
                     shell.remove_queued(item.id)
-                while shell.turning:
-                    await anyio.lowlevel.checkpoint()
+                await _turn_settled(shell)
                 live.submit(EOFError())
     finally:
         _TURN_HOOK_PAUSE.clear()
@@ -1797,6 +1799,71 @@ async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: 
             ('request', 'interrupted', ['rewritten secret-head']),
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ('action', 'paused_text', 'saved'),
+    [('rewrite', 'rewritten secret-head', ['rewritten secret-head']), ('cancel', 'secret-head', [])],
+)
+async def test_cancel_during_later_turn_start_hook_keeps_earlier_hook_outcome(
+    tmp_path: Path, action: str, paused_text: str, saved: list[str]
+) -> None:
+    """Cancelling while a later `TurnStart` hook awaits saves an earlier hook's rewrite, or nothing after its cancel."""
+    first_streaming = anyio.Event()
+    hook_waiting = anyio.Event()
+    hook_release = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        first_streaming.set()
+        await anyio.sleep_forever()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='screen-head',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': action, 'target': 'secret-head'},
+            ),
+            PluginSettings(
+                id='pause-head',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'pause', 'target': paused_text},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    _TURN_HOOK_PAUSE.append((hook_waiting, hook_release))
+    try:
+        async with _bound_editor(shell) as live:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(shell.loop)
+                _queue(live, 'start')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await first_streaming.wait()
+                _queue(live, 'secret-head')
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await hook_waiting.wait()
+                assert shell.interrupts.cancel(exit_on_repeat=False)
+                await _turn_settled(shell)
+                live.submit(EOFError())
+    finally:
+        _TURN_HOOK_PAUSE.clear()
+    await shell.close('eof')
+
+    summary = _message_summary(shell.session.messages)
+    assert summary[:2] == [('request', 'complete', ['start']), ('response', 'interrupted', [])]
+    assert summary[2:] == ([('request', 'interrupted', saved)] if saved else [])
 
 
 async def test_save_cancelled_prompts_keeps_history_when_store_fails(
@@ -1857,8 +1924,7 @@ async def test_save_cancelled_prompts_keeps_history_when_store_fails(
                 assert shell.interrupts.cancel(exit_on_repeat=False)
                 for item in list(shell.queue):
                     shell.remove_queued(item.id)
-                while shell.turning:
-                    await anyio.lowlevel.checkpoint()
+                await _turn_settled(shell)
                 live.submit(EOFError())
     finally:
         _TURN_HOOK_PAUSE.clear()
@@ -1961,8 +2027,7 @@ async def test_second_escape_after_warning_or_grace_cancels_queued_turn_and_keep
             assert shell.turning
             # Pressing Esc again cancels it cleanly and preserves the prompt.
             live.feed('escape')
-            while shell.turning:
-                await anyio.lowlevel.checkpoint()
+            await _turn_settled(shell)
             live.submit(EOFError())
     await shell.close('eof')
 
@@ -2009,8 +2074,7 @@ async def test_escape_after_grace_deadline_cancels_on_first_press(tmp_path: Path
             now[0] += 5.0
             live.feed('escape')
             assert live.notice == ''
-            while shell.turning:
-                await anyio.lowlevel.checkpoint()
+            await _turn_settled(shell)
             live.submit(EOFError())
     await shell.close('eof')
 
