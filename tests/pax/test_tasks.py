@@ -23,6 +23,7 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from pydantic import TypeAdapter
 from rich.console import Console
 from rich.text import Text
 from termflow.live import LiveApp
@@ -48,6 +49,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationStartedEvent,
@@ -1455,3 +1457,109 @@ async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> No
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert ui_mixed.promote() == 'Moved 1 task(s) and 1 tool(s) to background. /tasks to inspect.'
             assert 'not a result' in await pending
+
+
+async def test_resume_reconciles_and_delivers_orphaned_running_task(tmp_path: Path) -> None:
+    """Resuming a conversation in a running Pax settles a dead-owner task on disk and delivers its interrupted report.
+
+    Not a VCR test: exercises local task persistence and `/resume` delivery with a deterministic function model.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    sessions_db = tmp_path / 'sessions.db'
+    conversations = SqliteSessionStore(database=sessions_db)
+    target_id = 'conv-orphaned-task'
+    await conversations.save(
+        summary=ConversationSummary(id=target_id, title='Orphaned work', workspace=str(tmp_path)),
+        messages=[ModelRequest.user_text_prompt('start background work'), ModelResponse(parts=[TextPart('launched')])],
+    )
+
+    delivered = asyncio.Event()
+    seen_reports: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        reports = [text for message in messages if isinstance(message, ModelRequest) for text in task_texts(message)]
+        if reports:
+            seen_reports.extend(reports)
+            delivered.set()
+            yield 'Noted the interrupted task.'
+        else:
+            yield 'Ready.'  # pragma: no cover
+
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=[Coder(repo_context=False)],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=100, height=24),
+        settings=None,
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+    )
+
+    task_id = 'e' * 32
+    task_file = tmp_path / 'sessions.db.tasks' / f'{task_id}.json'
+
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+    ):
+        async with anyio.create_task_group() as group:
+            group.start_soon(shell.run)
+            await anyio.lowlevel.checkpoint()
+            task_file.parent.mkdir(parents=True, exist_ok=True)
+            task_file.write_text(
+                json.dumps(
+                    {
+                        'id': task_id,
+                        'agent_name': 'self',
+                        'prompt': 'audit repo',
+                        'conversation_id': target_id,
+                        'background': True,
+                        'status': 'running',
+                        'outcome': None,
+                        'delivered': False,
+                        'owner_pid': 2**22 + 12345,
+                    }
+                )
+            )
+            assert shell.editor is not None
+            shell.editor.submit(f'/resume {target_id}')
+            await delivered.wait()
+            shell.editor.submit('/exit')
+
+    assert len(seen_reports) == 1
+    assert 'Execution interrupted by process exit' in seen_reports[0]
+    saved = TypeAdapter(DelegationTask).validate_json(task_file.read_bytes())
+    assert (saved.status, saved.outcome, saved.owner_pid, saved.delivered) == ('finished', 'cancelled', None, True)
+
+
+async def test_router_second_session_reconciles_dead_owner_tasks(tmp_path: Path) -> None:
+    """Opening a second live session on an already-open `TaskRouter` reconciles its dead-owner tasks."""
+    router = TaskRouter(directory=tmp_path)
+    first = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'conv-a', router=router)
+    second = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'conv-b', router=router)
+    orphan_id = 'f' * 32
+    async with router.opened(view=first):
+        (tmp_path / f'{orphan_id}.json').write_text(
+            json.dumps(
+                {
+                    'id': orphan_id,
+                    'agent_name': 'self',
+                    'prompt': 'audit',
+                    'conversation_id': 'conv-b',
+                    'background': True,
+                    'status': 'running',
+                    'outcome': None,
+                    'delivered': False,
+                    'owner_pid': 2**22 + 12345,
+                }
+            )
+        )
+        async with router.opened(view=second):
+            assert [record.id for record in router.owner.reports(conversation_id='conv-b')] == [orphan_id]
+            saved = TypeAdapter(DelegationTask).validate_json((tmp_path / f'{orphan_id}.json').read_bytes())
+            assert (saved.status, saved.outcome, saved.owner_pid) == ('finished', 'cancelled', None)

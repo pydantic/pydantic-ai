@@ -681,6 +681,8 @@ class DelegationTasks:
                     continue
                 await self._settle_interrupted(record)
                 self._withhold_cancelled_report(record)
+                with self._holding_history(record):
+                    await self.save(record)
             else:
                 self._history_on_disk[record.id] = _digest(record)
             self.records[record.id] = record
@@ -701,6 +703,30 @@ class DelegationTasks:
         record.pending_question = None
         record.finished_at = time.time()
         record.usage = _history_usage(record.messages)
+
+    async def reconcile(self, *, conversation_id: str | None = None) -> list[DelegationTask]:
+        """Settle saved `running` tasks whose owning process has exited, persisting and returning them."""
+        if self.directory is None or not self._open:
+            return []
+        reader = _IndexedReader(index=await to_thread.run_sync(_read_index, self.directory))
+        saved = await _discover(self.directory, read=reader)
+        settled: list[DelegationTask] = []
+        for record in saved.tasks.values():
+            if (
+                record.status != 'running'
+                or (conversation_id is not None and record.conversation_id != conversation_id)
+                or record.id in self._deleted
+                or ((worker := self._workers.get(record.id)) is not None and not worker.done())
+                or await _running_elsewhere(record)
+            ):
+                continue
+            await self._settle_interrupted(record)
+            self._withhold_cancelled_report(record)
+            self.records[record.id] = record
+            await self.save(record)
+            self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
+            settled.append(record)
+        return settled
 
     def persistence_capabilities(self) -> list[AbstractCapability[object]]:
         """Capture child steps using the application's existing persistence store."""

@@ -996,14 +996,64 @@ async def test_an_owner_leaves_a_task_another_running_owner_runs_alone(tmp_path:
 
 
 async def test_an_owner_settles_a_task_whose_process_is_gone(tmp_path: Path) -> None:
-    """A task saved running by a process that has exited is settled as interrupted, then saved without its owner."""
+    """A task saved running by a process that has exited is settled and persisted on open, without waiting for close."""
     task_id = 'a' * 32
     gone = json.loads(saved_task(task_id, status='running')) | {'owner_pid': 2**22 + 12345}
     (tmp_path / f'{task_id}.json').write_text(json.dumps(gone))
     async with DelegationTasks(directory=tmp_path).opened() as restored:
         assert restored.records[task_id].outcome == 'cancelled'
-    saved = TypeAdapter(DelegationTask).validate_json((tmp_path / f'{task_id}.json').read_bytes())
-    assert (saved.status, saved.outcome, saved.owner_pid) == ('finished', 'cancelled', None)
+        # Already persisted on disk while the owner is still open, so another crash cannot leave it `running`.
+        on_disk = TypeAdapter(DelegationTask).validate_json((tmp_path / f'{task_id}.json').read_bytes())
+        assert (on_disk.status, on_disk.outcome, on_disk.owner_pid) == ('finished', 'cancelled', None)
+
+
+async def test_reconcile_settles_orphaned_running_tasks_after_open(tmp_path: Path) -> None:
+    """A running task whose owning process dies after this owner opened is settled and queued on reconcile.
+
+    Not a VCR test: exercises task-store persistence and dead-PID reconciliation without model calls.
+    """
+    dead_pid = 2**22 + 12345
+    orphan_id, live_id, other_id, finished_id = 'a' * 32, 'b' * 32, 'c' * 32, 'd' * 32
+    closed_owner = DelegationTasks(directory=tmp_path)
+    assert await closed_owner.reconcile(conversation_id='target') == []
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        # Written after `opened()`, simulating another Pax process starting tasks and dying later.
+        (tmp_path / f'{orphan_id}.json').write_text(
+            json.dumps(
+                json.loads(saved_task(orphan_id, status='running'))
+                | {'background': True, 'owner_pid': dead_pid, 'conversation_id': 'target'}
+            )
+        )
+        (tmp_path / f'{finished_id}.json').write_text(
+            json.dumps(json.loads(saved_task(finished_id, status='finished')) | {'conversation_id': 'target'})
+        )
+        (tmp_path / f'{live_id}.json').write_text(
+            json.dumps(
+                json.loads(saved_task(live_id, status='running'))
+                | {'background': True, 'owner_pid': os.getpid(), 'started_at': time.time(), 'conversation_id': 'target'}
+            )
+        )
+        (tmp_path / f'{other_id}.json').write_text(
+            json.dumps(
+                json.loads(saved_task(other_id, status='running'))
+                | {'background': True, 'owner_pid': dead_pid, 'conversation_id': 'other'}
+            )
+        )
+        settled = await owner.reconcile(conversation_id='target')
+        assert [record.id for record in settled] == [orphan_id]
+        assert orphan_id in owner.records
+        assert live_id not in owner.records
+        assert other_id not in owner.records
+        assert finished_id not in owner.records
+        assert [record.id for record in owner.reports(conversation_id='target')] == [orphan_id]
+        on_disk = TypeAdapter(DelegationTask).validate_json((tmp_path / f'{orphan_id}.json').read_bytes())
+        assert (on_disk.status, on_disk.outcome, on_disk.owner_pid, on_disk.delivered) == (
+            'finished',
+            'cancelled',
+            None,
+            False,
+        )
+        assert 'Execution interrupted by process exit' in on_disk.output
 
 
 TASK = TypeAdapter(DelegationTask)
