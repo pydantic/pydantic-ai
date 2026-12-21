@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Generator
+from dataclasses import replace
 
 import anyio
 import pytest
@@ -15,6 +17,7 @@ from ...conftest import try_import
 
 with try_import() as imports_successful:
     from durabletask import task
+    from durabletask.client import OrchestrationStatus
 
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability, run_durable
 
@@ -111,10 +114,23 @@ def _record_main(
 
 
 def _replay_worker(source: InMemoryWorker, orchestrator: Orchestrator) -> InMemoryWorker:
+    # Clone the recorded instances with their histories, reset to running, so assertions on the replayed
+    # turn cannot pass on the recorded status or output.
     replacement = InMemoryWorker()
-    replacement.instances = source.instances
-    replacement.timers = source.timers
-    replacement.activity_queue = source.activity_queue
+    replacement.instances = {
+        instance_id: replace(
+            record,
+            history=list(record.history),
+            new_events=list(record.new_events),
+            status=OrchestrationStatus.RUNNING,
+            output=None,
+            custom_status=None,
+            failure=None,
+        )
+        for instance_id, record in source.instances.items()
+    }
+    replacement.timers = list(source.timers)
+    replacement.activity_queue = deque(source.activity_queue)
     replacement.add_orchestrator(orchestrator)
     replacement.add_activity(_finish)
     return replacement
@@ -132,6 +148,10 @@ def test_terminal_retry_replays_when_upgraded_after_completion(durable_worker: I
     with registered_agent(replacement, agent):
         replacement.orchestration_turn(instance_id)
     state = replacement.state(instance_id)
+    assert state.runtime_status == OrchestrationStatus.COMPLETED
+    assert replacement.activity_calls == []
+    assert replacement.timers == []
+    assert not replacement.activity_queue
     state.raise_if_failed()
     output = replacement.instances[instance_id].output
     assert output is not None and 'handled:' in output and 'maximum of 2 times' in output
@@ -286,6 +306,10 @@ def test_nested_plain_agent_in_inline_tool_replays_main_history(durable_worker: 
     with registered_agent(replacement, outer):
         replacement.orchestration_turn(instance_id)
     state = replacement.state(instance_id)
+    assert state.runtime_status == OrchestrationStatus.COMPLETED
+    assert replacement.activity_calls == []
+    assert replacement.timers == []
+    assert not replacement.activity_queue
     state.raise_if_failed()
     output = replacement.instances[instance_id].output
     assert output is not None and 'maximum of 2 times' in output
