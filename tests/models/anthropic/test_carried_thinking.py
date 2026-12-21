@@ -373,7 +373,7 @@ async def test_carried_thinking_accepted_after_late_tool_search_result_following
 ):
     """Anthropic answers a request whose late `tool_search_tool_result` follows text in its response."""
     agent = Agent(
-        anthropic_model(model_name, capture=True),
+        anthropic_model(model_name, capture=True, profile=ModelProfile(drops_carried_thinking=False)),
         capabilities=[ToolSearch(strategy='regex')],
         model_settings=model_settings,
     )
