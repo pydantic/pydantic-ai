@@ -15,7 +15,7 @@ from pydantic_ai.models import Model
 from pydantic_ai_pax.config import AccountSettings, Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import CONNECTIONS, COPILOT_ENV_TOKENS, LOGINS, hosted
-from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, parse_model, with_profile
+from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, connection_candidates, parse_model
 from pydantic_ai_pax.plugins import (
     ModelProvider,
     PluginLogin,
@@ -73,19 +73,15 @@ def _check_saved(store: SettingsStore, name: str) -> None:
 
 def _saved_api_key(store: SettingsStore, name: str) -> str | None:
     """The `/keys` entry saved for `name`, or for its plain `PROVIDER:NAME` on the default account it replaces."""
-    value = store.model_settings(name).get('api_key')
-    if isinstance(value, str):
-        return value
-    if parse_model(name).profile == DEFAULT:
-        plain = store.model_settings(base_model(name)).get('api_key')
-        return plain if isinstance(plain, str) else None
+    for candidate in connection_candidates(name)['api_key']:
+        if isinstance(value := store.model_settings(candidate).get('api_key'), str):
+            return value
     return None
 
 
 def _saved_base_url(store: SettingsStore, name: str) -> str | None:
     """The endpoint saved for `name`, or else for its pooled `PROVIDER@*:NAME` or plain `PROVIDER:NAME`."""
-    plain = base_model(name)
-    for candidate in dict.fromkeys((name, with_profile(plain, ALL), plain)):
+    for candidate in connection_candidates(name)['base_url']:
         if isinstance(value := store.model_settings(candidate).get('base_url'), str):
             return value
     return None
