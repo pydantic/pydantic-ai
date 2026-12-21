@@ -3056,6 +3056,17 @@ def test_legacy_model_label_edits_preserve_saved_overrides(tmp_path: Path) -> No
         'future_native': 'keep',
     }
     assert SettingsStore(path).model_settings('openai:deployment') == reopened.model_settings('openai:deployment')
+    # Downgrade direction: a labelled row's `display_name` never reaches a request, and a
+    # non-label edit preserves it (with the unknown future key) for an older build to read.
+    source.apply(rows['display_name'], 'Work')
+    requested = model_settings_from_json(store.model_settings('openai:deployment')).model_dump(exclude_none=True)
+    assert 'display_name' not in requested
+    assert requested['max_tokens'] == 128
+    source.apply(rows['max_tokens'], '256')
+    downgraded = SettingsStore(path).model_settings('openai:deployment')
+    assert downgraded['display_name'] == 'Work'
+    assert downgraded['future_native'] == 'keep'
+    assert downgraded['max_tokens'] == 256
 
 
 def test_settings_store_creates_owner_only_directory_and_database(

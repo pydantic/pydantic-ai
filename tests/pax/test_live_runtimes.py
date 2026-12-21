@@ -876,6 +876,21 @@ async def test_a_task_prompt_runs_as_its_session(tmp_path: Path, monkeypatch: py
     await owner.close('exit')
 
 
+async def test_live_runtimes_wire_each_contexts_model_contexts_to_the_others(tmp_path: Path) -> None:
+    """`LiveRuntimes.add` is the only production wiring of `model_contexts`: alone it is empty,
+    with a second shell each context sees only the other's."""
+    fleet = Fleet(tmp_path, builtin=())
+    first = fleet.build(fleet.folder('first'))
+    fleet.live.add(first)
+    assert first.context.model_contexts() == []
+    second = fleet.build(fleet.folder('second'))
+    fleet.live.add(second)
+    assert first.context.model_contexts() == [second.context]
+    assert second.context.model_contexts() == [first.context]
+    await first.close('exit')
+    await second.close('exit')
+
+
 async def test_run_web_starts_the_web_ui_as_its_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The startup `/web` runs as the launching session, as the same command typed there would.
 

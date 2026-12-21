@@ -1097,7 +1097,13 @@ the model when you leave settings.
 In `/model`, **Ctrl+E** opens an ordinary model's settings and **Ctrl+R** edits its
 display label. **Ctrl+Y** copies an ordinary model's saved settings to a new model
 under a new ID, then opens the copy's settings; the terminal picker only has this
-shortcut. These keys still edit and rename fallback chains on chain rows.
+shortcut. The copy keeps the source's display label and any inherited endpoint or
+API key. Pax refuses the duplicate, changing nothing, when the new ID would inherit
+a different endpoint or key, or when another model depending on the new ID — a
+saved chain member, a plugin pin in a `model` or `summarization_model` field or a
+delegate/sub-agent model dict, or another session's model — would change connection
+settings; set explicit connection settings first. Plugin pins in other shapes are
+not inventoried. These keys still edit and rename fallback chains on chain rows.
 **Display label** is cosmetic: menus show it alongside the provider-qualified ID,
 and requests keep using that ID. Clear or reset the label to show the ID alone.
 

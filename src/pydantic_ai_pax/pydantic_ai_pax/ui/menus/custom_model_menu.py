@@ -7,27 +7,8 @@ from pydantic import JsonValue
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.model_references import DISPLAY_NAME
-from pydantic_ai_pax.models.chains import PREFIX
-from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
-from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_id_problem
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
-
-
-def provider_problem(provider: str) -> str | None:
-    """Validate a provider/account prefix independently of the model ID."""
-    if (
-        not provider
-        or ':' in provider
-        or any(char.isspace() for char in provider)
-        or terminal_text(provider, keep='') != provider
-    ):
-        return 'Enter a provider prefix, without a colon, spaces, or control characters.'
-    try:
-        ref = parse_model(f'{provider}:model')
-    except ValueError as exc:
-        return str(exc)
-    return 'Use /model chains to create a fallback chain.' if ref.provider == PREFIX else None
+from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, new_model_id_problem, provider_problem
 
 
 async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, provider: str | None = None) -> str | None:
@@ -46,8 +27,8 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         raise ValueError(error)
 
     def problem(model_id: str) -> str | None:
-        return model_id_problem(
-            context.store, f'{provider}:{model_id}', model_id, validate=partial(context.validate, 'model')
+        return new_model_id_problem(
+            context.store, f'{provider}:{model_id}', validate=partial(context.validate, 'model')
         )
 
     note = ''

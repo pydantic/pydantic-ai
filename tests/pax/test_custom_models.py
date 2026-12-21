@@ -19,12 +19,13 @@ from pydantic_ai_pax.config.model_references import model_references
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.ui.menus import model_menu
-from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model, provider_problem
+from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.key_menu import ADD
 from pydantic_ai_pax.ui.menus.model_identity import (
+    display_label,
     display_label_problem,
-    model_label,
+    provider_problem,
 )
 from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, add_model
 from pydantic_ai_pax.ui.menus.model_picker import (
@@ -47,7 +48,7 @@ async def test_create_custom_model_and_select_without_command_syntax(tmp_path: P
     name = 'openai:my-deployment'
     assert context.settings.model == name
     assert name in SettingsStore(context.store.path).models()
-    assert model_label(context.store, name) == 'Work (openai:my-deployment)'
+    assert display_label(context.store, name) == 'Work (openai:my-deployment)'
     assert 'display_name' not in (context.model_settings(name) or {})
     assert await ModelResolver(console=QUIET, store=context.store).resolve(name) == name
     picker = build_model_picker(context)
@@ -96,7 +97,7 @@ async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path, lab
     assert not dialogs.unused
     assert name == 'openai@work:deployment:version@date'
     assert context.store.model_settings(name) == {}
-    assert model_label(context.store, name) == name
+    assert display_label(context.store, name) == name
 
 
 @pytest.mark.parametrize('provider', ['', 'openai:model', 'open ai', 'openai\x1b[0m', 'openai@Invalid', 'chain'])
@@ -136,7 +137,7 @@ async def test_terminal_custom_model_opens_settings_then_selects_it(
     }
     assert api_keys.load_keys()['WORK'].get_secret_value() == 'sk-custom-test'
     assert 'sk-custom-test' not in result
-    assert model_label(context.store, 'openai:old') == 'Work (openai:old)'
+    assert display_label(context.store, 'openai:old') == 'Work (openai:old)'
 
 
 async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(
@@ -300,7 +301,7 @@ def test_settings_menu_label_problem_and_clear(tmp_path: Path) -> None:
     rows = {row.key: row for row in source.rows()}
     assert source.apply(rows['display_name'], 'bad\nlabel').startswith('Use a single line')
     assert 'Saved display label' in source.apply(rows['display_name'], 'Work')
-    assert model_label(context.store, 'openai:old') == 'Work (openai:old)'
+    assert display_label(context.store, 'openai:old') == 'Work (openai:old)'
     source.apply(rows['display_name'], '')
     assert context.store.model_settings('openai:old') == {}
 

@@ -13,15 +13,14 @@ from termflow.tui.terminal import terminal_size
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES, request_overrides
-from pydantic_ai_pax.models.chains import PREFIX, chain_name
-from pydantic_ai_pax.models.profiles import parse_model
+from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_LABEL_ROW, model_id_problem, model_label
+from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_LABEL_ROW, display_label, new_model_id_problem
 from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -135,7 +134,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     protected = _protected_models(context)
 
     def row(name: str) -> MenuItem:
-        return MenuItem(f'{model_label(context.store, name)}{_status(context, name, protected)}', value=name)
+        return MenuItem(f'{display_label(context.store, name)}{_status(context, name, protected)}', value=name)
 
     items = [row(name) for name in names if chain_name(name) is None]
     items.append(MenuItem('Add a model...', value=ModelPickerAction.ADD))
@@ -363,15 +362,7 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
     from pydantic_ai_pax.ui.menus.model_menu import edit_model_settings
 
     def problem(text: str) -> str | None:
-        try:
-            ref = parse_model(text)
-        except ValueError as exc:
-            return str(exc)
-        if ref.provider == PREFIX:
-            return 'Name the copy as a model, not a fallback chain.'
-        if not ref.provider or not ref.name:
-            return 'Enter the full provider model ID, such as openai:my-deployment.'
-        return model_id_problem(context.store, text, text, validate=partial(context.validate, 'model'))
+        return new_model_id_problem(context.store, text, validate=partial(context.validate, 'model'))
 
     name = await TerminalDialogs(runners).text(
         title=f'Duplicate model - {request.name}',
@@ -447,7 +438,7 @@ class ModelsSource:
             chain = chain_name(name)
             return FieldRow(
                 key=name,
-                label=model_label(self._context.store, name),
+                label=display_label(self._context.store, name),
                 description='' if chain is None else ' '.join(chain_details(chains.get(chain))),
                 default='',
                 note=_status(self._context, name, protected).strip(' ()'),
@@ -532,7 +523,10 @@ async def remove_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
     protected = await to_thread.run_sync(_protected_models, context)
     name = await dialogs.choose(
         title='Remove a model',
-        options=[Option(value=name, label=name, description=protected.get(name, '')) for name in names],
+        options=[
+            Option(value=name, label=display_label(context.store, name), description=protected.get(name, ''))
+            for name in names
+        ],
         description='Removes a saved model or fallback chain and its settings.',
     )
     if name is None:

@@ -38,7 +38,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
-from pydantic_ai_pax.ui.menus.model_identity import model_label
+from pydantic_ai_pax.ui.menus.model_identity import display_label
 from pydantic_ai_pax.ui.menus.model_menu import (
     ModelMenu,
     ModelSettingsSource,
@@ -674,6 +674,18 @@ async def test_duplicate_refuses_when_another_sessions_model_would_change_endpoi
     await _duplicate_proxy_to_dest(context)
 
 
+async def test_duplicate_refuses_when_a_saved_chain_member_would_change_endpoint(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='team', models=['openai@work:dest', 'openai:backup'])
+    await _duplicate_proxy_to_dest(context)
+
+
+async def test_duplicate_refuses_when_a_saved_plugin_pin_would_change_endpoint(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_plugin(PluginSettings(id='advisor', factory='x:Plugin', settings={'model': 'openai@work:dest'}))
+    await _duplicate_proxy_to_dest(context)
+
+
 async def test_picker_settings_action_opens_the_editor(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:source')
@@ -852,7 +864,7 @@ async def test_ordinary_picker_actions_return_to_the_updated_model(tmp_path: Pat
     script = Script(lists=lists, choices=[], texts=[typed('Work')])
     assert 'Saved' in await model_command(context, [], console=QUIET, runners=script.runners)
     assert context.settings.model == old
-    assert model_label(context.store, context.settings.model).startswith('Work')
+    assert display_label(context.store, context.settings.model).startswith('Work')
 
 
 async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:

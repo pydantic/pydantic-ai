@@ -41,7 +41,7 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_LABEL_ROW, display_label_problem, model_label
+from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_LABEL_ROW, display_label, display_label_problem
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -82,7 +82,7 @@ class ModelSettingsSource:
     @property
     def title(self) -> str:
         """Menu title naming the model."""
-        return f'Settings - {model_label(self._store, self.model)}'
+        return f'Settings - {display_label(self._store, self.model)}'
 
     def rows(self) -> list[FieldRow]:
         """Every form field with its description and any fixed choices."""
@@ -303,7 +303,7 @@ class ModelMenu:
 
     def items(self) -> list[MenuItem]:
         """One row per model, marking the current one; a provider with no catalog models says so below the custom row."""
-        labels = {name: model_label(self.store, name) for name in self.store.models()}
+        labels = {name: display_label(self.store, name) for name in self.store.models()}
         return [
             MenuItem('Custom model...', value=_AddModel.CUSTOM),
             *[
@@ -597,7 +597,7 @@ async def _pick_catalog_model(menu: ModelMenu, dialogs: Dialogs, provider: str) 
         options=[
             Option(
                 value=model.name,
-                label=model.name,
+                label=display_label(menu.store, model.name),
                 description=' · '.join(fact for fact in (model.label, _tokens(model.context_window)) if fact),
             )
             for model in menu.models
@@ -707,7 +707,7 @@ def build_model_settings_picker(*, context: CommandContext, current: str | None)
         MenuBuilder('Model Settings - Select a Model')
         .style(markdown_style())
         .items(
-            [MenuItem(model_label(context.store, name), value=name) for name in names]
+            [MenuItem(display_label(context.store, name), value=name) for name in names]
             or [MenuItem('No models added. Use /model add first.', disabled=True)]
         )
         .list_width(40)
@@ -730,7 +730,7 @@ def model_settings_summary(*, store: SettingsStore, model: str, settings_as: str
     saved = store.model_settings(model)
     values = {**model_defaults(model=settings_as or model, saved=saved), **chosen_codex_speed(saved)}
     # Never empty: every model has at least Pax's prompt caching default.
-    lines = [model_label(store, model), '', 'Configured settings:']
+    lines = [display_label(store, model), '', 'Configured settings:']
     lines.extend(f'{setting_label(key)}: {shown(value)}' for key, value in request_overrides(values).items())
     return '\n'.join(lines)
 
