@@ -1487,7 +1487,12 @@ class TestDurableSleep:
         ],
     )
     async def test_a_suspending_attempt_is_not_an_error(
-        self, absurd: AsyncAbsurd, capfire: CaptureLogfire, version: int, status: StatusCode
+        self,
+        absurd: AsyncAbsurd,
+        capfire: CaptureLogfire,
+        monkeypatch: pytest.MonkeyPatch,
+        version: int,
+        status: StatusCode,
     ) -> None:
         """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
 
@@ -1506,10 +1511,9 @@ class TestDurableSleep:
         @agent.tool_plain(durable=False)
         async def wait_once() -> str:
             await engine.durable_sleep(1)
-            # The sleep suspends before this returns.
-            return 'awake'  # pragma: no cover
+            return 'awake'
 
-        async with running_task_context(absurd):
+        async with running_task_context(absurd) as ctx:
             with pytest.raises(SuspendTask):
                 await agent.run('go')
 
@@ -1525,6 +1529,27 @@ class TestDurableSleep:
         )
         assert tool_span.status.status_code is status
         assert run_span.status.status_code is status
+        assert not any(e.name == 'exception' for e in tool_span.events)
+        assert not any(e.name == 'exception' for e in run_span.events)
+
+        capfire.exporter.clear()
+        later = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: later)
+        async with wake_sleeping_task(absurd, ctx.task_id, later):
+            await agent.run('go')
+
+        spans = capfire.exporter.exported_spans
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        run_span_id = run_span.context.span_id if run_span.context is not None else None
+        tool_span = next(
+            s
+            for s in spans
+            if s.name.startswith(('execute_tool', 'running tool'))
+            and s.parent is not None
+            and s.parent.span_id == run_span_id
+        )
+        assert tool_span.status.status_code is StatusCode.UNSET
+        assert run_span.status.status_code is StatusCode.UNSET
         assert not any(e.name == 'exception' for e in tool_span.events)
         assert not any(e.name == 'exception' for e in run_span.events)
 

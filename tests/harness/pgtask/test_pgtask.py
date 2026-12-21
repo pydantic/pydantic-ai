@@ -1457,10 +1457,25 @@ class TestDurableSleep:
             return 'awake'
 
         suspended: list[tuple[StatusCode, StatusCode]] = []
+        resumed: list[tuple[StatusCode, StatusCode]] = []
 
         async def body(attempt: int) -> None:
             if attempt == 2:
                 await agent.run('hi')
+                spans = capfire.exporter.exported_spans
+                run_spans = [s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None]
+                run_span = run_spans[-1]
+                run_span_id = run_span.context.span_id if run_span.context is not None else None
+                tool_span = [
+                    s
+                    for s in spans
+                    if s.name.startswith(('execute_tool', 'running tool'))
+                    and s.parent is not None
+                    and s.parent.span_id == run_span_id
+                ][-1]
+                assert not any(e.name == 'exception' for e in tool_span.events)
+                assert not any(e.name == 'exception' for e in run_span.events)
+                resumed.append((tool_span.status.status_code, run_span.status.status_code))
                 return
             try:
                 await agent.run('hi')
@@ -1485,6 +1500,7 @@ class TestDurableSleep:
         await run_in_task(pgtask_db, body, attempts=2)
 
         assert suspended == [(status, status)]
+        assert resumed == [(StatusCode.UNSET, StatusCode.UNSET)]
 
     async def test_wait_suspends_the_task_and_recovery_does_not_wait_again(self, pgtask_db: PGTaskDatabase) -> None:
         """Each wait between polls of a background job is a pgtask sleep, which suspends the task and keeps the job.

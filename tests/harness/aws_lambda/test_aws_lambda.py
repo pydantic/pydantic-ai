@@ -2081,8 +2081,7 @@ class TestReplayTelemetry:
         @agent.tool_plain(durable=False)
         async def wait_once() -> str:
             await engine.durable_sleep(1)
-            # The sleep suspends before this returns.
-            return 'awake'  # pragma: no cover
+            return 'awake'
 
         first = FakeDurableContext()
         with pytest.raises(SuspendExecution):
@@ -2099,6 +2098,26 @@ class TestReplayTelemetry:
             and s.parent.span_id == run_span_id
         )
         assert tool_span.status.status_code is tool_status
+        assert run_span.status.status_code is StatusCode.UNSET
+        assert not any(e.name == 'exception' for e in tool_span.events)
+        assert not any(e.name == 'exception' for e in run_span.events)
+
+        capfire.exporter.clear()
+        first.elapse_waits()
+        resumed = FakeDurableContext(journal=first.operations)
+        run_durable(lambda: agent.run('go'), context=resumed)
+
+        spans = capfire.exporter.exported_spans
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        run_span_id = run_span.context.span_id if run_span.context is not None else None
+        tool_span = next(
+            s
+            for s in spans
+            if s.name.startswith(('execute_tool', 'running tool'))
+            and s.parent is not None
+            and s.parent.span_id == run_span_id
+        )
+        assert tool_span.status.status_code is StatusCode.UNSET
         assert run_span.status.status_code is StatusCode.UNSET
         assert not any(e.name == 'exception' for e in tool_span.events)
         assert not any(e.name == 'exception' for e in run_span.events)
