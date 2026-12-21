@@ -1099,7 +1099,9 @@ display label. **Ctrl+Y** copies an ordinary model's saved settings to a new mod
 under a new ID, then opens the copy's settings; the terminal picker only has this
 shortcut. The copy keeps the source's display label and any inherited endpoint or
 API key. Pax refuses the duplicate, changing nothing, when the new ID would inherit
-a different endpoint or key, or when another model depending on the new ID (a
+a different endpoint or key, when the copy would pin its API key on a pooled (`@*`)
+name or a provider that takes no key from `/model settings`, or when another model
+depending on the new ID (a
 saved chain member, a plugin pin in a `model` or `summarization_model` field or a
 delegate/sub-agent model dict, or another session's model) would change connection
 settings; set explicit connection settings first. Plugin pins in other shapes are

@@ -737,6 +737,31 @@ async def test_picker_settings_action_opens_the_editor(tmp_path: Path) -> None:
     assert context.store.model_settings('openai:source') == {'max_tokens': 128}
 
 
+def test_duplicate_refuses_to_pin_a_key_on_a_pooled_copy(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:src', settings={'api_key': 'WORK'})
+    with pytest.raises(ValueError, match='takes no API key'):
+        context.store.duplicate_model(source='openai:src', name='openai@*:copy', live_models=())
+    assert 'openai@*:copy' not in context.store.models()
+    assert context.store.model_settings('openai@*:copy') == {}
+
+
+def test_duplicate_refuses_to_pin_a_key_on_a_provider_that_takes_none(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:src', settings={'api_key': 'WORK'})
+    with pytest.raises(ValueError, match='takes no API key'):
+        context.store.duplicate_model(source='openai:src', name='github-copilot:copy', live_models=())
+    assert 'github-copilot:copy' not in context.store.models()
+    assert context.store.model_settings('github-copilot:copy') == {}
+
+
+def test_duplicate_to_a_pooled_name_without_a_key_succeeds(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:src', settings={'max_tokens': 64})
+    context.store.duplicate_model(source='openai:src', name='openai@*:copy', live_models=())
+    assert context.store.model_settings('openai@*:copy') == {'max_tokens': 64}
+
+
 async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     # The source is the current, delete-protected model; copying it is still allowed.
