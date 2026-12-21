@@ -128,6 +128,15 @@ class FunctionSchema:
     """
     gated_secret_kwargs: bool = False
     """Whether the arguments `**kwargs` takes are among `gated_secret_parameters`."""
+    replay_dumped_parameters: frozenset[str] = frozenset()
+    """The gated parameters found a secret serializer for without descending labelled-union tuples.
+
+    A search built before labelled unions were followed found those, so it dumped them with their secrets
+    revealed as raw bytes. With the replay gate off, those parameters dump that way again, while the other
+    gated parameters, which it never dumped, keep their validated value.
+    """
+    replay_dumped_kwargs: bool = False
+    """Whether the arguments `**kwargs` takes are among `replay_dumped_parameters`."""
     computed_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
     """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
     computed_kwargs_serializer: SchemaSerializer | None = None
@@ -293,6 +302,7 @@ class FunctionSchema:
             bytes_mode = self.secret_bytes_modes.get(name)
             mask_bytes = name in self.secret_masked_parameters
             gated = name in self.gated_secret_parameters
+            replay_dumped = name in self.replay_dumped_parameters
         else:
             bytes_mode = self.secret_bytes_kwargs_mode
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
@@ -300,7 +310,8 @@ class FunctionSchema:
             moves_secrets = self.secret_moving_kwargs
             mask_bytes = self.secret_masked_kwargs
             gated = self.gated_secret_kwargs
-        if gated and not gate_secret_dumps:
+            replay_dumped = self.replay_dumped_kwargs
+        if gated and not gate_secret_dumps and not replay_dumped:
             if secret_serializer is not None:
                 masked.append(name)
             return value
@@ -320,8 +331,8 @@ class FunctionSchema:
                 name,
                 masked,
                 by_position=not moves_secrets,
-                bytes_mode=bytes_mode or 'utf8',
-                mask_bytes_secrets=mask_bytes,
+                bytes_mode=('utf8' if gated and not gate_secret_dumps else bytes_mode) or 'utf8',
+                mask_bytes_secrets=mask_bytes and (not gated or gate_secret_dumps),
             )
         if not round_trip and json_serializer is not None:
             plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
@@ -545,14 +556,16 @@ def function_schema(
         secret_moving_parameters,
         secret_moving_kwargs,
     )
-    gated_secret_parameters, gated_secret_kwargs = _gated_secret_parameters(
-        arguments,
-        labelled_union_secret_parameters,
-        labelled_union_secret_kwargs,
-        secret_bytes_modes,
-        secret_bytes_kwargs_mode,
-        secret_masked_parameters,
-        secret_masked_kwargs,
+    gated_secret_parameters, gated_secret_kwargs, replay_dumped_parameters, replay_dumped_kwargs = (
+        _gated_secret_parameters(
+            arguments,
+            labelled_union_secret_parameters,
+            labelled_union_secret_kwargs,
+            secret_bytes_modes,
+            secret_bytes_kwargs_mode,
+            secret_masked_parameters,
+            secret_masked_kwargs,
+        )
     )
 
     return FunctionSchema(
@@ -583,6 +596,8 @@ def function_schema(
         secret_masked_kwargs=secret_masked_kwargs,
         gated_secret_parameters=gated_secret_parameters,
         gated_secret_kwargs=gated_secret_kwargs,
+        replay_dumped_parameters=replay_dumped_parameters,
+        replay_dumped_kwargs=replay_dumped_kwargs,
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
         computed_field_names=_computed_field_names(arguments),
@@ -883,6 +898,9 @@ class _SecretBytesCollect:
 
     modes: set[_BytesMode] = field(default_factory=set[_BytesMode])
     union_disagrees: bool = False
+    labelled_union_disagrees: bool = False
+    bytes_outside_labelled_union: bool = False
+    in_labelled_union: bool = False
 
 
 def _secret_bytes_mode(
@@ -952,7 +970,7 @@ def _gated_secret_parameters(
     secret_bytes_kwargs_mode: _BytesMode | None,
     secret_masked_parameters: frozenset[str],
     secret_masked_kwargs: bool,
-) -> tuple[frozenset[str], bool]:
+) -> tuple[frozenset[str], bool, frozenset[str], bool]:
     """The parameters whose dump changed where unions were followed for secret bytes, and for `**kwargs`.
 
     A union or definition reference decided no secret bytes mode before, so a parameter whose encoding one now
@@ -978,7 +996,25 @@ def _gated_secret_parameters(
             and _contains_schema(arguments.kwargs, _is_union_or_definition_ref, arguments.definitions_by_ref, set())
         )
     )
-    return parameters, kwargs
+    replay_dumped = frozenset(
+        name
+        for name in parameters
+        if _contains_schema(
+            arguments.parameters[name],
+            _is_secret_schema,
+            arguments.definitions_by_ref,
+            set(),
+            descend_tuples=False,
+        )
+    )
+    replay_dumped_kwargs = bool(
+        kwargs
+        and arguments.kwargs is not None
+        and _contains_schema(
+            arguments.kwargs, _is_secret_schema, arguments.definitions_by_ref, set(), descend_tuples=False
+        )
+    )
+    return parameters, kwargs, replay_dumped, replay_dumped_kwargs
 
 
 def _is_union_or_definition_ref(node: Mapping[str, Any]) -> bool:
@@ -997,16 +1033,27 @@ def _labelled_union_secret_parameters(
     secret_parameter_serializers: Collection[str],
     has_secret_kwargs_serializer: bool,
 ) -> tuple[frozenset[str], bool]:
-    """The secret parameters whose schemas hold a secret inside a labelled-union choice, and for `**kwargs`."""
+    """The secret parameters whose schemas hold a secret inside a labelled-union choice, and for `**kwargs`.
+
+    A labelled union holding no secret does not count: its presence alone changed no dump.
+    """
+
+    def is_labelled_union_with_secret(node: Mapping[str, Any]) -> bool:
+        return _is_labelled_union(node) and _contains_schema(
+            node, _is_secret_schema, arguments.definitions_by_ref, set()
+        )
+
     parameters = frozenset(
         name
         for name in secret_parameter_serializers
-        if _contains_schema(arguments.parameters[name], _is_labelled_union, arguments.definitions_by_ref, set())
+        if _contains_schema(
+            arguments.parameters[name], is_labelled_union_with_secret, arguments.definitions_by_ref, set()
+        )
     )
     kwargs = (
         arguments.kwargs is not None
         and has_secret_kwargs_serializer
-        and _contains_schema(arguments.kwargs, _is_labelled_union, arguments.definitions_by_ref, set())
+        and _contains_schema(arguments.kwargs, is_labelled_union_with_secret, arguments.definitions_by_ref, set())
     )
     return parameters, kwargs
 
@@ -1016,14 +1063,15 @@ def _secret_bytes_masked(schema: core_schema.CoreSchema, definitions: dict[str, 
 
     No single encoding revalidates under every choice, so sending the bytes encoded any one way would corrupt
     them under another. A plain union's choices disagreeing keeps its bytes as they are, as before: masking them
-    would take a secret such calls send today, where the validated choice reads them as sent. Where the schema
-    isn't followed at all, the bytes likewise keep going as they are.
+    would take a secret such calls send today, where the validated choice reads them as sent. Bytes outside every
+    labelled union likewise keep going as they are. Where the schema isn't followed at all, the bytes likewise
+    keep going as they are.
     """
     collected = _SecretBytesCollect()
     return (
         _collect_secret_bytes_modes(schema, 'utf8', collected, definitions, set())
-        and collected.union_disagrees
-        and _contains_schema(schema, _is_labelled_union, definitions, set())
+        and collected.labelled_union_disagrees
+        and not collected.bytes_outside_labelled_union
     )
 
 
@@ -1070,8 +1118,8 @@ def _is_secret_function(function: Any) -> bool:
     return getattr(function, '__qualname__', '').startswith('Secret.__get_pydantic_core_schema__')
 
 
-def _add_secret_bytes_mode(schema: Mapping[str, Any], mode: _BytesMode, modes: set[_BytesMode]) -> bool:
-    """Add `mode` to `modes` if the secret `schema` reads bytes. `False` if it isn't a stock secret of one type.
+def _add_secret_bytes_mode(schema: Mapping[str, Any], mode: _BytesMode, collected: _SecretBytesCollect) -> bool:
+    """Add `mode` if the secret `schema` reads bytes. `False` if it isn't a stock secret of one type.
 
     A secret that also reads text, like `Secret[str | bytes]`, may take a JSON string as text, not as bytes.
     """
@@ -1079,7 +1127,9 @@ def _add_secret_bytes_mode(schema: Mapping[str, Any], mode: _BytesMode, modes: s
     if leaves is None or ('bytes' in leaves and len(leaves) > 1):
         return False
     if 'bytes' in leaves:
-        modes.add(mode)
+        collected.modes.add(mode)
+        if not collected.in_labelled_union:
+            collected.bytes_outside_labelled_union = True
     return True
 
 
@@ -1096,7 +1146,7 @@ def _collect_secret_bytes_modes(
     union choices contribute different single modes, which no one encoding revalidates under.
     """
     if _is_secret_schema(schema):
-        return _add_secret_bytes_mode(schema, mode, collected.modes)
+        return _add_secret_bytes_mode(schema, mode, collected)
     if schema.get('type') in _PLAIN_SCHEMA_TYPES:
         return True
     if (choice := _collect_choice_secret_bytes_modes(schema, mode, collected, definitions, seen)) is not None:
@@ -1147,20 +1197,40 @@ def _collect_choice_secret_bytes_modes(
     if schema.get('type') == 'definition-ref':
         return _collect_definition_secret_bytes_modes(schema, collected, definitions, seen)
     if schema.get('type') == 'union':
-        choice_modes: list[set[_BytesMode]] = []
-        for choice in schema['choices']:
-            child = _SecretBytesCollect()
-            if not _collect_secret_bytes_modes(
-                choice[0] if is_tuple(choice) else choice, mode, child, definitions, seen
-            ):
-                return False
-            collected.modes |= child.modes
-            collected.union_disagrees = collected.union_disagrees or child.union_disagrees
-            choice_modes.append(child.modes)
-        if len({next(iter(child_modes)) for child_modes in choice_modes if len(child_modes) == 1}) > 1:
-            collected.union_disagrees = True
-        return True
+        return _collect_union_secret_bytes_modes(schema, mode, collected, definitions, seen)
     return None
+
+
+def _collect_union_secret_bytes_modes(
+    schema: Mapping[str, Any],
+    mode: _BytesMode,
+    collected: _SecretBytesCollect,
+    definitions: Mapping[str, Any],
+    seen: set[str],
+) -> bool:
+    """Collect modes under a union's choices, marking disagreement where single-mode choices differ."""
+    labelled = any(is_tuple(choice) for choice in schema['choices'])
+    was_in_labelled_union = collected.in_labelled_union
+    if labelled:
+        collected.in_labelled_union = True
+    choice_modes: list[set[_BytesMode]] = []
+    for choice in schema['choices']:
+        child = _SecretBytesCollect(in_labelled_union=collected.in_labelled_union)
+        if not _collect_secret_bytes_modes(choice[0] if is_tuple(choice) else choice, mode, child, definitions, seen):
+            return False
+        collected.modes |= child.modes
+        collected.union_disagrees = collected.union_disagrees or child.union_disagrees
+        collected.labelled_union_disagrees = collected.labelled_union_disagrees or child.labelled_union_disagrees
+        collected.bytes_outside_labelled_union = (
+            collected.bytes_outside_labelled_union or child.bytes_outside_labelled_union
+        )
+        choice_modes.append(child.modes)
+    collected.in_labelled_union = was_in_labelled_union
+    if len({next(iter(child_modes)) for child_modes in choice_modes if len(child_modes) == 1}) > 1:
+        collected.union_disagrees = True
+        if labelled:
+            collected.labelled_union_disagrees = True
+    return True
 
 
 def _bytes_mode_children(schema: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
@@ -1356,21 +1426,28 @@ def _serializer(
 
 
 def _contains_schema(
-    schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
+    schema: Any,
+    matches: Callable[[dict[str, Any]], bool],
+    definitions: dict[str, Any],
+    seen: set[str],
+    descend_tuples: bool = True,
 ) -> bool:
-    """Whether `schema` validates a value with a schema that `matches` anywhere, including in the `definitions`."""
-    # A labelled union's `choices` are `(schema, label)` tuples, so a tuple is descended like a list.
-    if is_list(schema) or is_tuple(schema):
-        return any(_contains_schema(item, matches, definitions, seen) for item in schema)
+    """Whether `schema` validates a value with a schema that `matches` anywhere, including in the `definitions`.
+
+    A labelled union's `choices` are `(schema, label)` tuples, so a tuple is descended like a list, unless
+    `descend_tuples` is off, as a search built before labelled unions were followed runs.
+    """
+    if is_list(schema) or (descend_tuples and is_tuple(schema)):
+        return any(_contains_schema(item, matches, definitions, seen, descend_tuples=descend_tuples) for item in schema)
     if not is_str_dict(schema):
         return False
     if matches(schema):
         return True
     if schema.get('type') == 'definition-ref' and (ref := schema['schema_ref']) not in seen:
         seen.add(ref)
-        return _contains_schema(definitions.get(ref), matches, definitions, seen)
+        return _contains_schema(definitions.get(ref), matches, definitions, seen, descend_tuples=descend_tuples)
     return any(
-        _contains_schema(value, matches, definitions, seen)
+        _contains_schema(value, matches, definitions, seen, descend_tuples=descend_tuples)
         for key, value in schema.items()
         if key not in _NON_SCHEMA_KEYS
     )

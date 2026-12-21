@@ -2782,22 +2782,26 @@ async def test_dump_json_function_args_gate_off_keeps_labelled_kwargs_undumped()
     assert gated_on['choice']['key'] == b'text'
 
 
-async def test_dump_json_function_args_gate_off_keeps_a_plain_union_parameter_undumped():
-    """With the replay gate off, a plain-union parameter whose encoding a union now decides is undumped.
+async def test_dump_json_function_args_gate_off_dumps_a_plain_union_parameter_as_before():
+    """With the replay gate off, a plain-union parameter whose encoding a union now decides dumps as main did.
 
-    Before unions were followed for secret bytes, such a parameter sent its bytes raw, so a run recorded then
-    replays with the validated value where the gate is off and with the encoded bytes where it is on. Not a
-    VCR test: no model request is involved.
+    Before unions were followed for secret bytes, such a parameter sent its bytes raw, so a gated-off replay
+    dumps those raw bytes and a gated-on run dumps the encoded bytes. Not a VCR test: no model request is
+    involved.
     """
     toolset = FunctionToolset[None]([store_plain_b64])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))['store_plain_b64']
-    assert 'item' in toolset.tools['store_plain_b64'].function_schema.gated_secret_parameters
+    function_schema = toolset.tools['store_plain_b64'].function_schema
+    assert 'item' in function_schema.gated_secret_parameters
+    assert 'item' in function_schema.replay_dumped_parameters
     validated = tool.args_validator.validate_python({'item': {'kind': 'b', 'key': b'text'}})
 
-    with pytest.warns(UserWarning, match='`item`'):
+    # Main found a serializer here and dumped the raw bytes, so the gated-off dump is that dump, with no warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
         gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
-    assert gated_off['item'] is validated['item']
+    assert gated_off == {'item': {'kind': 'b', 'key': b'text'}}
 
     gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=True)
     assert gated_on == {'item': {'kind': 'b', 'key': 'dGV4dA=='}}
@@ -2825,28 +2829,124 @@ async def test_dump_json_function_args_gate_off_keeps_a_labelled_disagreeing_par
     assert gated_on['item'] == {'kind': 'b', 'key': '**********'}
 
 
+class Circle(TypedDict):
+    kind: Literal['circle']
+
+
+class Square(TypedDict):
+    kind: Literal['square']
+
+
+def ordinary_secret_beside_labelled_union(
+    token: SecretStr, shape: Annotated[Circle, Tag('c')] | Annotated[Square, Tag('s')]
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_does_not_gate_an_ordinary_secret_beside_an_unrelated_labelled_union():
+    """A labelled union holding no secret does not gate the ordinary secret beside it.
+
+    Its dump did not change, since a serializer was already found for the ordinary secret. Not a VCR test: no
+    model request is involved.
+    """
+    toolset = FunctionToolset[None]([ordinary_secret_beside_labelled_union])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['ordinary_secret_beside_labelled_union']
+    assert toolset.tools['ordinary_secret_beside_labelled_union'].function_schema.gated_secret_parameters == frozenset()
+    validated = tool.args_validator.validate_python({'token': SecretStr('text'), 'shape': {'kind': 'circle'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'token': 'text', 'shape': {'kind': 'circle'}}
+
+
+class BytesBesideDisagreeingLabelled(TypedDict):
+    c: SecretBytes
+    item: Annotated[Utf8LabelledA, Tag('a')] | Annotated[HexLabelledB, Tag('b')]
+
+
+def store_bytes_beside_disagreeing_labelled(cfg: BytesBesideDisagreeingLabelled) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_does_not_mask_plain_bytes_beside_a_disagreeing_labelled_union():
+    """Plain secret bytes beside a disagreeing labelled union are not masked with it.
+
+    Masking covers only bytes under a labelled union; the plain field's bytes are outside every one, so the
+    parameter decides no mask and sends its bytes as they are. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([store_bytes_beside_disagreeing_labelled])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['store_bytes_beside_disagreeing_labelled']
+    assert (
+        toolset.tools['store_bytes_beside_disagreeing_labelled'].function_schema.secret_masked_parameters == frozenset()
+    )
+    validated = tool.args_validator.validate_python({'cfg': {'c': b'text', 'item': {'kind': 'b', 'key': b'text'}}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'cfg': {'c': b'text', 'item': {'kind': 'b', 'key': b'text'}}}
+
+
+def store_plain_b64_in_kwargs(**items: B64LabelledA | B64LabelledB) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_gate_off_keeps_a_plain_union_kwargs_dump_as_main_did():
+    """A `**kwargs` encoding a plain union decides is gated and dumps as main did where the gate is off.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([store_plain_b64_in_kwargs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['store_plain_b64_in_kwargs']
+    function_schema = toolset.tools['store_plain_b64_in_kwargs'].function_schema
+    assert function_schema.secret_bytes_kwargs_mode == 'base64'
+    assert function_schema.gated_secret_kwargs is True
+    assert function_schema.replay_dumped_kwargs is True
+    validated = tool.args_validator.validate_python({'item': {'kind': 'b', 'key': b'text'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
+    assert gated_off == {'item': {'kind': 'b', 'key': b'text'}}
+
+    gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=True)
+    assert gated_on == {'item': {'kind': 'b', 'key': 'dGV4dA=='}}
+
+
 def store_b64_twice(first: B64LabelledA, second: B64LabelledA) -> str:
     return 'ok'  # pragma: no cover
 
 
-async def test_dump_json_function_args_gate_off_keeps_a_definition_ref_parameter_undumped():
-    """With the replay gate off, a parameter whose encoding a definition reference decides is undumped.
+async def test_dump_json_function_args_gate_off_dumps_a_definition_ref_parameter_as_before():
+    """With the replay gate off, a parameter whose encoding a definition reference decides dumps as main did.
 
-    Before definitions were followed for secret bytes, such a parameter sent its bytes raw. Not a VCR test: no
-    model request is involved.
+    Before definitions were followed for secret bytes, such a parameter sent its bytes raw, so a gated-off
+    replay dumps those raw bytes. Not a VCR test: no model request is involved.
     """
     toolset = FunctionToolset[None]([store_b64_twice])
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     tool = (await toolset.get_tools(ctx))['store_b64_twice']
-    assert toolset.tools['store_b64_twice'].function_schema.gated_secret_parameters == frozenset({'first', 'second'})
+    function_schema = toolset.tools['store_b64_twice'].function_schema
+    assert function_schema.gated_secret_parameters == frozenset({'first', 'second'})
+    assert function_schema.replay_dumped_parameters == frozenset({'first', 'second'})
     validated = tool.args_validator.validate_python(
         {'first': {'kind': 'a', 'key': b'text'}, 'second': {'kind': 'a', 'key': b'text'}}
     )
 
-    with pytest.warns(UserWarning, match='`first`'):
+    # Main followed the definition references and dumped the raw bytes, so the gated-off dump is that dump.
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
         gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=False)
-    assert gated_off['first'] is validated['first']
-    assert gated_off['second'] is validated['second']
+    assert gated_off == {
+        'first': {'kind': 'a', 'key': b'text'},
+        'second': {'kind': 'a', 'key': b'text'},
+    }
 
     gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_secret_dumps=True)
     assert gated_on == {

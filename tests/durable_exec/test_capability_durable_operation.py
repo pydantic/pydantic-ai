@@ -20,10 +20,11 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict, cast
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic import SecretStr, Tag
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
@@ -4298,6 +4299,31 @@ class AddsWrapperTool(AbstractCapability[None]):
         return CombinedToolset([toolset, added])
 
 
+class LabelledSecretA(TypedDict):
+    kind: Literal['a']
+    key: SecretStr
+
+
+class LabelledSecretB(TypedDict):
+    kind: Literal['b']
+    key: SecretStr
+
+
+def _adds_gated_wrapper_tool(
+    choice: Annotated[LabelledSecretA, Tag('a')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+class AddsGatedWrapperTool(AddsWrapperTool):
+    """Adds a gated labelled-union secret tool next to the agent's in `get_wrapper_toolset`."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        added = FunctionToolset([Tool(_adds_gated_wrapper_tool, name=self.tool_name)], id=self.toolset_id)
+        return CombinedToolset([toolset, added])
+
+
 class OutermostAddsWrapperTool(AddsWrapperTool):
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
@@ -4363,6 +4389,28 @@ async def test_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
             'wrapper_leaves__model.request',
         ]
     )
+
+
+def test_gated_tool_in_a_wrapper_toolset_leaf_needs_the_replay_patch_at_run_start() -> None:
+    """The run-start patch ask sees gated tools in leaves a capability's wrapper adds, not only the agent's own.
+
+    Those leaves are registered in `_toolsets_by_id` at setup, which is what the shared dispatch calls, so a
+    gated tool there must be asked about before the run can suspend.
+    """
+    from pydantic_ai.durable_exec._base import UNION_SECRET_DUMP_PATCH
+
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    gated = WrapperLeafRecordingDurability.from_agent(
+        _wrapper_tool_agent(AddsGatedWrapperTool(), WrapperLeafRecordingDurability())
+    )
+    assert gated is not None
+    assert gated._needs_replay_patch(ctx, UNION_SECRET_DUMP_PATCH) is True  # pyright: ignore[reportPrivateUsage]
+
+    ungated = WrapperLeafRecordingDurability.from_agent(
+        _wrapper_tool_agent(AddsWrapperTool(), WrapperLeafRecordingDurability())
+    )
+    assert ungated is not None
+    assert ungated._needs_replay_patch(ctx, UNION_SECRET_DUMP_PATCH) is False  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(

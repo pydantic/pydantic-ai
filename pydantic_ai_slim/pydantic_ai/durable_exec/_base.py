@@ -1450,6 +1450,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
         for toolset in self._agent.toolsets:
             toolset.apply(visit)
+        for registered in self._toolsets_by_id.values():
+            visit(registered.wrapped)
         return found
 
     @classmethod
