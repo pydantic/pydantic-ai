@@ -6,7 +6,7 @@ Read this before changing anything under `realtime/`, `AgentRealtime` in `agent/
 [docs/realtime/](../../../docs/realtime/), and [docs/realtime/AGENTS.md](../../../docs/realtime/AGENTS.md)
 has the rules for those pages. The [models/ guidelines](../models/AGENTS.md) apply in spirit throughout.
 
-last checked: 2026-12-11 @ b589712f0b68b3cce03d367aa9c174582786ace5
+last checked: 2026-12-21 @ 0d0c41220fddad8ba905a91e722a698108c17cea
 
 ## What the area is for
 
@@ -63,6 +63,14 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
 - Seeded `message_history` is trusted input. An application that takes it from a client runs `sanitize_messages`
   first (#9692). History processors that run over the seed are no substitute for that.
 - Durable workflow code refuses a session, because a live connection can't be recorded or replayed (#14526).
+- The context values the session's `wrap_run` and `before_run` set, and the current run context, are applied around
+  each event the session handles, so its hooks and tools see them as a step of a standard run does (#18137).
+- Content a capability's tool adds to its result (`ToolReturn.content`) is held to that capability's authority ceiling
+  through `tool_user_parts`, in history and on the wire, as in a standard run (#18376).
+- A session can't offer tool definitions a capability lowered below `'operator'` with `with_authority()`, since a
+  standard run offers them through a gate tool whose catalog a session has no channel for (#14458). The session
+  refuses them when it opens, and `load_capability` refuses a load that would add one, answering the load as a failed
+  call (#18471).
 
 ### History
 
@@ -80,6 +88,12 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
   what the model was told mid-call (changed instructions, revealed tools) is recorded where it was sent (#11930,
   #12440). State a connection keeps only in memory, such as a resumption handle or held audio, may improve a
   reconnect, but must not be the only copy of something the model was told.
+- A seeded `CompactionPart` summary is sent as data from the summarizing model, with the note a standard request gives
+  it, and a truncation marker with its own note, through the shared `_utils.py` seeding (#18810).
+- Draining queued messages takes each one off the queue only as its own send is attempted, so a failed send leaves the
+  ones after it queued, for the application to dequeue or a later drain to deliver (#18902).
+- The session span's `pydantic_ai.new_message_index` counts `pydantic_ai.all_messages` entries, as the run span's
+  does; the result's `new_message_index` counts `ModelMessage`s (#15049).
 
 ### Responses, turns and waits
 
@@ -108,6 +122,8 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
   `FunctionToolResultEvent` is emitted, no generic failure is sent in its place, the connection is told the call is
   unanswered, and the error is raised to the application (#17515). A reveal the session refuses, and content a
   connection refuses on a live link, still fail the call.
+- The failed return recorded for an approved tool that raised keeps `answered_by`, naming who answered its
+  deferral (#18921).
 - `ToolCallsAbandoned` (the model moved on, the tool keeps running) and `ToolCallCancelled` (the tool is stopped)
   are different events (#10793).
 - Changed instructions and revealed tools go out ahead of the result that asks for the next response.
@@ -123,6 +139,10 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
 - Connect and handshake failures become `ModelAPIError` / `ModelHTTPError`. A recoverable error in a session becomes
   `RealtimeSessionErrorEvent` and leaves the session usable. A failed send raises `RealtimeError`, never a raw SDK or
   `websockets` exception.
+- Every WebSocket dial goes through `_websocket.RealtimeConnect`, which refuses a redirect to another scheme, host or
+  port, never `websockets.connect` directly (#18176).
+- A connection advertises `model_request_parameters.declared_function_tools`, never `function_tools`, so tools that
+  are withheld or offered through history don't reach the provider from a direct `connect()` (#19001).
 - On the OpenAI-protocol providers, GPT-Live and ElevenLabs Agents, a frame that can't be parsed is reported as a
   recoverable error, and still ends the response it would have ended (#9393, #10511, #13611, #13701).
 
@@ -138,7 +158,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - **An extra reply**, because a response was requested twice, so the model repeats an action: #8765, #9070, #15555.
 - **State lost across a reconnect**: queued messages (#11678), lost calls (#8763, #11680), microphone audio (#8806),
   typed turns (#9421).
-- **History that disagrees with the provider after a failed send**: #8747, #10058, #10652, #10722.
+- **History that disagrees with the provider after a failed send**: #8747, #10058, #10652, #10722, #18902.
 - **Barge-in recorded wrongly**: #8757, #10466, #10709, #10723, #10739, #10948.
 - **Transcripts and speech on the wrong turn, or split**: #8139, #8746, #8764, #10097, #11187.
 - **Usage and limits missed or double counted**: #8136, #9389, #9403, #10084.
