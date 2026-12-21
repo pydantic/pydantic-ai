@@ -41,7 +41,6 @@ from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
-from pydantic_ai.models.bedrock import _map_client_error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 
@@ -70,6 +69,7 @@ with try_import() as imports_successful:
     from openai import AsyncOpenAI
 
     from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.bedrock import _map_client_error  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.models.cohere import CohereModel
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
@@ -3620,7 +3620,7 @@ _TOOL_NAME_HINT = (
 )
 """The hint for a request whose only offending tool is `admin.tools.list` from the `admin` toolset."""
 
-_INVALID_NAME_TOOL_DEFS = {
+_INVALID_NAME_TOOL_DEFS: dict[str, ToolDefinition] = {
     'ok_tool': ToolDefinition(name='ok_tool'),
     'admin.tools.list': ToolDefinition(name='admin.tools.list', toolset_id='admin'),
 }
@@ -3712,7 +3712,7 @@ def test_invalid_tool_name_hint_none(status_code: int, message: object, tool_def
 
 def test_invalid_tool_name_hint_names_and_caps_tools():
     """The hint names up to five offending tools, counts the rest, names a toolset only when the user chose its id."""
-    tool_defs = {
+    tool_defs: dict[str, ToolDefinition] = {
         'a.b': ToolDefinition(name='a.b', toolset_id='<agent>'),
         **{f'tool.{i}': ToolDefinition(name=f'tool.{i}') for i in range(6)},
     }
@@ -3804,7 +3804,7 @@ async def test_tool_name_rejection_hint(
 
 async def test_tool_name_rejection_no_hint_without_offending_tool(allow_model_requests: None):
     """The same 400 with only valid tool names gets no hint: nothing in the request explains it."""
-    body = {
+    body: dict[str, Any] = {
         'error': {
             'message': "Invalid 'tools[0].function.name': string does not match pattern.",
             'type': 'invalid_request_error',
