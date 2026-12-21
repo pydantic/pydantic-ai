@@ -3,7 +3,8 @@
 Every message in a history is represented to each model, so a conversation that moves between providers keeps one
 account of what happened: a native tool call or result a model can't replay goes to it as a `<pyai:native_tool_call>`
 or `<pyai:native_tool_result>` frame in the assistant turn it's in, rather than being left out
-(https://github.com/pydantic/pydantic-ai/issues/14793). `Model.prepare_messages` decides which parts that is.
+(https://github.com/pydantic/pydantic-ai/issues/14793). `Model.prepare_messages` decides which parts that is, and
+moves the frames to a user turn ahead of the reply on a model that imitates assistant formatting.
 
 The body is compact JSON of the part's readable fields, picked by native tool kind from the fields each provider's
 adapter stores (`_CALL_FIELDS`, `_RESULT_SHAPES`), or, for a kind or shape these don't know, the part's `args` or

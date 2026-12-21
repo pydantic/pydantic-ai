@@ -411,6 +411,39 @@ class _ChatWebToolCall(_ChatWebToolResult):
         )
 
 
+def _chat_web_tool_call(
+    call: NativeToolCallPart, message: ModelResponse
+) -> tuple[_ChatWebToolCall, _WebToolDetails] | None:
+    """The Chat Completions web tool call `call` in `message` goes back as, with its details, or `None` if it can't.
+
+    The call's `index` in its step is the caller's to set. History may come from storage or a UI client, so only the web
+    tool's own fields are restored.
+    """
+    result = _web_tool_result(call, message)
+    details = None if result is None else _web_tool_details(call, result)
+    content = None if result is None else result.content
+    if details is None or not is_str_dict(content):
+        return None
+    try:
+        web_tool_call = _ChatWebToolCall.model_validate(
+            {
+                'index': 0,
+                'id': call.tool_call_id,
+                'type': _CHAT_WEB_TOOLS.get(call.tool_name),
+                'kind': details.kind,
+                'action': call.args_as_dict(),
+                'status': content.get('status'),
+                'sources': content.get('sources'),
+                'page': content.get('page'),
+                'error': content.get('error'),
+                'signature': details.signature,
+            }
+        )
+    except ValidationError:
+        return None
+    return web_tool_call, details
+
+
 class _ChatWebToolStep(BaseModel):
     """One step of `server_tool_calls`: the thinking before the calls, and the calls."""
 
@@ -520,6 +553,25 @@ class DeepSeekChatModel(OpenAIChatModel):
         return profile.get('deepseek_supports_web_tools', False) or super()._supports_web_search(profile)
 
     @override
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # The rule `_MapModelResponseContext._map_response_builtin_part` sends web tool calls back by, each with the
+        # result it reads from the response.
+        if isinstance(part, NativeToolReturnPart):
+            return any(
+                isinstance(call, NativeToolCallPart)
+                and _web_tool_result(call, response) is part
+                and self._replays_native_tool_part(response, call)
+                for call in response.parts
+            )
+        return (
+            self.profile.get('deepseek_supports_web_tools', False)
+            and self.accepts_stateless_artifacts(response, part)
+            and _chat_web_tool_call(part, response) is not None
+        )
+
+    @override
     def _get_web_search_options(self, model_request_parameters: ModelRequestParameters) -> WebSearchOptions | None:
         # DeepSeek rejects `web_search_options` in a request that declares its web tools.
         if self.profile.get('deepseek_supports_web_tools', False):
@@ -617,37 +669,16 @@ class DeepSeekChatModel(OpenAIChatModel):
             if (
                 not self._model.profile.get('deepseek_supports_web_tools', False)
                 or not isinstance(item, NativeToolCallPart)
-                or (result := _web_tool_result(item, self.message)) is None
                 or not self.accepts_stateless_artifacts(item)
+                or (replayed := _chat_web_tool_call(item, self.message)) is None
             ):
                 return
-            details = _web_tool_details(item, result)
-            content = result.content
-            if details is None or not is_str_dict(content):
-                return
+            call, details = replayed
             thinking = self.thinkings.get('reasoning_content')
             previous = self.web_tool_steps[-1] if self.web_tool_steps else None
             same_step = previous is not None and not thinking and details.step in (None, previous.index)
-            # History may come from storage or a UI client, so only the web tool's own fields are restored.
-            try:
-                call = _ChatWebToolCall.model_validate(
-                    {
-                        'index': len(previous.calls) if previous and same_step else 0,
-                        'id': item.tool_call_id,
-                        'type': _CHAT_WEB_TOOLS.get(item.tool_name),
-                        'kind': details.kind,
-                        'action': item.args_as_dict(),
-                        'status': content.get('status'),
-                        'sources': content.get('sources'),
-                        'page': content.get('page'),
-                        'error': content.get('error'),
-                        'signature': details.signature,
-                    }
-                )
-            except ValidationError:
-                return
             if previous and same_step:
-                previous.calls.append(call)
+                previous.calls.append(call.model_copy(update={'index': len(previous.calls)}))
                 return
             index = details.step if details.step is not None else (previous.index + 1 if previous else 0)
             # A step's thinking goes back with the step. The message's own thinking is only what follows the last one.

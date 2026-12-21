@@ -3322,12 +3322,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return break_special_tokens(text)
         return text
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A part whose server-side items this endpoint can look up, which `_map_response_part` sends back by their IDs
+        # or leaves out on purpose, as it does without item IDs or for an image generated in an unstored response.
+        return self._from_same_provider(response, part, same_endpoint=self._same_endpoint(response))
+
     def _replays_native_tool_part(
         self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
-        # Asked only for another provider's part, whose server-side items this API can't look up: it goes back where its
-        # state travels inline, as a web search with its results or a call a subclass replays itself, and a result goes
-        # back with its call.
+        # Asked only for a part this model doesn't own, whose server-side items this endpoint can't look up: it goes
+        # back where its state travels inline, as a web search with its results or a call a subclass replays itself,
+        # and a result goes back with its call. A subclass's replay that sends nothing for the call doesn't count.
         if isinstance(part, NativeToolReturnPart):
             return any(
                 isinstance(call, NativeToolCallPart)
@@ -3335,7 +3340,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 and self._replays_native_tool_part(response, call)
                 for call in response.parts
             )
-        return self._map_native_tool_call_replay(part, response) is not None or bool(
+        return bool(self._map_native_tool_call_replay(part, response)) or bool(
             self._web_search_results_sent_back(part, response, from_same_provider=False)
         )
 
@@ -3606,7 +3611,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             item, response_context.message, from_same_provider=from_same_provider
         ):
             self._map_web_search_with_results(item, results, response_context, context)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             self._map_stateful_native_tool_call(item, response_context, context)
 
     def _map_web_search_with_results(
@@ -3740,7 +3745,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and isinstance(output_id, str):
                 tool_search_output['id'] = output_id
             context.openai_messages.append(tool_search_output)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             status = item.content.get('status') if _is_str_dict(item.content) else None
             kind_to_item = {
                 CodeExecutionTool.kind: response_context.code_interpreter_item,

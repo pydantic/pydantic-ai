@@ -3930,8 +3930,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         state kept by the account that ran them, such as a container, so they only go back to the same provider.
         They're judged by `provider_name` alone, not by `accepts_server_state`, until a live check against two
         endpoints shows whether an endpoint rejects blocks from another: the one exception to judging server-side
-        state by endpoint. The container itself is judged by endpoint in `_get_container`. Another provider's part
-        that isn't sent back goes as a frame (`Model._frame_native_tool_parts`).
+        state by endpoint. The container itself is judged by endpoint in `_get_container`. A part that isn't
+        this model's own (`Model._owns_native_tool_part`) and isn't sent back goes as a frame
+        (`Model._frame_native_tool_parts`).
         """
         if part.tool_name in _STATELESS_NATIVE_TOOL_KINDS:
             return self.accepts_stateless_artifacts(response, part)

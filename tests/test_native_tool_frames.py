@@ -1,8 +1,9 @@
 """Another provider's native tool calls and results, sent as frames to a model that can't send them back natively.
 
 Unit tests of the frames `Model.prepare_messages` puts in place of such parts (`_native_tool_frames`), and of the
-assistant text each adapter sends them as. They build models offline, because the claim is about what goes out for a
-stored history, which a cassette's request matcher doesn't check. The live round trip from Claude's web search to
+assistant text each adapter sends them as, or the user text ahead of the reply that Claude gets them as. They build
+models offline, because the claim is about what goes out for a stored history, which a cassette's request matcher
+doesn't check. The live round trip from Claude's web search to
 OpenAI is `test_anthropic_web_search_on_openai_responses` in `tests/models/test_openai_web_search_results.py`.
 """
 
@@ -37,14 +38,23 @@ from ._inline_snapshot import snapshot
 from .conftest import try_import
 
 with try_import() as openai_imports_successful:
+    from openai import AsyncAzureOpenAI
+
+    from pydantic_ai.models.deepseek import DeepSeekChatModel, DeepSeekResponsesModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.deepseek import DeepSeekProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 with try_import() as anthropic_imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 with try_import() as google_imports_successful:
+    from google.genai import Client
+
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
+with try_import() as xai_imports_successful:
+    from pydantic_ai.models.xai import XaiModel
+    from pydantic_ai.providers.xai import XaiProvider
 with try_import() as bedrock_imports_successful:
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.providers.bedrock import BedrockProvider
@@ -57,6 +67,7 @@ needs_anthropic = pytest.mark.skipif(not anthropic_imports_successful(), reason=
 needs_google = pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
 needs_bedrock = pytest.mark.skipif(not bedrock_imports_successful(), reason='boto3 not installed')
 needs_groq = pytest.mark.skipif(not groq_imports_successful(), reason='groq not installed')
+needs_xai = pytest.mark.skipif(not xai_imports_successful(), reason='xai-sdk not installed')
 
 def native_exchange(
     provider_name: str, tool_name: str, args: Any, content: Any, *, tool_call_id: str, **details: Any
@@ -377,6 +388,23 @@ def code_response(tool_call_id: str) -> ModelResponse:
     )
 
 
+def openai_code_response(tool_call_id: str, *text: str) -> ModelResponse:
+    """A response with an OpenAI code interpreter call and its result, then `text`."""
+    return ModelResponse(
+        parts=[
+            *native_exchange(
+                'openai',
+                'code_execution',
+                {'container_id': 'cntr_1', 'code': 'print(1)'},
+                {'status': 'completed', 'logs': ['1']},
+                tool_call_id=tool_call_id,
+            ),
+            *(TextPart(content) for content in text),
+        ],
+        provider_name='openai',
+    )
+
+
 def chat_model(settings: ModelSettings | None = None) -> OpenAIChatModel:
     return OpenAIChatModel('gpt-5.6-sol', provider=OpenAIProvider(api_key='test-key'), settings=settings)
 
@@ -415,12 +443,56 @@ def test_frames_are_not_announced_with_never():
     assert [type(part).__name__ for part in prepared[1].parts] == ['TextPart', 'TextPart', 'TextPart']
 
 
+@needs_google
+def test_a_history_that_opens_with_a_framed_response_keeps_its_standing_prompt_first():
+    """The announcement goes last in the request after the response, so the standing system prompt still opens it.
+
+    A request made for the announcement ahead of the response would be the first request, which the standing prompt
+    is read from: the announcement would join the system prompt and the standing prompt become a `<system>` block.
+    """
+    model = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        code_response('srvtoolu_1'),
+        ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert [type(message).__name__ for message in prepared] == ['ModelResponse', 'ModelRequest']
+    request = prepared[1]
+    assert isinstance(request, ModelRequest)
+    assert any(isinstance(part, SystemPromptPart) and part.content == 'Be brief.' for part in request.parts)
+    assert not any(
+        isinstance(part, SystemPromptPart) and NATIVE_TOOL_FRAME_ANNOUNCEMENT in part.content for part in request.parts
+    )
+    announcement = request.parts[-1]
+    assert isinstance(announcement, UserPromptPart) and isinstance(announcement.content, str)
+    assert NATIVE_TOOL_FRAME_ANNOUNCEMENT in announcement.content
+
+
 @needs_openai
-def test_a_history_that_opens_with_a_framed_response_gets_a_request_for_the_announcement():
-    history: list[ModelMessage] = [code_response('srvtoolu_1'), ModelRequest(parts=[UserPromptPart('And?')])]
-    prepared = chat_model().prepare_messages(history, ModelRequestParameters())
-    assert [type(message).__name__ for message in prepared] == ['ModelRequest', 'ModelResponse', 'ModelRequest']
+def test_a_history_of_only_a_framed_response_gets_a_request_for_the_announcement():
+    prepared = chat_model().prepare_messages([code_response('srvtoolu_1')], ModelRequestParameters())
+    assert [type(message).__name__ for message in prepared] == ['ModelRequest', 'ModelResponse']
     assert announcements(prepared) == [(0, NATIVE_TOOL_FRAME_ANNOUNCEMENT)]
+
+
+@needs_openai
+def test_the_announcement_gets_a_request_of_its_own_after_another_response():
+    """Between two responses, the announcement goes in a request right before the framed one.
+
+    In the request before both, it would be part of the input a stored response that a later request continues from
+    already holds, so it would never be sent.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it.')]),
+        ModelResponse(parts=[TextPart('On it.')], provider_name='openai'),
+        code_response('srvtoolu_1'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = chat_model().prepare_messages(history, ModelRequestParameters())
+    assert [type(message).__name__ for message in prepared] == snapshot(
+        ['ModelRequest', 'ModelResponse', 'ModelRequest', 'ModelResponse', 'ModelRequest']
+    )
+    assert announcements(prepared) == [(2, NATIVE_TOOL_FRAME_ANNOUNCEMENT)]
 
 
 @needs_openai
@@ -465,6 +537,277 @@ async def test_another_responses_endpoints_web_search_with_results_is_replayed_n
     }
 
 
+def part_kinds(message: ModelMessage) -> list[str]:
+    """Each part of `message` as its type, and a frame as its tag and tool."""
+    assert isinstance(message, ModelResponse)
+    return [
+        part.content.split('>', 1)[0].split(' id=', 1)[0] + '>'
+        if isinstance(part, TextPart) and part.content.startswith('<pyai:')
+        else type(part).__name__
+        for part in message.parts
+    ]
+
+
+@needs_google
+def test_gemini_api_history_on_google_cloud_is_framed():
+    """A `google` part from the Gemini API is another provider's on Google Cloud, which can't take it back."""
+    model = GoogleModel(
+        'gemini-3-flash-preview', provider=GoogleProvider(client=Client(vertexai=True, api_key='test-key'))
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'google',
+                    'web_search',
+                    {'queries': ['pydantic']},
+                    [{'uri': 'https://pydantic.dev', 'title': 'Pydantic'}],
+                    tool_call_id='search_1',
+                ),
+                TextPart('Found it.'),
+            ],
+            provider_name='google',
+            canonical_system='google',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="google" tool="web_search">',
+            '<pyai:native_tool_result provider="google" tool="web_search">',
+            'TextPart',
+        ]
+    )
+
+
+@needs_google
+@pytest.mark.parametrize(
+    'make_model, provider_name',
+    [
+        pytest.param(
+            lambda: GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test-key')),
+            'google-gla',
+            id='gemini-2.5',
+        ),
+        pytest.param(
+            lambda: GoogleModel(
+                'gemini-3-flash-preview', provider=GoogleProvider(client=Client(vertexai=True, api_key='test-key'))
+            ),
+            'google-vertex',
+            id='google-cloud',
+        ),
+    ],
+)
+def test_legacy_google_history_the_model_can_take_back_only_in_part_is_framed_in_part(
+    make_model: Callable[[], Model], provider_name: str
+):
+    """History under a pre-v2 name goes back by the rule `GoogleModel` maps it by, and is framed where that drops it.
+
+    Neither model takes a search's `tool_call` and `tool_response` parts, but both take code execution's.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search and run.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    provider_name,
+                    'web_search',
+                    {'queries': ['pydantic']},
+                    [{'uri': 'https://pydantic.dev', 'title': 'Pydantic'}],
+                    tool_call_id='search_1',
+                ),
+                *native_exchange(
+                    provider_name,
+                    'code_execution',
+                    {'code': 'print(2)', 'language': 'PYTHON'},
+                    {'outcome': 'OUTCOME_OK', 'output': '2\n'},
+                    tool_call_id='code_1',
+                ),
+                TextPart('Done.'),
+            ],
+            provider_name=provider_name,
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = make_model().prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == [
+        f'<pyai:native_tool_call provider="{provider_name}" tool="web_search">',
+        f'<pyai:native_tool_result provider="{provider_name}" tool="web_search">',
+        'NativeToolCallPart',
+        'NativeToolReturnPart',
+        'TextPart',
+    ]
+
+
+@needs_openai
+def test_openai_history_on_an_azure_client_is_framed():
+    """An `openai` part from OpenAI is another provider's on an Azure client, whose endpoint can't look up its items."""
+    model = OpenAIResponsesModel(
+        'gpt-5.5',
+        provider=OpenAIProvider(
+            openai_client=AsyncAzureOpenAI(
+                api_key='test-key', azure_endpoint='https://resource.openai.azure.com', api_version='2025-04-01-preview'
+            )
+        ),
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'openai',
+                    'code_execution',
+                    {'container_id': 'cntr_1', 'code': 'print(1)'},
+                    {'status': 'completed', 'logs': ['1']},
+                    tool_call_id='ci_1',
+                ),
+                TextPart('Ran it.'),
+            ],
+            provider_name='openai',
+            canonical_system='openai',
+            provider_url='https://api.openai.com/v1/',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="openai" tool="code_execution">',
+            '<pyai:native_tool_result provider="openai" tool="code_execution">',
+            'TextPart',
+        ]
+    )
+
+
+@needs_openai
+async def test_a_responses_models_own_parts_it_leaves_out_without_item_ids_are_not_framed():
+    """Without item IDs, OpenAI's own code interpreter call can't be sent back, and it's left out rather than framed."""
+    model = OpenAIResponsesModel('gpt-6-astra', provider=OpenAIProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it.')]),
+        openai_code_response('ci_1', 'Ran it.'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    params = ModelRequestParameters()
+    prepared = model.prepare_messages(history, params)
+    assert prepared[1] is history[1]
+    _, items = await model._map_messages(prepared, {'openai_send_reasoning_ids': False}, params)  # pyright: ignore[reportPrivateUsage]
+    assert [item.get('type') or item.get('role') for item in items] == snapshot(['user', 'assistant', 'user'])
+
+
+@needs_xai
+def test_legacy_xai_history_without_a_mappable_call_is_framed():
+    """A pre-v2 `grok` call `XaiModel` can't map to an xAI tool call, here of a kind xAI has none for, is framed.
+
+    So is another provider's call, whose results xAI can't read.
+    """
+    model = XaiModel('grok-4', provider=XaiProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange('grok', 'x_search', {'query': 'q'}, {'citations': []}, tool_call_id='xs_1'),
+                *native_exchange('grok', 'image_generation', None, {'status': 'completed'}, tool_call_id='ig_1'),
+                *native_exchange('anthropic', 'web_search', {'query': 'q'}, [], tool_call_id='srvtoolu_1'),
+                TextPart('Found it.'),
+            ],
+            provider_name='grok',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            'NativeToolCallPart',
+            'NativeToolReturnPart',
+            '<pyai:native_tool_call provider="grok" tool="image_generation">',
+            '<pyai:native_tool_result provider="grok" tool="image_generation">',
+            '<pyai:native_tool_call provider="anthropic" tool="web_search">',
+            '<pyai:native_tool_result provider="anthropic" tool="web_search">',
+            'TextPart',
+        ]
+    )
+
+
+@needs_openai
+def test_deepseek_responses_web_tool_call_it_cant_restore_is_framed():
+    """A DeepSeek web tool call from another endpoint whose details don't validate sends nothing, so it's framed."""
+    model = DeepSeekResponsesModel('deepseek-flash', provider=DeepSeekProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Read it.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'deepseek',
+                    'web_fetch',
+                    {'type': 'open_page', 'url': 'https://example.com'},
+                    {'status': 'completed', 'page': {'url': 'https://example.com', 'title': 'Example'}},
+                    tool_call_id='read_1',
+                    deepseek_web_tool={},
+                ),
+                TextPart('Read it.'),
+            ],
+            provider_name='deepseek',
+            provider_url='https://deepseek-proxy.example/v1',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="deepseek" tool="web_fetch">',
+            '<pyai:native_tool_result provider="deepseek" tool="web_fetch">',
+            'TextPart',
+        ]
+    )
+
+
+@needs_openai
+def test_deepseek_chat_replays_another_provider_names_web_tool_calls_it_can_restore():
+    """`DeepSeekChatModel` sends back a web tool call it accepts under another name, and frames one it can't restore."""
+    model = DeepSeekChatModel('deepseek-flash', provider=DeepSeekProvider(api_key='test-key'))
+    page = {'status': 'completed', 'page': {'url': 'https://example.com', 'title': 'Example'}}
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Read them.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'deepseek-proxy',
+                    'web_fetch',
+                    {'type': 'read_link', 'url': 'https://example.com'},
+                    page,
+                    tool_call_id='read_1',
+                    deepseek_web_tool={'kind': 'read_link', 'step': 0, 'signature': 'signed-page'},
+                ),
+                *native_exchange(
+                    'deepseek-proxy',
+                    'web_fetch',
+                    {'type': 'read_link', 'url': 'https://example.com'},
+                    page,
+                    tool_call_id='read_2',
+                    deepseek_web_tool={},
+                ),
+                TextPart('Read them.'),
+            ],
+            provider_name='deepseek-proxy',
+            canonical_system='deepseek',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            'NativeToolCallPart',
+            'NativeToolReturnPart',
+            '<pyai:native_tool_call provider="deepseek-proxy" tool="web_fetch">',
+            '<pyai:native_tool_result provider="deepseek-proxy" tool="web_fetch">',
+            'TextPart',
+        ]
+    )
+
+
 @needs_google
 def test_a_models_own_part_its_adapter_leaves_out_stays_left_out():
     """Gemini's own media-processing step isn't framed: `GoogleModel` leaves it out on purpose."""
@@ -484,7 +827,7 @@ def test_a_models_own_part_its_adapter_leaves_out_stays_left_out():
     assert prepared[1] is history[1]
 
 
-# Each adapter sends the frames as assistant text in the turn they're in.
+# Each adapter sends the frames as assistant text in the turn they're in, or, for Claude, as user text ahead of it.
 
 CALL = '<pyai:native_tool_call provider="xai" tool="x_search" id="x">{"query":"q"}</pyai:native_tool_call>'
 RESULT = '<pyai:native_tool_result provider="xai" tool="x_search" id="x">{"citations":[]}</pyai:native_tool_result>'
@@ -544,28 +887,11 @@ async def groq_wire(model: Model, messages: list[ModelMessage], params: ModelReq
             marks=needs_openai,
         ),
         pytest.param(
-            lambda: AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key')),
-            anthropic_wire,
-            {'role': 'assistant', 'content': [{**block, 'type': 'text'} for block in TEXT_BLOCKS]},
-            id='anthropic',
-            marks=needs_anthropic,
-        ),
-        pytest.param(
             lambda: GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key')),
             google_wire,
             {'role': 'model', 'parts': TEXT_BLOCKS},
             id='google',
             marks=needs_google,
-        ),
-        pytest.param(
-            lambda: BedrockConverseModel(
-                'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
-                provider=BedrockProvider(api_key='test-key', region_name='us-east-1'),
-            ),
-            bedrock_wire,
-            {'role': 'assistant', 'content': TEXT_BLOCKS},
-            id='bedrock',
-            marks=needs_bedrock,
         ),
         pytest.param(
             lambda: GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(api_key='test-key')),
@@ -586,3 +912,112 @@ async def test_frames_go_out_as_assistant_text(
     params = ModelRequestParameters()
     sent = await wire(model, model.prepare_messages(frame_history(), params), params)
     assert [message for message in sent if message['role'] in ('assistant', 'model')] == [expected]
+
+
+def texts(message: dict[str, Any]) -> list[str]:
+    """The texts in a wire message, whose content is a string or a list of blocks."""
+    content = message['content']
+    if isinstance(content, str):
+        return [content]
+    return [block['text'] for block in content if 'text' in block]
+
+
+@pytest.mark.parametrize(
+    'make_model, wire',
+    [
+        pytest.param(
+            lambda: AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key')),
+            anthropic_wire,
+            id='anthropic',
+            marks=needs_anthropic,
+        ),
+        pytest.param(
+            lambda: BedrockConverseModel(
+                'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+                provider=BedrockProvider(api_key='test-key', region_name='us-east-1'),
+            ),
+            bedrock_wire,
+            id='bedrock',
+            marks=needs_bedrock,
+        ),
+    ],
+)
+async def test_frames_go_out_as_user_text_ahead_of_the_reply_on_claude(
+    make_model: Callable[[], Model],
+    wire: Callable[[Model, list[ModelMessage], ModelRequestParameters], Awaitable[list[Any]]],
+):
+    """Claude, which imitates the formatting of its own turns, gets the frames in the user turn before the reply.
+
+    Its profile sets `mimics_assistant_message_formatting`, as it does for reasoning from another model.
+    """
+    model = make_model()
+    params = ModelRequestParameters()
+    sent = await wire(model, model.prepare_messages(frame_history(), params), params)
+    (reply_at,) = [index for index, message in enumerate(sent) if message['role'] == 'assistant']
+    assert texts(sent[reply_at]) == ['Ran.']
+    assert any(message['role'] == 'user' and f'{CALL}\n\n{RESULT}' in texts(message) for message in sent[:reply_at])
+
+
+@needs_anthropic
+def test_frames_of_a_reply_that_opens_the_history_go_ahead_of_it_with_the_standing_prompt():
+    """On Claude, the frames of a reply with no request before it go in a request that the standing prompt opens.
+
+    The reply that's left has no frames, the standing system prompt still opens the first request, and the request
+    after the reply holds only what the user wrote.
+    """
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        openai_code_response('ci_1', 'Ran it.'),
+        ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert [type(message).__name__ for message in prepared] == ['ModelRequest', 'ModelResponse', 'ModelRequest']
+    first, reply, last = prepared
+    assert isinstance(first, ModelRequest) and isinstance(last, ModelRequest)
+    assert part_kinds(reply) == ['TextPart']
+    standing_at = next(
+        index
+        for index, part in enumerate(first.parts)
+        if isinstance(part, SystemPromptPart) and part.content == 'Be brief.'
+    )
+    assert all(isinstance(part, SystemPromptPart) for part in first.parts[: standing_at + 1])
+    frames = (
+        '<pyai:native_tool_call provider="openai" tool="code_execution" id="ci_1">{"code":"print(1)"}'
+        '</pyai:native_tool_call>\n\n'
+        '<pyai:native_tool_result provider="openai" tool="code_execution" id="ci_1">{"logs":["1"]}'
+        '</pyai:native_tool_result>'
+    )
+    carried = first.parts[standing_at + 1]
+    assert isinstance(carried, UserPromptPart) and carried.content == frames
+    (prompt,) = last.parts
+    assert isinstance(prompt, UserPromptPart) and prompt.content == 'And?'
+
+
+@needs_anthropic
+def test_frames_of_a_reply_after_another_reply_get_a_user_turn_of_their_own_on_claude():
+    """On Claude, a reply right after another gets a request for its frames, and is left out if nothing else is in it.
+
+    The announcement goes after the first reply's frames only.
+    """
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it twice.')]),
+        openai_code_response('ci_1', 'Ran it.'),
+        openai_code_response('ci_2'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert [type(message).__name__ for message in prepared] == snapshot(
+        ['ModelRequest', 'ModelResponse', 'ModelRequest', 'ModelRequest']
+    )
+    first, reply, second, last = prepared
+    assert isinstance(first, ModelRequest) and isinstance(second, ModelRequest) and isinstance(last, ModelRequest)
+    assert part_kinds(reply) == ['TextPart']
+    assert [type(part).__name__ for part in first.parts] == snapshot(
+        ['UserPromptPart', '_CarriedNativeToolFrames', '_FrameworkUserPromptPart']
+    )
+    (carried,) = second.parts
+    assert isinstance(carried, UserPromptPart) and isinstance(carried.content, str)
+    assert carried.content.startswith('<pyai:native_tool_call provider="openai" tool="code_execution" id="ci_2">')
+    (prompt,) = last.parts
+    assert isinstance(prompt, UserPromptPart) and prompt.content == 'And?'

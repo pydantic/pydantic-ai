@@ -155,6 +155,6 @@ Use native tools (`NativeTool(WebSearchTool(...))`) when:
 
 A history with native tool calls can be sent to any model. Where the model can't send another provider's native
 tool call back as it is (Claude's web search on an OpenAI model, say), Pydantic AI sends it as
-`<pyai:native_tool_call>` and `<pyai:native_tool_result>` text in the assistant turn, with only the readable fields,
-announced once. Nothing needs to be done for it, and the stored history isn't changed. See
-[Native tool calls from another provider](https://pydantic.dev/docs/ai/core-concepts/message-history/#native-tool-calls-from-another-provider).
+`<pyai:native_tool_call>` and `<pyai:native_tool_result>` text in the assistant turn (on Claude, in a user turn ahead
+of it), with only the readable fields, announced once. Nothing needs to be done for it, and the stored history isn't
+changed. See [Native tool calls from another provider](https://pydantic.dev/docs/ai/core-concepts/message-history/#native-tool-calls-from-another-provider).

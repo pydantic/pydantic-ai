@@ -1487,22 +1487,31 @@ class GoogleModel(Model[Client]):
         streamed_response.canonical_system = self._canonical_system_stamp
         return streamed_response
 
+    @property
+    def _sends_tool_combination_parts(self) -> bool:
+        """Whether this model takes `tool_call` and `tool_response` parts, for native tools other than code execution.
+
+        Google Cloud (Vertex) has no such parts (the SDK raises on them), so native tool parts from Gemini API history
+        are left out there, like they are on models without tool combination.
+        """
+        return self.profile.get('google_supports_tool_combination', False) and not self._is_google_cloud
+
     def _replays_native_tool_part(
         self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
-        # The rule `_content_model_response` sends native tool parts back by.
-        return self.accepts_stateless_artifacts(response, part) and not _is_interactions_step(part)
+        return _replays_native_part(
+            part,
+            response,
+            self.accepts_stateless_artifacts,
+            supports_tool_combination=self._sends_tool_combination_parts,
+        )
 
     async def _map_messages(
         self,
         messages: list[ModelMessage],
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[ContentDict | None, list[ContentUnionDict]]:
-        # Google Cloud (Vertex) has no `tool_call`/`tool_response` parts (the SDK raises on them), so native tool
-        # parts from Gemini API history are dropped there, like they are on models without tool combination.
-        supports_tool_combination = self.profile.get('google_supports_tool_combination', False) and not (
-            self._is_google_cloud
-        )
+        supports_tool_combination = self._sends_tool_combination_parts
         contents: list[ContentDict] = []
         system_parts: list[PartDict] = []
         computer = _requested_native_computer(model_request_parameters)
@@ -2276,18 +2285,16 @@ def _content_model_response(
                     pending_thinking_signature = item.signature
                 part = _thinking_part_dict(item, item_signature)
             case NativeToolCallPart():
-                part = _native_tool_call_part_dict(
-                    item,
-                    accepts(m, item) and not _is_interactions_step(item),
-                    item_signature,
-                    supports_tool_combination=supports_tool_combination,
+                part = (
+                    _native_tool_call_part_dict(item, item_signature)
+                    if _replays_native_part(item, m, accepts, supports_tool_combination=supports_tool_combination)
+                    else None
                 )
             case NativeToolReturnPart():
-                part = _native_tool_return_part_dict(
-                    item,
-                    accepts(m, item) and not _is_interactions_step(item),
-                    item_signature,
-                    supports_tool_combination=supports_tool_combination,
+                part = (
+                    _native_tool_return_part_dict(item, item_signature)
+                    if _replays_native_part(item, m, accepts, supports_tool_combination=supports_tool_combination)
+                    else None
                 )
             case FilePart():
                 inline_data_dict: BlobDict = {'data': item.content.data, 'mime_type': item.content.media_type}
@@ -2372,54 +2379,58 @@ def _is_interactions_step(item: NativeToolCallPart | NativeToolReturnPart) -> bo
     return 'google_interactions_step_index' in (item.provider_details or {})
 
 
-def _native_tool_call_part_dict(
-    item: NativeToolCallPart,
-    accepted: bool,
-    signature: bytes | None,
+def _replays_native_part(
+    item: NativeToolCallPart | NativeToolReturnPart,
+    m: ModelResponse,
+    accepts: _StatelessArtifactPredicate,
     *,
     supports_tool_combination: bool,
-) -> PartDict | None:
-    if not accepted:
-        return None
-    if item.tool_name == CodeExecutionTool.kind:
-        return _attach_signature({'executable_code': cast(ExecutableCodeDict, item.args_as_dict())}, signature)
+) -> bool:
+    """Whether native tool `item` of `m` goes back to Gemini: the one rule `_content_model_response` maps by.
+
+    `GoogleModel._replays_native_tool_part` asks it too, so a part from another provider name that isn't sent back goes
+    as a frame instead (`Model._frame_native_tool_parts`). A kind with no tool type gets through, for the mapping to
+    raise on.
+    """
+    if not accepts(m, item) or _is_interactions_step(item):
+        return False
     if item.tool_name == _MEDIA_PROCESSING_TOOL_NAME:
         # Gemini rejects replayed media-processing steps with HTTP 400; follow-ups with the original video reprocess it.
         # TODO: Remove after full-replay rechecks succeed: https://github.com/pydantic/pydantic-ai/issues/10226
-        return None
+        return False
+    if item.tool_name == CodeExecutionTool.kind and (
+        isinstance(item, NativeToolCallPart) or isinstance(item.content, dict)
+    ):
+        # `executable_code` and `code_execution_result` parts, which every Gemini model takes.
+        return True
+    if item.tool_name not in _NATIVE_TOOL_NAME_TO_TOOL_TYPE:  # pragma: no cover
+        return True
+    return _can_echo_server_side_tool_part(item.tool_call_id, supports_tool_combination=supports_tool_combination)
+
+
+def _native_tool_call_part_dict(item: NativeToolCallPart, signature: bytes | None) -> PartDict:
+    """`item` as a Gemini part, for a call `_replays_native_part` sends back."""
+    if item.tool_name == CodeExecutionTool.kind:
+        return _attach_signature({'executable_code': cast(ExecutableCodeDict, item.args_as_dict())}, signature)
     tool_type = _NATIVE_TOOL_NAME_TO_TOOL_TYPE.get(item.tool_name)
     if tool_type is None:  # pragma: no cover
         raise UnexpectedModelBehavior(f'Unknown native tool name: {item.tool_name!r}')
-    if not _can_echo_server_side_tool_part(item.tool_call_id, supports_tool_combination=supports_tool_combination):
-        return None
     part: PartDict = {
         'tool_call': {'id': item.tool_call_id, 'tool_type': tool_type, 'args': item.args_as_dict()},
     }
     return _attach_signature(part, signature)
 
 
-def _native_tool_return_part_dict(
-    item: NativeToolReturnPart,
-    accepted: bool,
-    signature: bytes | None,
-    *,
-    supports_tool_combination: bool,
-) -> PartDict | None:
-    if not accepted:
-        return None
+def _native_tool_return_part_dict(item: NativeToolReturnPart, signature: bytes | None) -> PartDict:
+    """`item` as a Gemini part, for a result `_replays_native_part` sends back."""
     if item.tool_name == CodeExecutionTool.kind and isinstance(item.content, dict):
         return _attach_signature(
             {'code_execution_result': cast(CodeExecutionResultDict, item.content)},  # pyright: ignore[reportUnknownMemberType]
             signature,
         )
-    if item.tool_name == _MEDIA_PROCESSING_TOOL_NAME:
-        # See the media-processing call-side comment above.
-        return None
     tool_type = _NATIVE_TOOL_NAME_TO_TOOL_TYPE.get(item.tool_name)
     if tool_type is None:  # pragma: no cover
         raise UnexpectedModelBehavior(f'Unknown native tool name: {item.tool_name!r}')
-    if not _can_echo_server_side_tool_part(item.tool_call_id, supports_tool_combination=supports_tool_combination):
-        return None
     response: dict[str, Any] = item.content if _utils.is_str_dict(item.content) else {'result': item.content}
     if item.tool_name == WebSearchTool.kind:
         # Added from the grounding metadata by `_fill_web_search_return_sources`; Gemini didn't send it.

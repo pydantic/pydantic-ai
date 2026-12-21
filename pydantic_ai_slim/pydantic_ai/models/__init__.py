@@ -1703,68 +1703,91 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _replays_native_tool_part(self, response: ModelResponse, part: NativeToolPart) -> bool:
         """Whether this model's adapter sends `part`, a native tool call or result in `response`, back to its API as one.
 
-        `prepare_messages` sends each native tool part from another provider that this says the adapter doesn't send
-        as a frame instead (`_frame_native_tool_parts`), so an adapter whose rule differs overrides this with the rule
-        its message mapping follows. By default, a part whose stateless data this model
-        [`accepts`][pydantic_ai.models.Model.accepts_stateless_artifacts], unless `_replays_foreign_native_tool_parts`
-        says the adapter sends back none.
+        `prepare_messages` sends each native tool part that isn't this model's own (`_owns_native_tool_part`) and that
+        this says the adapter doesn't send as a frame instead (`_frame_native_tool_parts`), so an adapter whose rule
+        differs overrides this with the rule its message mapping follows. By default, a part whose stateless data this
+        model [`accepts`][pydantic_ai.models.Model.accepts_stateless_artifacts], unless
+        `_replays_foreign_native_tool_parts` says the adapter sends back none.
         """
         return self._replays_foreign_native_tool_parts and self.accepts_stateless_artifacts(response, part)
 
-    def _frames_native_tool_part(self, response: ModelResponse, part: NativeToolPart) -> bool:
-        """Whether `part` is another provider's native tool call or result that this model can't send back as one.
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolPart) -> bool:
+        """Whether `part`, a native tool call or result in `response`, is this model's own.
 
-        A part without a `provider_name`, or with this model's `system`, is this model's own: one its adapter leaves
-        out, like an image generation call from an unstored response, stays left out. A part from another provider name
-        with the same canonical system, like Anthropic's on Claude through Bedrock, is another provider's.
+        That's a part its adapter either sends back or leaves out on purpose, like an image generation call from an
+        unstored response, so it's never framed. By default, a part with this model's `system` as its `provider_name`
+        whose stateless data this model [`accepts`][pydantic_ai.models.Model.accepts_stateless_artifacts]: one name
+        can cover two canonical systems, like `google` for the Gemini API and Google Cloud, and a part from the other
+        one is another provider's here. An adapter that also judges its own parts by endpoint overrides this.
         """
-        provider_name = part.provider_name
+        return part.provider_name == self.system and self.accepts_stateless_artifacts(response, part)
+
+    def _frames_native_tool_part(self, response: ModelResponse, part: NativeToolPart) -> bool:
+        """Whether `part` is a native tool call or result that this model's adapter neither sends back nor owns.
+
+        A part without a `provider_name` stays as it is, and so does this model's own part
+        (`_owns_native_tool_part`), sent back or left out by its adapter. Every other part the adapter doesn't send back
+        as one (`_replays_native_tool_part`) is framed: one from another provider, one from another provider name with
+        the same canonical system, like Anthropic's on Claude through `BedrockConverseModel`, and one with this model's
+        `system` from another canonical system or endpoint, like Gemini API history on Google Cloud.
+        """
         return (
-            provider_name is not None
-            and provider_name != self.system
+            part.provider_name is not None
+            and not self._owns_native_tool_part(response, part)
             and not self._replays_native_tool_part(response, part)
         )
 
     def _frame_native_tool_parts(
-        self, messages: list[ModelMessage], model_request_parameters: ModelRequestParameters | None
+        self,
+        messages: list[ModelMessage],
+        model_request_parameters: ModelRequestParameters | None,
+        *,
+        standing_prompt_count: int,
     ) -> list[ModelMessage]:
-        """`messages` with each native tool part from another provider that this model can't send back as one framed.
+        """`messages` with a frame in place of each native tool part this model's adapter neither sends back nor owns.
 
         Each such call or result becomes a `TextPart` holding its `<pyai:native_tool_call>` or
         `<pyai:native_tool_result>` frame, in place (see `_native_tool_frames`), so the model sees what the other
         provider's tools did where they did it, rather than an answer with no record of it. A message without one is
-        returned as it is.
+        returned as it is. On a model whose profile sets
+        [`mimics_assistant_message_formatting`][pydantic_ai.profiles.ModelProfile.mimics_assistant_message_formatting],
+        a response's frames go in a user turn ahead of it instead (`_native_tool_frames_in_user_turns`), as replayed
+        reasoning does: in its own assistant turn, such a model learns to write them into its answers.
 
-        Unless the `framing_announcement` is `'never'`, the request before the first response with a frame gets
-        `NATIVE_TOOL_FRAME_ANNOUNCEMENT` last, as a note in the application's voice, which a model without inline system
-        messages gets as a `<system>` block. A request in front of it is made when there's none. On a model that drops
-        the history before a compaction part (`_honors_compaction_boundaries`), it's the first response with a frame
-        after the latest one, so the window the model is sent keeps the announcement. The history alone decides where
-        it goes, so it's in the same place on every later request, and a stored response that continues the
-        conversation on the server already holds it.
+        Unless the `framing_announcement` is `'never'`, `NATIVE_TOOL_FRAME_ANNOUNCEMENT` goes with the first response
+        with a frame, as a note in the application's voice, which a model without inline system messages gets as a
+        `<system>` block: last in the request right before it (`_with_native_tool_frame_note`), or after its frames in
+        their user turn. On a model that drops the history before a compaction part (`_honors_compaction_boundaries`),
+        it's the first response with a frame after the latest one, so the window the model is sent keeps the
+        announcement. The history alone decides where it goes, so it's in the same place on every later request, and a
+        stored response that continues the conversation on the server already holds it.
+
+        `standing_prompt_count` is how many system prompts the first request opens with as the standing prompt, which
+        a request made ahead of it takes along, so it stays the first request's opening parts.
         """
         framed = frame_native_tool_parts(messages, self._frames_native_tool_part)
-        if framed is messages or self._framing_announcement(model_request_parameters) == 'never':
-            return framed
+        if framed is messages:
+            return messages
         start = 0
         if self._honors_compaction_boundaries and (
             boundary := _latest_compaction_boundary(framed, self.accepts_stateless_artifacts)
         ):
             start = boundary[0] + 1
-        first = next(
-            (i for i in range(start, len(framed)) if framed[i] is not messages[i]),
-            None,
-        )
-        if first is None:
+        first = next((i for i in range(start, len(framed)) if framed[i] is not messages[i]), None)
+        note: _FrameworkNote | None = None
+        if first is not None and self._framing_announcement(model_request_parameters) != 'never':
+            # The framed response's own timestamp, so a stored response's `history_digest` of this history matches.
+            note = _FrameworkNote(
+                content=NATIVE_TOOL_FRAME_ANNOUNCEMENT, timestamp=framed[first].timestamp or _utils.now_utc()
+            )
+        if self.profile.get('mimics_assistant_message_formatting', False):
+            noted = None if first is None else framed[first]
+            return _native_tool_frames_in_user_turns(
+                messages, framed, note=note, noted=noted, standing_prompt_count=standing_prompt_count
+            )
+        if note is None or first is None:
             return framed
-        # The framed response's own timestamp, so a stored response's `history_digest` of this history still matches.
-        note = _FrameworkNote(
-            content=NATIVE_TOOL_FRAME_ANNOUNCEMENT, timestamp=framed[first].timestamp or _utils.now_utc()
-        )
-        for index in range(first - 1, start - 1, -1):
-            if isinstance(request := framed[index], ModelRequest):
-                return [*framed[:index], replace(request, parts=[*request.parts, note]), *framed[index + 1 :]]
-        return [*framed[:first], ModelRequest(parts=[note], timestamp=note.timestamp), *framed[first:]]
+        return _with_native_tool_frame_note(framed, first, note)
 
     def _restore_response_scoped_tool_call_ids(
         self, messages: Sequence[ModelMessage], *, previous_response_id: str | None = None
@@ -2415,8 +2438,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         `ModelResponse(call) + ModelRequest(return)` so the adapter can render the
         provider-agnostic exchange.
 
-        Sends every other native tool call and result from another provider that this model can't send back as one
-        as a `<pyai:native_tool_call>` or `<pyai:native_tool_result>` frame in its assistant turn, announced once (see
+        Sends every other native tool call and result that isn't this model's own and that it can't send back as one
+        as a `<pyai:native_tool_call>` or `<pyai:native_tool_result>` frame in its assistant turn, or in a user turn
+        ahead of it where the profile sets `mimics_assistant_message_formatting`, announced once (see
         `_frame_native_tool_parts`), so the model is still shown everything that happened.
 
         Translates each retry part into the part that carries it on the wire, by its `retry.cause`: a
@@ -2538,7 +2562,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         messages = _without_answered_parts(messages, is_downgraded_request_scoped)
         # After the standing prompt is counted, so the announcement is never part of it, and ahead of `authored`, so
         # special tokens in a frame are broken like the rest of the replayed model output.
-        messages = self._frame_native_tool_parts(messages, model_request_parameters)
+        messages = self._frame_native_tool_parts(
+            messages, model_request_parameters, standing_prompt_count=standing_prompt_count
+        )
         # Kept as stored, after speech becomes user text: lookalike frames below are looked for in what the user, a
         # tool, a file or a summarizer wrote and in the text retry feedback quotes, never in the frame the framework
         # renders around it.
@@ -3760,6 +3786,100 @@ class _FrameworkUserPromptPart(UserPromptPart, _FrameworkAdded):
 @dataclass(repr=False)
 class _FrameworkInstructionPart(InstructionPart, _FrameworkAdded):
     """The announcement at the start of the instructions, on a model without inline system messages."""
+
+
+@dataclass(repr=False)
+class _CarriedNativeToolFrames(UserPromptPart):
+    """A response's native tool frames, carried in a user turn ahead of it (`_native_tool_frames_in_user_turns`).
+
+    A private subclass made fresh on every request and never stored, which lowers exactly like its base type. It tells
+    the lookalike pass the frames are the framework's own rendering of the reply's parts, not text the user wrote.
+    """
+
+
+def _native_tool_frames_in_user_turns(
+    messages: list[ModelMessage],
+    framed: list[ModelMessage],
+    *,
+    note: _FrameworkNote | None,
+    noted: ModelMessage | None,
+    standing_prompt_count: int,
+) -> list[ModelMessage]:
+    """`framed` with each response's native tool frames moved to a user turn ahead of it.
+
+    For a model whose profile sets `mimics_assistant_message_formatting` (`Model._frame_native_tool_parts`). The frames
+    of a response go last in the request right before it, as one `_CarriedNativeToolFrames` part, and `note` after
+    those of the `noted` response. A response with another response right before it gets a request of its own, and
+    one with no request before it at all gets the one holding the standing system prompt
+    (`_standing_prompt_ahead_of_frames`). A response with nothing but frames is left out, rather than sent as an empty
+    assistant turn.
+    """
+    messages, framed = _standing_prompt_ahead_of_frames(messages, framed, standing_prompt_count)
+    result: list[ModelMessage] = []
+    for message, original in zip(framed, messages):
+        if message is original:
+            result.append(message)
+            continue
+        assert isinstance(message, ModelResponse) and isinstance(original, ModelResponse)
+        frames = [
+            new.content
+            for new, old in zip(message.parts, original.parts)
+            if new is not old and isinstance(new, TextPart)
+        ]
+        carried: list[ModelRequestPart] = [
+            _CarriedNativeToolFrames(content='\n\n'.join(frames), timestamp=message.timestamp)
+        ]
+        if message is noted and note is not None:
+            carried.append(note)
+        if result and isinstance(previous := result[-1], ModelRequest):
+            result[-1] = replace(previous, parts=[*previous.parts, *carried])
+        else:
+            result.append(ModelRequest(parts=carried, timestamp=message.timestamp))
+        if kept := [new for new, old in zip(message.parts, original.parts) if new is old]:
+            result.append(replace(message, parts=kept))
+    return result
+
+
+def _standing_prompt_ahead_of_frames(
+    messages: list[ModelMessage], framed: list[ModelMessage], standing_prompt_count: int
+) -> tuple[list[ModelMessage], list[ModelMessage]]:
+    """`messages` and `framed` with the standing system prompt moved to a request just before the first framed reply.
+
+    Only where no request comes before that response: the frames carried ahead of it go in a request there, which
+    would otherwise become the first request and take the standing prompt's place. The standing prompt is the first
+    `standing_prompt_count` parts of the first request, which is left out if nothing else is in it. The same request
+    objects go in both lists, so they still tell the framed responses apart by identity.
+    """
+    first_framed = next(index for index, (new, old) in enumerate(zip(framed, messages)) if new is not old)
+    first_request = next((index for index, message in enumerate(framed) if isinstance(message, ModelRequest)), None)
+    if not standing_prompt_count or first_request is None or first_request < first_framed:
+        return messages, framed
+    holder = framed[first_request]
+    assert isinstance(holder, ModelRequest)
+    ahead = ModelRequest(parts=holder.parts[:standing_prompt_count], timestamp=holder.timestamp)
+    rest = [replace(holder, parts=holder.parts[standing_prompt_count:])] if holder.parts[standing_prompt_count:] else []
+    return (
+        [*messages[:first_framed], ahead, *messages[first_framed:first_request], *rest, *messages[first_request + 1 :]],
+        [*framed[:first_framed], ahead, *framed[first_framed:first_request], *rest, *framed[first_request + 1 :]],
+    )
+
+
+def _with_native_tool_frame_note(messages: list[ModelMessage], first: int, note: _FrameworkNote) -> list[ModelMessage]:
+    """`messages` with `note` last in the request right before the framed response at index `first`.
+
+    With a response right before it, the note gets a request of its own in front of the framed response, so it's
+    after a stored response that a request continues from, rather than in a request the server already holds. With
+    no request anywhere before it, a new request would become the first and take the standing system prompt's place,
+    so the note goes last in the first request after the framed response instead, or in a request of its own in front
+    of it when there's none.
+    """
+    if first > 0 and isinstance(request := messages[first - 1], ModelRequest):
+        return [*messages[: first - 1], replace(request, parts=[*request.parts, note]), *messages[first:]]
+    if not any(isinstance(message, ModelRequest) for message in messages[:first]):
+        for index in range(first + 1, len(messages)):
+            if isinstance(request := messages[index], ModelRequest):
+                return [*messages[:index], replace(request, parts=[*request.parts, note]), *messages[index + 1 :]]
+    return [*messages[:first], ModelRequest(parts=[note], timestamp=note.timestamp), *messages[first:]]
 
 
 def _is_framework_added(part: object) -> bool:
@@ -6398,6 +6518,9 @@ def _lookalike_texts(
     part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> Iterator[tuple[LookalikeSource, str | None]]:
     """The texts in `part` to check for lookalike frames, each with its author, in the order their notes go."""
+    if isinstance(part, _CarriedNativeToolFrames):
+        # The framework's frames of a reply's native tool parts, whose bodies escape every `<` and `>`.
+        return
     if isinstance(part, UserPromptPart):
         yield from _user_prompt_lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts)
     elif isinstance(part, ToolReturnPart):
