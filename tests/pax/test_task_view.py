@@ -871,7 +871,7 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
 
 
 async def test_task_view_highlights_and_selects_undelivered_background_reports() -> None:
-    """Opening `/tasks` selects an undelivered background report, marks it in the sidebar, and dismisses orphans."""
+    """Opening `/tasks` selects an undelivered background report and marks it, and an orphan's, in the sidebar."""
     older_delivered = DelegationTask(
         id='a' * 32,
         agent_name='worker',
@@ -950,11 +950,11 @@ async def test_task_view_highlights_and_selects_undelivered_background_reports()
     assert not child_row.undelivered
     assert not any('parent task' in block for block in transcript_blocks(child_of_running, [], undelivered=False))
 
-    # Viewing an orphaned grandchild in `open_tasks` keeps its notice/output visible across refreshes,
-    # leaves `delivered=False` so resuming the parent can still receive it, and silences the panel warning.
+    # Viewing an orphaned grandchild in `open_tasks` keeps its notice/output visible across refreshes and leaves
+    # `delivered=False` so resuming the parent can still receive it; it adds no panel warning while it waits.
     orphan_ui = tasks_ui()
     orphan_ui.owner.records = {older_delivered.id: older_delivered, grandchild.id: grandchild}
-    assert any('1 undelivered task report' in row for row in orphan_ui.rows('*'))
+    assert not any('undelivered' in row for row in orphan_ui.rows('*'))
     seen_frames: list[str] = []
 
     def render_twice(app: LiveApp) -> None:
@@ -965,4 +965,3 @@ async def test_task_view_highlights_and_selects_undelivered_background_reports()
     await open_tasks(orphan_ui, run=render_twice)
     assert all('parent task' in screen and 'orphaned child output' in screen for screen in seen_frames)
     assert not grandchild.delivered
-    assert not any('undelivered' in row for row in orphan_ui.rows('*'))

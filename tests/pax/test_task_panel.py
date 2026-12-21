@@ -256,7 +256,10 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
 
 
 def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones() -> None:
-    """Just-finished root reports and children of running parents don't warn; stuck or orphaned ones do until cleared."""
+    """Only root reports left undelivered past the recent-finish window warn, until delivered.
+
+    Not a VCR test: renders the live panel from local task records without model calls.
+    """
     ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
 
     # A just-finished root background report is still on the normal delivery path, so it must not flash a warning.
@@ -265,7 +268,11 @@ def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones()
     fresh.finished_at = time.time()
     ui.owner.records[fresh.id] = fresh
     assert not any('undelivered' in row for row in ui.rows('*'))
-    assert [r.id for r in ui.undelivered_reports()] == [fresh.id]
+    # Switching to the conversation wakes it to deliver the waiting report.
+    wakes: list[None] = []
+    ui.wake = lambda: wakes.append(None)
+    ui.wake_if_waiting()
+    assert wakes == [None]
 
     # A finished grandchild whose parent is still running is waiting on its parent, not stuck or undelivered.
     running_parent = task(task_id='2' * 32)
@@ -276,7 +283,6 @@ def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones()
     ui.owner.records[running_parent.id] = running_parent
     ui.owner.records[child_of_running.id] = child_of_running
     assert not any('undelivered' in row for row in ui.rows('*'))
-    assert not ui.acknowledge_orphan(child_of_running.id)
 
     # Once a root report stays undelivered past the 30s window, the panel warns until it is delivered.
     fresh.finished_at = time.time() - 120
@@ -284,17 +290,10 @@ def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones()
     assert any('1 undelivered task report' in row for row in rows)
     assert '/tasks' in rows[-1]
 
-    # Once its parent settles, an undelivered grandchild becomes an orphan and warns immediately until inspected.
+    # An orphan waits for its parent's resume, so it is marked in `/tasks` without adding a lasting panel warning.
     running_parent.status, running_parent.outcome, running_parent.delivered = 'finished', 'ok', True
     running_parent.finished_at = time.time() - 120
-    rows = ui.rows('*')
-    assert any('2 undelivered task reports' in row for row in rows)
-
-    assert ui.acknowledge_orphan(child_of_running.id)
-    assert not ui.acknowledge_orphan(child_of_running.id)
-    assert not child_of_running.delivered, 'acknowledging in Pax leaves harness delivery state intact for parent resume'
-    rows = ui.rows('*')
-    assert any('1 undelivered task report' in row for row in rows)
+    assert any('1 undelivered task report' in row for row in ui.rows('*'))
 
     fresh.delivered = True
     assert ui.rows('*') == ()

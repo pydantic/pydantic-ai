@@ -1457,7 +1457,9 @@ async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> No
             assert 'not a result' in await pending
 
 
-async def test_headless_session_without_editor_wakes_and_delivers_background_report(tmp_path: Path) -> None:
+async def test_headless_session_without_editor_wakes_and_delivers_background_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A live session without a terminal editor (e.g. hidden or `--web`) wakes on task completion and delivers it.
 
     Not a VCR test: exercises local background task delivery in an inbox-driven `SessionRuntime`.
@@ -1499,14 +1501,24 @@ async def test_headless_session_without_editor_wakes_and_delivers_background_rep
     )
     shell.shown_in(None)
     assert shell.editor is None
+    idle = asyncio.Event()
+    changed = shell.live_session.changed
+
+    def track() -> None:
+        changed()
+        if not shell.turning:
+            idle.set()
+
+    monkeypatch.setattr(shell.live_session, 'changed', track)
 
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as group:
             group.start_soon(shell.run)
             shell.send_input('go')
             await child_started.wait()
-            while shell.turning:
-                await anyio.lowlevel.checkpoint()
+            if shell.turning:
+                idle.clear()
+                await idle.wait()
             release.set()
             await delivered.wait()
             shell.send_input('/exit')

@@ -269,7 +269,6 @@ class TaskView:
         act: Callable[[Action, str, str], str],
         size: Callable[[], tuple[int, int]] | None = None,
         history: Callable[[str], Sequence[ModelMessage]] | None = None,
-        on_view: Callable[[str], None] | None = None,
     ) -> None:
         """`snapshot` reads the tasks, `act` does an action on one, and `history` reads a settled one's history.
 
@@ -278,7 +277,6 @@ class TaskView:
         self.snapshot = snapshot
         self.act = act
         self.history = history
-        self.on_view = on_view
         self._history: tuple[tuple[str, int], Sequence[ModelMessage]] | None = None
         """The selected settled task's history, by ID and generation, read once while it stays selected."""
         self.size = size or terminal_size
@@ -404,8 +402,6 @@ class TaskView:
         self._tail.show(
             info.id, transcript_blocks(row.task, self._settled_history(row.task), undelivered=row.undelivered)
         )
-        if self.on_view is not None and row.undelivered and row.task.parent_id is not None:
-            self.on_view(info.id)
 
     def _settled_history(self, task: DelegationTask) -> Sequence[ModelMessage] | None:
         """`task`'s history when it is settled and its snapshot doesn't hold it, else `None`."""
@@ -661,11 +657,8 @@ async def open_tasks(tasks: Tasks, *, run: Callable[[LiveApp], object] = _run) -
     def rows() -> list[InspectorRow]:
         return asyncio.run_coroutine_threadsafe(snapshot(), loop).result()
 
-    def acknowledge(task_id: str) -> None:
-        loop.call_soon_threadsafe(tasks.acknowledge_orphan, task_id)
-
     def view() -> None:
-        run(TaskView(snapshot=rows, act=act, history=history, on_view=acknowledge).app)
+        run(TaskView(snapshot=rows, act=act, history=history).app)
 
     await run_worker(view)
     return ''

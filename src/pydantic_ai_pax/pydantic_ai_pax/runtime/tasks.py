@@ -631,8 +631,6 @@ class Tasks:
         """Each settled task's usage by ID and generation, counted once from the history its owner keeps on disk."""
         self._usage_reads: dict[tuple[str, int], asyncio.Task[None]] = {}
         """In-flight reads of a saved history for usage, so a task's is read once."""
-        self._seen_orphans: set[str] = set()
-        """Orphaned child task IDs already inspected in `/tasks`, excluded from the panel warning without clearing `delivered`."""
         self.sink: Callable[[AgentStreamEvent], Awaitable[None]] | None = None
         self.render_sink: Callable[[RenderableType], Awaitable[None]] | None = None
         self.wake: Callable[[], None] | None = None
@@ -1061,35 +1059,15 @@ class Tasks:
                 return 'Background picker already opening.'
         return self.background_all(self.background_candidates())
 
-    def undelivered_reports(self, *, stuck_only: bool = False, now: float | None = None) -> list[DelegationTask]:
-        """Finished background tasks of this conversation whose report is awaiting delivery or orphaned."""
-        records = self.records()
+    def _stuck_reports(self, records: Sequence[DelegationTask], now: float) -> int:
+        """How many root background reports have awaited delivery past the recent-finish window."""
         by_id = {record.id: record for record in records}
-        pending = [record for record in records if is_undelivered_report(record, by_id)]
-        if not stuck_only:
-            return pending
-        current = time.time() if now is None else now
-        return [
-            record
-            for record in pending
-            if (record.parent_id is not None and record.id not in self._seen_orphans)
-            or (
-                record.parent_id is None
-                and (record.finished_at is None or current - record.finished_at >= _RECENT_FINISHED_SECONDS)
-            )
-        ]
-
-    def acknowledge_orphan(self, task_id: str) -> bool:
-        """Silence the panel warning for an orphaned child report after the user inspects it, keeping `delivered` intact."""
-        records = self.records()
-        by_id = {record.id: record for record in records}
-        record = by_id.get(task_id)
-        if record is None or record.parent_id is None or not is_undelivered_report(record, by_id):
-            return False
-        if task_id in self._seen_orphans:
-            return False
-        self._seen_orphans.add(task_id)
-        return True
+        return sum(
+            record.parent_id is None
+            and is_undelivered_report(record, by_id)
+            and (record.finished_at is None or now - record.finished_at >= _RECENT_FINISHED_SECONDS)
+            for record in records
+        )
 
     def _task_rows(self, glyph: str) -> tuple[list[str], bool]:
         now = time.time()
@@ -1104,8 +1082,7 @@ class Tasks:
                 if record.outcome == 'ok':
                     continue
             rows.append(self._panel_row(record, records, depth=depth, now=now, glyph=glyph))
-        if undelivered := self.undelivered_reports(stuck_only=True, now=now):
-            count = len(undelivered)
+        if count := self._stuck_reports(records, now):
             noun = 'report' if count == 1 else 'reports'
             rows.append(f'{theme.sgr(theme.WARNING)}! {count} undelivered task {noun}\x1b[0m')
         return rows, bool(rows or recent)
