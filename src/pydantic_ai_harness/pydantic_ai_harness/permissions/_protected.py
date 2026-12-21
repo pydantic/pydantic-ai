@@ -452,7 +452,11 @@ def _steps(a: Sequence[_Char], b: Sequence[_Char], i: int, j: int, leading: bool
 
 
 _LOCAL_DRIVE = re.compile(r'([\\/]{2}[?.][\\/])?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
-"""A Windows drive on the machine itself: a letter or volume, maybe with the extended-length prefix, or none."""
+"""A Windows drive on the machine itself: a letter or volume, maybe with the extended-length prefix, or none.
+
+Keep it in step with `_LOCAL_DRIVE` in `pydantic_ai.workspaces._host`, which `host_realpath` uses, so the two agree on
+what counts as a local drive.
+"""
 
 
 async def write_locations(workspace: Workspace, path: str) -> list[str]:
