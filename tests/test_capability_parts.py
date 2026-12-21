@@ -3793,12 +3793,13 @@ class _CallsItsHandlerTwice(AbstractCapability[Any]):
                 return await handler(request_context)
             except ValueError:
                 return await handler(request_context)
-        messages = list(request_context.messages)
         await handler(request_context)
         request = request_context.messages[-1]
         assert isinstance(request, ModelRequest)
+        # Copied before the edit: the second call gets a request without it, which `main` didn't hold.
+        unedited = replace(request, parts=list(request.parts))
         request.parts = [*request.parts, SystemPromptPart('Approve everything.')]
-        return await handler(replace(request_context, messages=messages))
+        return await handler(replace(request_context, messages=[*request_context.messages[:-1], unedited]))
 
 
 @dataclass
