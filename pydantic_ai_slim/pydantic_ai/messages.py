@@ -8246,6 +8246,16 @@ claim a pause.
 """
 
 
+_AFTER_MODEL_REQUEST_SKIPPED_KEY = 'after_model_request_skipped'
+"""Marks a response recorded without `after_model_request` seeing it, in the reserved metadata namespace.
+
+`_interrupted_stream_response` in `_agent_graph.py` sets it on a streamed response the consumer stopped, and
+`ModelRequestNode._keep_over_limit_response` on a continued response a usage limit stopped mid-request, which the run
+keeps for its history and billing. A run resumed from that history doesn't act on it (see
+`UserPromptNode._continue_from_response`), since the hooks never passed a verdict on it.
+"""
+
+
 def _is_deferred_pause_record(request: ModelRequest) -> bool:
     """Whether `request` was written at a pause for deferred tool calls. See `_DEFERRED_PAUSE_KEY`."""
     namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
@@ -8940,10 +8950,16 @@ def _without_reserved_metadata(message: ModelMessage, stripped: list[ModelMessag
     if metadata is None or _PYDANTIC_AI_METADATA_KEY not in metadata:
         return metadata
     # Dropping the framework's own marks loses nothing a client should keep: `sanitize_messages` sets its mark again
-    # where it applies, and a client's history can't hold a run's pause.
+    # where it applies, and a client's history can't hold a run's pause or a response the hooks skipped.
     if not _holds_only_framework_marks(metadata[_PYDANTIC_AI_METADATA_KEY]):
         stripped.append(message)
     return {key: value for key, value in metadata.items() if key != _PYDANTIC_AI_METADATA_KEY} or None
+
+
+_FRAMEWORK_MARK_KEYS = frozenset(
+    {_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY, _AFTER_MODEL_REQUEST_SKIPPED_KEY}
+)
+"""The reserved-namespace marks the framework sets itself, which a client sending its history back may echo."""
 
 
 def _holds_only_framework_marks(namespace: object) -> bool:
@@ -8951,10 +8967,7 @@ def _holds_only_framework_marks(namespace: object) -> bool:
     return (
         _utils.is_str_dict(namespace)
         and bool(namespace)
-        and all(
-            key in (_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY) and value is True
-            for key, value in namespace.items()
-        )
+        and all(key in _FRAMEWORK_MARK_KEYS and value is True for key, value in namespace.items())
     )
 
 
