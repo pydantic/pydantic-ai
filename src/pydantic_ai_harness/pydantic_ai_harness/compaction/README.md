@@ -77,7 +77,7 @@ searchable.
 
 ## Triggers
 
-The strategies decide how to compact, not when. Pydantic AI [compacts when something on the run
+Pydantic AI [compacts when something on the run
 asks](https://pydantic.dev/docs/ai/capabilities/compaction/#requesting-compaction), and then calls
 the agent's compaction capabilities'
 [`compact_history`](https://pydantic.dev/docs/ai/capabilities/compaction/#the-compaction-hook)
@@ -87,7 +87,7 @@ to the next. Compaction is requested, with a reason the strategy sees:
 - `'threshold'`: by
   [`CompactionThreshold`](https://pydantic.dev/docs/ai/capabilities/compaction/#compacting-past-a-size-threshold)
   from `pydantic_ai.capabilities`, once the request would fill a `fraction` of the serving model's
-  context window or a number of `tokens`;
+  context window or a number of `tokens`, or by `InContextCompaction` with `model_settings` when no explicit threshold applies;
 - `'manual'`: by `compact=` on a run, or `agent.compact_history()` between runs, as a `/compact`
   command does (see [`compact_now`](#compacting-outside-a-run-compact_now));
 - `'model_requested'`: by a tool or capability calling `ctx.request_compaction()`, like
@@ -578,9 +578,22 @@ agent = Agent(
 )
 ```
 
-By default the record request uses the serving attempt's settings and runs without streaming,
-even when the answer streams. Set `model_settings` to override individual settings for the
-record alone. With `tool_choice='none'` on the strategy, handling depends on where tools run.
+With `InContextCompaction()`, a separate trigger requests compaction and the record inherits
+the serving attempt's token cap. Pass `InContextCompaction(model_settings=ModelSettings())`
+to request compaction automatically and give the record up to 12,000 output tokens. Set
+`max_tokens` in those settings to choose a different budget. Overrides apply only to the record.
+
+The automatic trigger uses the smaller of 85% of the serving model's context window and the
+window minus the record budget and estimated instruction size. For a 32,000-token window and
+the default budget, it triggers just below 20,000 tokens. A large tool result can still jump
+past the remaining space. Keep a recovery strategy such as `SummarizingCompaction` after it.
+
+An explicit `CompactionThreshold` for the whole agent or this strategy takes precedence.
+The automatic trigger needs a known window larger than the reservation. For an unknown window,
+supply an explicit token threshold. For a small window, reduce `max_tokens` to leave space for
+history.
+
+With `tool_choice='none'` on the strategy, handling depends on where tools run.
 
 * With only function tools, the record request keeps their descriptions and the serving tool
   choice, subject to the usual relaxation of forced calls. This avoids changing the cached
@@ -592,6 +605,7 @@ record alone. With `tool_choice='none'` on the strategy, handling depends on whe
   cache reuse. The strategy rejects a reply containing a native call or result. If the provider
   cannot disable a hosted tool, rejecting the reply cannot prevent the tool from running.
 
+By default the record request runs without streaming, even when the answer streams.
 Pass `event_stream_handler` to stream the record separately from the answer. The handler receives
 the conversation's run context and raw model events. This example uses Rich to show a temporary
 plain-text preview. The initial text and later deltas can split tags anywhere, and include

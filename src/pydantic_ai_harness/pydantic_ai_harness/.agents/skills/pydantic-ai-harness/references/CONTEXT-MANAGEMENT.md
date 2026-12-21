@@ -65,6 +65,9 @@ out uncompacted), when one of these asks, each with a `reason`:
   estimates the request past its threshold: `'threshold'`. `fraction` resolves against the serving
   model's window, so one config fits every model. On a model with no known window (`TestModel`, a
   `FunctionModel`) it warns once and never compacts, unless `context_window=` or `tokens=` is set.
+- `InContextCompaction(model_settings=ModelSettings())` requests `'threshold'` automatically unless
+  a `CompactionThreshold` applies to it. Omitting `model_settings` leaves triggering to other capabilities
+  or the caller.
 - `compact=True` (or `{'reason': ..., 'focus': ...}`) on a run, or `agent.compact_history(messages)`:
   `'manual'`.
 - A capability or tool calls `ctx.request_compaction(reason=..., focus=...)`; `CompactOnRequest`'s tool
@@ -279,6 +282,11 @@ The record request counts in `usage.requests` and `request_limit`; on any reason
 declines (`compaction.skipped='request_limit'`) when it would leave no request after the one it precedes.
 Each compaction emits a `compact_messages` span with the record's token usage, and each fall-through one with
 `compaction.skipped` (`'no_record'`, `'summary_failed'`, `'not_smaller'` or `'request_limit'`).
+
+Passing `model_settings` gives the record its own `max_tokens` (default 12,000). The automatic trigger
+uses the smaller of 85% of the serving window and the window minus that cap and the estimated record
+instruction. An explicit threshold for the agent or this strategy wins. Use an explicit token threshold
+when the window is unknown, or lower the cap if the reservation would fill the window.
 
 For a temporary preview, pass `event_stream_handler=` on `InContextCompaction`. It receives the
 conversation's run context and raw record events separately from the answer. Render text starts and

@@ -205,7 +205,6 @@ _streaming_agent = Agent(
     name='streaming_record',
     deps_type=type(None),
     capabilities=[
-        CompactionThreshold(tokens=1),
         InContextCompaction[None](event_stream_handler=_preview, model_settings={'max_tokens': 3000}),
         DBOSDurability[None](event_stream_handler=_answer),
     ],
@@ -214,7 +213,10 @@ _streaming_agent = Agent(
 
 @DBOS.workflow(name='streaming_record')
 async def _streaming_workflow() -> str:
-    result = await _streaming_agent.run('continue', message_history=_history('explore'))
+    history = _history('explore')
+    # The recorded window leaves less space than the history needs after reserving the record and its instruction.
+    history[-1].metadata = {'__pydantic_ai__': {'context_window': {'model_name': 'streaming_record', 'tokens': 3400}}}
+    result = await _streaming_agent.run('continue', message_history=history)
     assert result.usage.requests == 2
     return result.all_messages_json().decode()
 

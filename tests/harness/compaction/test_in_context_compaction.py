@@ -13,7 +13,13 @@ import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, NativeTool
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    NativeTool,
+)
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -157,6 +163,83 @@ def search(query: str) -> str:
 
 
 class TestInContextCompaction:
+    @pytest.mark.parametrize(
+        ('window', 'used', 'settings', 'expected_cap'),
+        [
+            (32_000, 19_000, ModelSettings(), None),
+            # Below 20k input tokens, but the record instruction takes some of the remaining space.
+            (32_000, 19_950, ModelSettings(), 12_000),
+            (32_000, 19_950, ModelSettings(max_tokens=3000), None),
+            (32_000, 27_199, ModelSettings(max_tokens=3000), None),
+            (32_000, 27_200, ModelSettings(max_tokens=3000), 3000),
+            (32_000, 29_000, None, None),
+            (None, 29_000, ModelSettings(), None),
+            (8000, 1000, ModelSettings(), None),
+        ],
+    )
+    async def test_reserves_space_for_the_record(
+        self, window: int | None, used: int, settings: ModelSettings | None, expected_cap: int | None
+    ):
+        recorder = Recorder(record='<summary>Booked</summary>')
+        original = settings.copy() if settings is not None else None
+        profile = ModelProfile(context_window=window) if window is not None else ModelProfile()
+        agent = Agent(
+            FunctionModel(recorder, profile=profile), capabilities=[InContextCompaction(model_settings=settings)]
+        )
+        messages = [
+            ModelRequest(parts=[UserPromptPart('book')]),
+            ModelResponse(parts=[TextPart('details ' * 100)], usage=RequestUsage(input_tokens=used)),
+        ]
+        result = await agent.run('next', message_history=messages)
+        if expected_cap is None:
+            assert recorder.compactions == []
+            assert not result.compactions
+        else:
+            [(_, info)] = recorder.compactions
+            assert info.model_settings and info.model_settings.get('max_tokens') == expected_cap
+            assert [record.reason for record in result.compactions] == ['threshold']
+        assert settings == original
+
+    @pytest.mark.parametrize('scoped', [False, True])
+    async def test_explicit_threshold_wins_over_the_record_reserve(self, scoped: bool):
+        recorder = Recorder(record='<summary>Booked</summary>')
+        strategy = InContextCompaction[None](model_settings=ModelSettings())
+        threshold = CompactionThreshold(tokens=30_000, capability=strategy if scoped else None)
+        agent = Agent(
+            FunctionModel(recorder, profile=ModelProfile(context_window=32_000)),
+            deps_type=type(None),
+            capabilities=[strategy, threshold],
+        )
+        messages = [
+            ModelRequest(parts=[UserPromptPart('book')]),
+            ModelResponse(parts=[TextPart('details ' * 100)], usage=RequestUsage(input_tokens=28_000)),
+        ]
+        await agent.run('next', message_history=messages)
+        assert not recorder.compactions
+        await agent.run('next', message_history=messages, compact=True)
+        [(_, info)] = recorder.compactions
+        assert info.model_settings and info.model_settings.get('max_tokens') == 12_000
+
+    async def test_threshold_for_another_strategy_leaves_the_record_trigger_active(self):
+        recorder = Recorder(record='invalid')
+        fallback = Summarize[None]()
+        agent = Agent(
+            FunctionModel(recorder, profile=ModelProfile(context_window=32_000)),
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=30_000, capability=fallback),
+                InContextCompaction[None](model_settings=ModelSettings()),
+                fallback,
+            ],
+        )
+        messages = [
+            ModelRequest(parts=[UserPromptPart('book')]),
+            ModelResponse(parts=[TextPart('details ' * 100)], usage=RequestUsage(input_tokens=21_000)),
+        ]
+        result = await agent.run('next', message_history=messages)
+        assert len(recorder.compactions) == 1
+        assert [record.handler for record in result.compactions] == ['summarize']
+
     @pytest.mark.parametrize('override', [False, True])
     async def test_streams_only_the_raw_record_to_the_preview(self, override: bool):
         preview: list[str] = []
@@ -1059,6 +1142,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         )
 
     def test_validates_caps(self):
+        with pytest.raises(ValueError, match='max_tokens'):
+            InContextCompaction(model_settings={'max_tokens': 0})
         with pytest.raises(ValueError, match='`max_quotes` must be non-negative'):
             InContextCompaction(max_quotes=-1)
         with pytest.raises(ValueError, match='`max_quote_chars` must be more than 6'):
