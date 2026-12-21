@@ -4488,35 +4488,6 @@ async def test_openai_replays_legacy_tool_search_history_call_only(
     assert openai_messages == [expected_call]
 
 
-async def test_openai_replays_hosted_tool_search_paths_after_round_trip() -> None:
-    """A hosted search mapped in from a response replays under `paths` after a JSON round trip.
-
-    Stored history keeps the canonical `queries`; only the server-executed replay
-    renames it back to the shape OpenAI originally sent. This pins the request
-    payload because cassette matching does not compare request bodies.
-    """
-    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(())))
-    calls, outputs = _openai_hosted_tool_search_items()
-    response = model._process_response(  # pyright: ignore[reportPrivateUsage]
-        response_message([calls[0], outputs[0]]), OpenAIResponsesModelSettings(), ModelRequestParameters()
-    )
-    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([response]))
-    [stored_call] = [part for part in history[0].parts if isinstance(part, NativeToolSearchCallPart)]
-    assert stored_call.args_as_dict() == {'queries': ['get_exchange_rate']}
-
-    _, openai_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
-        history,
-        OpenAIResponsesModelSettings(),
-        _openai_hosted_tool_search_parameters(),
-    )
-
-    [replayed_call] = [
-        item for item in openai_messages if isinstance(item, dict) and item.get('type') == 'tool_search_call'
-    ]
-    assert replayed_call.get('execution') == 'server'
-    assert replayed_call.get('arguments') == {'paths': ['get_exchange_rate']}
-
-
 async def test_openai_replay_falls_back_from_invalid_provider_call_id() -> None:
     """Malformed persisted provider metadata must not leak into the request payload."""
     history: list[ModelMessage] = [
@@ -4624,10 +4595,17 @@ async def test_openai_native_tool_search_round_trip(allow_model_requests: None, 
 
 @pytest.mark.vcr
 async def test_openai_hosted_tool_search_stateless_continuation(
-    allow_model_requests: None, openai_api_key: str
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
 ) -> None:
-    """A tool loaded without being called remains callable through stateless history replay."""
-    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key))
+    """A tool loaded without being called remains callable through stateless history replay.
+
+    The captured second request pins the replayed hosted search on the wire: cassette
+    matching does not compare request bodies, so the recording alone cannot catch the
+    server-executed arguments drifting from `paths` back to `queries`.
+    """
+    model = OpenAIResponsesModel(
+        'gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    )
     agent = Agent(model=model)
 
     @agent.tool_plain(defer_loading=True)
@@ -4664,6 +4642,14 @@ async def test_openai_hosted_tool_search_stateless_continuation(
     ]
     assert len(rate_returns) == 1
     assert rate_returns[0].content == 'USD/EUR: 0.92'
+
+    second_body = request_capture.body('/responses', index=1)
+    server_search_calls = [
+        item
+        for item in cast(list[dict[str, Any]], second_body['input'])
+        if item.get('type') == 'tool_search_call' and item.get('execution') == 'server'
+    ]
+    assert [call.get('arguments') for call in server_search_calls] == [{'paths': ['get_exchange_rate']}]
 
 
 @pytest.mark.vcr
@@ -4726,7 +4712,6 @@ async def test_openai_hosted_tool_search_stateless_continuation_without_item_ids
         ('tool_search_call', False, None),
         ('tool_search_output', False, None),
     ]
-    assert replayed[0]['arguments'] == {'paths': ['get_exchange_rate']}
 
 
 @pytest.mark.vcr
@@ -5382,7 +5367,7 @@ async def test_openai_native_tool_search_streaming(allow_model_requests: None, o
     assert builtin_call_parts[0].tool_call_id == builtin_return_parts[0].tool_call_id
     assert builtin_return_parts[0].content == {'discovered_tools': [{'name': 'get_exchange_rate'}]}
     assert builtin_return_parts[0].provider_details == {
-        'id': 'tso_047a96fe26d96a57006b2989d7cf7c87d29e6ae7f3c8426554',
+        'id': 'tso_060f468708eb0ff90069f3e2f20c84819385b1d75b9c1ffc7d',
         'call_id': None,
         'execution': 'server',
         'status': 'completed',
