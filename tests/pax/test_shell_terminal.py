@@ -317,6 +317,42 @@ async def test_a_line_whose_session_left_the_terminal_drops_its_screen(user: int
         assert b'FULL' not in os.read(user, 65536)
 
 
+async def test_a_line_that_ends_before_its_screen_is_taken_still_shows_it(user: int) -> None:
+    """A full-screen program that exits before the line takes the terminal is still shown on it."""
+    events: list[str] = []
+    ended = anyio.Event()
+
+    @asynccontextmanager
+    async def released() -> AsyncGenerator[bool]:
+        # The command ends, and its output drain gives up, before the editor steps aside.
+        await ended.wait()
+        events.append('editor off')
+        yield True
+        events.append('editor back')
+
+    command = "printf '\\033[?1049hFULL'; printf '\\033[?1049l'"
+    screen = bytearray()
+    drain = PtyRun.drain
+
+    async def drained(self: PtyRun) -> None:
+        await drain(self)
+        ended.set()
+
+    with _recorded_hold(events), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(PtyRun, 'drain', drained)
+        parts = await run_shell_command(
+            command,
+            console=Console(file=io.StringIO()),
+            interrupts=Interrupts(),
+            cwd=Path.cwd(),
+            line=BangLine(command, started=0.0),
+            released=released,
+        )
+    await _screen_shows(user, b'\x1b[?1049hFULL\x1b[?1049l', screen)
+    assert events == ['editor off', 'hold leave_screen=True', 'release', 'editor back']
+    _assert_interactive(parts, command, 'Exit code 0')
+
+
 async def test_an_ended_line_stops_waiting_for_a_terminal_another_line_holds(user: int) -> None:
     """A command that goes full screen and ends while another line has the terminal finishes without it."""
     held = anyio.Event()

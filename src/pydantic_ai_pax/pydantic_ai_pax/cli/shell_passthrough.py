@@ -326,33 +326,52 @@ async def _terminal_on_demand(
     pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
 ) -> None:
     """Give a foreground line the keys while it reads a password, and the terminal once it goes full screen."""
-    while not finished.is_set():
-        if pty.wants_terminal.is_set():
-            return await _take_screen(pty, line, released, finished)
+    # A screen request is taken even when the command has already ended: its held output is still to be shown.
+    while not pty.wants_terminal.is_set():
+        if finished.is_set():
+            return
         # Checked on the clock, not on output: a prompt may go to stderr, or be followed by none.
         if pty.reading_secret() and not line.backgrounded:
             await _relay_secret(pty, released, finished)
         with anyio.move_on_after(_SECRET_POLL):
-            await finished.wait()
+            await _either(finished, pty.wants_terminal)
+    await _take_screen(pty, line, released, finished)
+
+
+async def _either(finished: anyio.Event, requested: asyncio.Event) -> None:
+    """Wait until the command ends or asks for the terminal."""
+    async with anyio.create_task_group() as race:
+
+        async def ask() -> None:
+            await requested.wait()
+            race.cancel_scope.cancel()
+
+        race.start_soon(ask)
+        await finished.wait()
+        race.cancel_scope.cancel()
 
 
 @asynccontextmanager
 async def _granted(
     released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
 ) -> AsyncGenerator[bool]:
-    """`released()`, or `False` if the command ends while it waits for another line to give the terminal back."""
+    """`released()`, or `False` if the command has ended and another line still has the terminal.
+
+    An ended command still gets a terminal no one holds, so a full-screen program that exits at once is shown.
+    """
     granted = False
     async with AsyncExitStack() as stack:
         async with anyio.create_task_group() as race:
 
             async def stop() -> None:
                 await finished.wait()
+                await anyio.sleep(_SECRET_POLL)
                 race.cancel_scope.cancel()
 
             race.start_soon(stop)
             granted = await stack.enter_async_context(released())
             race.cancel_scope.cancel()
-        yield granted and not finished.is_set()
+        yield granted
 
 
 async def _take_screen(
