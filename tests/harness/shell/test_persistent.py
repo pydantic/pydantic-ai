@@ -35,6 +35,7 @@ from pydantic_ai_harness.shell import (
     SHELL_TOOL_NAMES,
     CommandFinishedEvent,
     CommandOutputEvent,
+    CommandProgressEvent,
     CommandStartedEvent,
     Shell,
 )
@@ -92,14 +93,15 @@ def unwritable(tmp_path: Path) -> Iterator[tuple[Path, Path]]:
     work.chmod(0o755)
 
 
+ShellEvent = CommandStartedEvent | CommandOutputEvent | CommandProgressEvent | CommandFinishedEvent
+
+
 class Recorder(AbstractCapability[None]):
     def __init__(self) -> None:
-        self.events: list[CommandStartedEvent | CommandOutputEvent | CommandFinishedEvent] = []
+        self.events: list[ShellEvent] = []
 
-    @on_event(CommandStartedEvent, CommandOutputEvent, CommandFinishedEvent)
-    async def observe(
-        self, ctx: RunContext[None], event: CommandStartedEvent | CommandOutputEvent | CommandFinishedEvent
-    ) -> None:
+    @on_event(CommandStartedEvent, CommandOutputEvent, CommandProgressEvent, CommandFinishedEvent)
+    async def observe(self, ctx: RunContext[None], event: ShellEvent) -> None:
         self.events.append(event)
 
     @property
@@ -267,6 +269,22 @@ class TestShellTool:
         await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
         assert recorder.output == ' ' * 15977
         assert recorder.finished.truncated
+
+    async def test_events_report_log_growth_past_the_budget(self, tmp_path: Path) -> None:
+        """Past the 16,000-byte event budget, progress events name the growing log's size instead of its text."""
+        recorder = Recorder()
+        await shell(tmp_path, {'command': "head -c 20000 /dev/zero | tr '\\0' x"}, capabilities=[recorder])
+        assert len(recorder.output) == 16_000
+        progress = [event.log_bytes for event in recorder.events if isinstance(event, CommandProgressEvent)]
+        assert progress and all(16_000 < size <= 20_000 for size in progress)
+        assert len(set(progress)) == len(progress)
+        assert isinstance(recorder.events[-1], CommandFinishedEvent)
+
+    async def test_exactly_the_budget_reports_no_progress(self, tmp_path: Path) -> None:
+        recorder = Recorder()
+        await shell(tmp_path, {'command': "head -c 16000 /dev/zero | tr '\\0' x"}, capabilities=[recorder])
+        assert len(recorder.output) == 16_000
+        assert not any(isinstance(event, CommandProgressEvent) for event in recorder.events)
 
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
         recorder = Recorder()

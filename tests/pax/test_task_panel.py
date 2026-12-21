@@ -193,14 +193,15 @@ async def test_panel_rows_and_hint_for_foreground_and_backgrounded_tools() -> No
             assert 'Ctrl+B' in rows[0] and 'run_command' in rows[0]
             assert '/tasks' not in rows[0]
 
-            # Two foreground tools, no tasks: shows generic Ctrl+B hint once both pass the delay.
+            # Two foreground tools, no tasks: one live progress row per tool plus a generic Ctrl+B hint row.
             async with live_tools(('call5678efgh', 'run_code'), calls=calls):
                 ui.rows('*')
                 now[0] += TOOL_HINT_DELAY
                 rows2 = ui.rows('*')
-                assert len(rows2) == 1
-                assert 'Ctrl+B' in rows2[0] and 'background' in rows2[0]
-                assert 'run_command' not in rows2[0]
+                assert len(rows2) == 3
+                assert 'run_command' in rows2[0] and 'run_code' in rows2[1]
+                assert 'Ctrl+B' in rows2[-1] and 'background' in rows2[-1]
+                assert 'run_command' not in rows2[-1]
 
             # Backgrounded tool shows a status row; when no foreground work remains, Ctrl+B hint disappears.
             assert ui.promote() == 'Moved `run_command` to background.'
