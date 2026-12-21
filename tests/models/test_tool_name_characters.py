@@ -142,6 +142,18 @@ def test_anthropic_profile_opt_in_raises() -> None:
         model.prepare_request(None, ModelRequestParameters(function_tools=[ToolDefinition(name=DOTTED)]))
 
 
+def test_anthropic_provider_profile_wins_over_client_default() -> None:
+    """A provider profile that already sets the flag wins over the plain-client default."""
+
+    class KeepsToolNamesProvider(AnthropicProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return {'restricts_tool_name_characters': False}
+
+    model = AnthropicModel('claude-haiku-4-5', provider=KeepsToolNamesProvider(api_key='sk-test'))
+    assert model.profile.get('restricts_tool_name_characters') is False
+
+
 def test_google_dotted_name_still_maps_unchanged() -> None:
     model = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test'))
     assert model.profile.get('restricts_tool_name_characters', False) is False
@@ -168,9 +180,6 @@ def test_openai_compatible_provider_unaffected() -> None:
 
 
 async def test_fallback_model_falls_back_on_invalid_tool_name(allow_model_requests: None) -> None:
-    async def list_tools() -> str:
-        return 'x'
-
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('ok')])
 
@@ -186,7 +195,7 @@ async def test_fallback_model_falls_back_on_invalid_tool_name(allow_model_reques
             ),
             FunctionModel(answer),
         ),
-        tools=[Tool(list_tools, name=DOTTED)],
+        tools=[Tool(lambda: 'x', name=DOTTED)],
     )
 
     result = await agent.run('Reply with: ok')
