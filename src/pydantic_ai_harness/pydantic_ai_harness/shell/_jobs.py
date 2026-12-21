@@ -296,7 +296,7 @@ else
 fi
 while [ ! -e "$dir/status.json" ]; do sleep 0.1 2> /dev/null || sleep 1; done
 echo "$pid $group"
-echo "$pid $group" > "$dir/handle.tmp" && mv "$dir/handle.tmp" "$dir/handle" || exit 125
+echo "$pid $group" > "$dir/handle.tmp" && mv "$dir/handle.tmp" "$dir/handle" || {{ echo unpublished; exit 125; }}
 [ -n "$wait" ] || exit 0
 sleep 0.01 2> /dev/null && span=$wait || span=$wait_whole
 timed_out=
@@ -324,8 +324,9 @@ process, and prints the missing ones and exits `_MISSING_TOOLS` instead of launc
 
 An exclusive launch exits 125 when it cannot create the job directory, after printing `_CLAIMED` when the
 directory exists already. Any launch exits 125 when it cannot publish `handle`, which leaves the wrapper to stop
-without starting the command. The handle is printed before it is published, so output the started command writes into
-the launcher's (as `_DETACHED` can be) always comes after it.
+without starting the command; it prints `unpublished` after the handle then, so the launch fails as one with unexpected
+output does rather than reading as a command that exited 125. The handle is printed before it is published, and the
+command starts only once it is, so output the command writes into the launcher's (as `_DETACHED` can be) comes after it.
 
 Before returning, the launcher waits for the wrapper to publish its status after `setsid`
 has detached it: some workspaces kill the launching process group as soon as it exits.

@@ -54,7 +54,7 @@ class LaunchWatch(LocalWorkspaceBackend):
             await anyio.sleep(0.01)
 
 
-_PUBLISH_HANDLE = 'mv "$dir/handle.tmp" "$dir/handle" || exit 125\n'
+_PUBLISH_HANDLE = 'mv "$dir/handle.tmp" "$dir/handle" || { echo unpublished; exit 125; }\n'
 
 
 class HeldAfterRelease(LaunchWatch):

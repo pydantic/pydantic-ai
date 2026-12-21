@@ -182,7 +182,8 @@ while (-not (Test-Path -LiteralPath (Join-Path $dir 'status.json'))) { Start-Sle
 $handle = Join-Path $dir 'handle'
 [IO.File]::WriteAllText("$handle.tmp", "$($wrapper.Id) -")
 for ($try = 0; -not (Test-Path -LiteralPath $handle); $try++) {
-  if ($try -eq 100) { exit 125 }
+  # A word after the handle makes the launch fail, rather than read as a command that exited 125.
+  if ($try -eq 100) { [Console]::Out.Write("`nunpublished`n"); exit 125 }
   try { Move-Item -LiteralPath "$handle.tmp" -Destination $handle -ErrorAction Stop } catch { Start-Sleep -Milliseconds 20 }
 }
 if ($wait) {
