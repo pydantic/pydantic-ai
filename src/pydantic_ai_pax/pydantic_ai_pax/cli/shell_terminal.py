@@ -127,14 +127,25 @@ def ctrl_c_as_key(terminal: Terminal, interrupt: Callable[[], object]) -> Genera
             loop.remove_reader(terminal.input)
 
 
+def _reads_secret(fd: int) -> bool:
+    """Whether the pseudo-terminal reads a line with echo off, as a password prompt does."""
+    import termios
+
+    try:
+        lflag = termios.tcgetattr(fd)[3]
+    except termios.error:  # pragma: no cover -- the command closed its end
+        return False
+    return bool(lflag & termios.ICANON) and not lflag & termios.ECHO
+
+
 class PtyRun:
     """One command's pseudo-terminal, and the relay between it and Pax's terminal.
 
     Until the command goes full screen, its output goes to `capture` and keys go to it, except Ctrl+C,
     which calls `interrupt` so Pax interrupts the command as it does any other. Once it goes full
     screen, `full_terminal()` takes Pax's display off the screen and the relay passes everything through.
-    Without `keys`, keys stay with Pax's editor; a command going full screen waits, with `wants_terminal` set,
-    until `take_terminal`.
+    Without `keys`, keys stay with Pax's editor; a command going full screen or reading a password waits, with
+    `wants_terminal` set, until `take_terminal`.
     """
 
     def __init__(
@@ -258,12 +269,19 @@ class PtyRun:
             if self.keys:
                 self._hand_over(data, full.start())
             else:
-                self.capture(self._text.feed(data[: full.start()], final=True))
-                self._held = data[full.start() :]
-                asyncio.get_running_loop().remove_reader(self.leader)
-                self.wants_terminal.set()
+                self._want_terminal(data, full.start())
+        elif not self.keys and _reads_secret(self.leader):
+            # A password prompt: what is typed must reach the command, unechoed, not the editor.
+            self._want_terminal(data, len(data))
         else:
             self.capture(self._text.feed(data))
+
+    def _want_terminal(self, data: bytes, start: int) -> None:
+        """Capture `data` up to `start` and hold the rest, reading no more until `take_terminal`."""
+        self.capture(self._text.feed(data[:start], final=True))
+        self._held = data[start:]
+        asyncio.get_running_loop().remove_reader(self.leader)
+        self.wants_terminal.set()
 
     def _hand_over(self, data: bytes, start: int) -> None:
         self.capture(self._text.feed(data[:start], final=True))

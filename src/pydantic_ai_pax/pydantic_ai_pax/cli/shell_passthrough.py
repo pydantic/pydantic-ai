@@ -162,7 +162,7 @@ async def run_shell_command(
     interrupts: Interrupts,
     cwd: Path,
     line: BangLine | None = None,
-    released: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+    released: Callable[[], AbstractAsyncContextManager[None] | None] | None = None,
 ) -> list[ModelRequestPart]:
     """Run locally in `cwd`, the session's directory, and return parts for the next model request.
 
@@ -173,7 +173,7 @@ async def run_shell_command(
     shell's process tree.
 
     With `line`, the editor stays live: keys stay with it, `line` stops the command, and a full-screen
-    program gets the terminal inside `released`.
+    program or a password prompt gets the terminal inside `released`, or none if it gives none.
     """
     if command.startswith('!'):
         return await run_in_terminal(command[1:].strip(), console=console, cwd=cwd)
@@ -316,9 +316,12 @@ def _footer(console: Console, command: str, line: BangLine | None) -> None:
 
 
 async def _terminal_on_demand(
-    pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[None]], finished: anyio.Event
+    pty: PtyRun,
+    line: BangLine,
+    released: Callable[[], AbstractAsyncContextManager[None] | None],
+    finished: anyio.Event,
 ) -> None:
-    """Give a foreground line that goes full screen the terminal, with the editor off it, until the command ends."""
+    """Give a foreground line that goes full screen, or reads a password, the terminal until the command ends."""
     async with anyio.create_task_group() as race:
 
         async def stop() -> None:
@@ -330,10 +333,11 @@ async def _terminal_on_demand(
         race.cancel_scope.cancel()
     if finished.is_set():
         return
-    if line.backgrounded:
+    # Another session may show on the terminal now: then, as in the background, there is none to take.
+    if (hold := None if line.backgrounded else released()) is None:
         pty.discard_screen()
         return
-    async with released():
+    async with hold:
         try:
             pty.take_terminal()
             await finished.wait()

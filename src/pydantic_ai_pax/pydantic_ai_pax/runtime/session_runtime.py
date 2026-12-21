@@ -2098,6 +2098,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Hand the terminal to a command or shell, restoring the editor afterwards."""
         return (self.editor.suspended if self.editor is not None else bare_screen)()
 
+    def _line_terminal(self) -> AbstractAsyncContextManager[None] | None:
+        """The terminal for a `!` line that went full screen: this session's editor stepping aside, if it is shown."""
+        return self.editor.suspended() if self.editor is not None else None
+
     def run_now(self, text: str) -> bool:
         """Run a `during_turn` command, or a `!` line, over a streaming turn instead of queueing it.
 
@@ -2468,7 +2472,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             interrupts=self.interrupts,
             cwd=Path(session.workspace),
             line=line,
-            released=self._released,
+            released=self._line_terminal,
         )
 
     def _plain_followups(self) -> tuple[QueuedPrompt, ...]:

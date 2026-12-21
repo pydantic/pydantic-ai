@@ -191,8 +191,8 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while runtime.session.running:
                 await anyio.wait_all_tasks_blocked()
-            while 'mid-turn-output' not in await saved(runtime):
-                await anyio.wait_all_tasks_blocked()
+        # The turn saved the held line as it ended.
+        assert 'mid-turn-output' in str(runtime.session.messages)
 
 
 async def test_workspace_resolution_shows_in_the_panel(tmp_path: Path) -> None:
@@ -230,6 +230,15 @@ async def test_workspace_resolution_shows_in_the_panel(tmp_path: Path) -> None:
             while runtime.bang_lines.busy():
                 await anyio.wait_all_tasks_blocked()
         assert 'hi' in await saved(runtime)
+
+
+async def test_a_session_not_on_the_terminal_gives_a_line_no_terminal(tmp_path: Path) -> None:
+    """A full-screen line of a session another one replaced on the terminal gets no terminal to take."""
+    async with live_shell(tmp_path) as (runtime, live):
+        assert runtime._line_terminal() is not None  # pyright: ignore[reportPrivateUsage]
+        runtime.bind(None)
+        assert runtime._line_terminal() is None  # pyright: ignore[reportPrivateUsage]
+        runtime.bind(live)
 
 
 def test_rows_and_promote_without_a_foreground_line() -> None:

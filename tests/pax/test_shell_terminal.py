@@ -258,6 +258,56 @@ async def test_a_line_going_full_screen_gets_the_terminal_once_the_editor_leaves
     assert 'before\n' in console.getvalue()
 
 
+async def test_a_password_prompt_beside_the_editor_gets_the_terminal(user: int) -> None:
+    """Keys typed at a prompt that turned echo off reach the command, not the composer."""
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def released() -> AsyncGenerator[None]:
+        events.append('editor off')
+        yield
+        events.append('editor back')
+
+    command = "stty -echo; printf 'Password: '; IFS= read -r pw; stty echo; printf 'got:%s\\n' \"$pw\""
+    screen = bytearray()
+    with _recorded_hold(events):
+        task = asyncio.create_task(
+            run_shell_command(
+                command,
+                console=Console(file=io.StringIO()),
+                interrupts=Interrupts(),
+                cwd=Path.cwd(),
+                line=BangLine(command, started=0.0),
+                released=released,
+            )
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while 'hold leave_screen=True' not in events:
+                await anyio.wait_all_tasks_blocked()
+        os.write(user, b'hunter2\r')
+        await _screen_shows(user, b'got:hunter2', screen)
+        parts = await task
+    assert events == ['editor off', 'hold leave_screen=True', 'release', 'editor back']
+    assert b'hunter2\r' not in screen.partition(b'got:')[0]  # Not echoed.
+    _assert_interactive(parts, command, 'Exit code 0')
+
+
+async def test_a_line_whose_session_left_the_terminal_drops_its_screen(user: int, tmp_path: Path) -> None:
+    command = "printf '\\033[?1049hFULL'; printf '\\033[?1049l'"
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        parts = await run_shell_command(
+            command,
+            console=Console(file=io.StringIO()),
+            interrupts=Interrupts(),
+            cwd=tmp_path,
+            line=BangLine(command, started=0.0),
+            released=lambda: None,
+        )
+    assert _output_text(parts).startswith('Exit code 0\n')
+    with suppress(BlockingIOError):
+        assert b'FULL' not in os.read(user, 65536)
+
+
 async def test_a_backgrounded_line_going_full_screen_still_finishes(terminal: tuple[int, int], tmp_path: Path) -> None:
     """With no terminal to take, a backgrounded command's full-screen output is dropped, not left to block it."""
     line = BangLine('cmd', started=0.0, backgrounded=True, echo=False)
