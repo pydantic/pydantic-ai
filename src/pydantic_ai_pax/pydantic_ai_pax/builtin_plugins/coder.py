@@ -724,7 +724,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
-        shared.append(_DelegateCooldownTracker[DepsT](self._cooldowns))
+        if (cooldowns := self._cooldowns()) is not None:
+            shared.append(_DelegateCooldownTracker[DepsT](cooldowns))
         shared.append(InheritedSelectionFallback(None if has_options else self.host.resolve_model))
         shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
@@ -940,7 +941,7 @@ def _expand_profile_models(names: Sequence[str], profiles: Sequence[Account]) ->
 class _DelegateCooldownTracker(AbstractCapability[DepsT]):
     """Record `ModelQuotaExceededError` cooldowns from sub-agents and clear them on success."""
 
-    get_cooldowns: Callable[[], ModelCooldowns | None]
+    cooldowns: ModelCooldowns
 
     async def after_model_request(
         self,
@@ -949,8 +950,7 @@ class _DelegateCooldownTracker(AbstractCapability[DepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        if (cooldowns := self.get_cooldowns()) is not None:
-            cooldowns.clear_after(response, ctx.model_id or response.model_name)
+        self.cooldowns.clear_after(response, ctx.model_id or response.model_name)
         return response
 
     async def on_model_request_error(
@@ -960,8 +960,7 @@ class _DelegateCooldownTracker(AbstractCapability[DepsT]):
         request_context: ModelRequestContext,
         error: Exception,
     ) -> ModelResponse:
-        if (cooldowns := self.get_cooldowns()) is not None:
-            cooldowns.record_error(ctx.model_id or ctx.model.model_id, error)
+        self.cooldowns.record_error(ctx.model_id or ctx.model.model_id, error)
         raise error
 
 

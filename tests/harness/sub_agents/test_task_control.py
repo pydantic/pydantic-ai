@@ -5063,6 +5063,24 @@ async def test_failed_subagent_classifies_provider_errors_in_report_event_and_ch
     assert seen_check and re.search(pattern, seen_check[0]) and 'Details:' in seen_check[0]
 
 
+async def test_a_plain_delegation_still_raises_a_classified_provider_error() -> None:
+    """Without task control there is no task record: a classified provider error still reaches the parent run.
+
+    Not a VCR test: the provider error is raised synthetically in an in-process child run.
+    """
+
+    def exhausted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelQuotaExceededError('a:m', 'usage limit', body={'resets_in_seconds': 60})
+
+    child = Agent(FunctionModel(exhausted), name='researcher', description='Researches')
+    parent = Agent(
+        scripted(call('delegate_task', agent_name='researcher', task='Go.')),
+        capabilities=[SubAgents(agents=[SubAgent(child)])],
+    )
+    with pytest.raises(ModelQuotaExceededError):
+        await parent.run('Go.')
+
+
 async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> None:
     """Arbitrary child exception text (even containing `Action:`) never populates trusted `error_summary`.
 

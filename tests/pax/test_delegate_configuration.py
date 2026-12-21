@@ -49,7 +49,7 @@ from pydantic_ai_pax.runtime.session import (
 )
 from pydantic_ai_pax.runtime.tasks import review_workspace, specialists
 from pydantic_ai_pax.ui.menus.model_picker import build_model_picker
-from tests.pax.menu_script import make_context
+from tests.pax.menu_script import make_context, preview
 from tests.pax.pretend_windows import pretend_windows
 
 
@@ -925,10 +925,10 @@ async def test_saved_models_expands_signed_in_provider_profiles_and_skips_signed
         tmp_path,
         [
             'claude-code:claude-opus-5-5',
+            'claude-code:claude-sonnet-4-5',
             'claude-code@work:claude-sonnet-4-5',
-            'openai-codex:gpt-5.4',
         ],
-        active='openai-codex:gpt-5.4',
+        active='claude-code@work:claude-haiku-4-5',
     )
     store = SettingsStore(tmp_path / 'config.db')
     store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
@@ -951,6 +951,7 @@ async def test_saved_models_expands_signed_in_provider_profiles_and_skips_signed
     assert enum_values.count('claude-code@work:claude-sonnet-4-5') == 1
     assert 'claude-code@expired:claude-opus-5-5' not in enum_values
     assert 'claude-code@unsaved:claude-opus-5-5' not in enum_values
+    assert 'claude-code@work:claude-haiku-4-5' in enum_values
     assert store.accounts() == saved_accounts
 
 
@@ -1018,6 +1019,7 @@ async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persist
     picker = build_model_picker(context, focus='openai-codex:gpt-5.4')
     assert picker.highlighted is not None
     assert 'quota exhausted, resets in 2 hours' in picker.highlighted.label
+    assert 'Warning: quota exhausted, resets in 2 hours.' in ' '.join(preview(picker, picker.highlighted).split())
 
     # `bind_store` loads active entries and prunes already-expired ones; `clear` removes stored entries.
     store.save_model_cooldown('stale:model', 5_000.0)
@@ -1033,8 +1035,16 @@ async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persist
 
     resolved: list[str] = []
 
+    exhausted: set[str] = set()
+
+    async def out_of_quota(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelQuotaExceededError('anthropic:claude-opus-5-5', 'usage limit', body={'resets_in_seconds': 600})
+        yield ''  # pragma: no cover
+
     async def resolve(name: str) -> Model | str:
         resolved.append(name)
+        if name in exhausted:
+            return FunctionModel(stream_function=out_of_quota, model_name=name)
         return TestModel(call_tools=[], custom_output_text=f'ran on {name}')
 
     host = PluginHost[object](
@@ -1093,7 +1103,7 @@ async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persist
     assert reloaded_cooldowns.remaining('extra:model') is None
     assert reloaded_cooldowns.active() == {}
     assert set(store.model_cooldowns()) == {'extra:model', 'openai-codex:gpt-5.4'}
-    ModelCooldowns(store=store, clock=lambda: now[0])
+    reloaded_cooldowns = ModelCooldowns(store=store, clock=lambda: now[0])
     assert store.model_cooldowns() == {}
     # Also exercise `active()` with a non-expired model remaining in memory.
     reloaded_cooldowns.record_error(
@@ -1124,3 +1134,19 @@ async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persist
             after = await agent_after.run('go again', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
     assert after.output == 'recovered'
     assert resolved == ['anthropic:claude-opus-5-5', 'openai-codex:gpt-5.4']
+
+    # A delegate whose model runs out of quota puts that model in cooldown.
+    exhausted.add('anthropic:claude-opus-5-5')
+
+    def parent_hits_quota(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 't4', 'model': 'safe'})]
+            )
+        return ModelResponse(parts=[TextPart('noted')])
+
+    agent_quota = await _stock_agent(host, FunctionModel(parent_hits_quota))
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            await agent_quota.run('go once more', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert reloaded_cooldowns.remaining('anthropic:claude-opus-5-5') == pytest.approx(600.0)
