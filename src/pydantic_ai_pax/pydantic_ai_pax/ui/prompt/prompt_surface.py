@@ -495,8 +495,7 @@ class PromptSurface(io.StringIO):
     def _paint_compact(self, *, modes: bool, width: int, height: int) -> bool:
         """Paint the inline panel, or print a released one, unless it has to move to the alternate screen."""
         if not self._rows:
-            self._print_released(width=width, height=height)
-            return True
+            return self._print_released(width=width, height=height)
         pinned = _fit(self._rows, height)
         if (shown := self._unprinted(width=width, limit=height - len(pinned))) is None:
             return False
@@ -536,17 +535,20 @@ class PromptSurface(io.StringIO):
         self._painted_at = self.clock()
         self._painted_as = (width, height, theme.name())
 
-    def _print_released(self, *, width: int, height: int) -> None:
+    def _print_released(self, *, width: int, height: int) -> bool:
         """Print the completed transcript into scrollback while nothing is pinned, and paint only an unfinished line.
 
         A command run meanwhile may write to the terminal itself, so no more rows stay than that line,
         which a later erase would count; a progress line such as a `!` command's dots still shows.
         """
+        tail = self.transcript.rows(self.transcript.end, width=width) if self._partial else ()
+        if len(tail) > height:
+            # Once the first row scrolls off, the next repaint cannot erase the whole line.
+            return False
         parts = [erase + INLINE_OFF] if (erase := self._erase_inline()) else []
         if printed := self.transcript.printed(width=width):
             parts.append(printed.replace('\n', '\r\n') if self.output.isatty() else printed)
-        if self._partial:
-            tail = self.transcript.rows(self.transcript.end, width=width)
+        if tail:
             parts.append('\x1b[?2026h' + INLINE_ON + '\r\n'.join(f'{row}\x1b[0m' for row in tail) + '\x1b[?2026l')
             self._inline_rows = len(tail)
         if parts:
@@ -555,6 +557,7 @@ class PromptSurface(io.StringIO):
         self._dirty = False
         self._painted_at = self.clock()
         self._painted_as = (width, height, theme.name())
+        return True
 
     def _erase_inline(self) -> str:
         """Return to the inline panel's first row and clear it and everything below, the whole screen after `clear`, or nothing."""

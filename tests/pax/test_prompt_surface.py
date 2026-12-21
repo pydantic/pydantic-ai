@@ -246,6 +246,28 @@ def test_inline_widgets_keep_the_panel_on_screen() -> None:
         assert screen.lines()[0] == 'question' and screen.lines()[-1] == '1. Patch'
 
 
+def test_released_panel_bounds_repaints_for_a_growing_line() -> None:
+    screen = Screen(width=40, height=8, inline=True)
+    screen.surface.paint(ROWS)
+    screen.surface.release()
+    chunks = [f'{i:040d}' for i in range(64)]
+    start = screen.terminal.tell()
+    first_half = 0
+    for i, chunk in enumerate(chunks, 1):
+        screen.write(chunk)
+        screen.surface.refresh()
+        if i == 8:
+            assert not screen.terminal.alternate
+        if i == 9:
+            assert screen.terminal.alternate
+        if i == 32:
+            first_half = screen.terminal.tell() - start
+    assert screen.terminal.tell() - start < 3 * first_half
+    screen.write('\n')
+    screen.surface.restore()
+    assert screen.terminal.getvalue().split(LEAVE)[-1].count(''.join(chunks)) == 1
+
+
 def test_released_panel_shows_command_output_without_editor_rows() -> None:
     screen = Screen()
     screen.surface.paint(ROWS)
