@@ -1468,6 +1468,8 @@ class TestDurableSleep:
                     and s.parent is not None
                     and s.parent.span_id == run_span_id
                 )
+                assert not any(e.name == 'exception' for e in tool_span.events)
+                assert not any(e.name == 'exception' for e in run_span.events)
                 suspended.append((tool_span.status.status_code, run_span.status.status_code))
                 raise
 

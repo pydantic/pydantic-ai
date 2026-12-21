@@ -1515,6 +1515,8 @@ class TestDurableSleep:
         )
         assert tool_span.status.status_code is status
         assert run_span.status.status_code is status
+        assert not any(e.name == 'exception' for e in tool_span.events)
+        assert not any(e.name == 'exception' for e in run_span.events)
 
 
 class TestRetryAfter:

@@ -2093,6 +2093,8 @@ class TestReplayTelemetry:
         )
         assert tool_span.status.status_code is tool_status
         assert run_span.status.status_code is StatusCode.UNSET
+        assert not any(e.name == 'exception' for e in tool_span.events)
+        assert not any(e.name == 'exception' for e in run_span.events)
 
     def test_a_replayed_fallback_emits_no_attempt_spans(self, capfire: CaptureLogfire) -> None:
         """The failed attempt before a fallback was recorded when it ran."""
