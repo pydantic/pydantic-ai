@@ -56,9 +56,10 @@ class Freehand(CombinedCapability[AgentDepsT]):
         transcript_path: Workspace path for the editable JSON transcript. Defaults to
             `.pydantic-ai-harness/freehand/<conversation_id>/transcript.json` (git-ignored inside the
             workspace working directory). Include `{conversation_id}` (for example
-            `'state/{conversation_id}/transcript.json'`) to give each conversation its own file; a static
-            custom path without `{conversation_id}` must be unique per conversation and must not be shared
-            by concurrent runs. A custom path is not automatically git-ignored or permission-restricted and
+            `'state/{conversation_id}/transcript.json'`) to give each conversation its own file; concurrent
+            runs sharing a workspace must use distinct conversation IDs (or be serialized per conversation),
+            and a static custom path without `{conversation_id}` must not be shared across conversations or
+            concurrent runs. A custom path is not automatically git-ignored or permission-restricted and
             holds full prompts and tool outputs, including any secrets commands print.
         default_timeout: Default foreground timeout in seconds for `shell` calls.
         max_output_chars: Characters of tool output above which output spills to the workspace and is

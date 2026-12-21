@@ -255,6 +255,9 @@ class TestFreehandBasics:
         assert len({p.parent.name for p in transcripts}) == 4
         assert (tmp_path / '.pydantic-ai-harness' / 'freehand' / 'a_b' / 'transcript.json').exists()
 
+    @pytest.mark.moves_cache_prefix(
+        reason='Freehand adopts a pending edit from a conversation-scoped custom transcript on deferred resume.'
+    )
     async def test_custom_transcript_path_with_conversation_id_isolates_concurrent_and_resumed_runs(
         self, tmp_path: Path
     ) -> None:
@@ -333,16 +336,17 @@ class TestFreehandBasics:
         assert len(unsafe_files) == 3
         assert all(f.parent.parent == tmp_path / 'state' for f in unsafe_files)
 
-        # Sequential deferred-tool resume on the same configured template also stays isolated from another conversation.
+        # An empty conversation_id fails fast when `transcript_path` uses `{conversation_id}`.
+        with pytest.raises(UserError, match='requires a conversation ID'):
+            await agent.run('empty cid', conversation_id='')
+
+        # Sequential deferred-tool resume on the same configured template adopts A's own pending edit,
+        # preserves the deferred result, and ignores conversation C's separate transcript file.
         resumed_seen: list[list[ModelMessage]] = []
 
         def respond_defer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            first_req = messages[0]
-            assert isinstance(first_req, ModelRequest)
-            first_part = first_req.parts[0]
-            assert isinstance(first_part, UserPromptPart)
-            prompt = str(first_part.content)
-            if prompt == 'defer A':
+            rendered = ' '.join(_rendered_texts(messages))
+            if 'defer A' in rendered or 'EDITED DEFER A' in rendered:
                 resumed_seen.append(list(messages))
                 if len(resumed_seen) == 1:
                     return ModelResponse(parts=[ToolCallPart('needs_ok', {}, tool_call_id='defer_a1')])
@@ -364,6 +368,13 @@ class TestFreehandBasics:
 
         paused = await defer_agent.run('defer A', conversation_id='conv-defer-a')
         assert isinstance(paused.output, DeferredToolRequests)
+
+        # Simulate a pending edit to A's scoped transcript while paused, then run another conversation C.
+        a_path = tmp_path / 'state' / 'conv-defer-a' / 'transcript.json'
+        a_entries = json.loads(a_path.read_text(encoding='utf-8'))
+        a_entries[0]['parts'][0]['content'] = 'EDITED DEFER A'
+        a_path.write_text(json.dumps(a_entries), encoding='utf-8')
+
         other = await defer_agent.run('other C', conversation_id='conv-other-c')
         assert other.output == 'finished C'
         resumed = await defer_agent.run(
@@ -372,8 +383,18 @@ class TestFreehandBasics:
             deferred_tool_results=DeferredToolResults(calls={'defer_a1': 'approved'}),
         )
         assert resumed.output == 'resumed A'
+        resumed_msgs = resumed.all_messages()
+        assert isinstance(resumed_msgs[0], ModelRequest)
+        assert isinstance(resumed_msgs[0].parts[0], FreehandEditedTranscriptPart)
+        assert resumed_msgs[0].parts[0].content == 'EDITED DEFER A'
+        assert any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == 'defer_a1' and part.content == 'approved'
+            for msg in resumed_seen[-1]
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        )
         assert all('other C' not in str(m) for m in resumed_seen[-1])
-        assert _note_texts(resumed.all_messages()) == []
+        assert any('Loaded edited transcript' in note for note in _note_texts(resumed_msgs))
 
     async def test_default_path_explicitly_passed_reuses_guidance(self, tmp_path: Path) -> None:
         seen_instructions: list[str] = []

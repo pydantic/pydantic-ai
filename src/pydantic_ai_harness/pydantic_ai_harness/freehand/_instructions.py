@@ -85,7 +85,7 @@ def resolve_transcript_path(transcript_path: str | None, conversation_id: str | 
     """Return the workspace-relative (or explicit) path of the editable `transcript.json`."""
     if transcript_path is not None:
         if '{conversation_id}' in transcript_path:
-            if not conversation_id:  # pragma: no cover
+            if not conversation_id:
                 raise UserError('`Freehand.transcript_path` with `{conversation_id}` requires a conversation ID.')
             return transcript_path.replace('{conversation_id}', safe_segment(conversation_id))
         return transcript_path
