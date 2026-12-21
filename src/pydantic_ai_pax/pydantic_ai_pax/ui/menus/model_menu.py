@@ -34,7 +34,7 @@ from pydantic_ai_pax.models.model_settings import (
 )
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, has_profile, parse_model, provider_of
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.ui.menus.accounts_menu import account_options, choose_account
+from pydantic_ai_pax.ui.menus.accounts_menu import choose_account, choose_model_account
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
 from pydantic_ai_pax.ui.menus.custom_params import edit_custom_params
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
@@ -608,12 +608,7 @@ async def _pick_catalog_model(menu: ModelMenu, dialogs: Dialogs, provider: str) 
     )
     if name is None:
         return None
-    accounts = await to_thread.run_sync(account_options, context.store, name, context.settings.accounts)
-    if accounts:
-        name = await dialogs.choose(title=f'Which {provider} account?', options=accounts)
-        if name is None:
-            return None
-    return name
+    return await choose_model_account(context.store, dialogs, name, listed=context.settings.accounts)
 
 
 async def model_settings_command(context: CommandContext, args: list[str], *, runners: Runners = TERMINAL) -> str:

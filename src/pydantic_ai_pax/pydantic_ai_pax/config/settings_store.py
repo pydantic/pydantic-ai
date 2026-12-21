@@ -14,7 +14,11 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai_pax.config import SETTING_FIELDS, STORED_MAIN_CHANNEL, PluginSettings, Settings, resolve_settings
 from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
-from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES, MODEL_REFERENCES, model_references
+from pydantic_ai_pax.config.model_references import (
+    MODEL_PREFERENCES as MODEL_PREFERENCES,
+    MODEL_REFERENCES,
+    model_references,
+)
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
 from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.models.profiles import (

@@ -8,7 +8,7 @@ from pydantic import JsonValue
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.model_references import DISPLAY_NAME
 from pydantic_ai_pax.plugins.menus import Dialogs
-from pydantic_ai_pax.ui.menus.accounts_menu import account_options
+from pydantic_ai_pax.ui.menus.accounts_menu import choose_model_account
 from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, new_model_id_problem, provider_problem
 
 
@@ -34,7 +34,7 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
             return None
         model_id, label = asked
         name = f'{provider}:{model_id}'
-        chosen = await _choose_account(context, dialogs, name, provider)
+        chosen = await choose_model_account(context.store, dialogs, name, listed=context.settings.accounts)
         if chosen is None:
             return None
         name = chosen
@@ -76,11 +76,3 @@ async def _ask_identity(context: CommandContext, dialogs: Dialogs, provider: str
         check=display_label_problem,
     )
     return None if label is None else (model_id, label)
-
-
-async def _choose_account(context: CommandContext, dialogs: Dialogs, name: str, provider: str) -> str | None:
-    """The account-qualified identity for `name`; `name` unchanged when the provider offers no account choice."""
-    accounts = await to_thread.run_sync(account_options, context.store, name, context.settings.accounts)
-    if not accounts:
-        return name
-    return await dialogs.choose(title=f'Which {provider} account?', options=accounts)

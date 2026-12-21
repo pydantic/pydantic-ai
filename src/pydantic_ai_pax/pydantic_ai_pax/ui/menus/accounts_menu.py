@@ -625,3 +625,13 @@ def account_options(store: SettingsStore, model: str, listed: Sequence[AccountSe
     if len(pooled(found, provider_of(model))) > 1:
         choices.append((with_profile(model, ALL), 'all accounts, in /accounts order'))
     return [Option(value=value, label=label, description=f'Runs as {value}') for value, label in choices]
+
+
+async def choose_model_account(
+    store: SettingsStore, dialogs: Dialogs, name: str, *, listed: Sequence[AccountSettings] = ()
+) -> str | None:
+    """The account-qualified `name` after the account choice; `name` unchanged when no choice is offered."""
+    accounts = await to_thread.run_sync(account_options, store, name, listed)
+    if not accounts:
+        return name
+    return await dialogs.choose(title=f'Which {provider_of(name)} account?', options=accounts)
