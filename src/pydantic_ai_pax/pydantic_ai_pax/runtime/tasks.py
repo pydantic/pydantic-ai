@@ -65,6 +65,7 @@ from pydantic_ai_harness.sub_agents import (
     SubAgents,
     TaskQuestionAskedEvent,
 )
+from pydantic_ai_harness.sub_agents._errors import error_summary_line
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
@@ -180,8 +181,11 @@ def task_row(
     if isinstance(event, TaskQuestionAskedEvent):
         return question_row(event)
     if isinstance(event, DelegationFinishedEvent) and event.outcome != 'ok':
+        duration = format_duration(event.duration_ms / 1000, started_at=started_at)
+        reason = error_summary_line(terminal_text(event.error_summary)) if event.error_summary else ''
+        detail = f'{event.outcome}: {reason}' if reason else event.outcome
         return Text(
-            f'  └ {event.outcome} · {format_duration(event.duration_ms / 1000, started_at=started_at)} · /tasks to inspect',
+            f'  └ {detail} · {duration} · /tasks to inspect',
             style=theme.color(theme.WARNING),
         )
     return None
