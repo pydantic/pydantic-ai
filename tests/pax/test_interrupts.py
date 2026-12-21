@@ -537,6 +537,8 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
     turn_end_entered = anyio.Event()
     release_turn_end = anyio.Event()
     observed_activities: list[str] = []
+    stopping: list[str] = []
+    """What the session published while its turn was stopping, which must all say so."""
     turn_end_frames: list[str] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -561,6 +563,8 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
 
     def record_activity() -> None:
         observed_activities.append(shell.status.activity)
+        if shell.interrupts.interrupting:
+            stopping.append(shell.status.activity)
 
     unsub = shell.process.live.subscribe(record_activity)
     try:
@@ -602,6 +606,7 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
     assert any(activity == 'interrupting' for activity in observed_activities)
     assert any(activity == 'interrupting: saving turn' for activity in observed_activities)
     assert any(activity == 'interrupting: closing model' for activity in observed_activities)
+    assert stopping and all(activity.startswith('interrupting') for activity in stopping)
     assert shell.status.activity == 'ready'
 
     # Cancelling an operation outside `_run_prompt` (which has no `finally` resetting activity) still resets to `ready`.
@@ -614,6 +619,10 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(shell.interrupts.run, plain_op())
         await started.wait()
+        # A stage reported while nothing is stopping, as when a session closes mid-turn, leaves activity alone.
+        shell.interrupts.set_stage('saving turn')
+        assert shell.status.activity == 'ready'
+        shell.interrupts.set_stage('')
         shell.interrupts.cancel(exit_on_repeat=False)
         assert shell.status.activity == 'interrupting'
     assert shell.status.activity == 'ready'

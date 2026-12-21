@@ -3195,5 +3195,7 @@ async def _run_prompt(
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None
-            status.activity = 'ready'
+            # A cancelled turn is still stopping here: the interrupt resets `activity` once it has.
+            if status.interrupting is None:
+                status.activity = 'ready'
             await renderer.finish()
