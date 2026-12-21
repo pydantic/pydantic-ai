@@ -2075,7 +2075,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             span.set_attribute(_RESPONSES_TRANSPORT_ATTRIBUTE, 'http')
         with (
             map_api_errors(
-                self.model_name, self._provider.model_id_namespace, tool_defs=model_request_parameters.tool_defs
+                self.model_name,
+                self._provider.model_id_namespace,
+                # Every definition Responses sends: withheld tools are never sent, `via_history` ones are.
+                tool_defs={
+                    name: tool_def
+                    for name, tool_def in model_request_parameters.tool_defs.items()
+                    if model_request_parameters.visibility_of(name) != 'withheld'
+                },
             ),
             map_decode_errors(self.model_name),
         ):

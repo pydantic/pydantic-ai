@@ -1831,7 +1831,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             map_api_errors(
                 self.model_name,
                 self._provider.model_id_namespace,
-                # The definitions `_prepare_messages_create` actually sent, after any `tool_choice` filter.
+                # The definitions `_tool_choice_declarations` sends, after any `tool_choice` filter.
                 tool_defs=self._tool_choice_declarations(model_settings, model_request_parameters)[0],
             ),
             map_decode_errors(self.model_name),
