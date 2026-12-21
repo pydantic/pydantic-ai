@@ -7731,6 +7731,7 @@ def test_tool_return_aliases_survive_history_json_roundtrip():
     ]
     assert len(restored_parts) == 1
     assert json.loads(restored_parts[0].model_response_str()) == {'orderId': 1, 'customerName': 'Ann'}
+    assert restored_parts[0].model_response_str() == aliased_return_parts[0].model_response_str()
     assert 'order_id' not in restored_parts[0].model_response_str()
 
     control_parts = [

@@ -4939,6 +4939,7 @@ def test_tool_return_aliases_survive_dump_python_json_roundtrip():
     ]
     assert len(restored_parts) == 1
     assert json.loads(restored_parts[0].model_response_str()) == {'orderId': 1, 'customerName': 'Ann'}
+    assert restored_parts[0].model_response_str() == aliased_return_parts[0].model_response_str()
     assert 'order_id' not in restored_parts[0].model_response_str()
 
 
@@ -5007,6 +5008,71 @@ def test_tool_return_json_dump_honours_exclude_and_context():
 
     redacted = ModelMessagesTypeAdapter.dump_python(messages, mode='json', context={'redact': True})
     assert redacted[0]['parts'][0]['content'] == {'apiKey': 'REDACTED', 'customerName': 'Ann'}
+
+
+def test_tool_return_json_dump_forwards_dump_settings():
+    """Each dump setting the caller gives a JSON-mode history dump reaches the tool return's
+    content: `include`, `exclude_none`, `exclude_defaults`, `exclude_unset`,
+    `exclude_computed_fields`, `round_trip` and `serialize_as_any` all shape the stored content.
+    """
+    from pydantic import BaseModel, ConfigDict, computed_field
+    from pydantic.alias_generators import to_camel
+
+    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
+
+    class Pet(BaseModel):
+        name: str
+
+    class Cat(Pet):
+        lives: int = 9
+
+    class Rich(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        api_key: str
+        customer_name: str
+        maybe_note: str | None = None
+        tier: str = 'free'
+        unset_note: str = 'unset-default'
+        pet: Pet
+
+        @computed_field
+        @property
+        def display_name(self) -> str:
+            return self.customer_name.upper()
+
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='get_rich',
+                    content=Rich(api_key='sk-1', customer_name='Ann', pet=Cat(name='Tom')),
+                    tool_call_id='c1',
+                )
+            ]
+        )
+    ]
+
+    def content_of(**kwargs: Any) -> Any:
+        dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json', **kwargs)
+        return dumped[0]['parts'][0]['content']
+
+    assert content_of() == {
+        'apiKey': 'sk-1',
+        'customerName': 'Ann',
+        'maybeNote': None,
+        'tier': 'free',
+        'unsetNote': 'unset-default',
+        'pet': {'name': 'Tom'},
+        'displayName': 'ANN',
+    }
+    include_api_key = {'__all__': {'parts': {'__all__': {'content': {'api_key'}}}}}
+    assert content_of(include=include_api_key) == {'apiKey': 'sk-1'}
+    assert 'maybeNote' not in content_of(exclude_none=True)
+    assert 'tier' not in content_of(exclude_defaults=True)
+    assert 'unsetNote' not in content_of(exclude_unset=True)
+    assert 'displayName' not in content_of(exclude_computed_fields=True)
+    assert 'displayName' not in content_of(round_trip=True)
+    assert content_of(serialize_as_any=True)['pet'] == {'name': 'Tom', 'lives': 9}
 
 
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'

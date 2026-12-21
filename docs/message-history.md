@@ -886,10 +886,10 @@ _(This example is complete, it can be run "as is")_
     its string form, and raw `bytes` are written as a base64 string and reload as that `str`. For these
     values a model sees the same text before and after, because a value whose JSON form is a string is
     sent to it as that string from the first run. Return a [`BinaryContent`][pydantic_ai.messages.BinaryContent]
-    for binary data and it round-trips exactly, in this adapter and in any model of your own. A tool return
-    that's a model with serialization aliases is stored under those aliases, so a reloaded history sends the
-    model the same keys it saw in the original run; a history stored before that was fixed keeps the
-    field-name keys it was written with.
+    for binary data and it round-trips exactly, in this adapter and in any model of your own. In JSON, a tool
+    return that's a model with serialization aliases is stored under those aliases, so a reloaded history
+    sends the model the same keys it saw in the original run; a JSON history stored before that was fixed
+    keeps the field-name keys it was written with.
 
     Citations are saved with the messages, and some are sent back to the provider that produced them. See
     [citations in message history](citations.md#citations-in-message-history).
