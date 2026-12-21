@@ -30,7 +30,7 @@ from ..messages import (
 from ..native_tools import AbstractNativeTool
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
-from . import ModelRequestParameters
+from . import ModelRequestParameters, _SystemUserPromptPart  # pyright: ignore[reportPrivateUsage]
 from ._tool_choice import resolve_tool_choice
 
 try:
@@ -43,6 +43,7 @@ try:
         CONVERSATION_HEADER,
         INHERIT_MCP_SERVERS_HEADER,
         KEEP_TRANSCRIPTS_HEADER,
+        MIDTURN_SYSTEM_TEXT_HEADER,
         PROMPT_CACHE_TTL_MINUTES,
         SERVED_REQUEST_FIELDS,
     )
@@ -334,9 +335,25 @@ class ClaudeAgentModel(AnthropicModel):
             prepared.extra_headers = {**prepared.extra_headers, INHERIT_MCP_SERVERS_HEADER: json.dumps(inherit)}
         if claude_agent_settings.get('claude_agent_keep_transcripts'):
             prepared.extra_headers = {**prepared.extra_headers, KEEP_TRANSCRIPTS_HEADER: '1'}
+        if _midturn_extras_are_system_prompts(messages):
+            prepared.extra_headers = {**prepared.extra_headers, MIDTURN_SYSTEM_TEXT_HEADER: '1'}
         if betas := claude_agent_settings.get('anthropic_betas'):
             prepared.extra_headers = {**prepared.extra_headers, BETAS_HEADER: ','.join(betas)}
         return prepared
+
+
+def _midturn_extras_are_system_prompts(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the trailing `ModelRequest`(s) carry tool returns alongside wrapped `SystemPromptPart`s only."""
+    parts: list[ModelRequestPart] = []
+    for message in reversed(messages):
+        if isinstance(message, ModelResponse):
+            break
+        parts.extend(message.parts)
+    return (
+        any(isinstance(part, ToolReturnPart) for part in parts)
+        and any(isinstance(part, _SystemUserPromptPart) for part in parts)
+        and all(isinstance(part, ToolReturnPart | _SystemUserPromptPart) for part in parts)
+    )
 
 
 def _has_document(part: ToolReturnPart) -> bool:
