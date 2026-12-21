@@ -747,7 +747,12 @@ class DelegationTasks:
         except (OSError, ValueError):
             return None
         # The file may have been resumed by another process between the probe and the full read.
-        if record.status != 'running' or probe.run_id not in (None, record.run_id) or await _running_elsewhere(record):
+        if (
+            record.status != 'running'
+            or probe.run_id not in (None, record.run_id)
+            or _ancestry_loops(record, {**self.records, record.id: record})
+            or await _running_elsewhere(record)
+        ):
             return None
         return record
 

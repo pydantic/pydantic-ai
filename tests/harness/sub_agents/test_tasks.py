@@ -63,7 +63,6 @@ from pydantic_ai_harness.sub_agents import (
     SubAgents,
     TaskOutputPart,
     TaskQuestionPart,
-    _tasks as tasks_module,
     is_task_report,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -989,6 +988,7 @@ async def test_an_owner_leaves_a_task_another_running_owner_runs_alone(tmp_path:
             opened = other.opened()
             await opened.__aenter__()
             assert record.id not in other.records
+            assert await running.reconcile() == []
             release.set()
             await running.wait_children(None)
         await opened.__aexit__(None, None, None)
@@ -1116,11 +1116,30 @@ async def test_reconcile_skips_a_task_resumed_between_probe_and_read(
     async with DelegationTasks(directory=tmp_path).opened() as owner:
         write_task(tmp_path, replace(orphan, owner_pid=2**22 + 12345))
 
-        async def read_resumed(path: object) -> DelegationTask:
-            return resumed
+        read_bytes = anyio.Path.read_bytes
+        reads: list[str] = []
 
-        monkeypatch.setattr(tasks_module, '_read', read_resumed)
+        async def resumed_after_probe(path: anyio.Path) -> bytes:
+            # The probe sees the dead-owner file; another process resumes the task before the full read.
+            reads.append(path.name)
+            return await read_bytes(path) if len(reads) == 1 else TASK.dump_json(resumed)
+
+        monkeypatch.setattr(anyio.Path, 'read_bytes', resumed_after_probe)
         assert await owner.reconcile(conversation_id='target') == []
+        assert reads == [f'{task_id}.json'] * 2
+        assert task_id not in owner.records
+
+
+async def test_reconcile_skips_a_dead_owner_task_whose_ancestry_loops(tmp_path: Path) -> None:
+    """A dead-owner task saved as its own parent is left unsettled, as discovery skips it.
+
+    Not a VCR test: exercises task-store reconciliation without model calls.
+    """
+    task_id = 'a' * 32
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        looped = replace(settled_task(task_id), parent_id=task_id, status='running', outcome=None)
+        write_task(tmp_path, replace(looped, owner_pid=2**22 + 12345))
+        assert await owner.reconcile() == []
         assert task_id not in owner.records
 
 

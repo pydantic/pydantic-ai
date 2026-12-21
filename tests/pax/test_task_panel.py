@@ -253,3 +253,20 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
             # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
             assert ui.promote() == 'Moved `run_command` to background.'
             assert [c.call_id for c in calls.live() if c.backgrounded] == ['call_fast_1']
+
+
+def test_switching_to_a_conversation_with_a_pending_report_wakes_it() -> None:
+    """A report already waiting when its conversation becomes active wakes it, with no new task event.
+
+    Not a VCR test: drives the local task view without model calls.
+    """
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+    wakes: list[None] = []
+    ui.wake = lambda: wakes.append(None)
+    ui.wake_if_waiting()
+    assert wakes == []
+    report = task(task_id='1' * 32)
+    report.background, report.status, report.outcome = True, 'finished', 'ok'
+    ui.owner.records[report.id] = report
+    ui.wake_if_waiting()
+    assert wakes == [None]
