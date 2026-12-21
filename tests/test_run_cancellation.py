@@ -46,6 +46,7 @@ from pydantic_ai import (
     UserError,
     capture_run_messages,
 )
+from pydantic_ai._agent_graph import _cancel_stopped_request  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._cancel import RunCancellation, claim_run_work, claim_run_work_task
 from pydantic_ai._utils import BaseExceptionGroup, get_event_loop
 from pydantic_ai.capabilities import (
@@ -3687,15 +3688,15 @@ async def test_claiming_run_work_without_an_asyncio_task_runs_unclaimed():
 _STREAMED_SURFACES = ['event_stream_handler', 'run_stream', 'run_stream_events']
 
 
-async def _drive_streamed(agent: Agent[Any, Any], surface: str) -> None:
-    async def handler(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+async def _drive_streamed(agent: Agent[None, str], surface: str) -> None:
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
         async for _ in events:
             pass
 
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         if surface == 'run_stream':
             async with agent.run_stream('go') as result:
-                await result.get_output()
+                await result.get_output()  # pragma: no cover
         elif surface == 'run_stream_events':
             async with agent.run_stream_events('go') as events:
                 async for _ in events:
@@ -3704,7 +3705,7 @@ async def _drive_streamed(agent: Agent[Any, Any], surface: str) -> None:
             await agent.run('go', event_stream_handler=handler)
 
 
-def _streamed_agent(capability: AbstractCapability[None], calls: list[int], *, fail: bool = False) -> Agent[Any, Any]:
+def _streamed_agent(capability: AbstractCapability[None], calls: list[int], *, fail: bool = False) -> Agent[None, str]:
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
         calls.append(1)
         return ModelResponse(parts=[TextPart('x')])
@@ -3910,7 +3911,7 @@ class _PostHandlerStopper(AbstractCapability[None]):
                 await self.hook_gate.wait()
             else:
                 await asyncio.sleep(0)
-            self.raised.append(False)
+            self.raised.append(False)  # pragma: no cover
         except asyncio.CancelledError:
             self.raised.append(True)
             raise
@@ -3919,7 +3920,7 @@ class _PostHandlerStopper(AbstractCapability[None]):
             try:
                 with anyio.CancelScope(shield=self.shielded):
                     await self.cleanup_gate.wait()
-            except asyncio.CancelledError:
+            except asyncio.CancelledError:  # pragma: no cover
                 self.log.append('cleanup cut')
                 raise
             self.log.append('cleanup done')
@@ -3940,8 +3941,8 @@ class _PostHandlerStopper(AbstractCapability[None]):
         return response  # pragma: no cover
 
 
-async def _drive_slow_consumer(agent: Agent[Any, Any], surface: str, consumer_gate: anyio.Event) -> None:
-    async def handler(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+async def _drive_slow_consumer(agent: Agent[None, str], surface: str, consumer_gate: anyio.Event) -> None:
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
         try:
             async for _ in events:
                 pass
@@ -4052,3 +4053,36 @@ async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_s
     assert raised == [True]
     assert log == ['cleanup done']
     assert calls == [1]
+
+
+async def test_cancel_stopped_request_does_not_cancel_an_already_cancelled_wrap_task():
+    """`_cancel_stopped_request` with the handler in another task doesn't cancel `wrap_task` again when a hook's
+    own `ctx.cancel()` already did, so the cleanup it started finishes (#16497)."""
+    cleanup_gate = anyio.Event()
+    cleanup_done: list[str] = []
+    handler_done: list[str] = []
+    stream_done = anyio.Event()
+
+    async def wrap_body() -> None:
+        await cleanup_gate.wait()
+        cleanup_done.append('cleanup done')
+
+    async def handler_body() -> None:
+        await stream_done.wait()
+        handler_done.append('handler released')
+
+    wrap_task = asyncio.create_task(wrap_body())
+    handler_task = asyncio.create_task(handler_body())
+    stopper = asyncio.create_task(
+        _cancel_stopped_request(wrap_task, handler_task, anyio.Event(), stream_done, already_cancelled={wrap_task})
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        for _ in range(20):
+            await anyio.lowlevel.checkpoint()
+        cleanup_gate.set()
+        await stopper
+        await handler_task
+
+    assert cleanup_done == ['cleanup done']
+    assert handler_done == ['handler released']
+    assert not wrap_task.cancelled()
