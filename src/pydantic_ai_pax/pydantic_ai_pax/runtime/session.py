@@ -3444,7 +3444,7 @@ class Session(Generic[DepsT, OutputT]):
     def _with_skip_response(
         self, skip: SkipModelRequest, messages: list[ModelMessage], *, run_id: str
     ) -> list[ModelMessage]:
-        """`messages` ending with the response of a skip that the run raised instead of ending with it.
+        """`messages` ending with the response of a skip that the run raised instead of ending its request with it.
 
         A parallel `InputGuardrail` can block the prompt only once a fast model's response has streamed in full.
         Core then raises the guard's refusal, since the run's stream handler may have acted on that response, and
@@ -3454,7 +3454,13 @@ class Session(Generic[DepsT, OutputT]):
         Core stamps a kept response with its model and workspace, but not one it raises. The refusal names the
         workspace the history's latest response did, so the next turn continues where the history left off, in a
         sandbox it worked in for example, as it did when the history still ended on the prompt.
+
+        Only a history that ends on the request gets the refusal. A skip raised anywhere else, such as by a tool that
+        runs a sub-agent with its own guard, isn't a response to this turn's request, so `messages` are kept as they
+        are and the turn fails as with any other error.
         """
+        if not messages or not isinstance(messages[-1], ModelRequest):
+            return messages
         context = self._last_context
         refusal = replace(
             skip.response,

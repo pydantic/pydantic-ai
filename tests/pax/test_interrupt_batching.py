@@ -1294,6 +1294,37 @@ async def test_a_parallel_input_guardrail_block_after_the_response_streamed_keep
     assert saved_last.text == 'blocked after the stream'
 
 
+async def test_a_skip_a_tool_raises_fails_the_turn_without_keeping_its_response(tmp_path: Path) -> None:
+    """A skip that didn't end the request, like a sub-agent's refusal a tool lets through, isn't this turn's answer.
+
+    The turn fails as with any other error: the history ends on the tool call's result, not on the skip's response,
+    and the shell reports the error instead of a refusal.
+    """
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='delegate', json_args='{}', tool_call_id='call-1')}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    def delegate() -> str:
+        raise SkipModelRequest(ModelResponse(parts=[TextPart('a sub-agent refused')]))
+
+    transcript = StringIO()
+    shell = _shell(agent, tmp_path, transcript)
+
+    async with shell.process:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            ended = await shell.run_turn(TurnStart(text='go'))
+
+    assert ended.outcome == 'failed'
+    assert isinstance(ended.error, SkipModelRequest)
+    assert 'a sub-agent refused' not in repr(shell.session.messages)
+    output = transcript.getvalue()
+    assert 'SkipModelRequest: ' in output
+    assert 'Refused:' not in output
+
+
 async def test_a_parallel_input_guardrail_block_after_the_response_streamed_shows_its_refusal(tmp_path: Path) -> None:
     """The shell replaces the answer it streamed with the refusal the history keeps, not a bare exception name."""
     transcript = StringIO()
