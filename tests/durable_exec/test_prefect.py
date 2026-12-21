@@ -766,11 +766,11 @@ async def test_prefect_durability_retried_model_task_streams_a_later_execution()
     assert second.supersedes(first)
 
 
-class _RetryBadResponse(AbstractCapability[Any]):
+class _RetryBadResponse(AbstractCapability[object]):
     """Rejects a `BAD` response with a same-model `RetryModelRequest()`."""
 
     async def after_model_request(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         if response.text == 'BAD':
             raise RetryModelRequest()
