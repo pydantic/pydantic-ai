@@ -190,7 +190,7 @@ def _fold(node: ast.expr, scopes: list[dict[str, _Binding]]) -> list[str | int]:
         case ast.Constant(value=str() | int() as value):
             return [value]
         case ast.Constant(value=bytes() as value):
-            return [value.decode('latin-1')]
+            return [f'(?a){value.decode("latin-1")}']
         case ast.JoinedStr(values=values):
             texts = ['']
             for value in values:

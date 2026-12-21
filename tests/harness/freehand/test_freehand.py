@@ -797,32 +797,19 @@ class TestFreehandEditableTranscript:
         disk_on_turn2: list[list[ModelMessage]] = []
         step = 0
 
-        class _WriteSmallerInvalidEdit(AbstractCapability[object]):
-            async def after_tool_execute(
-                self,
-                ctx: RunContext[object],
-                *,
-                call: ToolCallPart,
-                tool_def: ToolDefinition,
-                args: ValidatedToolArgs,
-                result: object,
-            ) -> object:
-                if call.tool_call_id == 'turn1_call':
-                    # Smaller than the prior transcript and ending in `\n]\n`, with an orphaned tool return.
-                    broken = (
-                        '[\n'
-                        '{"kind":"request","parts":[{"part_kind":"user-prompt","content":"BROKEN_REJECTED"}]},\n'
-                        '{"kind":"request","parts":[{"part_kind":"tool-return","tool_name":"shell",'
-                        '"content":"orphan","tool_call_id":"orphan_id"}]}\n'
-                        ']\n'
-                    )
-                    await anyio.Path(transcript_file).write_text(broken, encoding='utf-8')
-                return result
-
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal step
             step += 1
             if step == 1:
+                # Smaller than the prior transcript and ending in `\n]\n`, with an orphaned tool return.
+                broken = (
+                    '[\n'
+                    '{"kind":"request","parts":[{"part_kind":"user-prompt","content":"BROKEN_REJECTED"}]},\n'
+                    '{"kind":"request","parts":[{"part_kind":"tool-return","tool_name":"shell",'
+                    '"content":"orphan","tool_call_id":"orphan_id"}]}\n'
+                    ']\n'
+                )
+                transcript_file.write_text(broken, encoding='utf-8')
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo t1'}, tool_call_id='turn1_call')])
             if step == 2:
                 disk_on_turn2.append(ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes()))
@@ -840,7 +827,6 @@ class TestFreehandEditableTranscript:
             capabilities=[
                 _workspace_cap(tmp_path),
                 Freehand(transcript_path=transcript_rel, meter=False),
-                _WriteSmallerInvalidEdit(),
             ],
         )
         result = await agent.run('continue work', message_history=prior_history)

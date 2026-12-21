@@ -143,7 +143,6 @@ class _TranscriptReadResult:
 
     status: Literal['missing', 'oversized', 'unchanged', 'ok']
     data_b64: str | None = None
-    sha256: str | None = None
     size_bytes: int = 0
 
 
@@ -930,13 +929,11 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         status, raw, size_bytes = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
         if status != 'ok' or raw is None:
             return _TranscriptReadResult(status=status, size_bytes=size_bytes)
-        disk_sha = _sha256(raw)
-        if disk_sha == expected_sha:
-            return _TranscriptReadResult(status='unchanged', sha256=disk_sha, size_bytes=size_bytes)
+        if _sha256(raw) == expected_sha:
+            return _TranscriptReadResult(status='unchanged', size_bytes=size_bytes)
         return _TranscriptReadResult(
             status='ok',
             data_b64=base64.b64encode(raw).decode('ascii'),
-            sha256=disk_sha,
             size_bytes=size_bytes,
         )
 
@@ -1081,9 +1078,6 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         read = await self._read_transcript_op(ctx, candidate_path, max_bytes, _sha256(prefix_bytes))
         if read.status == 'oversized':
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-            state.workspace_path = candidate_path
-            state.saved_len = len(prefix)
-            state.saved_bytes = len(prefix_bytes)
             return await self._reject_edit(
                 ctx,
                 state,
