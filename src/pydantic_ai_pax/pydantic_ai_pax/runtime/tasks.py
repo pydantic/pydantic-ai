@@ -4,7 +4,7 @@ import asyncio
 import copy
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Generator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -74,6 +74,7 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.status import Status
+from pydantic_ai_pax.ui.rendering.task_reports import task_report_agent
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_graph import End
 
@@ -168,7 +169,7 @@ def task_row(
 ) -> Text | None:
     """Compact lifecycle rows, with child output reserved for the inspector."""
     if isinstance(event, DelegationStartedEvent):
-        name = _display_name(event.agent_name)
+        name = task_report_agent(event.agent_name)
         prompt = ' '.join(terminal_text(event.task).split())
         # Styled like a tool-call header: muted marker, accent name, then dim details on one line.
         row = Text('● ', style=theme.color(theme.MUTED), no_wrap=True, overflow='ellipsis')
@@ -190,7 +191,7 @@ def question_row(event: AgentStreamEvent) -> Text | None:
     """A task's question to its parent, which a run shows even without the task panel."""
     if not isinstance(event, TaskQuestionAskedEvent):
         return None
-    name = _display_name(event.agent_name)
+    name = task_report_agent(event.agent_name)
     question = ' '.join(terminal_text(event.question).split())
     row = Text('? ', style=theme.color(theme.WARNING), no_wrap=True, overflow='ellipsis')
     row.append(name, style=theme.color(theme.ACCENT))
@@ -254,6 +255,8 @@ class TaskRouter:
                 # (all of them on the first open) and then drops it, and glibc keeps that freed memory for reuse
                 # instead of returning it: hundreds of megabytes for a large task directory.
                 release_freed_memory()
+            else:
+                await self.owner.reconcile(conversation_id=view.conversation_id())
             self._users += 1
         try:
             yield self.owner
@@ -283,7 +286,7 @@ class TaskRouter:
         record, event = update.task, update.event
         progress = self.progress.setdefault(
             record.id,
-            Status(agent=f'{_display_name(record.agent_name)} [{record.id[:8]}]', model='', activity='starting'),
+            Status(agent=f'{task_report_agent(record.agent_name)} [{record.id[:8]}]', model='', activity='starting'),
         )
         if update.model_name is not None:
             progress.model, progress.context_window = update.model_name, update.context_window
@@ -430,11 +433,6 @@ class _DetachedToolQueue:
     def waiting(self, conversation_id: str) -> bool:
         return bool(self._pending.get(conversation_id))
 
-    def wake_if_waiting(self) -> None:
-        cid = self._conversation_id()
-        if self._pending.get(cid):
-            self._wake_if_active(cid)
-
     def clear(self, *, conversation_id: str | None = None) -> None:
         if conversation_id is None:
             self._pending.clear()
@@ -546,6 +544,20 @@ class BackgroundToolReports(AbstractCapability[object]):
             return await handler()
 
 
+_RECENT_FINISHED_SECONDS = 30.0
+"""Seconds a settled task stays in the live panel before hiding (and before an undelivered root report warns)."""
+
+
+def is_undelivered_report(record: DelegationTask, records: Mapping[str, DelegationTask]) -> bool:
+    """Whether `record` is a finished background report awaiting delivery (root-level or orphaned child)."""
+    if not (record.background and record.status == 'finished' and not record.delivered):
+        return False
+    if record.parent_id is None:
+        return True
+    parent = records.get(record.parent_id)
+    return parent is None or parent.status != 'running'
+
+
 class Tasks:
     """One session's view of the process's tasks, and the `TaskCatalog` plugins reach as `host.tasks`.
 
@@ -593,6 +605,8 @@ class Tasks:
         self.task_renderers = task_renderers
         self.delegate_tool = delegate_tool
         self.clock = clock
+        self._can_wake = can_wake
+        self._wake_session = wake_session
         self._tool_queue = _DetachedToolQueue(
             conversation_id=conversation_id,
             can_wake=can_wake,
@@ -738,9 +752,20 @@ class Tasks:
         """The run capability delivering finished detached Ctrl+B tool results."""
         return self._tool_reports
 
+    async def reconcile(self) -> list[DelegationTask]:
+        """Settle any saved `running` tasks of the active conversation whose owning process has exited."""
+        return await self.owner.reconcile(conversation_id=self.conversation_id())
+
+    def _wake_parent(self) -> None:
+        if self.wake is not None:
+            self.wake()
+        elif self._wake_session is not None and self._can_wake():
+            self._wake_session()
+
     def wake_if_waiting(self) -> None:
-        """Wake the active conversation when finished detached tool results await delivery."""
-        self._tool_queue.wake_if_waiting()
+        """Wake the active conversation when finished task reports, questions, or detached tool results await delivery."""
+        if self.waiting(self.conversation_id()):
+            self._wake_parent()
 
     def tools_busy(self, conversation_id: str) -> bool:
         """Whether a backgrounded tool call of `conversation_id` still runs or awaits result delivery."""
@@ -800,8 +825,8 @@ class Tasks:
         if fire is not None:
             assert progress is not None
             await fire(progress)
-        if record.parent_id is None and self.wake is not None and self._for_main_run(record):
-            self.wake()
+        if record.parent_id is None and self._for_main_run(record):
+            self._wake_parent()
         if isinstance(event, TaskQuestionAskedEvent) and event.task_id != record.id:
             # The copy in a parent task's stream: it shows once, as the asking task's own event.
             return
@@ -934,7 +959,7 @@ class Tasks:
         for record in self._foreground_tasks():
             if not record.backgroundable:
                 continue
-            name = _display_name(record.agent_name)
+            name = task_report_agent(record.agent_name)
             activity = self.progress.get(record.id, Status(activity='starting')).activity
             prompt_preview = ' '.join(terminal_text(record.prompt).split())[:120]
             detail_lines = [f'Delegated task: {name} [{record.id[:8]}]', f'Activity: {terminal_text(activity)}']
@@ -1043,6 +1068,16 @@ class Tasks:
                 return 'Background picker already opening.'
         return self.background_all(self.background_candidates())
 
+    def _stuck_reports(self, records: Sequence[DelegationTask], now: float) -> int:
+        """How many root background reports have awaited delivery past the recent-finish window."""
+        by_id = {record.id: record for record in records}
+        return sum(
+            record.parent_id is None
+            and is_undelivered_report(record, by_id)
+            and (record.finished_at is None or now - record.finished_at >= _RECENT_FINISHED_SECONDS)
+            for record in records
+        )
+
     def _task_rows(self, glyph: str) -> tuple[list[str], bool]:
         now = time.time()
         rows: list[str] = []
@@ -1050,12 +1085,15 @@ class Tasks:
         records = self.records()
         for depth, record in task_tree(records):
             if record.status == 'finished':
-                if record.finished_at is None or now - record.finished_at > 30:
+                if record.finished_at is None or now - record.finished_at > _RECENT_FINISHED_SECONDS:
                     continue
                 recent = True
                 if record.outcome == 'ok':
                     continue
             rows.append(self._panel_row(record, records, depth=depth, now=now, glyph=glyph))
+        if count := self._stuck_reports(records, now):
+            noun = 'report' if count == 1 else 'reports'
+            rows.append(f'{theme.sgr(theme.WARNING)}! {count} undelivered task {noun}\x1b[0m')
         return rows, bool(rows or recent)
 
     def rows(self, glyph: str) -> tuple[str, ...]:
@@ -1077,7 +1115,7 @@ class Tasks:
         state = state if record.status == 'running' else record.outcome
         end = now if record.finished_at is None else record.finished_at
         elapsed = format_duration(end - record.started_at, started_at=record.started_at)
-        name = _display_name(record.agent_name)
+        name = task_report_agent(record.agent_name)
         mode = 'background' if record.background else 'foreground'
         suffix = f' · {descendants} descendants' if descendants else ''
         state_color = theme.ACCENT if record.status == 'running' else theme.ERROR
@@ -1143,7 +1181,7 @@ class Tasks:
         return TaskInfo(
             id=record.id,
             parent_id=record.parent_id,
-            agent=_display_name(record.agent_name),
+            agent=task_report_agent(record.agent_name),
             model=progress.model if progress is not None and progress.model else record.model,
             prompt=record.prompt,
             status=record.status,
@@ -1361,10 +1399,6 @@ def _first_rendered(renderers: Sequence[TaskRenderer], progress: TaskProgress) -
         if (rendered := renderer(progress)) is not None:
             return rendered
     return None
-
-
-def _display_name(agent_name: str) -> str:
-    return 'general-purpose' if agent_name == 'self' else agent_name
 
 
 class TaskPresentation(AbstractCapability[object]):

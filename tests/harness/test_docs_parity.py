@@ -164,6 +164,7 @@ _CAPABILITY_PAGE_META = {
     'code-mode.md': ('code_mode', 'Code Mode'),
     'ipython-code-mode.md': ('ipython_code_mode', 'IPython Code Mode'),
     'coder.md': ('coder', 'Coder'),
+    'freehand.md': ('freehand', 'Freehand'),
     'skills.md': ('skills', 'Skills'),
     'filesystem.md': ('file_system', 'FileSystem'),
     'shell.md': ('shell', 'Shell'),
