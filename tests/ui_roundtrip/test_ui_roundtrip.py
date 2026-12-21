@@ -160,7 +160,8 @@ PATHS: tuple[Path, ...] = ('dump', 'stream')
 
 # Never sent to the model: `metadata` is application data, timestamps are re-minted on load, and a capability
 # part's `record_id` only names it, which the id of a lowered system prompt, derived from its timestamp, follows.
-_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id'})
+# A tool reveal's `_private_tools` only decides what a client is sent.
+_INVISIBLE_PART_FIELDS = frozenset({'timestamp', 'metadata', 'part_kind', 'record_id', '_private_tools'})
 
 
 def _project_part(part: ModelRequestPart | ModelResponsePart) -> dict[str, Any]:

@@ -58,7 +58,7 @@ from pydantic_ai_harness.permissions._protected import (
     command_names_variable,
     protected_matches,
     working_dir,
-    write_locations,
+    write_matches,
 )
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
@@ -790,8 +790,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
 
         For one of `protected_commands`, that command, as given. Empty for a command that can't be checked and so
-        counts as protected, or one naming a variable, whose value, maybe a secret, the request's metadata would
-        otherwise hold.
+        counts as protected, one naming a variable, whose value, maybe a secret, the request's metadata would
+        otherwise hold, or a file write whose location can't be checked without connecting to a Windows network share.
         """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
@@ -802,7 +802,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return None
         durable = ctx.durability.active
         if action == 'write':
-            found = protected_matches(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
+            found = await write_matches(ctx.workspace, text, self.protected_paths, posix=posix)
         else:
             cwd = await working_dir(ctx.workspace)
             # Inside a durable run, expanding `~` or a variable from this process's environment could decide

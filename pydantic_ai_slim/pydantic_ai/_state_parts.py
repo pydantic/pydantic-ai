@@ -54,6 +54,7 @@ from .messages import (
     TextContent,
     UnknownCapabilityPart,
     UserPromptPart,
+    _held_text_origin,  # pyright: ignore[reportPrivateUsage]
     _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -183,7 +184,9 @@ def capability_statements(
 
     A value may be a `StatePart`, which gives its key its own source and class: its authority is the lower of its
     source's and the capability's, so a key can be stated with less authority than the capability, never more. It may
-    leave out its `key`, which is the one it's returned under, and its `source`, to take the capability's.
+    leave out its `key`, which is the one it's returned under, and its `source`, to take the capability's. A value
+    holding text read from a workspace (an `OperatorText`) has no more authority than that workspace, as a part holding
+    it doesn't: serializing the value drops where the text came from, so it's asked first.
     """
     statements: list[StateStatement] = []
     for key, value in state.items():
@@ -195,10 +198,20 @@ def capability_statements(
                 f'The state {key!r} holds a `BinaryContent`, which state would send as base64 text. Send the file '
                 'to the model as user content, and state its name or URL instead.'
             )
+        content = statement_content(value)
+        if (
+            template is None
+            and content is not None
+            and (origin := _held_text_origin(value)) is not None
+            and _lower_authority(origin.authority, authority) != authority
+        ):
+            # Stated from the workspace when that lowers it, as a part holding the text is, so the note names the file's
+            # author. A workspace with the capability's authority leaves the statement as it was.
+            template = StatePart(key=key, content=content, source=origin, on_change=on_change)
         statements.append(
             StateStatement(
                 key=key,
-                content=statement_content(value),
+                content=content,
                 authority=authority
                 if template is None or _is_unsourced(template)
                 else _lower_authority(template.source.authority, authority),
