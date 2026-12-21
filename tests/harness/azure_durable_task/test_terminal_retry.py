@@ -268,17 +268,12 @@ def test_nested_plain_agent_in_inline_tool_replays_main_history(
         name='terminal-retry-nested',
         capabilities=[RetryOnModelErrors(max_attempts=10)],
     )
-    outer_calls: list[str] = []
 
     def outer_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        outer_calls.append('call')
-        if len(outer_calls) == 1:
-            return ModelResponse(parts=[ToolCallPart('delegate', {})])
-        for message in messages:
-            for part in message.parts:
-                if isinstance(part, ToolReturnPart):
-                    return ModelResponse(parts=[TextPart(str(part.content))])
-        return ModelResponse(parts=[TextPart('done')])
+        part = messages[-1].parts[-1]
+        if isinstance(part, ToolReturnPart):
+            return ModelResponse(parts=[TextPart(str(part.content))])
+        return ModelResponse(parts=[ToolCallPart('delegate', {})])
 
     outer = Agent(
         FunctionModel(outer_model),
