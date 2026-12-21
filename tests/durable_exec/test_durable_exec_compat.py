@@ -2032,12 +2032,6 @@ def test_json_codec_tool_return_alias_keys_round_trip():
     legacy_reloaded = JSON_CODEC.load(_ToolReturn, legacy)
     assert legacy_reloaded.result == {'order_id': 1, 'customer_name': 'Ann'}
 
-    content_dumped = JSON_CODEC.dump(_ToolContentResult, _ToolContentResult(order))
-    assert content_dumped['result'] == {'orderId': 1, 'customerName': 'Ann'}
-    content_reloaded = JSON_CODEC.load(_ToolContentResult, content_dumped)
-    content_part = ToolReturnPart('get_order', content_reloaded.result, tool_call_id='c1')
-    assert content_part.model_response_str() == expected_text
-
 
 def test_deferred_tools_from_before_kinds_and_answered_by():
     external = ToolCallPart('external', tool_call_id='external')

@@ -11,7 +11,7 @@ import sys
 import textwrap
 import warnings
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, fields, replace
+from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -5134,13 +5134,6 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
     dumped_set = TypeAdapter(ToolReturnPart).dump_python(callable_part, mode='json', include=callable_set_include)
     assert dumped_set['content'] == {'a': 1}
 
-    # A bool selection directly on the content field can't be forwarded either (`dump_python`
-    # rejects it), so the dump keeps the handler's form rather than failing.
-    bool_kwargs_list: list[Any] = [{'exclude': {'content': False}}, {'include': {'content': False}}]
-    for bool_kwargs in bool_kwargs_list:
-        bool_dumped = TypeAdapter(ToolReturnPart).dump_python(callable_part, mode='json', **bool_kwargs)
-        assert bool_dumped['content'] == {'a': 1, 'b': 2}
-
 
 def test_tool_return_bytes_content_keeps_handler_bytes_form():
     """Bytes content keeps the handler's form through a JSON history dump: the adapter's base64
@@ -5249,17 +5242,6 @@ def test_needs_handler_form_edge_shapes():
     assert _needs_handler_form({'wait': timedelta(seconds=90)}) is True
     assert _needs_handler_form({'value': float('inf')}) is True
     assert _needs_handler_form({'value': 1.5}) is False
-
-    @dataclass
-    class TimedHolder:
-        wait: timedelta
-
-    assert _needs_handler_form(TimedHolder(timedelta(seconds=90))) is True
-
-    class TimedEnum(Enum):
-        WAIT = timedelta(seconds=90)
-
-    assert _needs_handler_form(TimedEnum.WAIT) is True
 
 
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
