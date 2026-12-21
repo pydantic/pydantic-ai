@@ -415,11 +415,18 @@ class _CapabilityAuthority:
     content you don't fully control, such as one built from a plugin or another team's code: as a class attribute of
     a subclass, or as a field of the capability's own. To lower one instance, use
     [`with_authority`][pydantic_ai.capabilities.AbstractCapability.with_authority]. The ceiling covers what the
-    capability sends mid-conversation, including its tools' `ToolReturn.content`, and its instructions, which below
+    capability sends mid-conversation, including its tools' `ToolReturn.content`, its instructions, which below
     `'operator'` reach the model as [framed data](../capabilities/custom.md#lowered-instructions) instead of as
-    instructions. Below `'operator'` its model request hooks can't write the model's turn either: a response they make
-    up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It doesn't
-    cap its tool names and descriptions or its tools' return values: review or leave those out yourself.
+    instructions, and the tool definitions it supplies through `get_toolset`. Below `'operator'`, those tools share
+    one gate tool and their catalog is stated as data. Tools added through `get_wrapper_toolset` stay native.
+    Below `'operator'` its model request hooks can't write the model's turn either: a response
+    they make up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It
+    doesn't cap its tools' return values: review or leave those out yourself.
+
+    A value that isn't an `Authority`, such as an identity provider's login URL in a field of the capability's own
+    named `authority`, counts as `'none'`: what the capability enqueues and its instructions are framed as data, and
+    its `get_toolset` tools are only offered through a gate tool. Give such a field another name to keep the
+    capability at `'operator'`.
 
     For a workspace capability, such as [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], it's also the
     default authority of the workspace's files. It can map paths to levels there, and then what the capability
@@ -585,6 +592,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     A [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset]
     wrapper applies before the load too, so one that hides or guards the agent's tools keeps
     doing so; the tools it adds stay hidden until the load.
+
+    Wrapping or merging a deferred capability keeps it deferred: a
+    [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] given an `id` of its own over
+    one is deferred under that `id`, and capabilities merged under one `id` are deferred if any of
+    them is.
 
     Requires a stable [`id`][pydantic_ai.capabilities.AbstractCapability.id] so
     message history can identify the capability. A
@@ -760,6 +772,17 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return False
 
     @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        """Whether `get_wrapper_toolset` moves the agent's tools behind tools it adds, which stay callable through them.
+
+        Code mode and a tool bridge do, subclasses included. A moved tool leaves the tools the model is sent without
+        leaving the run, so core records no withdrawal of a tool under such a capability.
+
+        Private: a core contract with the harness capabilities that declare it.
+        """
+        return False
+
+    @property
     def _has_prepare_model_request(self) -> bool:
         return type(self).prepare_model_request is not AbstractCapability.prepare_model_request
 
@@ -770,6 +793,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     @property
     def _has_after_model_request(self) -> bool:
         return type(self).after_model_request is not AbstractCapability.after_model_request
+
+    @property
+    def _screens_request_input(self) -> bool:
+        """Whether this capability's request hooks screen what enters the request, such as messages queued for the run.
+
+        With one in the run, content enqueued from outside while the request hooks run (with `AgentRun.enqueue`, or by a
+        task started before them) waits for the next request, whose hooks see it, rather than entering this request
+        unscreened. Without one, it's delivered with the request being prepared.
+        """
+        return False
 
     @property
     def _has_compact_history(self) -> bool:
@@ -814,6 +847,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Asked only when a handler can run. A durability capability answers `False` for a run its engine recorded
         while `run_stream()` ended there, so the run replays as recorded.
+        """
+        return True
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a call to a tool history records as withdrawn is refused even though the tool is still defined.
+
+        Asked only for such a tool, like one a `before_model_request` hook left out of the request. A durability
+        capability answers `False` for a run its engine recorded running that call, so the run replays as recorded.
         """
         return True
 
@@ -925,7 +966,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Prepare an emitted event synchronously before immediate listeners or stream delivery."""
 
     def with_authority(self, authority: Authority) -> Self:
-        """Return a copy of this capability whose enqueued parts and instructions carry no more than `authority`.
+        """Return a copy whose enqueued parts, instructions and tool definitions carry no more than `authority`.
 
         Lowers this one instance, where the [`authority`][pydantic_ai.capabilities.AbstractCapability]
         class attribute lowers every instance of a class: for example, one plugin's capability at `'none'` while
@@ -933,11 +974,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         capability already has leaves it where it is. Like the class attribute, it covers what the capability sends
         mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
         prefix: they're stated in history as framed data at that authority, never in the application's voice. It
-        doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability below
-        `'operator'`, whose server's tools are called through one gate tool, with their catalog sent as data
-        (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)). On a container or
-        wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own authority and
-        `authority`, so an `MCP` inside a wrapper lowered below `'operator'` goes through the gate tool too.
+        also covers definitions from `get_toolset`: below `'operator'`, those tools share one gate tool, and their
+        names, descriptions and input schemas are stated in its block as data at that authority (see
+        [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
+        Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
+        Tools added through `get_wrapper_toolset` stay native. The ceiling doesn't cover tool return values.
+        To keep all of a capability's tools native, leave it at `'operator'`.
+        On a container or wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own
+        authority and `authority`.
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))
 
@@ -947,7 +991,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         A capability may have an `authority` of its own that means something else, such as a login URL. That says
         nothing about what it can say, so it carries no authority, rather than failing a capability that never
-        enqueues a capability part.
+        enqueues a capability part. That lowers its instructions and the tool definitions from its `get_toolset`
+        too, as for `'none'`.
         """
         # A subclass can declare `authority` as a mapping of paths to levels, which the base's type doesn't say.
         own = cast('Authority | Mapping[str, Authority]', self.authority)
@@ -2561,6 +2606,20 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return PrefixTools(wrapped=self, prefix=prefix)
 
 
+def _relocates_tools(root_capability: AbstractCapability[Any]) -> bool:  # pyright: ignore[reportUnusedFunction]
+    """Whether a capability in the tree moves the agent's tools behind tools it adds, as code mode and a tool bridge do.
+
+    A tool it moves leaves the tools the model is sent but stays callable through the tool that took it, so leaving the
+    list isn't a withdrawal. Nothing tells a moved tool from one that left, so under such a capability, loaded or not,
+    no withdrawal is recorded and a still-defined tool's earlier withdrawal isn't enforced: a call to a tool that really
+    left is refused as unknown.
+    """
+    return any(
+        capability._moves_tools_behind_its_own  # pyright: ignore[reportPrivateUsage]
+        for capability in leaf_capabilities(root_capability)
+    )
+
+
 def leaf_capabilities(capability: AbstractCapability[AgentDepsT]) -> list[AbstractCapability[AgentDepsT]]:
     """Collect the leaf capabilities in a capability tree, in application order."""
     leaves: list[AbstractCapability[AgentDepsT]] = []
@@ -2853,8 +2912,19 @@ def _resolve_duplicates(
         _reject_class_crossing_id(capability_id, {type(survivor) for survivor in surviving})
         if not _declares_default_id(type(combined_duplicate)):
             raise UserError(_repeated_id_message(capability_id, surviving))
-        combined_duplicate = _no_more_trusted(combined_duplicate.combine(surviving), surviving)
+        combined_duplicate = _no_less_deferred(
+            _no_more_trusted(combined_duplicate.combine(surviving), surviving), surviving
+        )
     return combined_duplicate
+
+
+def _no_less_deferred(
+    combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
+) -> AbstractCapability[AgentDepsT]:
+    """`combined`, deferred if any of `merged` is: combining never reveals what one of them kept hidden until loaded."""
+    if combined.defer_loading is True or not any(capability.defer_loading is True for capability in merged):
+        return combined
+    return _utils.replace_no_init(combined, defer_loading=True)
 
 
 def _no_more_trusted(

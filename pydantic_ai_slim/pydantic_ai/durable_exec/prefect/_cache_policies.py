@@ -237,7 +237,7 @@ def _sorted_sets(value: Any) -> Any:
 
 
 _CACHE_EXCLUDED_FIELDS = frozenset({'timestamp', 'run_id', 'conversation_id'})
-"""Framework dataclass fields excluded from cache key computation as they vary per-run."""
+"""Message dataclass fields excluded from cache key computation as they vary per-run."""
 
 _CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
 """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s per-record fields, which never reach the model.
@@ -273,24 +273,28 @@ def _is_framework_class(cls: type) -> bool:
     return module == 'pydantic_ai' or module.startswith('pydantic_ai.')
 
 
-def _framework_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
-    """The dataclass fields of `cls` that a `pydantic_ai` class introduces.
+_MESSAGES_MODULE = 'pydantic_ai.messages'
+"""The module of the message and part classes whose per-run fields stay out of keys."""
 
-    All of them for a `pydantic_ai` class. For a class defined elsewhere, those it inherits unchanged from a message
-    dataclass, like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds or redeclares
-    itself: a dataclass reuses the field objects it inherits, so a redeclared one is a different object. Only message
-    bases count: an application's subclass of another `pydantic_ai` class, such as a `Conversation` passed as `deps`,
-    keeps its identifiers in the key, since a tool may load data by them.
+
+def _message_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
+    """The dataclass fields of `cls` that a message or part class in `pydantic_ai.messages` introduces.
+
+    All of them for a class defined there. For a class defined elsewhere, those it inherits unchanged from one,
+    like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds or redeclares itself: a
+    dataclass reuses the field objects it inherits, so a redeclared one is a different object. Only messages vary
+    these fields per run: another `pydantic_ai` class, such as a `Conversation` passed as `deps`, or a subclass of
+    one, keeps its identifiers in the key, since a tool may load data by them.
     """
-    if _is_framework_class(cls):
+    if cls.__module__ == _MESSAGES_MODULE:
         return frozenset(f.name for f in fields(cls))
     cls_fields = fields(cls)
-    framework_names: set[str] = set()
+    message_names: set[str] = set()
     for base in cls.__mro__:
-        if base.__module__ == 'pydantic_ai.messages':
+        if base.__module__ == _MESSAGES_MODULE:
             base_fields = base.__dict__.get('__dataclass_fields__', {})
-            framework_names.update(f.name for f in cls_fields if base_fields.get(f.name) is f)
-    return frozenset(framework_names)
+            message_names.update(f.name for f in cls_fields if base_fields.get(f.name) is f)
+    return frozenset(message_names)
 
 
 def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework: bool) -> Any:
@@ -325,9 +329,9 @@ def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart
     return set() if obj.tools_removed else {'tools_removed'}
 
 
-def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozenset[str]:
+def _excluded_fields(obj: object, *, message_fields: frozenset[str]) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
-    excluded_fields = _CACHE_EXCLUDED_FIELDS & framework_fields
+    excluded_fields = _CACHE_EXCLUDED_FIELDS & message_fields
     if isinstance(obj, CapabilityPart):
         excluded_fields |= _CAPABILITY_PART_EXCLUDED_FIELDS
     elif isinstance(obj, ModelResponse):
@@ -362,14 +366,25 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('destination')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         unset.add('pricing_provider')
-    if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        unset.add('annotations')
+    if isinstance(obj, ToolDefinition):
+        unset |= _unset_newer_tool_definition_fields(obj)
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
-    if isinstance(obj, ToolDefinition) and obj.description_authority == 'operator':
+    if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
+        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
+        unset.add('compaction_survival')
+    return frozenset(unset)
+
+
+def _unset_newer_tool_definition_fields(tool: ToolDefinition) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a tool definition has."""
+    unset: set[str] = set()
+    if tool.annotations is None:
+        unset.add('annotations')
+    if tool.description_authority == 'operator':
         # A lowered one stays in the key.
         unset.add('description_authority')
-    return frozenset(unset)
+    return unset
 
 
 def _strip_cache_excluded_fields(
@@ -377,9 +392,9 @@ def _strip_cache_excluded_fields(
 ) -> Any:
     """Recursively convert dataclasses to dicts, excluding cache-irrelevant fields.
 
-    Only fields a framework (`pydantic_ai.*`) dataclass introduces are excluded, including those a class
-    defined elsewhere inherits from one. Fields a user-provided dataclass adds and plain dict keys are
-    meaningful input data and must fork the key even when they share a name with a per-run framework field.
+    Only fields a message or part class (`pydantic_ai.messages`) introduces are excluded, including those a class
+    defined elsewhere inherits from one. Fields of other dataclasses, framework or user-provided, and plain dict
+    keys are meaningful input data and must fork the key even when they share a name with a per-run message field.
     """
     if is_dataclass(obj) and not isinstance(obj, type):
         return _strip_dataclass_fields(obj)
@@ -393,10 +408,10 @@ def _strip_cache_excluded_fields(
 
 
 def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
-    """A dataclass instance's fields, each stripped, without those a framework class varies per run."""
+    """A dataclass instance's fields, each stripped, without those a message class varies per run."""
     result: dict[str, Any] = {}
     is_framework = _is_framework_class(type(obj))
-    excluded_fields = _excluded_fields(obj, framework_fields=_framework_field_names(type(obj)))
+    excluded_fields = _excluded_fields(obj, message_fields=_message_field_names(type(obj)))
     for f in fields(obj):
         if f.name not in excluded_fields:
             value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)

@@ -843,6 +843,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
         'ToolRetryError',  # core's own wrapper, raised once an unwrapped `ModelRetry` or `ValidationError` is handled
         'ToolFailedError',  # core's own wrapper, raised once an unwrapped `ToolFailed` is handled
         '_ValidationDeferral',  # core's own wrapper for a deferral its argument validator raised
+        '_ToolWithdrawn',  # raised and handled while resolving the called tool, before any durable unit runs
     }
     core_handled = _caught_exception_names(_source_tree(ToolManager)) | _caught_exception_names(
         _source_tree(_ToolCallProcessor[Any, Any]._call_tool)  # pyright: ignore[reportPrivateUsage]

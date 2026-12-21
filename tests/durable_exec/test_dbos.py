@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -211,6 +212,8 @@ from pydantic_ai import ExternalToolset, FunctionToolset
 from pydantic_ai.capabilities import CapabilityState, ProcessEventStream, ResolveModelId, SelectModel, Toolset
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
+from pydantic_ai.toolsets._definition_authority import GateWording
+from pydantic_ai.toolsets._definition_gate import gate_tool_name
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
 from .._inline_snapshot import snapshot
@@ -250,6 +253,7 @@ from .queued_output import (
     submission_outcomes,
 )
 from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
+from .withdrawn_tool import spent_returns, withdrawn_tool_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
 # These tests exercise the wrapper-agent path on purpose; suppress the warning here
@@ -1182,6 +1186,75 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert [event.event_kind for event in _rejection_events] == handled
 
 
+_withdrawn_tool_agent = withdrawn_tool_agent('withdrawn_tool_agent', DBOSDurability())
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker refuses a call to a tool a `before_model_request` hook left out.
+
+    A workflow recorded before ran that call, so recovering it under this code must run it too. Faking
+    `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe another
+    step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def withdrawn_tool_workflow() -> list[str]:
+        return await spent_returns(_withdrawn_tool_agent)
+
+    with SetWorkflowID(workflow_id):
+        returns = await withdrawn_tool_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert returns == ['used up', "Tool 'spent' is no longer available, so it wasn't run."]
+        assert steps == snapshot(
+            [
+                'withdrawn_tool_agent__model.request',
+                'withdrawn_tool_agent__model.request',
+                'DBOS.patch-pydantic_ai:refuse_calls_to_withdrawn_tools',
+                'withdrawn_tool_agent__model.request',
+            ]
+        )
+    else:
+        assert returns == ['used up', 'used up']
+        assert steps == snapshot(
+            [
+                'withdrawn_tool_agent__model.request',
+                'withdrawn_tool_agent__model.request',
+                'withdrawn_tool_agent__model.request',
+            ]
+        )
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_outside_a_workflow(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """Outside a workflow nothing was recorded, so the call is refused without a patch probe."""
+    assert await spent_returns(_withdrawn_tool_agent) == [
+        'used up',
+        "Tool 'spent' is no longer available, so it wasn't run.",
+    ]
+
+
 def _relay_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
@@ -1212,6 +1285,35 @@ wrapper_relay_agent = Agent(
     ],
 )
 _relay_crash_armed = threading.Event()
+# Lowered with the container, the MCP server's tools are offered through a gate tool, and their catalog is stated in the
+# container's block. It's built from the tool list the workflow already asks for, so even a workflow recorded before the
+# relay states it. Its tools are listed by name, sorted, as the catalog lists them.
+_RELAY_CHILD_CATALOG = {
+    'gate_tool': gate_tool_name('relay_child', GateWording()),
+    'toolset': 'relay_child',
+    'tools': [
+        'celsius_to_fahrenheit',
+        'get_audio_resource',
+        'get_audio_resource_link',
+        'get_dict',
+        'get_error',
+        'get_image',
+        'get_image_resource',
+        'get_image_resource_link',
+        'get_multiple_items',
+        'get_none',
+        'get_product_name',
+        'get_product_name_link',
+        'get_unstructured_dict',
+        'get_weather_forecast',
+    ],
+}
+
+
+def _relay_catalog(content: str | None) -> dict[str, object]:
+    """The catalog `content` states, which has to be the whole of it, with its tools listed by name."""
+    catalog = json.loads(content or '')
+    return {**catalog, 'tools': [tool['name'] for tool in catalog['tools']]}
 
 
 @DBOS.workflow()
@@ -1232,7 +1334,7 @@ async def _wrapper_relay_workflow() -> list[str | None]:
 async def test_dbos_wrapper_relays_lowered_instructions_behind_a_patch(
     allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
 ) -> None:
-    """Only a workflow with the patch marker states the lowered blocks of a container under a wrapper.
+    """Only a workflow with the patch marker states the lowered instructions of a container under a wrapper.
 
     Resolving them asks the MCP server for its instructions in a step a workflow recorded before doesn't have.
     Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe
@@ -1267,14 +1369,18 @@ async def test_dbos_wrapper_relays_lowered_instructions_behind_a_patch(
         )
     ]
     assert 'wrapper_relay_agent__model.request' in steps
+    [statement] = statements
     if patch == 'patched':
-        assert any(statement and 'Be a helpful assistant.' in statement for statement in statements)
+        instructions, _, catalog = (statement or '').partition('\n\n')
+        assert instructions == 'Be a helpful assistant.'
+        assert _relay_catalog(catalog) == _RELAY_CHILD_CATALOG
         assert relay_steps == [
             'DBOS.patch-pydantic_ai:wrapper_relays_lowered_instructions',
             'wrapper_relay_agent__mcp_server__relay_mcp.get_instructions',
         ]
     else:
-        assert statements == []
+        assert 'Be a helpful assistant.' not in (statement or '')
+        assert _relay_catalog(statement) == _RELAY_CHILD_CATALOG
         assert relay_steps == []
 
 
@@ -1300,7 +1406,9 @@ async def test_dbos_workflow_recorded_before_the_wrapper_relay_recovers(
     recorded = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
 
     handle = await DBOS.resume_workflow_async(workflow_id)
-    assert await handle.get_result() == []
+    [statement] = await handle.get_result()
+    assert 'Be a helpful assistant.' not in (statement or '')
+    assert _relay_catalog(statement) == _RELAY_CHILD_CATALOG
     assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == recorded
 
 

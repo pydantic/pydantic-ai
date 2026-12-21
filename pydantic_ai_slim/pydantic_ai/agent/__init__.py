@@ -158,6 +158,7 @@ from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
 from ..conversation import Conversation
 from ..in_flight import InFlightRegistry
+from ..messages import PendingMessagePlacement
 from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
@@ -195,7 +196,7 @@ from ..tools import (
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
-from ..toolsets._definition_gate import DefinitionGate, gate_catalogs, unloaded_gate_names
+from ..toolsets._definition_gate import DefinitionGate, gate_catalogs, reject_realtime_gates, unloaded_gate_names
 from ..toolsets._dynamic import (
     DynamicToolset,
     ToolsetFunc,
@@ -3364,6 +3365,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         description: str | None = None,
         render: Callable[[Any], _messages.StructuredContent] | None = None,
         on_change: Literal['append', 'rewrite'] = 'append',
+        placement: PendingMessagePlacement = 'before_prompt',
     ) -> StateDecorator[AgentDepsT]:
         """Decorator to register a function that generates the current value of a piece of state the model sees.
 
@@ -3415,6 +3417,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 rather than as a JSON Patch.
             on_change: How the history keeps a changed value: see
                 [`StatePart.on_change`][pydantic_ai.messages.StatePart.on_change].
+            placement: Where in its request a statement is recorded: right before the user's prompt by default, or
+                after it. See [`StatePart.placement`][pydantic_ai.messages.StatePart.placement].
 
         Raises:
             UserError: If the key isn't a valid [`StatePart.key`][pydantic_ai.messages.StatePart.key], or a state
@@ -3430,6 +3434,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 description=description,
                 render=render,
                 on_change=on_change,
+                placement=placement,
             )
             return func
 
@@ -6457,19 +6462,12 @@ async def _reject_realtime_gated_tools(
     without the catalog that says which tools it calls. Rejected up front rather than advertising a tool the model
     can't use. That includes the tools of a deferred capability not yet loaded, which a model that takes new tools
     mid-session (see `_realtime_deferred_capability_ids`) would otherwise be told it loaded without getting any of:
-    one the history loaded is listed here already.
+    one the history loaded is listed here already. One whose tools are only known to be gated once listed after the
+    load is refused by the session when `load_capability` loads it (see `RealtimeSession._unadvertised_tools`).
     """
-    # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
     names = [group.name for group, _, _ in await gate_catalogs(toolset, run_context)]
     names += await unloaded_gate_names(toolset, run_context)
-    if names:
-        namespaces = ', '.join(repr(name) for name in names)
-        raise exceptions.UserError(
-            f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
-            "can't offer: a standard run states their catalog as framed data in the message history, which a session "
-            'has no channel for yet. Use an agent without them for realtime sessions. '
-            'See https://github.com/pydantic/pydantic-ai/issues/14458.'
-        )
+    reject_realtime_gates(names)
 
 
 def _warn_realtime_uncalled_hooks(run_capability: AbstractCapability[Any]) -> None:

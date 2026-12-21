@@ -53,10 +53,10 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/compaction/_relevance_compaction.py:_user_text': 'the user prompts, escaped into the judge prompt',
     'pydantic_ai_harness/compaction/_shared.py:harness_data_origin': "reads a part's origin metadata, no history text",
     'pydantic_ai_harness/compaction/_summarizing_compaction.py:_request_part_element': '#16538',
+    'pydantic_ai_harness/guardrails/_capability.py:_screened_text': 'the text of one user-level part, for the guard to screen',
     'pydantic_ai_harness/detect_loops/_capability.py:_result_digest': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/detect_loops/_capability.py:_start_part': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/planning/_capability.py:_latest_plan': "reads the agent's own plan from its tool returns",
-    'pydantic_ai_pax/runtime/session_naming.py:_naming_transcript': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/system_reminders/_capability.py:_first_user_text': 'the goal, quoted in a `reminder_goal` element',
     'pydantic_ai_harness/system_reminders/_capability.py:_recent_texts': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/trajectory_judge/_capability.py:_steering_judge': 'names the judge a steering part came from',
@@ -80,6 +80,7 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/planning/_capability.py:_nested_plan': "reads the agent's own plan from a tool return's metadata",
     'pydantic_ai_pax/runtime/session.py:_steering_text': 'steering text for the session, not a model prompt',
     'pydantic_ai_pax/ui/menus/task_view.py:_part_block': 'rendering for the terminal UI',
+    'pydantic_ai_pax/ui/menus/task_view.py:_settled_output_block': 'rendering for the terminal UI',
 }
 
 # `path:text` -> why a role-prefixed line of that text is not a history handed to a model.

@@ -15,6 +15,7 @@ from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityPartSource,
+    CompactionSurvival,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -87,7 +88,13 @@ authority. Stores don't record which entries a user edited."""
 
 # The slash is inside the optional group so the two `\s*` never compete for one run of spaces.
 @dataclass(kw_only=True)
-class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snapshot', tag='memory'):
+class MemorySnapshotPart(
+    DataCapabilityPart[str],
+    namespace='memory',
+    name='snapshot',
+    tag='memory',
+    compaction_survival=CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id')),
+):
     """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
 
     Memory is data the agent wrote in earlier runs, so it goes on the user channel in a
@@ -96,6 +103,9 @@ class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snap
     [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored: text in it
     that looks like a framework frame, or opens or closes `<pyai:data>`, gets a note naming that author, not the
     application. Find snapshots in history by this type.
+
+    The latest snapshot of each scope and capability survives any compaction, a provider's included: Pydantic AI adds
+    it again after a compaction that dropped it.
     """
 
     scope_hash: str

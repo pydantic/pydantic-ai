@@ -406,6 +406,14 @@ handler's, tool call's or next model request's. Engines with a patch primitive (
 only where it is set.
 """
 
+REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH = 'pydantic_ai:refuse_calls_to_withdrawn_tools'
+"""Patch ID marking durable histories in which a call to a still-defined tool that history records as withdrawn is refused.
+
+A history recorded before ran that call, like one to a tool a `before_model_request` hook left out of the request,
+so its next recorded unit is the tool's. Engines with a patch primitive (Temporal, DBOS) refuse only where it is
+set. Probed only when the refusal would apply to a tool that's still defined.
+"""
+
 COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
 """Patch ID marking durable histories in which a compaction records the size of the history it left.
 
@@ -512,11 +520,17 @@ class _ResolvedRequestModel(NamedTuple):
 
 class _ModelRequestCacheIdentity(CacheIdentity[ModelRequestParams]):
     def project(self, params: ModelRequestParams) -> tuple[object, ...]:
+        # A same-model retry changes none of the other projected values: the rejected response never enters
+        # the history. Key a later attempt on its attempt number too, ahead of the run context, so a
+        # hash-keyed engine doesn't replay the rejected response and the run context stays last, as the
+        # compaction projection keeps it. The first attempt keeps its key, so a recorded first attempt
+        # still replays.
         return (
             params.model_id,
             params.messages,
             params.model_settings,
             params.model_request_parameters,
+            *((params.attempt,) if params.attempt > 1 else ()),
             params.run_context,
         )
 

@@ -499,6 +499,10 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         yield ToolCallEndEvent(tool_call_id=builtin_id)
 
     async def handle_builtin_tool_return(self, part: NativeToolReturnPart) -> AsyncIterator[BaseEvent]:
+        if part.tool_call_id not in self._builtin_tool_call_ids:
+            # The call was announced by an earlier run, so this stream never told the client about it and has no
+            # tool call to attach the result to. The return still reaches model history.
+            return
         tool_call_id = self._builtin_tool_call_ids[part.tool_call_id]
         # Use a one-off message ID instead of `self.new_message_id()` to avoid
         # mutating `self.message_id`, which is used as `parent_message_id` for

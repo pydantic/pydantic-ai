@@ -120,6 +120,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             self._adopted_wrapped_id = True
             self.id = self.wrapped.id
             self.defer_loading = self.wrapped.defer_loading
+        elif self.wrapped.defer_loading is True:
+            # An `id` of its own makes the wrapper its own capability, but its tools are still the
+            # wrapped capability's, so it carries the deferral over rather than revealing them early.
+            self.defer_loading = True
 
     def _derived_id_source(self) -> str | None:
         # A wrapper that adopted the wrapped capability's `id` is that capability under the same
@@ -180,15 +184,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     def _stands_in_for(self, capability: AbstractCapability[AgentDepsT]) -> bool:
         """Whether `capability` is the wrapped capability registering itself under this wrapper's own `id`.
 
-        A deferred group (see `CombinedCapability`) is registered itself and shares its `id` with a
-        wrapper that adopted it, so only the wrapper is registered for the pair.
+        A deferred group (see `CombinedCapability`) is registered itself, and the wrapper over it is
+        deferred too, whether it adopted the group's `id` or carried its deferral over to its own, so
+        only the wrapper is registered for the pair.
         """
-        return (
-            capability is self.wrapped
-            and capability.defer_loading is True
-            and self.id is not None
-            and capability.id == self.id
-        )
+        return capability is self.wrapped and capability.defer_loading is True and self.defer_loading is True
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -246,6 +246,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _screens_request_input(self) -> bool:
+        return self.wrapped._screens_request_input
+
+    @property
     def _has_compact_history(self) -> bool:
         return type(self).compact_history is not WrapperCapability.compact_history or self.wrapped._has_compact_history
 
@@ -260,6 +264,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._hands_streamed_deferred_calls_to_handlers(ctx)
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return await self.wrapped._refuses_calls_to_withdrawn_tools(ctx)
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return await self.wrapped._refuses_output_while_pending(ctx)
@@ -499,6 +506,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             type(self).get_wrapper_toolset is WrapperCapability.get_wrapper_toolset
             and self.wrapped._wrapper_toolset_only_relocates_tools
         )
+
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A wrapper capability, like `prefix_tools()`, stands in for the capability it wraps in the run's tree.
+        return self.wrapped._moves_tools_behind_its_own
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # Every hook here delegates to `wrapped`, which the session asks for itself.

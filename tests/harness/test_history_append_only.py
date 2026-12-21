@@ -483,6 +483,14 @@ ALLOWED: dict[str, Allowed] = {
         records=('request-scoped system prompt',),
         providers=('openai-responses', 'openai-chat'),
     ),
+    'Freehand': Allowed(
+        'Request-scoped per-turn status meter (`FreehandMeterPart`): sent for one request, then left out. Anthropic '
+        'clears it natively with `clear_at`; elsewhere it is a request-only tail',
+        (('messages', 'system-prompt'),),
+        tail=True,
+        records=('request-scoped system prompt',),
+        providers=('openai-responses', 'openai-chat'),
+    ),
     'ReportStaleFiles': Allowed(
         'Request-scoped stale-file notice: sent for one request, then left out. Anthropic clears it natively with '
         '`clear_at`; elsewhere it is a request-only tail',
@@ -668,7 +676,7 @@ def _deferred_workspace(
 ) -> tuple[list[AbstractCapability[None]], Scenario, Callable[[ConversationResult], None]]:
     """A deferred `FileSystem` names the working directory in its loaded block; the second run restates it unchanged."""
     (tmp_path / 'notes.md').write_text('Sunny.\n')
-    line = f'The working directory is `{tmp_path.resolve()}`.'
+    line = f'The working directory is "{tmp_path.resolve()}".'
 
     def stated_once(result: ConversationResult) -> None:
         # The load in the first run records the block with the line; the second run doesn't record it again.
