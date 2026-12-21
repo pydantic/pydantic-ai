@@ -1016,21 +1016,14 @@ class TestMCPToolsetIntegration:
             async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
                 entry = asyncio.create_task(toolset.__aenter__())
                 await started.wait()
-                entry.cancel()
+                entry.cancel('first')
                 await shutting_down.wait()
                 holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
                 assert len(holders) == 1
-                entry.cancel()
-                # The drain absorbs this cancellation instead of abandoning the holder mid-exit: the entry
-                # stays pending while the holder is still inside the client's shutdown.
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
-                assert not entry.done()
-                assert not holders[0].done()
-                finish_shutdown.set()
-                with pytest.raises(asyncio.CancelledError):
+                entry.cancel('second')
+                with pytest.raises(asyncio.CancelledError) as exc_info:
                     await entry
+                assert exc_info.value.args == ('first',)
                 assert holders[0].done()
                 assert holders[0].cancelled()
                 assert not toolset.is_running
