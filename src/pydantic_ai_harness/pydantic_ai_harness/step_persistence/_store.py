@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Literal, Protocol, TypeVar, runtime_checkable
 from uuid import uuid4
 
 import anyio.to_thread
@@ -556,20 +556,25 @@ def _referenced_messages(
     return histories
 
 
-def _snapshot_histories(
-    conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]
-) -> tuple[dict[int, list[str | None]], dict[str, str]]:
-    """Each snapshot's full referenced history, and the stored `instructions` it references.
+_Ref = TypeVar('_Ref')
+
+
+def _resolve_deltas(
+    conn: sqlite3.Connection,
+    seqs_sql: str,
+    params: tuple[object, ...],
+    read: Callable[[str, tuple[object, ...]], dict[int, list[_Ref]]],
+) -> dict[int, list[_Ref]]:
+    """Each snapshot's full history of what `read` returns per reference, in order.
 
     A snapshot stored as a delta (see `_share_prefix`) lacks the references before its `prefix_len`
     and takes those messages from its `base_seq` snapshot, so the bases it needs are read too, even
     ones `seqs_sql` leaves out. A snapshot whose `prefix_len` is set but which still references its
     first message is whole.
     """
-    histories: dict[int, list[str | None]] = {}
-    instructions: dict[str, str] = {}
+    histories: dict[int, list[_Ref]] = {}
     deltas: dict[int, tuple[int, int]] = {}
-    read: set[int] = set()
+    seen: set[int] = set()
     while True:
         for seq, base_seq, prefix_len, whole in conn.execute(
             'SELECT seq, base_seq, prefix_len, EXISTS ('
@@ -577,21 +582,52 @@ def _snapshot_histories(
             f') FROM snapshots s WHERE seq IN ({seqs_sql})',
             params,
         ):
-            read.add(seq)
+            seen.add(seq)
             if base_seq is not None and prefix_len and not whole:
                 deltas[seq] = (base_seq, prefix_len)
-        histories.update(_referenced_messages(conn, seqs_sql, params))
-        instructions.update(_referenced_instructions(conn, seqs_sql, params))
-        missing = sorted({base_seq for base_seq, _ in deltas.values()} - read)
+        histories.update(read(seqs_sql, params))
+        missing = sorted({base_seq for base_seq, _ in deltas.values()} - seen)
         if not missing:
             break
-        read.update(missing)
+        seen.update(missing)
         seqs_sql, params = ','.join('?' * len(missing)), tuple(missing)
     # A base is always newer than its delta, so resolving newest first finds every base already whole.
     for seq in sorted(deltas, reverse=True):
         base_seq, prefix_len = deltas[seq]
         histories[seq] = histories.get(base_seq, [])[:prefix_len] + histories.get(seq, [])
-    return histories, instructions
+    return histories
+
+
+def _snapshot_histories(
+    conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]
+) -> tuple[dict[int, list[str | None]], dict[str, str]]:
+    """Each snapshot's full referenced history, and the stored `instructions` it references."""
+    instructions: dict[str, str] = {}
+
+    def read(sql: str, values: tuple[object, ...]) -> dict[int, list[str | None]]:
+        instructions.update(_referenced_instructions(conn, sql, values))
+        return _referenced_messages(conn, sql, values)
+
+    return _resolve_deltas(conn, seqs_sql, params, read), instructions
+
+
+def snapshot_references(conn: sqlite3.Connection, seqs: list[int]) -> dict[int, list[str]]:
+    """Each snapshot's stored message keys (SHA-256) in history order, put together as the store's own reads do.
+
+    For `SqliteIndexedHistorySource`, which keeps its index in the store's database.
+    """
+
+    def read(sql: str, values: tuple[object, ...]) -> dict[int, list[str]]:
+        references: dict[int, list[str]] = {}
+        for seq, sha256 in conn.execute(
+            f'SELECT snapshot_seq, sha256 FROM snapshot_message_refs WHERE snapshot_seq IN ({sql}) '
+            'ORDER BY snapshot_seq, position',
+            values,
+        ):
+            references.setdefault(seq, []).append(sha256)
+        return references
+
+    return _resolve_deltas(conn, 'SELECT value FROM json_each(?)', (json.dumps(seqs),), read)
 
 
 def _referenced_instructions(conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]) -> dict[str, str]:

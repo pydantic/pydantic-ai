@@ -108,10 +108,19 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
-PROTECTED = (
-    "This may change Pax's own settings, session records, or the web orchestrator's state, which only you can approve."
+PROTECTED = "This may change Pax's own settings or session records, which only you can approve."
+"""The reason a call held for one of Pax's own settings or session records, or a `pax` settings command, gives."""
+GIT_PROTECTED = "This may change a repository's Git config, hooks, or remotes, which only you can approve."
+"""The reason a call held for a Git config or hooks file, or a `git` command that changes them, gives."""
+LIVE_PROTECTED = (
+    'This names a folder Pax uses to find running sessions, or a folder holding one, '
+    'which only you can approve changing.'
 )
-"""The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
+"""The reason a command held for naming one of `discovery_directories`, or a folder holding one, gives."""
+ORCHESTRATOR_PROTECTED = "This may change the web orchestrator's state, which only you can approve."
+"""The reason a call held for the orchestrator's chat file or workspace registry gives."""
+UNCHECKED = "This command may change a protected file, and Pax can't show which, so only you can approve it."
+"""The reason a command held with no known protected file gives: too long or complex to check, or naming a variable."""
 PROTECTED_REASONS = frozenset(
     {
         'This command may change a protected path, so only a person can approve it.',
@@ -125,26 +134,26 @@ MANAGED_ASK = "Your organization's managed settings ask before this tool call, w
 _PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
 """The names `pax` runs under: its commands, the deprecated ones, and their modules for `python -m`."""
 
-PROTECTED_COMMANDS = (
-    *(
-        f'{program} {change}'
-        for program in _PROGRAMS
-        for change in (
-            '--login',
-            'config set',
-            'config reset',
-            'plugins add',
-            'plugins enable',
-            'plugins disable',
-            'plugins remove',
-            # It can start a turn in another session, with that session's permissions.
-            'sessions send',
-            # It deletes saved runs' recovery checkpoints.
-            'sessions prune',
-            # Builds before 0.81 can't read the checkpoints it rewrites.
-            'sessions compact',
-        )
-    ),
+_PAX_COMMANDS = tuple(
+    f'{program} {change}'
+    for program in _PROGRAMS
+    for change in (
+        '--login',
+        'config set',
+        'config reset',
+        'plugins add',
+        'plugins enable',
+        'plugins disable',
+        'plugins remove',
+        # It can start a turn in another session, with that session's permissions.
+        'sessions send',
+        # It deletes saved runs' recovery checkpoints.
+        'sessions prune',
+        # Builds before 0.81 can't read the checkpoints it rewrites.
+        'sessions compact',
+    )
+)
+_GIT_COMMANDS = (
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
     'git config',
     # They set config, such as an alias that runs `git config`, from an argument or the environment.
@@ -158,6 +167,7 @@ PROTECTED_COMMANDS = (
     # It writes where the patch says, `.git/hooks/` included.
     'git apply --unsafe-paths',
 )
+PROTECTED_COMMANDS = (*_PAX_COMMANDS, *_GIT_COMMANDS)
 """The `pax` subcommands that change its settings, and the `git` commands that change hooks or remotes without naming
 `.git/config`, which ask outside `full` like a write to them."""
 TOOL_UNANSWERED = (
@@ -225,30 +235,42 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     `pax sessions` finds live processes through, each as written and resolved. So is the managed settings file,
     whether or not one exists: where a standard user can create it, as under `%ProgramData%` on Windows, writing it
     would apply its settings to everyone; elsewhere it is root-owned, so asking beats failing on `sudo`. In Pax's state
-    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, and the workspace
-    registry, which it acts on. Apart from `live/`, which the discovery folders above cover, the rest of that folder
-    stays open, as the checkouts of a cloned workspace are under it.
+    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, the workspace
+    registry, which it acts on, and `hooks/`, whose copies pinned hooks run. Apart from `live/`, which the discovery
+    folders above cover, the rest of that folder stays open, as the checkouts of a cloned workspace are under it.
     """
+    return tuple(_reasons_by_glob(store, managed))
+
+
+def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged | None = None) -> dict[str, str]:
+    """Each of `protected_paths`, with the reason a call held for it gives: what kind of path it is."""
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
     directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
         directories += [store.plugins_dir, *(typed.parent / 'plugins' for typed in store.typed_paths)]
+    reasons = dict.fromkeys((form for directory in directories for form in _spellings(directory)), PROTECTED)
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
-    directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    for git in (Path.home() / '.gitconfig', folder.parent / 'git' / 'config'):
+        reasons.update(dict.fromkeys(_spellings(git), GIT_PROTECTED))
     # Under both names, as for the config folder: the old name is a link to the new folder, or the user's own link.
     state = state_dir()
     for name in (DIRECTORY_NAME, LEGACY_DIRECTORY_NAME):
-        directories += [state.with_name(name) / 'orchestrator.json', state.with_name(name) / 'workspaces' / 'registry']
+        named = state.with_name(name)
+        for file in (named / 'orchestrator.json', named / 'workspaces' / 'registry'):
+            reasons.update(dict.fromkeys(_spellings(file), ORCHESTRATOR_PROTECTED))
+        # The copies pinned hooks run are Pax's own settings, like the config folder.
+        reasons.update(dict.fromkeys(_spellings(named / 'hooks'), PROTECTED))
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
-    directories += discovery_directories() or ()
-    patterns = [form for directory in directories for form in _spellings(directory)]
-    if store is not None:
-        patterns += _store_patterns(store)
+    for directory in discovery_directories() or ():
+        reasons.update(dict.fromkeys(_spellings(directory), LIVE_PROTECTED))
+    patterns = _store_patterns(store) if store is not None else []
     patterns += _spellings(managed_settings_path())
     if managed is not None:
         patterns += _spellings(managed.path)
-    patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
+    patterns += [file.parent.name for file in PROJECT_FILES]
+    reasons.update(dict.fromkeys(patterns, PROTECTED))
+    patterns = ['.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
     patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
@@ -259,7 +281,8 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
         for base in ('', 'worktrees/*/')
         for leaf in ('config', 'config.worktree', 'hooks')
     ]
-    return tuple(dict.fromkeys(patterns))
+    reasons.update(dict.fromkeys(patterns, GIT_PROTECTED))
+    return reasons
 
 
 def _store_patterns(store: SettingsStore) -> list[str]:
@@ -1095,10 +1118,19 @@ def shown_in_full(request: PermissionRequest) -> bool:
 def approval_reason(request: PermissionRequest) -> str:
     """Why `request` asks, as the terminal and the web UI show it.
 
-    `PROTECTED` for a change to a protected path, which Pax words as a change to its own settings. A managed rule or
-    the managed ceiling, though also for a person only, says its own reason.
+    For a call held for a protected path, what kind of path it matched, without the path, which the question shows
+    anyway; for one of `PROTECTED_COMMANDS`, whether it is a `git` or a `pax` one; else that Pax can't show which
+    protected file it may change. A managed rule or the managed ceiling, though also for a person only, says its own
+    reason.
     """
-    return PROTECTED if request.person_only and request.reason in PROTECTED_REASONS else request.reason
+    if not (request.person_only and request.reason in PROTECTED_REASONS):
+        return request.reason
+    if request.protected_matches:
+        # Without the session's store: the globs only it adds are its settings database's own files.
+        return _reasons_by_glob().get(request.protected_matches[0].glob, PROTECTED)
+    if request.protected_command is not None:
+        return GIT_PROTECTED if request.protected_command in _GIT_COMMANDS else PROTECTED
+    return UNCHECKED
 
 
 def _question_text(request: PermissionRequest) -> str:

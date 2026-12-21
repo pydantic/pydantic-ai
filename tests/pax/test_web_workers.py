@@ -137,6 +137,9 @@ def test_workers_stream_steer_and_control(make_web: MakeWeb) -> None:
         web_.portal.call(release.set)
         messages, finished = until_finished(socket)
         assert (finished.outcome, finished.usage.requests) == ('ok', 2)
+        # Wait for the background report's automatic delivery turn to complete before prompting the task on its own.
+        receive_until(socket, TurnEnded)
+        assert web_.shell.tasks.owner.records[task_id].delivered
         streamed = [
             message
             for task_items in messages

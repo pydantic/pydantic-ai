@@ -36,6 +36,7 @@ rules:
       # shell interpolation. The *.lock.yml files are compiled artifacts —
       # the corresponding .md sources are the editable surface.
       - pydantic-ai-bug-hunter.lock.yml
+      - pydantic-ai-comparison-drift.lock.yml
       - pydantic-ai-docs-drift.lock.yml
       - pydantic-ai-provider-mapping-sweep.lock.yml
       - pydantic-ai-provider-parity-explore.lock.yml
@@ -67,6 +68,7 @@ rules:
       # PR title / body / branch name never reach a `run:` block, so the
       # untrusted-input path the audit exists to catch does not apply here.
       - pydantic-ai-bug-hunter.lock.yml
+      - pydantic-ai-comparison-drift.lock.yml
       - pydantic-ai-docs-drift.lock.yml
       - pydantic-ai-provider-mapping-sweep.lock.yml
       - pydantic-ai-provider-parity-explore.lock.yml
