@@ -899,12 +899,15 @@ jobs:
           retention-days: 7
           overwrite: true
 
+      # With an output path the result script writes only the file, so print the file rather than a step output.
       - name: Print the review result for the secret masker
         if: always()
         continue-on-error: true
-        env:
-          REVIEW_RESULT: ${{ steps.result.outputs.result }}
-        run: printf '%s\n' "$REVIEW_RESULT"
+        run: |
+          if [ -f "$RUNNER_TEMP/douwebot-result/result.json" ]; then
+            cat "$RUNNER_TEMP/douwebot-result/result.json"
+            echo
+          fi
 
   publish-review:
     name: Publish douwebot review
