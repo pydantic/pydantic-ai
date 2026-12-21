@@ -484,8 +484,7 @@ async def _create_and_configure(
     name = await create_custom_model(context, TerminalDialogs(runners), provider=request.provider)
     if name is None:
         return None
-    edited = await edit_model_settings(context, name, runners)
-    messages += edited
+    messages += await edit_model_settings(context, name, runners)
     messages.append(context.set_setting(['model', name]))
     return '\n'.join(messages)
 
@@ -522,8 +521,7 @@ async def _browse(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
             if await _create_and_configure(menu.context, request, runners, messages) is not None:
                 return True
         except _OpenSettings as request:
-            edited = await edit_model_settings(menu.context, request.model, runners)
-            messages += edited
+            messages += await edit_model_settings(menu.context, request.model, runners)
             focus = request.model
             menu = ModelMenu(menu.context, provider=menu.provider, discovered=menu.discovered)
 
@@ -744,5 +742,4 @@ async def _pick_model_settings(context: CommandContext, runners: Runners) -> lis
         current = result.item.value
         if current not in configurable_models(context):
             return messages
-        edited = await edit_model_settings(context, current, runners)
-        messages += edited
+        messages += await edit_model_settings(context, current, runners)
