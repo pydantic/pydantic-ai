@@ -3425,7 +3425,8 @@ class RealtimeSession:
             # The tool returned, but its result didn't go out: history records what it returned, as a standard run
             # does, and the connection is told the call is unanswered. No failure is sent in its place: the tool
             # didn't fail.
-            # The application gets the result event as for any return, then the error.
+            # The application gets the result event as for any return, and the error. With `parallel_ordered_events`,
+            # the event waits for its batch, so the error comes first, as a parked error does ahead of siblings.
             self._emit_tool_events(
                 self._complete_tool_call(call_part, *e.settled), order_index=order_index, ordered_events=ordered_events
             )
