@@ -1940,8 +1940,13 @@ def test_interrupted_stream_response_detach_vs_error() -> None:
     """
     suspended = _suspended(texts=['partial '], provider_response_id='job1', input_tokens=1, output_tokens=1)
 
-    assert _interrupted_stream_response(GeneratorExit(), suspended).state == 'suspended'
-    assert _interrupted_stream_response(RuntimeError('boom'), suspended).state == 'interrupted'
+    detached = _interrupted_stream_response(GeneratorExit(), suspended)
+    assert detached.state == 'suspended'
+    # A detach is resumed rather than acted on, so it isn't marked as skipping `after_model_request`.
+    assert detached.metadata is None
+    failed = _interrupted_stream_response(RuntimeError('boom'), suspended)
+    assert failed.state == 'interrupted'
+    assert failed.metadata == {'__pydantic_ai__': {'after_model_request_skipped': True}}
 
 
 async def test_cancel_through_wrapper_model_delegates() -> None:
