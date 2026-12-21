@@ -233,6 +233,8 @@ class PathPolicyWorkspace(WrapperWorkspace):
         spelling must pass, so on a case-sensitive filesystem the extra one can only refuse more.
         """
         paths = self.paths
+        if paths.sep == '\\':
+            location, root = _without_namespace_prefix(location), _without_namespace_prefix(root)
         if is_within(paths.normcase(location), paths.normcase(root), sep=paths.sep):
             spellings = [paths.relpath(location, root)]
         else:
@@ -272,3 +274,15 @@ class PathPolicyWorkspace(WrapperWorkspace):
 
 def _child(location: str, suffix: str) -> str:
     return suffix if location == '.' else f'{location}/{suffix}'
+
+
+def _without_namespace_prefix(path: str) -> str:
+    r"""A Windows `path` without its `\\?\` or `\\.\` prefix, which names the same file: `\\?\C:\x` is `C:\x`.
+
+    Windows `realpath` keeps a prefix it was given, so without this a path under the working directory spelled with
+    one would be checked as an absolute path that the working directory's patterns miss.
+    """
+    if path[:4].replace('/', '\\') in ('\\\\?\\', '\\\\.\\'):
+        rest = path[4:]
+        return '\\\\' + rest[4:] if rest[:4].replace('/', '\\').upper() == 'UNC\\' else rest
+    return path

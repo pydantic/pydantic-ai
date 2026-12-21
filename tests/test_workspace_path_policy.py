@@ -311,6 +311,22 @@ async def test_windows_paths_are_matched_with_forward_slashes_and_any_case() -> 
     assert (await workspace.stat('src\\notes.txt')).name == 'notes.txt'
 
 
+async def test_windows_namespace_prefixes_are_checked_as_the_path_they_name() -> None:
+    r"""`\\?\C:\project\secrets` is `C:\project\secrets`, and Windows `realpath` keeps the prefix it was given."""
+    workspace = PathPolicyWorkspace(
+        Workspace(FakeWindowsBackend()), denied_patterns=('secrets', '**/.env'), read_only_patterns=('vendor',)
+    )
+
+    with pytest.raises(PermissionError, match=r"'secrets/key\.pem' is denied"):
+        await workspace.read_bytes('\\\\?\\C:\\project\\secrets\\key.pem')
+    with pytest.raises(PermissionError, match=r"'secrets/key\.pem' is denied"):
+        await workspace.read_bytes('//./C:/project/secrets/key.pem')
+    with pytest.raises(WorkspaceReadOnlyError, match=r"'vendor/lib\.txt' is read-only"):
+        await workspace.write_bytes('\\\\?\\C:\\project\\vendor\\lib.txt', b'x')
+    with pytest.raises(PermissionError, match=r"'//server/share/\.env' is denied"):
+        await workspace.read_bytes('\\\\?\\UNC\\server\\share\\.env')
+
+
 class _OnDiskSpelling(FakeWindowsBackend):
     """`realpath` gives the on-disk spelling, as Windows does: `C:\\project\\CONFIG` is `C:\\project\\config`."""
 
