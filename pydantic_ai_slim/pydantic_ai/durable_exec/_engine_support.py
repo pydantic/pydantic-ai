@@ -46,6 +46,16 @@ def dump_function_call_args(
     )
 
 
+def labelled_union_secret_dump(toolset: FunctionToolset[Any], tool: ToolsetTool[Any]) -> bool:
+    """Whether dumping this tool's arguments reveals a secret inside a labelled-union choice.
+
+    The shared dispatch asks a replay patch for such a tool before dumping, so a run recorded before the patch
+    replays its tool calls with the old arguments. Other tools never ask, recording no patch marker.
+    """
+    function_schema = _validating_function_schema(toolset, tool)
+    return function_schema is not None and function_schema.has_labelled_union_secret
+
+
 def revalidate_function_args(
     toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], *, context: Any = None
 ) -> dict[str, Any]:

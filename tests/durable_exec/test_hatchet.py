@@ -2642,6 +2642,7 @@ _LABELLED_SECRET_FIELDS = (
     'secret_bytes_kwargs_mode',
     'secret_masked_parameters',
     'secret_masked_kwargs',
+    'has_labelled_union_secret',
     'computed_parameter_serializers',
     'computed_kwargs_serializer',
     'computed_field_names',

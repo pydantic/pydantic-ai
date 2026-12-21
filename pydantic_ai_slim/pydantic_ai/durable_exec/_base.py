@@ -125,7 +125,7 @@ from ._capability_operation import (
     operation_capability,
     recover_capability,
 )
-from ._engine_support import dump_function_call_args
+from ._engine_support import dump_function_call_args, labelled_union_secret_dump
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -2482,7 +2482,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
-            if await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH):
+            if not labelled_union_secret_dump(toolset, tool) or await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH):
                 tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
@@ -2498,7 +2498,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
-            if await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH):
+            if not labelled_union_secret_dump(toolset, tool) or await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH):
                 tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(

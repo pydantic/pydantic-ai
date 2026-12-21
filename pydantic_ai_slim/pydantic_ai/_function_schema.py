@@ -118,6 +118,12 @@ class FunctionSchema:
     """
     secret_masked_kwargs: bool = False
     """Whether the arguments `**kwargs` takes stay masked for the reason `secret_masked_parameters` gives."""
+    has_labelled_union_secret: bool = False
+    """Whether a secret parameter's schema holds a secret inside a labelled-union choice.
+
+    The shared dispatch asks a replay patch before dumping such a tool's arguments, so a run recorded before
+    the patch replays its tool calls with the old arguments. Tools without one never ask.
+    """
     computed_parameter_serializers: dict[str, SchemaSerializer] = field(default_factory=dict[str, SchemaSerializer])
     """A serializer for each parameter whose schema has computed fields, for a `round_trip` `dump_json_parameters`."""
     computed_kwargs_serializer: SchemaSerializer | None = None
@@ -531,6 +537,9 @@ def function_schema(
             and not secret_moving_kwargs
             and _secret_bytes_masked(arguments.kwargs, arguments.definitions_by_ref)
         ),
+        has_labelled_union_secret=_has_labelled_union_secret(
+            arguments, secret_parameter_serializers, secret_kwargs_serializer
+        ),
         computed_parameter_serializers=computed_parameter_serializers,
         computed_kwargs_serializer=computed_kwargs_serializer,
         computed_field_names=_computed_field_names(arguments),
@@ -845,6 +854,27 @@ def _secret_bytes_mode(
         return None
     (mode,) = modes
     return None if mode == 'utf8' else mode
+
+
+def _has_labelled_union_secret(
+    arguments: _ArgumentSchemas,
+    secret_parameter_serializers: dict[str, Any],
+    secret_kwargs_serializer: Any,
+) -> bool:
+    """Whether a secret parameter's schema holds a secret inside a labelled-union choice."""
+
+    def is_labelled_union(node: Mapping[str, Any]) -> bool:
+        choices: Sequence[Any] = node.get('choices') or []
+        return node.get('type') == 'union' and any(is_tuple(choice) for choice in choices)
+
+    return any(
+        _contains_schema(arguments.parameters[name], is_labelled_union, arguments.definitions_by_ref, set())
+        for name in secret_parameter_serializers
+    ) or (
+        arguments.kwargs is not None
+        and secret_kwargs_serializer is not None
+        and _contains_schema(arguments.kwargs, is_labelled_union, arguments.definitions_by_ref, set())
+    )
 
 
 def _secret_bytes_masked(schema: core_schema.CoreSchema, definitions: Mapping[str, Any]) -> bool:
