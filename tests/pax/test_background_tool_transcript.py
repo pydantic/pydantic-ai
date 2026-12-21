@@ -533,15 +533,22 @@ async def test_resumed_history_replays_background_handoff_and_completion(
     source = ToolResultSource(tool_name='shell', tool_call_id='c1')
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('run tests')], run_id='a'),
+        ModelResponse(parts=[ToolCallPart('read_file', {'path': 'a.py'}, tool_call_id='c1')], run_id='a'),
+        ModelRequest(parts=[ToolReturnPart('read_file', 'contents', tool_call_id='c1')], run_id='a'),
         ModelResponse(parts=[ToolCallPart('shell', {'command': 'make test'}, tool_call_id='c1')], run_id='a'),
         ModelRequest(parts=[ToolReturnPart('shell', 'running in background', tool_call_id='c1')], run_id='a'),
+        ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo again'}, tool_call_id='c1')], run_id='a'),
+        ModelRequest(parts=[ToolReturnPart('shell', 'again', tool_call_id='c1')], run_id='a'),
         ModelResponse(parts=[ToolCallPart('read_file', {'path': 'gone.py'}, tool_call_id='c1')], run_id='a'),
         ModelRequest(
             parts=[ToolReturnPart('read_file', 'no such file', tool_call_id='c1', outcome='failed')], run_id='a'
         ),
         ModelResponse(parts=[TextPart('continuing')], run_id='a'),
         ModelRequest(
-            parts=[BackgroundToolResultPart(tool_name='shell', tool_call_id='c1', content='passed', source=source)],
+            parts=[
+                BackgroundToolResultPart(tool_name='shell', tool_call_id='c1', content='passed', source=source),
+                BackgroundToolResultPart(tool_name='shell', tool_call_id='c9', content='orphan', source=source),
+            ],
             run_id='b',
         ),
         ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo fg'}, tool_call_id='c1')], run_id='b'),
@@ -553,6 +560,8 @@ async def test_resumed_history_replays_background_handoff_and_completion(
     if transcript == 'compact':
         surface.toggle_details()
     joined = '\n'.join(_plain_rows(surface))
+    handoff = joined.index('moved to background · /tasks to inspect')
     assert joined.count('moved to background · /tasks to inspect') == 1
-    assert joined.count('finished in background') == 1
+    assert joined.index('make test') < handoff < joined.index('echo again')
+    assert joined.count('finished in background') == 2
     assert 'no such file' in joined

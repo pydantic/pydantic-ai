@@ -595,7 +595,7 @@ class StreamRenderer:
                         if self._background_completion is not None
                         else None
                     )
-                    await self.render_background_completion(part, info)
+                    await self.render_background_completion(part, info=info)
                 elif isinstance(part, TaskOutputPart):
                     await self.render_task_report(part)
 
@@ -604,7 +604,7 @@ class StreamRenderer:
         await self.finish()
 
     async def render_background_completion(
-        self, part: BackgroundToolResultPart, info: BackgroundCompletionInfo | None = None
+        self, part: BackgroundToolResultPart, *, info: BackgroundCompletionInfo | None = None
     ) -> None:
         """Render a delivered or replayed background tool result."""
         await self._prepare_standalone_block()

@@ -94,10 +94,11 @@ async def render_history(
 
 
 def background_handoffs(messages: Sequence[ModelMessage]) -> set[int]:
-    """The `id()`s of the tool returns a later background result answers: the receipts of calls moved to the background.
+    """The `id()`s of the tool returns a later background result answers: the receipts of background calls.
 
     A result answers the earliest unanswered successful return of the same tool and call id, so a call that reuses the
-    id before the result arrives keeps its own row.
+    id before the result arrives keeps its own row. This covers every background call, whether Ctrl+B or a
+    `BackgroundTools` selector put it there, since their receipts read the same.
     """
     unanswered: dict[tuple[str, str], list[ToolReturnPart]] = {}
     handoffs: set[int] = set()
