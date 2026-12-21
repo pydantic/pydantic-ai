@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -80,9 +81,11 @@ _KEY_EPOCH: Final = datetime(2000, 1, 1, tzinfo=UTC)
 _MESSAGE_ADAPTER: Final[TypeAdapter[ModelMessage]] = TypeAdapter(ModelMessage)
 _REQUEST_PART_ADAPTER: Final[TypeAdapter[ModelRequestPart]] = TypeAdapter(ModelRequestPart)
 _RESPONSE_PART_ADAPTER: Final[TypeAdapter[ModelResponsePart]] = TypeAdapter(ModelResponsePart)
-_JSON_TOKEN_RE: Final = re.compile(r'\\.|"|[\[\]{},]')
-_CLOSE_ARRAY_RE: Final = re.compile(r'[ \t\r\n]*\]')
-_PARTS_STACK: Final = ['[', '{', '[']
+_JSON_TOKEN_RE: Final = re.compile(rb'\\.|"|[\[\]{},]')
+_CLOSE_ARRAY_RE: Final = re.compile(rb'[ \t\r\n]*\]')
+_ROOT_ARRAY_STACK: Final = [b'[']
+_MESSAGE_STACK: Final = [b'[', b'{']
+_PARTS_STACK: Final = [b'[', b'{', b'P']
 _MAX_EDITED_TRANSCRIPT_BYTES: Final = 16 * 1024 * 1024
 _MAX_EDITED_JSON_DEPTH: Final = 64
 _MAX_EDITED_MESSAGES: Final = 2_000
@@ -561,28 +564,62 @@ def _bounds_error(
     return None
 
 
+def _match_parts_key(raw: bytes, start: int, end: int) -> bool:
+    token = raw[start:end]
+    if token == b'"parts"':
+        return True
+    if b'\\' in token and len(token) <= 32:
+        try:
+            return json.loads(token) == 'parts'
+        except ValueError:  # pragma: no cover
+            return False
+    return False
+
+
+def _update_scan_counts(
+    stack: list[bytes],
+    raw: bytes,
+    token: bytes,
+    end: int,
+    key_is_parts: bool,
+    message_commas: int,
+    part_count: int,
+) -> tuple[int, int]:
+    if token == b'[' and stack == _MESSAGE_STACK and key_is_parts:
+        stack.append(b'P')
+        part_count += _CLOSE_ARRAY_RE.match(raw, end) is None
+    elif token in (b'[', b'{'):
+        stack.append(token)
+    elif token == b',':
+        message_commas += stack == _ROOT_ARRAY_STACK
+        part_count += stack == _PARTS_STACK
+    elif stack:
+        stack.pop()
+    return message_commas, part_count
+
+
 def _check_json_bounds(raw: bytes, max_depth: int, max_messages: int, max_parts: int) -> str | None:
     """Reject JSON exceeding nesting depth, message count, or part count before decoding."""
-    text = raw.decode('utf-8', errors='replace')
     in_string = False
-    stack: list[str] = []
+    str_start = 0
+    key_is_parts = False
+    stack: list[bytes] = []
     message_commas = 0
     part_count = 0
-    for match in _JSON_TOKEN_RE.finditer(text):
+    for match in _JSON_TOKEN_RE.finditer(raw):
         token = match.group()
-        if token == '"':
+        if token == b'"':
             in_string = not in_string
+            if in_string:
+                str_start = match.start()
+            elif stack == _MESSAGE_STACK:
+                key_is_parts = _match_parts_key(raw, str_start, match.end())
             continue
         if in_string:
             continue
-        if token in ('[', '{'):
-            stack.append(token)
-            part_count += stack == _PARTS_STACK and _CLOSE_ARRAY_RE.match(text, match.end()) is None
-        elif token == ',':
-            message_commas += stack == ['[']
-            part_count += stack == _PARTS_STACK
-        elif stack:
-            stack.pop()
+        message_commas, part_count = _update_scan_counts(
+            stack, raw, token, match.end(), key_is_parts, message_commas, part_count
+        )
         if (
             error := _bounds_error(len(stack), message_commas, part_count, max_depth, max_messages, max_parts)
         ) is not None:

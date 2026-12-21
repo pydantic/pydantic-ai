@@ -50,6 +50,7 @@ from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestAttempt,
     ModelResponse,
     ModelSource,
     NativeToolCallPart,
@@ -2083,54 +2084,124 @@ class TestFreehandEditableTranscript:
         assert len(notes_msgs) == 1
         assert 'maximum message count' in notes_msgs[0]
 
-        # Part count cap rejects edits with too many total parts across messages (even with 1 part per message).
-        step5 = 0
+        # Valid non-list JSON and stray closing brackets both fail Pydantic validation cleanly.
+        for filename, bad_payload in (('non_list.json', '{"not": "a list"}'), ('stray_close.json', ']')):
+            step6 = 0
 
-        def respond_too_many_parts(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal step5
-            step5 += 1
-            if step5 == 1:
-                path = tmp_path / 'many_parts.json'
-                payload = [
-                    {
-                        'kind': 'request',
-                        'parts': [{'part_kind': 'user-prompt', 'content': f'p{i}'} for i in range(8)],
-                    }
-                ]
-                path.write_text(json.dumps(payload), encoding='utf-8')
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo many_parts'})])
-            return ModelResponse(parts=[TextPart('kept_parts')])
+            def respond_non_list(
+                messages: list[ModelMessage],
+                info: AgentInfo,
+                *,
+                _filename: str = filename,
+                _bad_payload: str = bad_payload,
+            ) -> ModelResponse:
+                nonlocal step6
+                step6 += 1
+                if step6 == 1:
+                    (tmp_path / _filename).write_text(_bad_payload, encoding='utf-8')
+                    return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo non_list'})])
+                return ModelResponse(parts=[TextPart('kept_non_list')])
+
+            agent_non_list = Agent(
+                FunctionModel(respond_non_list),
+                capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path=filename, meter=False)],
+            )
+            res_non_list = await agent_non_list.run('original')
+            assert res_non_list.output == 'kept_non_list'
+            assert 'could not be loaded' in _note_texts(res_non_list.all_messages())[0]
+
+    @pytest.mark.moves_cache_prefix(
+        reason='Freehand adopts a workspace edit that rewrites an earlier transcript entry.'
+    )
+    async def test_edited_transcript_part_count_bounds_ignore_non_parts_arrays(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Part count cap rejects edits with too many parts (single message, across messages, and unicode-escaped keys).
+        for filename, raw_payload in (
+            (
+                'many_parts_single.json',
+                json.dumps(
+                    [{'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': f'p{i}'} for i in range(8)]}]
+                ),
+            ),
+            (
+                'many_parts_multi.json',
+                json.dumps(
+                    [{'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': f'p{i}'}]} for i in range(6)]
+                ),
+            ),
+            (
+                'many_parts_escaped.json',
+                '[{"kind":"request","\\u0070arts":['
+                + ','.join('{"part_kind":"user-prompt","content":"x"}' for _ in range(6))
+                + ']}]',
+            ),
+        ):
+            step_parts = 0
+
+            def respond_too_many_parts(
+                messages: list[ModelMessage],
+                info: AgentInfo,
+                *,
+                _filename: str = filename,
+                _raw_payload: str = raw_payload,
+            ) -> ModelResponse:
+                nonlocal step_parts
+                step_parts += 1
+                if step_parts == 1:
+                    (tmp_path / _filename).write_text(_raw_payload, encoding='utf-8')
+                    return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo many_parts'})])
+                return ModelResponse(parts=[TextPart('kept_parts')])
+
+            with monkeypatch.context() as mp:
+                mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_PARTS', 5)
+                agent_parts = Agent(
+                    FunctionModel(respond_too_many_parts),
+                    capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path=filename, meter=False)],
+                )
+                res_parts = await agent_parts.run('original')
+            assert res_parts.output == 'kept_parts'
+            notes_parts = _note_texts(res_parts.all_messages())
+            assert len(notes_parts) == 1
+            assert 'maximum part count' in notes_parts[0]
+
+        # A response with `failed_attempts` at the exact part limit is accepted without counting attempts as parts.
+        attempt_history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('initial')]),
+            ModelResponse(
+                parts=[TextPart('answer')],
+                failed_attempts=[
+                    ModelRequestAttempt(
+                        model_name='fallback',
+                        outcome='error',
+                        timestamp=datetime(2026, 12, 20, 12, 0, tzinfo=UTC),
+                        duration=timedelta(seconds=1),
+                    )
+                ],
+            ),
+        ]
+        step_attempts = 0
+
+        def respond_failed_attempts(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step_attempts
+            step_attempts += 1
+            if step_attempts == 1:
+                path = tmp_path / 'failed_attempts.json'
+                data = json.loads(path.read_text(encoding='utf-8'))
+                data[0]['parts'][0]['content'] = 'edited'
+                path.write_text(json.dumps(data[:2]), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo attempts'})])
+            return ModelResponse(parts=[TextPart('accepted_attempts')])
 
         with monkeypatch.context() as mp:
-            mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_PARTS', 5)
-            agent_parts = Agent(
-                FunctionModel(respond_too_many_parts),
-                capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='many_parts.json', meter=False)],
+            mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_PARTS', 2)
+            agent_attempts = Agent(
+                FunctionModel(respond_failed_attempts),
+                capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='failed_attempts.json', meter=False)],
             )
-            res_parts = await agent_parts.run('original')
-        assert res_parts.output == 'kept_parts'
-        notes_parts = _note_texts(res_parts.all_messages())
-        assert len(notes_parts) == 1
-        assert 'maximum part count' in notes_parts[0]
-
-        # Valid JSON that is not a message array, and stray closing brackets, fail Pydantic validation cleanly.
-        step6 = 0
-
-        def respond_non_list(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            nonlocal step6
-            step6 += 1
-            if step6 == 1:
-                (tmp_path / 'non_list.json').write_text(']', encoding='utf-8')
-                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo non_list'})])
-            return ModelResponse(parts=[TextPart('kept_non_list')])
-
-        agent_non_list = Agent(
-            FunctionModel(respond_non_list),
-            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='non_list.json', meter=False)],
-        )
-        res_non_list = await agent_non_list.run('original')
-        assert res_non_list.output == 'kept_non_list'
-        assert 'could not be loaded' in _note_texts(res_non_list.all_messages())[0]
+            res_attempts = await agent_attempts.run('follow up', message_history=attempt_history)
+        assert res_attempts.output == 'accepted_attempts'
+        assert 'Loaded edited transcript' in _note_texts(res_attempts.all_messages())[0]
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX symlinks')
     async def test_custom_transcript_path_refuses_symlinks_on_posix(self, tmp_path: Path) -> None:
