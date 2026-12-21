@@ -42,10 +42,8 @@ from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, Tasks
 from pydantic_ai_pax.ui.control_hints import keyboard_hints
 from pydantic_ai_pax.ui.menus.task_view import (
     Action,
-    Row,
     TaskView,
     ToolRow,
-    _row_lines,  # pyright: ignore[reportPrivateUsage]
     inspector_rows,
     open_tasks,
     perform,
@@ -872,9 +870,8 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
     assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
 
 
-def test_task_view_highlights_and_selects_undelivered_background_reports() -> None:
-    """Opening `/tasks` selects an undelivered background report, marks it in the sidebar, and shows its output."""
-    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+async def test_task_view_highlights_and_selects_undelivered_background_reports() -> None:
+    """Opening `/tasks` selects an undelivered background report, marks it in the sidebar, and dismisses orphans."""
     older_delivered = DelegationTask(
         id='a' * 32,
         agent_name='worker',
@@ -915,20 +912,53 @@ def test_task_view_highlights_and_selects_undelivered_background_reports() -> No
         started_at=80.0,
         finished_at=85.0,
     )
-    ui.owner.records = {record.id: record for record in (older_delivered, undelivered, grandchild)}
+    running_parent = DelegationTask(
+        id='d' * 32,
+        agent_name='worker',
+        prompt='still going',
+        conversation_id='root',
+        background=True,
+        status='running',
+        started_at=70.0,
+    )
+    child_of_running = DelegationTask(
+        id='e' * 32,
+        parent_id=running_parent.id,
+        agent_name='worker',
+        prompt='waiting on parent',
+        conversation_id='root',
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='child output',
+        delivered=False,
+        started_at=75.0,
+        finished_at=76.0,
+    )
 
-    view = TaskView(snapshot=lambda: inspector_rows(ui), act=lambda _a, _b, _c: 'ok', size=lambda: (100, 30))
-    # Selects the newest undelivered report even though a newer delivered task exists.
-    assert view.selected == undelivered.id
+    # Without a running task, selects the newest undelivered report even when a newer delivered task exists.
+    driver = Driver(older_delivered, undelivered, grandchild)
+    assert driver.view.selected == undelivered.id
+    rendered = driver.screen()
+    assert 'undelivered' in rendered
+    assert 'not yet delivered' in rendered
+    assert 'final findings from review' in rendered
 
-    undelivered_row = next(row for row in view.rows if isinstance(row, Row) and row.task.id == undelivered.id)
-    _, detail = _row_lines(undelivered_row, selected=True, frame='⠋', width=34)
-    assert 'undelivered' in detail
+    # A grandchild whose parent is still running is not marked undelivered.
+    rows = task_rows(Driver(running_parent, child_of_running).ui)
+    child_row = next(row for row in rows if row.task.id == child_of_running.id)
+    assert not child_row.undelivered
+    assert not any('parent task' in block for block in transcript_blocks(child_of_running, [], undelivered=False))
 
-    blocks = transcript_blocks(undelivered, [])
-    assert any('not yet delivered' in block for block in blocks)
-    assert any('final findings from review' in block for block in blocks)
+    # Viewing an orphaned grandchild in `open_tasks` displays its notice/output and marks it delivered to clear warnings.
+    orphan_ui = tasks_ui()
+    orphan_ui.owner.records = {older_delivered.id: older_delivered, grandchild.id: grandchild}
+    seen_frames: list[str] = []
 
-    orphan_blocks = transcript_blocks(grandchild, [])
-    assert any('parent task' in block for block in orphan_blocks)
-    assert any('orphaned child output' in block for block in orphan_blocks)
+    def render_once(app: LiveApp) -> None:
+        app.running = True
+        seen_frames.append(frame(app))
+
+    await open_tasks(orphan_ui, run=render_once)
+    assert any('parent task' in screen and 'orphaned child output' in screen for screen in seen_frames)
+    assert grandchild.delivered

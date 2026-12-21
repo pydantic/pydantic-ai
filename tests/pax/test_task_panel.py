@@ -255,26 +255,45 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
             assert [c.call_id for c in calls.live() if c.backgrounded] == ['call_fast_1']
 
 
-def test_panel_surfaces_undelivered_background_task_reports_until_delivered() -> None:
-    """Finished background tasks with `delivered=False` show an undelivered notice even after 30s until delivered."""
+async def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones() -> None:
+    """Just-finished root reports and children of running parents don't warn; stuck or orphaned ones do until cleared."""
     ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
-    first = task(task_id='a' * 32)
-    first.background, first.status, first.outcome = True, 'finished', 'ok'
-    first.finished_at = time.time() - 120
-    ui.owner.records[first.id] = first
 
+    # A just-finished root background report is still on the normal delivery path, so it must not flash a warning.
+    fresh = task(task_id='1' * 32)
+    fresh.background, fresh.status, fresh.outcome = True, 'finished', 'ok'
+    fresh.finished_at = time.time()
+    ui.owner.records[fresh.id] = fresh
+    assert not any('undelivered' in row for row in ui.rows('*'))
+    assert [r.id for r in ui.undelivered_reports()] == [fresh.id]
+
+    # A finished grandchild whose parent is still running is waiting on its parent, not stuck or undelivered.
+    running_parent = task(task_id='2' * 32)
+    running_parent.background, running_parent.status = True, 'running'
+    child_of_running = task(task_id='3' * 32, parent_id=running_parent.id)
+    child_of_running.background, child_of_running.status, child_of_running.outcome = True, 'finished', 'ok'
+    child_of_running.finished_at = time.time() - 120
+    ui.owner.records[running_parent.id] = running_parent
+    ui.owner.records[child_of_running.id] = child_of_running
+    assert not any('undelivered' in row for row in ui.rows('*'))
+    assert not await ui.dismiss_orphan(child_of_running.id)
+
+    # Once a root report stays undelivered past the 30s window, the panel warns until it is delivered.
+    fresh.finished_at = time.time() - 120
     rows = ui.rows('*')
     assert any('1 undelivered task report' in row for row in rows)
     assert '/tasks' in rows[-1]
 
-    # A second undelivered report (including a grandchild whose parent already finished) pluralizes the count.
-    second = task(task_id='b' * 32, parent_id=first.id)
-    second.background, second.status, second.outcome = True, 'finished', 'failed'
-    second.finished_at = time.time() - 120
-    ui.owner.records[second.id] = second
+    # Once its parent settles, an undelivered grandchild becomes an orphan and warns immediately until dismissed.
+    running_parent.status, running_parent.outcome, running_parent.delivered = 'finished', 'ok', True
+    running_parent.finished_at = time.time() - 120
     rows = ui.rows('*')
     assert any('2 undelivered task reports' in row for row in rows)
 
-    first.delivered = True
-    second.delivered = True
+    assert await ui.dismiss_orphan(child_of_running.id)
+    assert child_of_running.delivered
+    rows = ui.rows('*')
+    assert any('1 undelivered task report' in row for row in rows)
+
+    fresh.delivered = True
     assert ui.rows('*') == ()

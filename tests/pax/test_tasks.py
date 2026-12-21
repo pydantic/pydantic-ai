@@ -1515,23 +1515,36 @@ async def test_headless_session_without_editor_wakes_and_delivers_background_rep
     assert record.delivered
 
 
-async def test_undelivered_report_after_completed_turn_retries_automatically(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If a finished background report is still undelivered when a turn completes, Pax wakes to retry delivery.
+async def test_undelivered_report_after_completed_turn_retries_automatically(tmp_path: Path) -> None:
+    """If a background child finishes while the parent's final response streams, Pax wakes after the turn to deliver it.
 
-    Not a VCR test: exercises local retry wake-up after a turn completes with a pending task report.
+    Not a VCR test: exercises end-to-end late background report delivery with a deterministic function model.
     """
-    delivered = asyncio.Event()
-    turns = 0
+    child_started, release, child_done, delivered = (anyio.Event() for _ in range(4))
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        nonlocal turns
-        turns += 1
-        if any(task_texts(message) for message in messages if isinstance(message, ModelRequest)):
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        request = messages[0]
+        assert isinstance(request, ModelRequest)
+        first = sent_texts([request])[0]
+        if first == 'child':
+            child_started.set()
+            await release.wait()
+            yield 'late report body'
+        elif any(task_texts(message) for message in messages if isinstance(message, ModelRequest)):
             delivered.set()
-            yield 'got the report'
+            yield 'got the late report'
+        elif len(messages) == 1:
+            yield {
+                0: DeltaToolCall(
+                    name='delegate_task', json_args='{"agent_name":"self","task":"child","background":true}'
+                )
+            }
         else:
+            # Release the background child while the parent's final response is already streaming
+            # (after its last model request), so its report settles after the enqueue window closed.
+            await child_started.wait()
+            release.set()
+            await child_done.wait()
             yield 'first turn done'
 
     shell = create_shell(
@@ -1548,29 +1561,15 @@ async def test_undelivered_report_after_completed_turn_retries_automatically(
         workspace=tmp_path,
     )
     shell.shown_in(None)
+    original_observer = shell.tasks.owner.observer
 
-    # Plant an undelivered finished report right as the first turn finishes, simulating a late completion
-    # after the run's enqueue window closed (so `deliver()` never fired a separate wake).
-    record = DelegationTask(
-        id='d' * 32,
-        agent_name='self',
-        prompt='late check',
-        conversation_id=shell.session.summary.id,
-        background=True,
-        status='finished',
-        outcome='ok',
-        output='late report body',
-        delivered=False,
-    )
-    original_run_turn = shell._run_turn  # pyright: ignore[reportPrivateUsage]
+    async def observe(update: DelegationTaskEvent) -> None:
+        assert original_observer is not None
+        await original_observer(update)
+        if update.event is None and update.task.status == 'finished':
+            child_done.set()
 
-    async def run_turn_with_late_report(*args: Any, **kwargs: Any) -> Any:
-        result = await original_run_turn(*args, **kwargs)
-        if record.id not in shell.tasks.owner.records:
-            shell.tasks.owner.records[record.id] = record
-        return result
-
-    monkeypatch.setattr(shell, '_run_turn', run_turn_with_late_report)
+    shell.tasks.owner.observer = observe
 
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as group:
@@ -1579,5 +1578,5 @@ async def test_undelivered_report_after_completed_turn_retries_automatically(
             await delivered.wait()
             shell.send_input('/exit')
 
+    (record,) = shell.tasks.owner.records.values()
     assert record.delivered
-    assert turns == 2

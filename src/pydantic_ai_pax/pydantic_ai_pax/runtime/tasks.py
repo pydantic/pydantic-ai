@@ -4,7 +4,7 @@ import asyncio
 import copy
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Generator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -546,6 +546,20 @@ class BackgroundToolReports(AbstractCapability[object]):
             return await handler()
 
 
+_RECENT_FINISHED_SECONDS = 30.0
+"""Seconds a settled task stays in the live panel before hiding (and before an undelivered root report warns)."""
+
+
+def is_undelivered_report(record: DelegationTask, records: Mapping[str, DelegationTask]) -> bool:
+    """Whether `record` is a finished background report awaiting delivery (root-level or orphaned child)."""
+    if not (record.background and record.status == 'finished' and not record.delivered):
+        return False
+    if record.parent_id is None:
+        return True
+    parent = records.get(record.parent_id)
+    return parent is None or parent.status != 'running'
+
+
 class Tasks:
     """One session's view of the process's tasks, and the `TaskCatalog` plugins reach as `host.tasks`.
 
@@ -741,10 +755,7 @@ class Tasks:
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when detached tool results or task reports await delivery."""
         self._tool_queue.wake_if_waiting()
-        cid = self.conversation_id()
-        if self.wake is not None and (
-            self.owner.reports(conversation_id=cid) or self.owner.questions(conversation_id=cid)
-        ):
+        if self.wake is not None and self.waiting(self.conversation_id()):
             self.wake()
 
     def tools_busy(self, conversation_id: str) -> bool:
@@ -1048,13 +1059,32 @@ class Tasks:
                 return 'Background picker already opening.'
         return self.background_all(self.background_candidates())
 
-    def undelivered_reports(self) -> list[DelegationTask]:
-        """Finished background tasks of this conversation whose report has not been delivered yet."""
+    def undelivered_reports(self, *, stuck_only: bool = False, now: float | None = None) -> list[DelegationTask]:
+        """Finished background tasks of this conversation whose report is awaiting delivery or orphaned."""
+        records = self.records()
+        by_id = {record.id: record for record in records}
+        pending = [record for record in records if is_undelivered_report(record, by_id)]
+        if not stuck_only:
+            return pending
+        current = time.time() if now is None else now
         return [
             record
-            for record in self.records()
-            if record.background and record.status == 'finished' and not record.delivered
+            for record in pending
+            if record.parent_id is not None
+            or record.finished_at is None
+            or current - record.finished_at >= _RECENT_FINISHED_SECONDS
         ]
+
+    async def dismiss_orphan(self, task_id: str) -> bool:
+        """Mark an orphaned undelivered child report as delivered after the user inspects it."""
+        records = self.records()
+        by_id = {record.id: record for record in records}
+        record = by_id.get(task_id)
+        if record is None or record.parent_id is None or not is_undelivered_report(record, by_id):
+            return False
+        record.delivered = True
+        await self.owner.save(record)
+        return True
 
     def _task_rows(self, glyph: str) -> tuple[list[str], bool]:
         now = time.time()
@@ -1063,13 +1093,13 @@ class Tasks:
         records = self.records()
         for depth, record in task_tree(records):
             if record.status == 'finished':
-                if record.finished_at is None or now - record.finished_at > 30:
+                if record.finished_at is None or now - record.finished_at > _RECENT_FINISHED_SECONDS:
                     continue
                 recent = True
                 if record.outcome == 'ok':
                     continue
             rows.append(self._panel_row(record, records, depth=depth, now=now, glyph=glyph))
-        if undelivered := self.undelivered_reports():
+        if undelivered := self.undelivered_reports(stuck_only=True, now=now):
             count = len(undelivered)
             noun = 'report' if count == 1 else 'reports'
             rows.append(f'{theme.sgr(theme.WARNING)}! {count} undelivered task {noun}\x1b[0m')
