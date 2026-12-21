@@ -2052,16 +2052,15 @@ class TestReplayTelemetry:
 
     @pytest.mark.parametrize(
         'version, tool_status',
-        [(5, StatusCode.UNSET), (2, StatusCode.ERROR)],
+        [(5, StatusCode.UNSET), (2, StatusCode.UNSET)],
     )
     def test_a_suspending_attempt_is_not_an_error(
         self, capfire: CaptureLogfire, version: int, tool_status: StatusCode
     ) -> None:
         """A tool's `durable_sleep` suspends the invocation; that is control flow, not a failure.
 
-        At instrumentation v5 neither span reports it; at v2 the tool span keeps the ERROR shape
-        deferrals had. The run span stays UNSET at both: `SuspendExecution` is a `BaseException`,
-        which the run span never records.
+        Neither span reports it, at any instrumentation version. The run span stays UNSET at both:
+        `SuspendExecution` is a `BaseException`, which the run span never records.
         """
         engine = AWSLambdaDurability()
         if version == 2:

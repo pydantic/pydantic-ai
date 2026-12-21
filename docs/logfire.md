@@ -470,7 +470,6 @@ Note: The `modality` field is only included for image, audio, and video content 
 Builds on version 4 with improved handling of deferred tool calls:
 
 - [`CallDeferred`][pydantic_ai.exceptions.CallDeferred] and [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] exceptions no longer record an exception event or set the span status to ERROR — the span is left as UNSET, since deferrals are control flow, not errors.
-- The error a durable engine suspends a run with (listed in its `control_flow_error_types`, such as pgtask's `TaskSuspended`) likewise leaves the tool and agent-run spans UNSET, since a suspension is control flow, not a failure.
 
 #### Version 6 (opt-in)
 
@@ -487,6 +486,8 @@ Pydantic AI's own [retry feedback](retries.md#feedback-that-belongs-to-no-tool-c
 - New (v6): it takes the voice the part reaches the model in — a `{"role": "system"}` message for a `'no_output'` cause, and the `{"role": "user"}` message it was already on for a `'validation_error'` or `'model_retry'`
 
 That move shows up on `pydantic_ai.all_messages`, which records the stored message history. A model request span's `gen_ai.input.messages` records the history as sent, and by then the part has been translated into the prompt part its `retry.cause` calls for, so that attribute reads the same at every version. A history recorded before this part existed carries these parts too — a stored [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] is [translated as it loads](retries.md#feedback-that-belongs-to-no-tool-call) — so only an instance your own code still holds records itself, and a tool-less one stays on `user`.
+
+At every version, the error a durable engine suspends a run with (listed in its `control_flow_error_types`, such as pgtask's `TaskSuspended`) leaves the tool and agent-run spans UNSET, since a suspension is control flow, not a failure.
 
 ---
 

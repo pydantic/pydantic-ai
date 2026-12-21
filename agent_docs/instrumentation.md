@@ -49,7 +49,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 
 ### Errors and control flow
 
-- Deferrals, approvals, skips, `RetryModelRequest` and a durable engine's suspension (an error in its `control_flow_error_types`, at v5+) are control flow, not errors: the span status stays unset (#4661 from version 5; `pydantic_ai.control_flow` on `ctx.instrumentation` spans, #13150; #18786). `ModelRetry` and `ToolFailed` are errors.
+- Deferrals, approvals, skips, `RetryModelRequest` and a durable engine's suspension (an error in its `control_flow_error_types`) are control flow, not errors: the span status stays unset (#4661 from version 5; `pydantic_ai.control_flow` on `ctx.instrumentation` spans, #13150; #18786). `ModelRetry` and `ToolFailed` are errors.
 - Validation failures are observe-only: the validation span opens only after every other capability declined to recover, the same error is re-raised, and a recovered validation emits no span (#6601).
 - A failed `FallbackModel` request's span names the model that failed, not the `fallback:` wrapper (#7018).
 
@@ -101,7 +101,7 @@ A reviewer of a PR that touches the area verifies:
 1. **Content.** Every new attribute, event or status description that can quote run data (messages, tool arguments or results, instructions, settings, paths, errors) is gated on the span's content policy, and the content sweep covers the new channel. Anything recorded regardless of content is an id, count, size, name or outcome, and the PR says why.
 2. **Names.** New keys are released semconv names (the PR cites the semconv version) or start with `pydantic_ai.`; no new bare key. A rename keeps the old key, deprecated.
 3. **Versions.** A change to a value already emitted is behind a new, non-default version, with a test per version that differs.
-4. **Errors.** Control flow (deferral, approval, skip, retry request, cancellation, a durable engine's suspension at v5+) leaves the status unset; real errors record only the exception type with content off.
+4. **Errors.** Control flow (deferral, approval, skip, retry request, cancellation, a durable engine's suspension) leaves the status unset; real errors record only the exception type with content off.
 5. **Behavior.** With a recording tracer, a `NoOpTracer` and no instrumentation, the run returns the same result and raises the same error. Nothing is serialized for a span that isn't recording.
 6. **Usage.** New usage or cost attributes don't double count across the run span and its `chat` spans, or across a delegate's run.
 7. **All paths.** The change holds for `run()`, `run_stream()`, `InstrumentedModel` without an agent, realtime sessions and durable units, or the PR says which it doesn't apply to and why.

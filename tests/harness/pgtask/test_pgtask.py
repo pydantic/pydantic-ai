@@ -1424,13 +1424,13 @@ class TestCodeMode:
 
 
 class TestDurableSleep:
-    @pytest.mark.parametrize('version, status', [(5, StatusCode.UNSET), (2, StatusCode.ERROR)])
+    @pytest.mark.parametrize('version, status', [(5, StatusCode.UNSET), (2, StatusCode.UNSET)])
     async def test_a_suspending_attempt_is_not_an_error(
         self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire, version: int, status: StatusCode
     ) -> None:
         """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
 
-        At instrumentation v5 neither span reports it; at v2 both keep the ERROR shape deferrals had.
+        Neither span reports it, at any instrumentation version.
         """
         engine = PGTaskDurability()
         if version == 2:
