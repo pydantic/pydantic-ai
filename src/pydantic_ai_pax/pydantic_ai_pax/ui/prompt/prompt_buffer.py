@@ -164,15 +164,19 @@ class PromptBuffer:
             group='recall',
         )
 
-    def vertical(self, *, backwards: bool, queued: tuple[str, ...] = (), recorded: tuple[str, ...] = ()) -> None:
-        """Move within multiline text before falling back to history recall."""
+    def vertical(
+        self, *, backwards: bool, queued: tuple[str, ...] = (), recorded: tuple[str, ...] = (), floor: int = 0
+    ) -> None:
+        """Move within multiline text before falling back to history recall, keeping row 0 at or after `floor`."""
         lines = self.text.split('\n')
         before = self.text[: self.cursor]
         row, column = before.count('\n'), len(before.rsplit('\n', 1)[-1])
         target = row + (-1 if backwards else 1)
         if len(lines) > 1 and 0 <= target < len(lines):
             self._group = None
-            self.cursor = sum(len(line) + 1 for line in lines[:target]) + min(column, len(lines[target]))
+            visual_col = max(0, column - floor) if row == 0 else column
+            target_col = min(len(lines[0]), floor + visual_col) if target == 0 else min(visual_col, len(lines[target]))
+            self.cursor = sum(len(line) + 1 for line in lines[:target]) + target_col
         else:
             self.recall(backwards=backwards, queued=queued, recorded=recorded)
 
@@ -219,7 +223,7 @@ class PromptBuffer:
         elif key in ('ctrl-u', 'ctrl-k', 'ctrl-w', 'alt-backspace'):
             self._kill(key, floor=floor)
         elif key in ('up', 'down'):
-            self.vertical(backwards=key == 'up')
+            self.vertical(backwards=key == 'up', floor=floor)
         elif len(key) == 1 and key.isprintable():
             self.insert(key)
         else:

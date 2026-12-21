@@ -4029,6 +4029,7 @@ def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: 
     ref = WorkspaceRef(provider=provider.name, id='sbx-1')
     history = [ModelResponse(parts=[TextPart('ok')], workspace_ref=ref)]
     assert workspace.shell_line_workspace_name(history) == f'the {provider.title} sandbox'
+    assert plugin._sandboxes == {}  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_forgetting_a_trust_never_saved_makes_no_database(tmp_path: Path) -> None:

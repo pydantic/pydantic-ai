@@ -116,7 +116,7 @@ class LivePrompt:
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
         selected: Callable[[Callable[[], Sequence[SelectedSpan]]], None] = lambda _: None,
-        shell_workspace: Callable[[], str] = lambda: 'this machine',
+        shell_workspace: Callable[[], tuple[str, bool]] = lambda: ('this machine', True),
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
 
@@ -735,7 +735,7 @@ class LivePrompt:
             case 'up' | 'down':
                 self.recall(backwards=key == 'up')
             case _:
-                self.buffer.edit(key, floor=len(_shell_prefix(self.buffer.text)))
+                self.buffer.edit(key, floor=_shell_prefix(self.buffer.text)[1])
         if key not in ('tab', 'backtab', 'escape') and not cycles:
             self.refresh_completions()
 
@@ -948,6 +948,7 @@ class LivePrompt:
             backwards=backwards,
             queued=tuple(entry.text for entry in self._recall_queue),
             recorded=tuple(entry.recorded for entry in self._recall_queue),
+            floor=_shell_prefix(self.buffer.text)[1],
         )
         offset = self.buffer.recall_offset
         if offset == 0:
@@ -1211,8 +1212,8 @@ class LivePrompt:
     def _composer_rows(self, *, width: int, height: int, inner: int, muted: str) -> list[str]:
         """Top rule, draft with prompt/shell marker, completion popup, and bottom rule."""
         reset = '\x1b[0m'
-        prefix = _shell_prefix(self.buffer.text)
-        shell_mode = bool(prefix) or input_kind(self.buffer.text) == 'shell'
+        prefix, skip = _shell_prefix(self.buffer.text)
+        shell_mode = bool(prefix)
         rule_color = theme.sgr(theme.SHELL) if shell_mode else muted
         title = self._working_title(width, muted=rule_color) if self.interrupts.active else ''
         rows = [rule_color + title + '─' * max(0, width - visible_length(title)) + reset]
@@ -1221,12 +1222,12 @@ class LivePrompt:
         # narrower by the marker plus one space (`❯ `, `! `, or `!! `) on its first row shown
         # (a tall draft scrolls to the cursor, and the marker stays visible) and an indent on the rest.
         popup_want = min(6, len(self._completions))
-        marker = prefix or ('!' if shell_mode else '❯')
+        marker = prefix or '❯'
         marker_width = len(marker) + 1
         draft = self.buffer.rows(
             width=max(1, width - marker_width),
             limit=max(1, min(height // 3, inner - popup_want)),
-            skip=len(prefix),
+            skip=skip,
         )
         accent = theme.sgr(theme.ACCENT)
         marker_color = theme.sgr(theme.SHELL) if shell_mode else accent
@@ -1253,16 +1254,26 @@ class LivePrompt:
             # Use the session's current delivery state, not a notice that survives until the next key.
             status = truncate(self.steering_status(), width)
             return muted + status + '─' * max(0, width - visible_length(status)) + reset
-        if interactive:
+        workspace_raw, is_local = self.shell_workspace()
+        workspace = ' '.join(terminal_text(workspace_raw, keep='').split())
+        if interactive and not is_local:
+            head = '─ shell mode (terminal)'
+            candidates = [
+                f'not available in {workspace} · Backspace to exit',
+                f'not available in {workspace}',
+                'not available here',
+                '',
+            ]
+        elif interactive:
             head = '─ shell mode (terminal)'
             candidates = [
                 'runs on this machine · output not saved · Backspace to exit',
+                'runs on this machine · output not saved',
                 'output not saved · Backspace to exit',
                 'Backspace to exit',
                 '',
             ]
         else:
-            workspace = ' '.join(terminal_text(self.shell_workspace(), keep='').split())
             head = '─ shell mode'
             candidates = [
                 f'runs in {workspace} · output saved for the next prompt · Backspace to exit',
@@ -1507,11 +1518,14 @@ class LivePrompt:
             self.output.restore()
 
 
-def _shell_prefix(text: str) -> str:
-    """The leading `!` or `!!` consumed into the composer's shell-mode marker, or `''`."""
-    if text.startswith('!!'):
-        return '!!'
-    return '!' if text.startswith('!') else ''
+def _shell_prefix(text: str) -> tuple[str, int]:
+    """`(marker, skip)` for a `!` or `!!` draft (including leading whitespace), or `('', 0)`."""
+    stripped = text.lstrip()
+    if stripped.startswith('!!'):
+        return '!!', len(text) - len(stripped) + 2
+    if stripped.startswith('!'):
+        return '!', len(text) - len(stripped) + 1
+    return '', 0
 
 
 def _capped(rows: list[str], *, limit: int, room: int, more: str) -> list[str]:

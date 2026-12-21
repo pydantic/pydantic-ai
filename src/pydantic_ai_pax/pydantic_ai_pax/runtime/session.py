@@ -620,18 +620,30 @@ def shell_line_workspace(
 
 
 def shell_line_workspace_name(
-    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+    configured: Sequence[AgentCapability[DepsT]],
+    messages: Sequence[ModelMessage],
+    *,
+    folder: Path,
+    attaches: bool = True,
+    run_level: Sequence[AgentCapability[DepsT]] = (),
+    linked: str | None = None,
 ) -> str | None:
-    """Display name of the non-local workspace a `!` line would run in, without opening it; `None` for local."""
-    workspaces = _conversation_workspaces(plugins)
-    for supplier in workspaces:
+    """Display name of the non-local workspace a `!` line would run in, without opening it; `None` for local.
+
+    Follows the same supplier -> wrapper -> unreachable precedence as `_shell_line` without resolving links.
+    """
+    for supplier in _conversation_workspaces(configured):
         if supplier.supplies(messages):
-            return supplier.shell_line_workspace_name(messages)
-    if (remote := unreachable_workspace(plugins, messages)) is not None:
+            return supplier.shell_line_workspace_name(messages) or type(supplier).__name__
+    if (
+        wrapped := _wrapped_local_suppliers(
+            configured, folder, messages, attaches=attaches, run_level=run_level, resolve=False, linked=linked
+        )
+    ) is not None:
+        outer = wrapped[0][-1]
+        return outer.local_wrapper_name() or type(outer).__name__
+    if (remote := unreachable_workspace(configured, messages)) is not None:
         return type(remote).__name__
-    for supplier in workspaces:
-        if (name := supplier.local_wrapper_name()) and supplier.local_wrapper() is not None:
-            return name
     return None
 
 
@@ -680,6 +692,27 @@ def unreachable_workspace(
     return None
 
 
+def _wrapped_local_suppliers(
+    configured: Sequence[AgentCapability[DepsT]],
+    folder: Path,
+    messages: Sequence[ModelMessage],
+    *,
+    attaches: bool,
+    run_level: Sequence[AgentCapability[DepsT]],
+    resolve: bool = True,
+    linked: str | None = None,
+) -> tuple[list[ConversationWorkspace[DepsT]], LocalWorkspace[DepsT] | None] | None:
+    """Wrappers that wrap the folder for a `!` line and any promotable agent `LocalWorkspace`; `None` if unwrapped."""
+    wrapping = [supplier for supplier in _conversation_workspaces(configured) if supplier.local_wrapper()]
+    if not wrapping:
+        return None
+    if (own := _promotable(configured, folder, run_level, resolve=resolve, linked=linked)) is not None:
+        return wrapping, own
+    if attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
+        return wrapping, None
+    return None
+
+
 def wrapped_shell_line_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     folder: Path,
@@ -696,15 +729,17 @@ def wrapped_shell_line_workspace(
     false for `--agent`). `None` too where the wrapper wraps no workspace of the run's, as for an `--agent` that brings
     none, so the line runs on this machine as it did before. Resolves links, so call it off the event loop.
     """
-    wrapping = [supplier for supplier in _conversation_workspaces(configured) if supplier.local_wrapper()]
-    if not wrapping:
+    resolved = _wrapped_local_suppliers(
+        configured, folder, messages, attaches=attaches, run_level=run_level, resolve=True
+    )
+    if resolved is None:
         return None
-    if (own := _promotable(configured, folder, run_level)) is not None:
-        local: WorkspaceBackend = LocalWorkspaceBackend(own.working_dir, env=own.env)
-    elif attaches and not supplies_workspace(configured, include_dynamic=False, messages=messages):
-        local = LocalWorkspaceBackend(directory, env=command_env())
-    else:
-        return None
+    wrapping, own = resolved
+    local: WorkspaceBackend = (
+        LocalWorkspaceBackend(own.working_dir, env=own.env)
+        if own is not None
+        else LocalWorkspaceBackend(directory, env=command_env())
+    )
     place = wrapping[0].local_shell_line_workspace(local)
     for supplier in wrapping[1:]:
         place = supplier.local_shell_line_workspace(place.workspace)

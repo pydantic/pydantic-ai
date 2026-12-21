@@ -755,7 +755,7 @@ async def test_draft_rows_follow_a_prompt_marker() -> None:
 
 async def test_shell_draft_shows_bang_prompt_marker() -> None:
     async with editor() as (live, _, _):
-        live.shell_workspace = lambda: 'demo-repo'
+        live.shell_workspace = lambda: ('demo-repo', True)
         accent = theme.sgr(theme.ACCENT)
         shell = theme.sgr(theme.SHELL)
         assert shell != accent
@@ -768,7 +768,8 @@ async def test_shell_draft_shows_bang_prompt_marker() -> None:
             ('!ls', '!', shell, 'ls'),
             ('!!ls', '!!', shell, 'ls'),
             ('! ls', '!', shell, ' ls'),
-            ('  !ls', '!', shell, '  !ls'),
+            ('  !ls', '!', shell, 'ls'),
+            (' !!ls', '!!', shell, 'ls'),
         ]
         for text, marker, color, visible_body in cases:
             live.buffer.replace(text)
@@ -781,12 +782,24 @@ async def test_shell_draft_shows_bang_prompt_marker() -> None:
             bottom = Text.from_ansi(frame[2]).plain
             if marker == '!!':
                 assert 'shell mode (terminal)' in bottom
+                assert 'runs on this machine' in bottom
                 assert 'output not saved' in bottom
             elif is_shell:
                 assert 'shell mode' in bottom
                 assert 'runs in demo-repo' in bottom
             else:
                 assert 'shell mode' not in bottom
+
+        # Non-local workspaces tell the user `!!` is unavailable there while `!` names the workspace.
+        live.shell_workspace = lambda: ('the Fake sandbox', False)
+        live.buffer.replace('!ls')
+        assert 'runs in the Fake sandbox' in Text.from_ansi(live.frame()[2]).plain
+        live.buffer.replace('!!ls')
+        sandbox_bottom = Text.from_ansi(live.frame()[2]).plain
+        assert 'shell mode (terminal)' in sandbox_bottom
+        assert 'not available in the Fake sandbox' in sandbox_bottom
+        assert 'runs on this machine' not in sandbox_bottom
+        live.shell_workspace = lambda: ('demo-repo', True)
 
         # Typing `!` enters shell mode at once; Backspace on the empty shell draft exits back to `❯`.
         live.buffer.replace('')
@@ -819,6 +832,21 @@ async def test_shell_draft_shows_bang_prompt_marker() -> None:
         live.feed('backspace')
         assert live.buffer.text == 'git status'
         assert live.frame()[1].startswith(f'{accent}❯\x1b[0m ')
+
+        # Up/Down across multiline shell drafts respects the hidden `!` prefix and aligns visual columns.
+        live.buffer.replace('!echo a\nxy')
+        live.feed('home')
+        live.feed('up')
+        assert live.buffer.cursor == 1
+        live.feed('x')
+        assert live.buffer.text == '!xecho a\nxy'
+        live.feed('down')
+        assert live.buffer.cursor == len('!xecho a\n') + 1
+        live.feed('right')
+        live.feed('up')
+        assert live.buffer.cursor == 3
+        live.feed('down')
+        assert live.buffer.cursor == len('!xecho a\n') + 2
 
         # Ctrl+W deletes words inside shell mode without stripping the `!` prefix.
         live.buffer.replace('!git status')

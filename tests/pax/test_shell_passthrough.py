@@ -19,7 +19,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.messages import (
     InstructionBaselinePart,
     InstructionPart,
@@ -948,18 +948,39 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
             return 'the bubblewrap wrapper' if self.wrapped else None
 
     class RemoteSSH(AbstractCapability[None]):
-        def get_workspace(self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None) -> WorkspaceBackend:
+        def get_workspace(
+            self, ctx: RunContext[None], *, ref: WorkspaceRef | None = None
+        ) -> WorkspaceBackend:  # pragma: no cover -- never called during label lookup.
             del ctx, ref
-            return LocalWorkspaceBackend(working_dir=tmp_path)  # pragma: no cover -- never called during label lookup.
+            return LocalWorkspaceBackend(working_dir=tmp_path)
+
+    class UnnamedSandbox(ConversationWorkspace[None]):
+        def supplies(self, messages: Sequence[ModelMessage]) -> bool:
+            del messages
+            return True
 
     base_cw = ConversationWorkspace[None]()
     assert base_cw.shell_line_workspace_name([]) is None
     assert base_cw.local_wrapper_name() is None
 
-    assert shell_line_workspace_name([], []) is None
-    assert shell_line_workspace_name([SandboxWorkspace(active=True)], []) == 'the Fake sandbox'
-    assert shell_line_workspace_name([SandboxWorkspace(wrapped=True)], []) == 'the bubblewrap wrapper'
-    assert shell_line_workspace_name([RemoteSSH()], []) == 'RemoteSSH'
+    assert shell_line_workspace_name([], [], folder=tmp_path) is None
+    assert shell_line_workspace_name([SandboxWorkspace(active=True)], [], folder=tmp_path) == 'the Fake sandbox'
+    assert shell_line_workspace_name([UnnamedSandbox()], [], folder=tmp_path) == 'UnnamedSandbox'
+    assert shell_line_workspace_name([SandboxWorkspace(wrapped=True)], [], folder=tmp_path) == 'the bubblewrap wrapper'
+    # Under `--agent` (`attaches=False`) with no promotable LocalWorkspace, a wrapper does not wrap the `!` line.
+    assert shell_line_workspace_name([SandboxWorkspace(wrapped=True)], [], folder=tmp_path, attaches=False) is None
+    assert (
+        shell_line_workspace_name(
+            [LocalWorkspace(id='local', working_dir=tmp_path), SandboxWorkspace(wrapped=True)],
+            [],
+            folder=tmp_path,
+            attaches=False,
+        )
+        == 'the bubblewrap wrapper'
+    )
+    assert shell_line_workspace_name([RemoteSSH()], [], folder=tmp_path) == 'RemoteSSH'
+    # A remote workspace supplying the conversation beats a local wrapper, matching `_shell_line`.
+    assert shell_line_workspace_name([RemoteSSH(), SandboxWorkspace(wrapped=True)], [], folder=tmp_path) == 'RemoteSSH'
 
     shell = create_shell(
         Agent(TestModel(), deps_type=type(None)),
@@ -975,8 +996,8 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
         workspace=tmp_path,
     )
     try:
-        assert shell.shell_workspace_label() == tmp_path.name
+        assert shell.shell_workspace_label() == (tmp_path.name, True)
         shell.plugins = (SandboxWorkspace(active=True),)
-        assert shell.shell_workspace_label() == 'the Fake sandbox'
+        assert shell.shell_workspace_label() == ('the Fake sandbox', False)
     finally:
         await shell.close('exit')

@@ -364,7 +364,7 @@ _ON_LIGHT = {
     GREY: ('#6C6C6C', 242),
     AI_CYAN: ('#005F5F', 23),
     AI_YELLOW: ('#875F00', 94),
-    AMBER: ('#874000', 94),
+    AMBER: ('#5F5F00', 58),
     SUGAR: ('#1C1C1C', 234),  # Near-white body text, such as `/plugins` descriptions, becomes near-black.
     LIGHT_PURPLE: ('#5F0087', 54),
 }
