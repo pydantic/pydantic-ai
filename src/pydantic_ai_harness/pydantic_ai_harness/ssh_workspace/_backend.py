@@ -72,9 +72,10 @@ and the remote command may keep running.
 
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 _CLIENT_ENV = ('SSH_AUTH_SOCK',)
+"""Passed to the local `ssh` process, on top of `LocalWorkspaceBackend`'s, so it can use the SSH agent."""
+
 _CARRIED_EXPORTS = '__PYDANTIC_AI_SSH_EXPORTS_'
 """Names of the local feeder's variables that carry the `export` lines, so their values stay off its command line."""
-"""Passed to the local `ssh` process, on top of `LocalWorkspaceBackend`'s, so it can use the SSH agent."""
 
 
 def _after_ready(stderr: str) -> str:
@@ -295,7 +296,7 @@ class SSHWorkspaceBackend(WorkspaceBackend, SupportsCommands):
         if not exports:
             return ['/bin/sh', '-c', f'printf %s "$@" | {ssh}', 'sh', head, *chunks], {}
         # The `export` lines, which hold the values, reach the feeder in its environment, which only this user
-        # can read, not on its command line, which every local user can (`ps`). `ssh` doesn't get them.
+        # and root can read, not on its command line, which every local user can (`ps`). `ssh` doesn't get them.
         carried = {
             f'{_CARRIED_EXPORTS}{index}': exports[start : start + _SCRIPT_CHUNK]
             for index, start in enumerate(range(0, len(exports), _SCRIPT_CHUNK))
