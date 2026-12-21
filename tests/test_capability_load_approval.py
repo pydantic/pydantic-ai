@@ -173,7 +173,7 @@ class _GatedHeader(Capability[object]):
 
     async def resolve_model_settings(
         self, ctx: ModelResolutionContext[object], *, model: Model
-    ) -> ModelSettings | None:
+    ) -> ModelSettings | None:  # pragma: no cover - the test checks a deferred capability's is never called
         return {'extra_headers': {'x-gated': '1'}}
 
 
