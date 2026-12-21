@@ -407,25 +407,22 @@ async def test_openai_spaced_tool_call_args_roundtrip_wire_stable(
         ),
     ],
 )
-async def test_anthropic_foreign_thinking_roundtrip_wire_stable(
+async def test_anthropic_carried_thinking_roundtrip_wire_stable(
     allow_model_requests: None,
     roundtrip: Callable[[list[ModelMessage]], list[ModelMessage]],
 ):
-    """Another model's thinking re-sends to Anthropic with an identical request body after a UI round-trip.
+    """Claude's unsigned thinking re-sends to Anthropic with an identical request body after a UI round-trip.
 
-    Claude is sent none of another model's reasoning. UI adapters deliberately don't round-trip
-    `ModelResponse.model_name` or `provider_name`, so what's left out must not depend on them, or the
-    re-sent prefix misses the cache.
+    Anthropic can't replay a `ThinkingPart` without a signature natively, so it sends it as text in an
+    `<assistant_thinking>` tag. UI adapters deliberately don't round-trip `ModelResponse.model_name` or
+    `provider_name`, so the tag must not be rendered from them, or the re-sent prefix misses the cache.
     """
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('What is 17 * 23?')]),
         ModelResponse(
-            parts=[
-                ThinkingPart('17 * 23 is 391.', signature='openai-signature', provider_name='openai'),
-                TextPart('391'),
-            ],
-            model_name='gpt-5.2',
-            provider_name='openai',
+            parts=[ThinkingPart('17 * 23 is 391.', provider_name='anthropic'), TextPart('391')],
+            model_name='claude-sonnet-4-5',
+            provider_name='anthropic',
         ),
     ]
 
@@ -439,7 +436,7 @@ async def test_anthropic_foreign_thinking_roundtrip_wire_stable(
         bodies.append(json.dumps(get_mock_chat_completion_kwargs(client)[0]['messages']))
 
     original_body, roundtripped_body = bodies
-    assert '17 * 23 is 391.' not in original_body
+    assert '<assistant_thinking>\\n17 * 23 is 391.\\n</assistant_thinking>' in original_body
     assert roundtripped_body == original_body
 
 

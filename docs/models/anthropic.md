@@ -674,7 +674,7 @@ Each response sent in a thread records `'thread_fingerprint'` in its [`provider_
 
 ## Carried-over thinking
 
-A [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] from history that can't ride Anthropic's native reasoning channel is handled by where it came from. Another model's reasoning is left out of the request, since Anthropic refuses it as `reasoning_extraction`; your stored history keeps it. Claude's own, most often because its signature didn't survive your storage round trip, is sent as text in a `user` message of its own ahead of the assistant turn it came from, wrapped in an `<assistant_thinking>` tag. That is why a request can carry a `user` turn you never wrote. See [the thinking page](../capabilities/thinking.md#carried-over-thinking) for why the assistant turn is the wrong place for it, and for the opt-outs.
+A [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] from history that can't ride Anthropic's native reasoning channel is handled by where it came from. Reasoning from another provider is left out of the request, since Anthropic refuses another model's as `reasoning_extraction`; your stored history keeps it. Reasoning from Anthropic, most often because its signature didn't survive your storage round trip, and reasoning with no `provider_name` are sent as text in a `user` message of its own ahead of the assistant turn it came from, wrapped in an `<assistant_thinking>` tag. That is why a request can carry a `user` turn you never wrote. See [the thinking page](../capabilities/thinking.md#carried-over-thinking) for why the assistant turn is the wrong place for it, and for the opt-outs.
 
 ## Token counting
 

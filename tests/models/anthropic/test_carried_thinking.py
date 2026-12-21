@@ -31,7 +31,6 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import ToolSearch
 from pydantic_ai.messages import NativeToolSearchCallPart, NativeToolSearchReturnPart
-from pydantic_ai.profiles import ModelProfile
 
 from ..._inline_snapshot import snapshot
 from ...cassette_utils import single_request_body
@@ -94,9 +93,7 @@ async def test_carried_thinking_accepted_after_tool_result(
     that turn carries only the answer text the user saw. The recorded 200 behind `result.output` is the
     point — the placement the mapper chose is one the API accepts.
     """
-    model: AnthropicModel = anthropic_model(
-        'claude-sonnet-5-5', capture=True, profile=ModelProfile(drops_carried_thinking=False)
-    )
+    model: AnthropicModel = anthropic_model('claude-sonnet-5-5', capture=True)
     agent = Agent(model)
 
     @agent.tool_plain
@@ -181,9 +178,7 @@ async def test_carried_thinking_accepted_with_thinking_enabled(
     to be carried because the model produced it. The other recording here sends no `thinking` object,
     so it could not have caught a rule that only applies with the `thinking` object present.
     """
-    model: AnthropicModel = anthropic_model(
-        'claude-sonnet-4-5', capture=True, profile=ModelProfile(drops_carried_thinking=False)
-    )
+    model: AnthropicModel = anthropic_model('claude-sonnet-4-5', capture=True)
     agent = Agent(
         model, model_settings=AnthropicModelSettings(anthropic_thinking={'type': 'enabled', 'budget_tokens': 1024})
     )

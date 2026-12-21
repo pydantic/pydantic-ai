@@ -1652,11 +1652,7 @@ def _wire_texts(value: object) -> list[str]:
 
 
 async def _anthropic_wire(model_name: str, messages: list[ModelMessage]) -> object:
-    model = AnthropicModel(
-        model_name,
-        provider=AnthropicProvider(api_key='mock-api-key'),
-        profile=ModelProfile(drops_carried_thinking=False),
-    )
+    model = AnthropicModel(model_name, provider=AnthropicProvider(api_key='mock-api-key'))
     params = ModelRequestParameters()
     _, wire = await model._map_message(model.prepare_messages(messages, params), params, {})  # pyright: ignore[reportPrivateUsage]
     return wire
@@ -1664,9 +1660,7 @@ async def _anthropic_wire(model_name: str, messages: list[ModelMessage]) -> obje
 
 async def _bedrock_wire(_model_name: str, messages: list[ModelMessage]) -> object:
     model = BedrockConverseModel(
-        'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
-        provider=BedrockProvider(api_key='x', region_name='us-east-1'),
-        profile=ModelProfile(drops_carried_thinking=False),
+        'us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=BedrockProvider(api_key='x', region_name='us-east-1')
     )
     params = ModelRequestParameters()
     _, wire = await model._map_messages(model.prepare_messages(messages, params), params, {})  # pyright: ignore[reportPrivateUsage]
@@ -1674,21 +1668,13 @@ async def _bedrock_wire(_model_name: str, messages: list[ModelMessage]) -> objec
 
 
 async def _chat_wire(_model_name: str, messages: list[ModelMessage]) -> object:
-    model = OpenAIChatModel(
-        'anthropic/claude-sonnet-4-5',
-        provider=LiteLLMProvider(api_key='x'),
-        profile=ModelProfile(drops_carried_thinking=False),
-    )
+    model = OpenAIChatModel('anthropic/claude-sonnet-4-5', provider=LiteLLMProvider(api_key='x'))
     params = ModelRequestParameters()
     return await model._map_messages(model.prepare_messages(messages, params), params)  # pyright: ignore[reportPrivateUsage]
 
 
 async def _responses_wire(_model_name: str, messages: list[ModelMessage]) -> object:
-    model = OpenAIResponsesModel(
-        'anthropic/claude-sonnet-4-5',
-        provider=OpenRouterProvider(api_key='x'),
-        profile=ModelProfile(drops_carried_thinking=False),
-    )
+    model = OpenAIResponsesModel('anthropic/claude-sonnet-4-5', provider=OpenRouterProvider(api_key='x'))
     params = ModelRequestParameters()
     _, items = await model._map_messages(model.prepare_messages(messages, params), {}, params)  # pyright: ignore[reportPrivateUsage]
     return items

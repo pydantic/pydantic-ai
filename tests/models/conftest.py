@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from pytest_mock import MockerFixture
 
 from pydantic_ai.messages import ImageUrl
-from pydantic_ai.profiles import ModelProfile
 
 from ..conftest import RequestCapture, try_import
 
@@ -55,9 +54,7 @@ def anthropic_2023_06_01_client(api_key: str, http_client: httpx2.AsyncClient | 
 
 
 class AnthropicModelFactory(Protocol):
-    def __call__(
-        self, model_name: str, *, api_key: str | None = None, capture: bool = False, profile: ModelProfile | None = None
-    ) -> AnthropicModel: ...
+    def __call__(self, model_name: str, *, api_key: str | None = None, capture: bool = False) -> AnthropicModel: ...
 
 
 @pytest.fixture
@@ -70,16 +67,14 @@ def anthropic_model(anthropic_api_key: str, request_capture: RequestCapture) -> 
     `anthropic_2023_06_01_client`, so the request matches its recording on either SDK version.
     """
 
-    def _create_model(
-        model_name: str, *, api_key: str | None = None, capture: bool = False, profile: ModelProfile | None = None
-    ) -> AnthropicModel:
+    def _create_model(model_name: str, *, api_key: str | None = None, capture: bool = False) -> AnthropicModel:
         # Imported here rather than at module scope: this conftest also loads on shards installed
         # without the `anthropic` extra, where a top-level import would fail at collection.
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
         client = anthropic_2023_06_01_client(api_key or anthropic_api_key, request_capture.client if capture else None)
-        return AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client), profile=profile)
+        return AnthropicModel(model_name, provider=AnthropicProvider(anthropic_client=client))
 
     return _create_model
 

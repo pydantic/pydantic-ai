@@ -602,11 +602,13 @@ class ModelProfile(TypedDict, total=False):
     """
 
     drops_carried_thinking: bool
-    """Whether another model's reasoning, which [`mimics_assistant_message_formatting`][pydantic_ai.profiles.ModelProfile.mimics_assistant_message_formatting] would carry in a user turn, is left out of the request instead. Default: `False`.
+    """Whether reasoning from a provider this model can't verify is left out of the request, rather than written out as text. Default: `False`.
 
-    Claude refuses a request carrying reasoning from a model outside its own family as `reasoning_extraction`
-    (Anthropic) or `content_filtered` (Bedrock), and keeps refusing every later turn of that history. Its own family's
-    reasoning is still carried. Only what is sent changes: the stored history keeps its `ThinkingPart`s.
+    Claude refuses a request carrying another model's reasoning as `reasoning_extraction` (Anthropic) or
+    `content_filtered` (Bedrock), and keeps refusing every later turn of that history. The check is by
+    [canonical system](../message-history.md#sending-history-to-another-provider), not model: reasoning from this
+    model's own, and reasoning with no `provider_name`, is still sent. Only what is sent changes: the stored history
+    keeps its `ThinkingPart`s.
     """
 
     supported_native_tools: frozenset[type[AbstractNativeTool]]

@@ -1155,8 +1155,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             return part.id
         return None
 
-    def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
-        if not part.content or not self.profile.get('mimics_assistant_message_formatting', False):
+    def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
+        if not part.content:
             return False
         send_back = self.profile.get('openai_chat_send_back_thinking_parts', 'auto')
         return send_back == 'tags' or (send_back == 'auto' and self._auto_thinking_field(part) is None)
