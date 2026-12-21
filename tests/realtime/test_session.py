@@ -9853,7 +9853,11 @@ async def test_agent_realtime_session_approved_tool_that_raises_records_who_appr
 
 
 async def test_agent_realtime_session_approved_tool_cut_off_records_who_approved_it() -> None:
-    """The interrupted return of an approved call the provider cancelled while it ran names its approver."""
+    """The interrupted return of an approved call the provider cancelled while it ran names its approver.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
     agent: Agent[None, str] = Agent()
     started = asyncio.Event()
 
