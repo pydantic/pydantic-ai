@@ -3958,8 +3958,7 @@ def test_a_capability_at_none_cannot_change_a_response_it_kept_from_an_earlier_h
     """A response kept from a node hook is still the run's history object, so a later edit to it in place is held."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
-            return ModelResponse(parts=[TextPart('Done.')])
+        # Only called once: the next request's `before_model_request` makes the edit, which ends the run.
         return ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id='call-1')])
 
     def ping() -> str:
