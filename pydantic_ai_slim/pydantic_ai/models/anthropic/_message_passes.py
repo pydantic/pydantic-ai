@@ -160,10 +160,14 @@ def last_index_before_tool_results(anthropic_messages: list[BetaMessageParam]) -
 
     The run is the tool-result-only user turns at the end, plus any text-less `system` entries among
     or behind them: Anthropic still delivers the waiting native result behind an entry such as a
-    `tool_addition`, so those entries don't end the run. A `system` entry with text does end it,
-    matching `end_tool_results_before_system_messages`, which puts a text block in the tool-result
-    turn ahead of such an entry on the models that need one. When the run holds no tool-result turn
-    at all, this is the last index, so nothing is kept by skipping entries alone.
+    `tool_addition`, so those entries don't end the run. Verified live with the
+    `mid-conversation-tool-changes-2026-07-01` beta on `claude-fable-5-2`, `claude-opus-4-8`,
+    `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5` — see
+    https://github.com/pydantic/pydantic-ai/issues/18815. A `system` entry with text does end it:
+    the API rejects a waiting call when the user turn after it holds a text block
+    (`user[tool_result, text]`), which is the shape `end_tool_results_before_system_messages`
+    creates ahead of such an entry on the models that need one. When the run holds no tool-result
+    turn at all, this is the last index, so nothing is kept by skipping entries alone.
 
     `drop_unpaired_native_tool_calls` drops no call from that message or from any after it.
     """

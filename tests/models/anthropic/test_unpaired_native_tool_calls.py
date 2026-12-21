@@ -2,12 +2,13 @@
 
 Anthropic fails a whole request with `<tool> tool use with id ... was found without a corresponding
 <tool>_tool_result block` when a `server_tool_use` or `mcp_tool_use` block goes unpaired. It makes one
-exception while every message after the call is a user turn containing only concurrent client-tool
-results, where the native result is still in flight. That exception is what makes the bug survivable
+exception while every user turn after the call contains only concurrent client-tool results, with
+at most text-less `system` entries behind them, where the native result is still in flight. That
+exception is what makes the bug survivable
 long enough to store: the turn is accepted once, and a later non-result message makes replay fail.
 
-Measured on `claude-sonnet-5-5` — the same history is accepted while every turn after the call
-carries nothing but tool results, and rejected as soon as a turn with any other content follows, with
+Measured on `claude-sonnet-5-5` — the same history is accepted while every user turn after the call
+carries nothing but tool results, and rejected as soon as one with any other content follows, with
 no thinking blocks in the history. Pairing is decided on the blocks actually built, so a result that never
 arrived and a result whose part didn't render both leave the call unpaired and both drop.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations as _annotations
 from dataclasses import dataclass, replace
 
 import pytest
+from pydantic import JsonValue
 
 from pydantic_ai import (
     Agent,
@@ -432,20 +434,6 @@ async def test_dropping_a_call_leaves_out_the_thinking_it_would_join(case: Think
     assert sent == case.expected
 
 
-def _message_shape(messages: list[BetaMessageParam]) -> list[tuple[str, list[str]]]:
-    """Each message's role and content block types, for shape snapshots."""
-    shape: list[tuple[str, list[str]]] = []
-    for message in messages:
-        content = message['content']
-        assert isinstance(content, list)
-        block_types: list[str] = []
-        for block in content:
-            assert isinstance(block, dict)
-            block_types.append(block['type'])
-        shape.append((message['role'], block_types))
-    return shape
-
-
 @pytest.mark.parametrize('case', CASES, ids=str)
 async def test_drop_unpaired_native_tool_calls(case: Case):
     """The outbound payload never carries a native tool call without its result block.
@@ -458,7 +446,22 @@ async def test_drop_unpaired_native_tool_calls(case: Case):
     _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
         history, ModelRequestParameters(), AnthropicModelSettings()
     )
-    assert _message_shape(messages) == case.expected
+    rendered_messages: list[JsonValue] = []
+    for message in messages:
+        role = message['role']
+        assert isinstance(role, str)
+        content = message['content']
+        assert isinstance(content, list)
+
+        rendered_blocks: list[JsonValue] = []
+        for block in content:
+            assert isinstance(block, dict)
+            block_type = block.get('type')
+            assert isinstance(block_type, str)
+            rendered_blocks.append({'type': block_type})
+        rendered_messages.append({'role': role, 'content': rendered_blocks})
+
+    assert message_shape({'messages': rendered_messages}) == case.expected
     if case.expected_call_ids is not None:
         call_ids: list[str] = []
         for message in messages:
@@ -468,6 +471,22 @@ async def test_drop_unpaired_native_tool_calls(case: Case):
                 if isinstance(block, dict) and isinstance(block_id := block.get('id'), str):
                     call_ids.append(block_id)
         assert call_ids == case.expected_call_ids
+
+
+def _shape(messages: list[BetaMessageParam]) -> list[tuple[str, list[str]]]:
+    """The shared `message_shape` digest of mapped `messages`."""
+    rendered_messages: list[JsonValue] = []
+    for message in messages:
+        content = message['content']
+        assert isinstance(content, list)
+        rendered_blocks: list[JsonValue] = []
+        for block in content:
+            assert isinstance(block, dict)
+            block_type = block.get('type')
+            assert isinstance(block_type, str)
+            rendered_blocks.append({'type': block_type})
+        rendered_messages.append({'role': message['role'], 'content': rendered_blocks})
+    return message_shape({'messages': rendered_messages})
 
 
 async def test_unpaired_native_tool_call_is_kept_behind_a_tool_addition_system_entry():
@@ -497,7 +516,7 @@ async def test_unpaired_native_tool_call_is_kept_behind_a_tool_addition_system_e
         ),
         AnthropicModelSettings(),
     )
-    assert _message_shape(messages) == snapshot(
+    assert _shape(messages) == snapshot(
         [
             ('user', ['text']),
             ('assistant', ['server_tool_use', 'tool_use']),
@@ -528,7 +547,7 @@ async def test_unpaired_native_tool_call_is_dropped_behind_a_text_system_entry()
     _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
         history, ModelRequestParameters(), AnthropicModelSettings()
     )
-    assert _message_shape(messages) == snapshot(
+    assert _shape(messages) == snapshot(
         [
             ('user', ['text']),
             ('assistant', ['tool_use']),
