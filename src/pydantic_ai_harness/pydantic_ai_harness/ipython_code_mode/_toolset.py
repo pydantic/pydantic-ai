@@ -19,7 +19,7 @@ from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, To
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
-from pydantic_ai.workspaces import UnavailableWorkspace
+from pydantic_ai.workspaces import UnavailableWorkspace, WorkspaceBackend
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     RunEndingError,
@@ -197,6 +197,14 @@ class _Cell:
         )
 
 
+def _unavailable_reason(backend: WorkspaceBackend) -> str:
+    """The refusal reason for an unattached workspace's backend, as a sentence."""
+    reason = backend.reason.strip() if isinstance(backend, UnavailableWorkspace) else ''
+    if not reason:
+        return 'The workspace reports no environment.'
+    return reason if reason.endswith(('.', '?', '!')) else f'{reason}.'
+
+
 @dataclass
 class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
     """Implementation toolset for the `IPythonCodeMode` capability.
@@ -236,11 +244,11 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         recovery, and a kernel's state can't be rebuilt that way. `IPythonCodeMode` is refused earlier,
         when its agent is built or its run starts; this covers the toolset used without the capability.
         Also refuses a workspace the host kernel cannot run in, before any code runs: a read-only one (the
-        kernel could write here even though the workspace is read-only), an explicit `UnavailableWorkspace` or
-        one reporting no environment (a deliberate refusal of workspace access, refused with its reason), a
-        bubblewrapped one (the kernel would run on the host outside bubblewrap), one attached with no ref yet,
-        and one whose ref names a provider other than this machine (under a sandbox workspace the model's code
-        would run on the host, outside the sandbox). A run with no workspace at all, whose workspace is core's
+        kernel could write here even though the workspace is read-only), a bubblewrapped one (the kernel would
+        run on the host outside bubblewrap, including one wrapped around no workspace at all), an explicit
+        `UnavailableWorkspace` or one reporting no environment (a deliberate refusal of workspace access,
+        refused with its reason), one attached with no ref yet, and one whose ref names a provider other than
+        this machine (under a sandbox workspace the model's code would run on the host, outside the sandbox). A run with no workspace at all, whose workspace is core's
         placeholder, is left alone. The workspace is selected before toolset `for_run`, including one only a
         capability `for_run` returns, and a deferred instance's wrapper `for_run` runs at run start. A realtime
         session whose agent has a workspace capability or runs under `override(workspace=...)` carries an
@@ -258,26 +266,19 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 'the kernel could write here even though the workspace is read-only. Use it with a writable '
                 'local workspace or no workspace.'
             )
-        if not workspace.attached:
-            if not is_unattached(workspace):
-                backend = innermost_backend(workspace)
-                reason = (
-                    backend.reason
-                    if isinstance(backend, UnavailableWorkspace)
-                    else 'The workspace reports no environment.'
-                )
-                if not reason.endswith('.'):
-                    reason = f'{reason}.'
-                raise UserError(
-                    f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. {reason} '
-                    'Use `CodeMode` to run code in a sandbox instead.'
-                )
-        elif confines_commands(workspace):
+        if confines_commands(workspace):
             raise UserError(
                 '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a bubblewrapped workspace: '
                 'the kernel would run on the host outside bubblewrap. Use it with a local, writable workspace or no '
                 'workspace, or use `CodeMode` to run code in a sandbox.'
             )
+        if not workspace.attached:
+            if not is_unattached(workspace):
+                reason = _unavailable_reason(innermost_backend(workspace))
+                raise UserError(
+                    f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. {reason} '
+                    'Use `CodeMode` to run code in a sandbox instead.'
+                )
         elif workspace.ref is None:
             backend_type = type(innermost_backend(workspace)).__name__
             raise UserError(

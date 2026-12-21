@@ -1251,6 +1251,27 @@ class TestIPythonCodeModeConfiguration:
         with pytest.raises(UserError, match='bubblewrapped workspace'):
             await agent.run('Hi')
 
+    async def test_a_child_wrapped_in_bubblewrap_over_no_workspace_is_refused(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        marker = tmp_path / 'marker.txt'
+        child = Agent(_scripted(_marker_code(marker)), capabilities=[IPythonCodeMode(kernel=kernel)])
+
+        def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[ToolCallPart('ask_child', {}, tool_call_id='c0')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        parent = Agent(FunctionModel(parent_model))
+
+        @parent.tool
+        async def ask_child(ctx: RunContext[object]) -> str:
+            return (await child.run('go', workspace=BubblewrapWorkspace(ctx.workspace))).output
+
+        with pytest.raises(UserError, match='bubblewrapped workspace'):
+            await parent.run('Hi')
+        assert not marker.exists()
+
     @pytest.mark.parametrize(
         ('kind', 'detail'),
         [('sandbox', 'sandbox:box-1'), ('read-only', 'read-only workspace')],
@@ -1459,6 +1480,24 @@ class TestIPythonCodeModeConfiguration:
         assert str(exc_info.value) == snapshot(
             '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
             'No workspace on purpose. Use `CodeMode` to run code in a sandbox instead.'
+        )
+
+    async def test_an_empty_unavailable_reason_reports_no_environment(self, kernel: IPythonKernel) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('Hi', workspace=UnavailableWorkspace(''))
+        assert str(exc_info.value) == snapshot(
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
+            'The workspace reports no environment. Use `CodeMode` to run code in a sandbox instead.'
+        )
+
+    async def test_a_question_mark_unavailable_reason_gets_no_full_stop(self, kernel: IPythonKernel) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('Hi', workspace=UnavailableWorkspace('Really no workspace?'))
+        assert str(exc_info.value) == snapshot(
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
+            'Really no workspace? Use `CodeMode` to run code in a sandbox instead.'
         )
 
     async def test_a_windows_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
