@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -794,6 +795,43 @@ async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes
 async def _search(source: RepoHistorySource) -> list[list[ModelMessage]]:
     """Read every run `source` lists, as `ConversationSearch` does."""
     return [await source.run_history(run_id=run.run_id) for run in await source.list_runs()]
+
+
+async def test_cancelled_recall_stops_waiting_for_repo_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    source = RepoHistorySource(
+        step_store=None, sessions=_StoreCatalog(store), workspace=lambda: tmp_path, conversation_id=lambda: 'current'
+    )
+    scan_started = anyio.Event()
+    scan_finished = anyio.Event()
+    release_scan = threading.Event()
+
+    def blocked_scan(entries: Sequence[ConversationSummary], workspace: Path) -> list[ConversationSummary]:
+        anyio.from_thread.run_sync(scan_started.set)
+        release_scan.wait()
+        anyio.from_thread.run_sync(scan_finished.set)
+        return []
+
+    monkeypatch.setattr(coder_recall, '_repo_summaries', blocked_scan)
+    scope = anyio.CancelScope()
+
+    async def list_runs() -> None:
+        with scope:
+            await source.list_runs()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(list_runs)
+            try:
+                await scan_started.wait()
+                scope.cancel()
+                await anyio.wait_all_tasks_blocked()
+                assert scope.cancelled_caught
+                assert not scan_finished.is_set()
+            finally:
+                release_scan.set()
+                if scan_started.is_set():
+                    await scan_finished.wait()
 
 
 def _retained_messages(source: RepoHistorySource) -> int:

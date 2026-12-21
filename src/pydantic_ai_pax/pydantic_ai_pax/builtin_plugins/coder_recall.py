@@ -279,7 +279,7 @@ class RepoHistorySource:
     async def list_runs(self) -> list[RunRecord]:
         """Persisted runs belonging to the current conversation or saved sessions in this repository."""
         entries = await self._sessions.listing(limit=_SCAN_LIMIT, archived=False, backfill_names=False)
-        matched = await to_thread.run_sync(_repo_summaries, entries, self._workspace())
+        matched = await to_thread.run_sync(_repo_summaries, entries, self._workspace(), abandon_on_cancel=True)
         current_id = self._conversation_id()
         if not self._cross_model:
             active_model = self._active_model()
