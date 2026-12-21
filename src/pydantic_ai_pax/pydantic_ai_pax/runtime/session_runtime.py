@@ -2673,7 +2673,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
         started = time.monotonic()
         completed = await self._run_interruptible_turn(run_turn, batch=batch)
-        if not completed and not cleaned:
+        if not completed and not cleaned:  # pragma: lax no cover -- a cancel before the run took its first step
             await self._cleanup_interrupted_turn(previous_tasks)
         self._unsaved_prompts.clear()
         self.sessions.namer.submit(self.session.summary.id, client=self.sessions.naming)
