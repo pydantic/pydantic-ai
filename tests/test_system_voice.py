@@ -3,7 +3,9 @@
 `system_voice` takes a string literal or `OperatorText`, so text spliced from a tool name, a capability id or a server's
 words has to be vouched for, or framed as data, where it's built. The private `SystemPromptPart` subclasses the
 renderers mark their notes with take `OperatorText` the same way. These checks keep the renderers on it: a system part
-built in them from a plain string fails here, wherever it's added.
+constructed in them from a plain string fails here, wherever it's added. They read constructor calls only: a
+`dataclasses.replace(part, content=...)` on a system part, as `_wrapped_system_prompt` does around text that was
+already vouched for, isn't checked.
 
 These are unit tests: they parse the renderers' source with `ast`, so no model request and no VCR cassette is involved.
 """
