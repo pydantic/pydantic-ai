@@ -26,6 +26,7 @@ _INLINE_SYSTEM_PROMPT_MODEL_PREFIXES = (
     'claude-mythos-5',
     'claude-opus-4-8',
     'claude-opus-5',
+    'claude-sonnet-5-6',
 )
 """Models that honor a `{'role': 'system'}` entry inside the Messages API's `messages` array.
 
@@ -40,6 +41,9 @@ entry does. So Sonnet 5 is deliberately absent, and a 200 is not evidence for ad
 `claude-sonnet-5-5` is published as supported but is deliberately absent: it credited the native entry to the user
 when asked who said what, and with the sealed `<system>` rendering (`needs_sealed_system_blocks`) it attributed the
 application's instructions correctly and followed steering after a tool result more reliably.
+
+`claude-sonnet-5-6` honoured the native entry on 6 of 6 live runs where its top-level prompt set the opposite
+instruction, where Claude Sonnet 5 and Sonnet 5.5 honoured it on none, so it is listed.
 
 `claude-mythos-5` is published as supported but isn't reachable with our credentials.
 
@@ -101,7 +105,9 @@ class AnthropicModelProfile(ModelProfile, total=False):
     anthropic_supports_fast_speed: bool
     """Whether the model supports fast inference speed (`anthropic_speed='fast'`). Default: `False`.
 
-    Currently Claude Opus 4.6, 4.7, 4.8, 5, and 5.5, Fable 5.2, and Mythos 5.2 support fast mode. See the Anthropic docs
+    Currently Claude Opus 4.6, 4.7, 4.8, 5, and 5.5, Fable 5.2, and Mythos 5.2 support fast mode. Claude Opus 5.6
+    rejects `speed: 'fast'` on the Claude API (verified live), where Anthropic documents fast mode as available
+    on Claude Models on Google Cloud first; it is therefore left off here. See the Anthropic docs
     for the latest list.
     """
 
@@ -180,7 +186,8 @@ class AnthropicModelProfile(ModelProfile, total=False):
 
     Claude Opus 5 and Haiku 5.5 cap effort at `high` when `anthropic_thinking={'type': 'disabled'}` and return a
     400 for `xhigh` or `max`, as does Claude Sonnet 5.5 with `{'type': 'between_tools'}`; Claude Opus 4.8 accepts the
-    same combination. Claude Opus 5.5 can't disable thinking at any effort level, so the flag doesn't apply to it.
+    same combination. Claude Opus 5.5 and 5.6 and Claude Sonnet 5.6 can't disable thinking at any effort level, so
+    the flag doesn't apply to them.
     """
 
     anthropic_disables_thinking_with_between_tools: bool
@@ -241,11 +248,11 @@ class AnthropicModelProfile(ModelProfile, total=False):
     anthropic_binds_thinking_blocks: bool
     """Whether the model binds each thinking block to the conversation prefix that produced it. Default: `False`.
 
-    Claude Fable 5.1 and 5.2, Claude Mythos 5.2, Claude Opus 5.5, Claude Sonnet 5.5, and Claude Haiku 5.5 bind
-    replayed thinking blocks to the conversation prefix. Anthropic documents a 400 after `system`, `tools`, or earlier
-    `messages` change; on Fable 5.1, Opus 5.5, Sonnet 5.5, and Haiku 5.5, for accounts created before 31 August 2026,
-    the error requires `thinking.block_binding.prefix_mismatch_behavior`. Fable 5.2 and Mythos 5.2 return it on every
-    account.
+    Claude Fable 5.1 and 5.2, Claude Mythos 5.2, Claude Opus 5.5 and 5.6, Claude Sonnet 5.5 and 5.6, and Claude
+    Haiku 5.5 bind replayed thinking blocks to the conversation prefix. Anthropic documents a 400 after `system`,
+    `tools`, or earlier `messages` change; on Fable 5.1, Opus 5.5, Sonnet 5.5, and Haiku 5.5, for accounts created
+    before 31 August 2026, the error requires `thinking.block_binding.prefix_mismatch_behavior`. Fable 5.2,
+    Mythos 5.2, and both 5.6 models return it on every account (verified live).
     When True, Pydantic AI preserves the account's default behavior on the first request; if Anthropic
     rejects a stale block, it retries once with `thinking.block_binding.prefix_mismatch_behavior='drop_block'`
     and warns after the retry succeeds. See [Anthropic's thinking troubleshooting
@@ -459,6 +466,9 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
     # https://docs.claude.com/en/docs/build-with-claude/structured-outputs#example-usage
 
     supports_json_schema_output = model_name.startswith(models_that_support_json_schema_output)
+    # Claude Opus 5.6 matches `claude-opus-5` but rejects `speed: 'fast'` on the Claude API (400, verified live,
+    # with and without the `fast-mode-2026-02-01` beta), where Opus 5.5 accepts it: fast mode is documented for
+    # Opus 5.6 on Claude Models on Google Cloud first, and the Claude API later.
     anthropic_supports_fast_speed = model_name.startswith(
         (
             'claude-opus-4-6',
@@ -468,7 +478,7 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
             'claude-fable-5-2',
             'claude-mythos-5-2',
         )
-    )
+    ) and not model_name.startswith('claude-opus-5-6')
 
     # Sonnet 4.6+, Opus 4.6+, and Haiku 5.5 support adaptive thinking; older models use budget-based.
     supports_adaptive = model_name.startswith(
@@ -538,9 +548,9 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
         ('claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-sonnet-4-6', 'claude-opus-4-5', 'claude-opus-4-6')
     )
     # Opus 5, Sonnet 5.5, and Haiku 5.5 cap effort at `high` while thinking is disabled; Opus 4.8 and earlier accept
-    # every level. Opus 5.5 rejects disabled thinking outright, so the effort-specific error would mislead.
+    # every level. Opus 5.5 and 5.6 reject disabled thinking outright, so the effort-specific error would mislead.
     disallows_top_effort_when_thinking_disabled = (
-        model_name.startswith('claude-opus-5') and not model_name.startswith('claude-opus-5-5')
+        model_name.startswith('claude-opus-5') and not model_name.startswith(('claude-opus-5-5', 'claude-opus-5-6'))
     ) or model_name.startswith(('claude-sonnet-5-5', 'claude-haiku-5-5'))
     default_code_execution_tool_version, supported_code_execution_tool_versions = _code_execution_tool_versions(
         model_name
@@ -613,10 +623,17 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
             'claude-haiku-5-5',
         )
     )
-    # Of those, Fable, Mythos, and Opus 5.5 reject both `thinking={'type': 'disabled'}` and `{'type': 'between_tools'}`
-    # with a 400, so thinking can't be turned off.
+    # Of those, Fable, Mythos, Opus 5.5 and 5.6, and Sonnet 5.6 reject both `thinking={'type': 'disabled'}` and
+    # `{'type': 'between_tools'}` with a 400, so thinking can't be turned off.
     thinking_always_enabled = model_name.startswith(
-        ('claude-fable-5', 'claude-mythos-5', 'claude-mythos-preview', 'claude-opus-5-5')
+        (
+            'claude-fable-5',
+            'claude-mythos-5',
+            'claude-mythos-preview',
+            'claude-opus-5-5',
+            'claude-opus-5-6',
+            'claude-sonnet-5-6',
+        )
     )
     # Sonnet 5.5 rejects `{'type': 'disabled'}` with a 400 that names `{'type': 'between_tools'}` as the way to turn
     # thinking off, and accepts it live on the Anthropic API and Bedrock.
@@ -626,12 +643,13 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
     # out of `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES` for this): see the field's docstring.
     needs_sealed_system_blocks = model_name.startswith(('claude-sonnet-4-6', 'claude-sonnet-5-5', 'claude-haiku-5-5'))
 
-    # The 5.1 and 5.2 generations, Opus 5.5, and Sonnet 5.5 reject a forced `tool_choice` (`any`/`tool`) outright,
-    # unlike other Anthropic models which only reject forcing alongside extended thinking. Anthropic's
-    # forcing-tool-use table names Claude Fable 5.1 and 5.2 and Claude Mythos 5.1 and 5.2, and `claude-fable-5`
-    # accepts both forcing shapes live (200 on `any` and `tool`, GA and beta endpoints), so Fable 5, Mythos 5,
-    # and Mythos Preview no longer belong here. `claude-opus-5-5` returns a 400 for both shapes where
-    # `claude-opus-5` returns 200, and likewise `claude-sonnet-5-5` where `claude-sonnet-5` returns 200.
+    # The 5.1 and 5.2 generations, Opus 5.5 and 5.6, and Sonnet 5.5 and 5.6 reject a forced `tool_choice`
+    # (`any`/`tool`) outright, unlike other Anthropic models which only reject forcing alongside extended
+    # thinking. Anthropic's forcing-tool-use table names Claude Fable 5.1 and 5.2 and Claude Mythos 5.1 and 5.2,
+    # and `claude-fable-5` accepts both forcing shapes live (200 on `any` and `tool`, GA and beta endpoints), so
+    # Fable 5, Mythos 5, and Mythos Preview no longer belong here. `claude-opus-5-5` and `claude-opus-5-6` return
+    # a 400 for both shapes where `claude-opus-5` returns 200, and likewise `claude-sonnet-5-5` and
+    # `claude-sonnet-5-6` where `claude-sonnet-5` returns 200 (all verified live).
     supports_forced_tool_choice = not model_name.startswith(
         (
             'claude-fable-5-1',
@@ -639,15 +657,18 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
             'claude-mythos-5-1',
             'claude-mythos-5-2',
             'claude-opus-5-5',
+            'claude-opus-5-6',
             'claude-sonnet-5-5',
+            'claude-sonnet-5-6',
         )
     )
 
-    # Claude Fable 5.1 and 5.2, Mythos 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 bind thinking blocks to the
+    # Claude Fable 5.1 and 5.2, Mythos 5.2, Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, and Haiku 5.5 bind thinking blocks to the
     # conversation prefix. Anthropic documents this behavior for Haiku 5.5; a live `drop_block` probe returned the
     # expected transformation after a prefix change, but the explicit `error` behavior was not probed. Claude Fable 5,
     # Opus 5, and Sonnet 5 return 200 for a replayed block under explicit `prefix_mismatch_behavior='error'` where
-    # Opus 5.5 and Sonnet 5.5 return a 400 after the `system` prompt changes. `claude-fable-5-2` returns that 400 with
+    # Opus 5.5 and Sonnet 5.5 return a 400 after the `system` prompt changes, as do both 5.6 models (verified live,
+    # with the behavior unset as well as explicit). `claude-fable-5-2` returns that 400 with
     # `prefix_mismatch_behavior` unset on an account created before 31 August 2026, where `claude-fable-5-1` returns
     # 200; Anthropic documents Mythos 5.2 as enforcing the check on every account, as Fable 5.2 does. Anthropic
     # documents that Claude Mythos 5.1 "doesn't run this check" — the one capability on which it is not Fable 5.1's
@@ -658,7 +679,9 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
             'claude-fable-5-2',
             'claude-mythos-5-2',
             'claude-opus-5-5',
+            'claude-opus-5-6',
             'claude-sonnet-5-5',
+            'claude-sonnet-5-6',
             'claude-haiku-5-5',
         )
     )

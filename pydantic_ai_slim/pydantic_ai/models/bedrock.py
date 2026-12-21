@@ -570,11 +570,11 @@ _ALL_TOOL_RESULT_COLOCATABLE_CONTENT: frozenset[Literal['text', 'image', 'docume
 LatestBedrockModelNames = Literal[
     # Anthropic
     'global.anthropic.claude-fable-5-2',
+    'global.anthropic.claude-opus-5-6',
     'global.anthropic.claude-opus-5-5',
+    'global.anthropic.claude-sonnet-5-6',
     'global.anthropic.claude-sonnet-5-5',
     'global.anthropic.claude-haiku-5-5',
-    'global.anthropic.claude-opus-4-8',
-    'global.anthropic.claude-sonnet-4-6',
     'global.anthropic.claude-haiku-4-5-20251001-v1:0',
     # OpenAI
     'global.openai.gpt-6.2-sol',

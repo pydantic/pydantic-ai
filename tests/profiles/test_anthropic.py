@@ -917,6 +917,8 @@ def test_model_profile_fable_5():
         ('claude-sonnet-5', True, False),
         ('claude-opus-5-5', True, True),
         ('claude-sonnet-5-5', True, False),
+        ('claude-opus-5-6', True, True),
+        ('claude-sonnet-5-6', True, True),
         ('claude-haiku-5-5', True, False),
         ('claude-fable-5', True, True),
         ('claude-fable-5-1', True, True),
@@ -957,8 +959,10 @@ def test_model_profile_thinking_defaults(model_name: str, thinks_by_default: boo
         ('claude-mythos-5', True),
         ('claude-mythos-preview', True),
         ('claude-opus-5-5', False),
+        ('claude-opus-5-6', False),
         ('claude-opus-5', True),
         ('claude-sonnet-5-5', False),
+        ('claude-sonnet-5-6', False),
         ('claude-haiku-5-5', True),
         ('claude-sonnet-5', True),
     ],
@@ -1226,6 +1230,61 @@ def test_model_profile_sonnet_5_5():
     }
 
 
+def test_model_profile_opus_5_6():
+    """Claude Opus 5.6 carries Opus 5's capability surface plus the forcing, binding, and always-on changes.
+
+    Verified live against the Anthropic API by probing `claude-opus-5-6` side by side with `claude-opus-5` and
+    `claude-opus-5-5`: both 5.6 models reject sampling settings, budget-based thinking, `disabled` and
+    `between_tools` thinking, and a forced `tool_choice`, and both accept adaptive thinking at every effort
+    level (`low` to `max`), task budgets, json-schema output, strict tools, tool search, the advisor tool,
+    code execution `20260120`, and web search `20260209`. Both 5.6 models reject `speed: 'fast'` on the Claude
+    API where Opus 5.5 accepts it. Both bind thinking blocks on every account: a replay after the `system`
+    prompt changes returns a 400 with the behavior unset and explicit, and the `drop_block` retry shape
+    (`adaptive` plus `block_binding`) drops the block.
+
+    [What's new in Claude Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6) and
+    its [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide).
+    """
+    profile = anthropic_model_profile('claude-opus-5-6')
+    opus_5 = anthropic_model_profile('claude-opus-5')
+    assert profile is not None
+    assert opus_5 is not None
+    assert profile == {
+        **opus_5,
+        'thinking_always_enabled': True,
+        'anthropic_disallows_top_effort_when_thinking_disabled': False,
+        'supports_forced_tool_choice': False,
+        'anthropic_binds_thinking_blocks': True,
+        'anthropic_supports_fast_speed': False,
+    }
+
+
+def test_model_profile_sonnet_5_6():
+    """Claude Sonnet 5.6 carries Sonnet 5's capability surface plus the forcing, binding, and always-on changes.
+
+    Verified live against the Anthropic API by probing `claude-sonnet-5-6` side by side with `claude-sonnet-5`
+    and `claude-sonnet-5-5`: Sonnet 5.6 rejects sampling settings, budget-based thinking, `disabled` and
+    `between_tools` thinking (Sonnet 5.5's way to turn thinking off), `speed: 'fast'`, and a forced
+    `tool_choice`, and it accepts adaptive thinking at every effort level, task budgets, and json-schema
+    output. Unlike Sonnet 5.5, it honours a native mid-conversation `system` entry (6 of 6 live runs against
+    an opposing top-level instruction, where Sonnet 5 and 5.5 honoured it on none), so it keeps Sonnet 5's
+    unsealed rendering. Both 5.6 models bind thinking blocks on every account, like Opus 5.6.
+
+    [What's new in Claude Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6) and
+    its [migration guide](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide).
+    """
+    profile = anthropic_model_profile('claude-sonnet-5-6')
+    sonnet_5 = anthropic_model_profile('claude-sonnet-5')
+    assert profile is not None
+    assert sonnet_5 is not None
+    assert profile == {
+        **sonnet_5,
+        'thinking_always_enabled': True,
+        'supports_forced_tool_choice': False,
+        'anthropic_binds_thinking_blocks': True,
+    }
+
+
 def test_model_profile_haiku_5_5():
     """Haiku 5.5 uses Opus 5's existing defaults with two model-specific overrides.
 
@@ -1280,6 +1339,8 @@ def test_anthropic_tool_deferral_mode_tracks_tool_search_support(model_name: str
         ('claude-sonnet-4-5', False),
         ('claude-sonnet-5', False),
         ('claude-sonnet-5-5', True),
+        ('claude-sonnet-5-6', False),
+        ('claude-opus-5-6', False),
         ('claude-opus-5', False),
         ('claude-haiku-4-5', False),
     ],

@@ -150,9 +150,12 @@ def _openrouter_google_model_profile(model_name: str) -> ModelProfile | None:
 _MANDATORY_REASONING_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
     'aion-labs': ('aion-2.0', 'aion-3.0', 'aion-3.5'),
     # Claude Sonnet 5.5 turns thinking off with `thinking={'type': 'between_tools'}` on the Anthropic API, which
-    # OpenRouter's `reasoning` field can't express.
+    # OpenRouter's `reasoning` field can't express. Claude Opus 5.6 and Sonnet 5.6 can't turn thinking off on
+    # their own API either, and OpenRouter lists both routes' reasoning as mandatory with no `minimal` effort.
     'anthropic': (
+        'claude-opus-5-6',
         'claude-sonnet-5-5',
+        'claude-sonnet-5-6',
         'claude-fable-latest',
         'claude-opus-latest',
         'claude-sonnet-latest',
@@ -206,6 +209,8 @@ live (2026-11-05), except on the routes in `_LOW_REASONING_FLOOR_MODEL_PREFIXES`
 """
 
 _LOW_REASONING_FLOOR_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
+    # OpenRouter's model list gives the Claude 5.6 routes `low` as their lowest effort, with no `minimal`.
+    'anthropic': ('claude-opus-5-6', 'claude-sonnet-5-6'),
     'perplexity': ('sonar-deep-research',),
 }
 """Mandatory-reasoning routes not known to accept `minimal`, so `thinking=False` keeps sending `low`.

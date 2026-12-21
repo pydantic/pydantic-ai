@@ -6975,7 +6975,109 @@ async def test_anthropic_opus_5_5_features(allow_model_requests: None, anthropic
     assert any(isinstance(p, TextPart) for p in response.parts)
 
 
-@pytest.mark.parametrize('model_name', ['claude-opus-5-5', 'claude-fable-5', 'claude-fable-5-1'])
+@pytest.mark.parametrize('model_name', ['claude-opus-5-6', 'claude-sonnet-5-6'])
+async def test_anthropic_5_6_features(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
+):
+    """Claude Opus 5.6 and Sonnet 5.6 accept adaptive thinking at `xhigh` effort with a thinking summary.
+
+    Recorded evidence for the shared part of both 5.6 profiles, mirroring `test_anthropic_opus_5_5_features`.
+    """
+    settings = AnthropicModelSettings(
+        anthropic_thinking={'type': 'adaptive', 'display': 'summarized'},
+        anthropic_effort='xhigh',
+    )
+    m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
+    agent = Agent(m, model_settings=settings)
+
+    result = await agent.run('What is 2+2?')
+    response = message(result.all_messages(), ModelResponse, index=-1)
+    assert response.model_name == model_name
+    request_body = single_request_body(vcr)
+    assert {k: request_body[k] for k in ('model', 'thinking', 'output_config')} == snapshot(
+        {
+            'model': model_name,
+            'thinking': {'type': 'adaptive', 'display': 'summarized'},
+            'output_config': {'effort': 'xhigh'},
+        }
+    )
+    assert any(isinstance(p, TextPart) for p in response.parts)
+
+
+async def test_anthropic_schema_enforcement_failed_maps_to_error(allow_model_requests: None):
+    """Claude 5.6's `schema_enforcement_failed` stop reason is an error finish, not a normal stop.
+
+    Structured outputs on Claude Opus 5.6 and Sonnet 5.6 can end with this stop reason and output that
+    doesn't match the schema. The SDK's stop-reason literal doesn't list it yet, so the mock message is
+    built with `model_construct`, the same non-validating parse the SDK applies to responses.
+    https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6#schema-checks
+    """
+    mock_client = MockAnthropic.create_mock(
+        BetaMessage.model_construct(
+            id='msg_schema_failed',
+            content=[BetaTextBlock(text='{"x": }', type='text')],
+            model='claude-opus-5-6',
+            role='assistant',
+            stop_reason='schema_enforcement_failed',
+            stop_sequence=None,
+            type='message',
+            usage=BetaUsage(input_tokens=8, output_tokens=0),
+        )
+    )
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    response = await m.request(
+        [ModelRequest(parts=[UserPromptPart(content='give me an x')])],
+        {},
+        ModelRequestParameters(),
+    )
+
+    assert response.finish_reason == 'error'
+    assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
+
+
+async def test_anthropic_schema_enforcement_failed_maps_to_error_streaming(allow_model_requests: None):
+    """The streaming form of `schema_enforcement_failed` is an error finish too."""
+    delta = Delta.model_construct(
+        stop_reason='schema_enforcement_failed', stop_sequence=None, stop_details=None, container=None
+    )
+    stream: list[MockRawMessageStreamEvent] = [
+        BetaRawMessageStartEvent(
+            type='message_start',
+            message=BetaMessage(
+                id='msg_schema_failed_stream',
+                content=[],
+                model='claude-sonnet-5-6',
+                role='assistant',
+                stop_reason=None,
+                type='message',
+                usage=BetaUsage(input_tokens=8, output_tokens=0),
+            ),
+        ),
+        BetaRawMessageDeltaEvent(
+            type='message_delta', delta=delta, usage=BetaMessageDeltaUsage(input_tokens=8, output_tokens=0)
+        ),
+        BetaRawMessageStopEvent(type='message_stop'),
+    ]
+    mock_client = MockAnthropic.create_stream_mock(stream)
+    m = AnthropicModel('claude-sonnet-5-6', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    async with m.request_stream(
+        [ModelRequest(parts=[UserPromptPart(content='give me an x')])],
+        {},
+        ModelRequestParameters(),
+    ) as streamed:
+        async for _ in streamed:  # pragma: no branch
+            pass
+        response = streamed.get()
+
+    assert response.finish_reason == 'error'
+    assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
+
+
+@pytest.mark.parametrize(
+    'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
+)
 async def test_anthropic_thinking_false_uses_lowest_effort_where_thinking_cant_be_turned_off(
     allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
 ):

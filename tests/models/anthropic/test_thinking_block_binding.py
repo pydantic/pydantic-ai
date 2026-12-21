@@ -194,7 +194,9 @@ async def test_anthropic_sends_no_block_binding_by_default(
 
 
 @pytest.mark.parametrize('bedrock', [pytest.param(False, id='anthropic'), pytest.param(True, id='bedrock')])
-@pytest.mark.parametrize('model_name', ['claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5'])
+@pytest.mark.parametrize(
+    'model_name', ['claude-fable-5-1', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5']
+)
 async def test_anthropic_retries_a_stale_thinking_block_with_drop_block(
     allow_model_requests: None, model_name: str, bedrock: bool
 ):
@@ -1262,8 +1264,10 @@ _STALE_THINKING_BLOCK_PREFIX_CHANGE = pytest.mark.moves_cache_prefix(
 _HISTORY_EFFORTS: dict[str, AnthropicEffort] = {
     'claude-opus-5-5': 'high',
     'anthropic.claude-opus-5-5': 'high',
+    'claude-opus-5-6': 'max',
     'claude-opus-5': 'high',
     'claude-sonnet-5-5': 'xhigh',
+    'claude-sonnet-5-6': 'max',
 }
 
 
@@ -1289,7 +1293,14 @@ async def stale_thinking_block_history(model: AnthropicModel) -> list[ModelMessa
 _MATCH_BODY = pytest.mark.vcr(additional_matchers=['body'])
 
 _BINDING_MODELS = pytest.mark.parametrize(
-    'model_name', ['claude-fable-5-1', 'claude-opus-5-5', pytest.param('claude-sonnet-5-5', marks=_MATCH_BODY)]
+    'model_name',
+    [
+        'claude-fable-5-1',
+        'claude-opus-5-5',
+        'claude-opus-5-6',
+        pytest.param('claude-sonnet-5-5', marks=_MATCH_BODY),
+        pytest.param('claude-sonnet-5-6', marks=_MATCH_BODY),
+    ],
 )
 
 
@@ -1369,7 +1380,13 @@ async def test_anthropic_drops_a_stale_thinking_block(
 @_STALE_THINKING_BLOCK_PREFIX_CHANGE
 @pytest.mark.parametrize(
     ('model_name', 'binds'),
-    [('claude-opus-5-5', True), ('claude-opus-5', False), pytest.param('claude-sonnet-5-5', True, marks=_MATCH_BODY)],
+    [
+        ('claude-opus-5-5', True),
+        ('claude-opus-5-6', True),
+        ('claude-opus-5', False),
+        pytest.param('claude-sonnet-5-5', True, marks=_MATCH_BODY),
+        pytest.param('claude-sonnet-5-6', True, marks=_MATCH_BODY),
+    ],
 )
 async def test_anthropic_explicit_error_rejects_a_stale_thinking_block_on_binding_models(
     allow_model_requests: None,
@@ -1463,6 +1480,51 @@ async def test_anthropic_fable_5_2_retries_a_stale_thinking_block_on_a_legacy_ac
         AnthropicStaleThinkingBlockWarning,
         match=(
             r"^'claude-fable-5-2' rejected a replayed thinking block: Anthropic binds each thinking block to the "
+            r'conversation prefix that produced it, and that prefix changed between requests\. Pydantic AI retried'
+        ),
+    ):
+        replayed = await second.run('And times two?', message_history=history)
+
+    response = message(replayed.all_messages(), ModelResponse, index=-1)
+    assert response.provider_details == snapshot(
+        {
+            'finish_reason': 'end_turn',
+            'input_transformations': [
+                {'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}
+            ],
+        }
+    )
+    rejected, retried = request_capture.bodies('/v1/messages')[-2:]
+    assert 'thinking' not in rejected
+    assert retried['thinking'] == snapshot(
+        {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}
+    )
+    assert 'thinking-binding-controls-2026-08-01' in request_capture.headers[-1]['anthropic-beta']
+
+
+@_STALE_THINKING_BLOCK_PREFIX_CHANGE
+@_MATCH_BODY
+@pytest.mark.parametrize('model_name', ['claude-opus-5-6', 'claude-sonnet-5-6'])
+async def test_anthropic_5_6_retries_a_stale_thinking_block_on_a_legacy_account(
+    allow_model_requests: None,
+    anthropic_model: AnthropicModelFactory,
+    request_capture: RequestCapture,
+    model_name: str,
+):
+    """Claude Opus 5.6 and Sonnet 5.6 run the prefix check on every account, so the default request is rejected and retried.
+
+    Recorded on the same legacy account on which Claude Fable 5.1 replays the stale block untouched: both
+    5.6 models answer that request with a 400, and Pydantic AI retries it once with `drop_block`.
+    https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6#editing-earlier-turns
+    """
+    m = anthropic_model(model_name, capture=True)
+    history = await stale_thinking_block_history(m)
+
+    second = Agent(m, instructions='You are a helpful assistant. Answer briefly. Today is 2026-09-01.')
+    with pytest.warns(
+        AnthropicStaleThinkingBlockWarning,
+        match=(
+            rf"^'{model_name}' rejected a replayed thinking block: Anthropic binds each thinking block to the "
             r'conversation prefix that produced it, and that prefix changed between requests\. Pydantic AI retried'
         ),
     ):

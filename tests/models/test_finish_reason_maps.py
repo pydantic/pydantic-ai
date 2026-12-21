@@ -151,6 +151,12 @@ MAPS: dict[str, Case | Exempt] = {
         source='anthropic.types.beta.BetaStopReason',
         sdk_values=lambda: literal_values(BetaStopReason),
         map_items=lambda: anthropic_map.items(),
+        unlisted={
+            'schema_enforcement_failed': Exempt(
+                'Claude 5.6 structured outputs end with it; the SDK literal lists it from a later release, '
+                'and the map keys it by string so an earlier release maps it.'
+            )
+        },
         marks=requires(anthropic_available, 'anthropic'),
     ),
     'pydantic_ai.models.bedrock._FINISH_REASON_MAP': Case(

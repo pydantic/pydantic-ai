@@ -748,7 +748,7 @@ async def test_mid_conversation_system_prompt_on_bedrock(
     )
 
 
-@pytest.mark.parametrize('model_name', ['claude-opus-5-5', 'claude-sonnet-5-5'])
+@pytest.mark.parametrize('model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5-6'])
 async def test_native_tool_availability_delta(
     allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
 ):

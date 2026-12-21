@@ -59,6 +59,7 @@ _TOOL_AVAILABILITY_DELTA_MODEL_PREFIXES = (
     'claude-opus-4-8',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that accept `tool_addition` / `tool_removal` blocks on a `{'role': 'system'}` entry.
@@ -80,6 +81,7 @@ _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES = (
     'claude-opus-4-8',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that take a request-scoped `{'role': 'system'}` entry with `clear_at`.
@@ -100,12 +102,14 @@ _MID_CONVERSATION_EFFORT_MODEL_PREFIXES = (
     'claude-mythos-5-2',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that accept an effort-only `{'role': 'system'}` entry with a per-message `output_config`.
 
 The list Anthropic publishes for the `mid-conversation-output-config-2026-07-01` beta on the Claude API and
-Google Cloud: Claude Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5. `claude-fable-5`
+Google Cloud: Claude Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and
+Claude Sonnet 5.6, verified live alongside Opus 5.6, which matches `claude-opus-5`. `claude-fable-5`
 (5.0) rejects it with `requires a model that supports per-turn effort`. Amazon Bedrock serves fewer, which
 `AnthropicModel.profile` narrows per client. https://platform.claude.com/docs/en/build-with-claude/effort
 """

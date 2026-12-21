@@ -13,7 +13,6 @@ from anthropic.types.beta import (
     BetaRawMessageDeltaEvent,
     BetaRawMessageStartEvent,
     BetaRefusalStopDetails,
-    BetaStopReason,
     BetaUsage,
 )
 
@@ -23,11 +22,16 @@ from ..._instrumentation import add_input_transformations_event
 from ...messages import FinishReason, ModelMessage, ModelResponse
 from .. import StreamedResponse
 
-FINISH_REASON_MAP: dict[BetaStopReason, FinishReason | None] = {
+# Keyed by string, not `BetaStopReason`: Claude Opus 5.6 and Sonnet 5.6 can end a structured-output response
+# with `schema_enforcement_failed`, which the SDK's stop-reason literal doesn't list yet. The SDK parses
+# responses without validating that literal, so the value arrives here as a plain string. It maps to `'error'`
+# like Bedrock's `malformed_model_output`: the output didn't match the schema, so the finish is not a normal stop.
+FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'compaction': 'stop',
     'end_turn': 'stop',
     'max_tokens': 'length',
     'model_context_window_exceeded': 'length',
+    'schema_enforcement_failed': 'error',
     'stop_sequence': 'stop',
     'tool_use': 'tool_call',
     'pause_turn': None,

@@ -1,0 +1,123 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.anthropic.com/v1/messages?beta=true
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "563"
+      content-type:
+      - application/json
+      host:
+      - api.anthropic.com
+    body:
+      type: json
+      content:
+        max_tokens: 128000
+        messages:
+        - role: user
+          content:
+          - text: >-
+              Take the country that borders both France and Austria and whose capital is not
+              its largest city. Give me information about its largest city.
+            type: text
+        model: claude-opus-5-6
+        output_config:
+          format:
+            type: json_schema
+            schema:
+              type: object
+              properties:
+                city:
+                  type: string
+                country:
+                  type: string
+                population:
+                  type: integer
+              additionalProperties: false
+              required:
+              - city
+              - country
+              - population
+          effort: low
+        stream: true
+        thinking:
+          type: adaptive
+  response:
+    status: 200
+    headers:
+      accept-encoding:
+      - gzip, identity
+      cache-control:
+      - no-cache
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      server-timing:
+      - x-originResponse;dur=121
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      traceresponse:
+      - 00-f76ffca1ede82ed1febfc0fda6223f5f-d7510631ca5a315a-01
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+    body:
+      type: text
+      content: |+
+        event: message_start
+        data: {"type":"message_start","message":{"model":"claude-opus-5-6","id":"msg_011CiFX8jrih964LssrCE1Gq","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":298,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":9,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}              }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}   }
+
+        event: ping
+        data: {"type": "ping"}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}      }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAQSiwcKEAgkGAI4AUIIdGhpbmtpbmcSDK6UkXo7ARhd9w9QiBoMaI31ieKfsAZHeGcDIjDDOQOtx67neJ+SucW88Y135smt0BFq9N4v1cE2RfyjZUplLXzU+N9nxLEeEt9qLzcqqAbpcCxAyOx1E968FYfxFiXD4lswTmQbP9ZGBtwdXXtdCQnxHmTysJuwJ//OQ2+8A32cKKQm0nG0yXCr8ybqnnKOH7VWgoq1PZbgnpnt0kpRo3NwnMil5NH4XgF6lUJ3HajWwahW7Ie4KcZaDgrge+LkV/N8sHi5jVo8TOfl+GEgW64ceFoeF0tHTkrIq2lr0E74c2607ZBeEKNkL1hcwpfNxw2Rhxx3/B1aDw1TG/sL/sc6lz9xlSBNPcNbVuPhuo2847navjFz9/h475kPmjpuyj3pkZeuNgeNc7pKXWhGV1HCmmGAqut7yNunKcxn5dYkpQ+t3Pu8SAXSH5LxqbXvj9lGYWIqfzhHIaGE8XIIA7cXXU2njS3wNdHtLW6BvBegDB76xQw3J7nOStyknyDa5y8pifw0qA5nttDZqihOWeRygbbLfHP/JoExyfzkkF+etuq+m0BUHj5HJSB5djUjZAhMU7/R409gBbxUYpImNDtjtrW03Wa/F5H8Bs2Slhtgw/b5ux2ppKh7hx58te1/BZYFLYGaetVS0V7ihiMPgVsNF00i/qlN5HQVgVCKS3Bm6H1MFoHbYkoj+dZNb6mkXRybgd0J3/43CC6SBddxewKQtgqSFYQqO2chlGKmPk398gK/tBkYw1whHgRthnG7qN2ANBONXwUKrXQeMWpGZOV15hd1uKEoJq/bi5Klgzv5OcPQWQ5Rm5kJmu+J5/hb7XfqAhMMRsFcbTVhHCapJkqvIdF+QYOSFaZNtdlAzBeeIM+jNthi4GMfSVYeNJAft456a8BITXMJ2PV5joUb0bS3mYU4q+RVe0pWZddGk7Xc8rDA+v9fWLmdbWwPDD/0ZC84/OuqdabMl2OebdWQdztrDwXP6oPQuXVbEi9h3s2OpjnoCHg0JWapuKHQ609MAe3Mcnf25yKxZNHCKDCjlwUQ3QMMBPls/hcC3oYp4QFv7okA+yPHD98VwQAol2US/sPZoQvAPGWvMiSIXtI/USpWMEVHgqjrZdk9yDMqiTYYdrpLY/wL93528R7NqrIQFUhB0Ma7DdqqO9nmlnkV4F4HLLmX9uIdGAE="}   }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0           }
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"{\""}           }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"city\":\"Zurich\",\""}  }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"country\":\"Switzerland\",\""}       }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"population\":433989}"}             }
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":1  }
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":298,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":136,"output_tokens_details":{"thinking_tokens":110}}               }
+
+        event: message_stop
+        data: {"type":"message_stop"}
+
+  recorded_at: 2026-12-21T20:42:18.474614+00:00

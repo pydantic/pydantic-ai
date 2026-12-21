@@ -1101,6 +1101,13 @@ THINKING_OUTPUT_CASES = {
     'sonnet-5-5-default': ThinkingOutputCase(
         'claude-sonnet-5-5', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
     ),
+    # Opus 5.6 and Sonnet 5.6 reject a forced choice outright and can't turn thinking off, like the 5.5 pair.
+    'opus-5-6-default': ThinkingOutputCase(
+        'claude-opus-5-6', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
+    ),
+    'sonnet-5-6-default': ThinkingOutputCase(
+        'claude-sonnet-5-6', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
+    ),
     # `thinking=False` thinks at the lowest effort instead.
     'opus-5-5-thinking-off': ThinkingOutputCase(
         'claude-opus-5-5',
@@ -1114,6 +1121,19 @@ THINKING_OUTPUT_CASES = {
         {'thinking': False},
         {'thinking': {'type': 'between_tools'}, 'tool_choice': {'type': 'auto'}, 'output_format': False},
         thinks=False,
+    ),
+    # `thinking=False` on a 5.6 model thinks adaptively at the lowest effort instead.
+    'opus-5-6-thinking-off': ThinkingOutputCase(
+        'claude-opus-5-6',
+        {'thinking': False},
+        {'thinking': {'type': 'adaptive'}, 'tool_choice': None, 'output_format': True},
+        thinks=True,
+    ),
+    'sonnet-5-6-thinking-off': ThinkingOutputCase(
+        'claude-sonnet-5-6',
+        {'thinking': False},
+        {'thinking': {'type': 'adaptive'}, 'tool_choice': None, 'output_format': True},
+        thinks=True,
     ),
 }
 
