@@ -1330,6 +1330,7 @@ CASES: dict[str, CapabilityCase] = {
                 *_workspace_steps(16),
                 'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
             ),
             temporal=(
@@ -1338,6 +1339,7 @@ CASES: dict[str, CapabilityCase] = {
                 'toolset__shell__call_tool',
                 'capability__freehand_transcript__read_transcript',
                 'capability__freehand_transcript__write_transcript',
+                'capability__freehand_transcript__read_transcript',
                 'capability__freehand_transcript__write_transcript',
             ),
             prefect=(
@@ -1346,6 +1348,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: shell',
                 'Capability: freehand_transcript.read_transcript',
                 'Capability: freehand_transcript.write_transcript',
+                'Capability: freehand_transcript.read_transcript',
                 'Capability: freehand_transcript.write_transcript',
             ),
             aws_lambda=(
@@ -1354,6 +1357,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__shell.call_tool:shell',
                 'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
             ),
             absurd=(
@@ -1362,6 +1366,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__shell.call_tool:shell',
                 'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
             ),
             pgtask=(
@@ -1370,6 +1375,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__shell.call_tool:shell',
                 'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
+                'capability__freehand_transcript.read_transcript',
                 'capability__freehand_transcript.write_transcript',
             ),
         ),
