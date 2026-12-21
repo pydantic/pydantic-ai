@@ -1527,7 +1527,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             console=self.console,
             conversation_id=lambda: self.session.summary.id,
             router=self.process.tasks,
-            cooldowns=self.process.model_cooldowns,
             fire=self.loader.fire,
             listening=lambda: self.loader.handles(TaskProgress),
             send_input=self.send_input,

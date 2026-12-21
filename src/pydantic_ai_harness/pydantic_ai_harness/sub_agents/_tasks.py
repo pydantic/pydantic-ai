@@ -569,11 +569,12 @@ def _log_failures(workers: Mapping[str, asyncio.Task[str]]) -> None:
 
 
 def _record_task_failure(record: DelegationTask, exc: Exception) -> None:
+    """Settle a failed generation, keeping a classified failure the delegate tool already recorded on it."""
     record.outcome = record.outcome or 'failed'
-    if isinstance(exc, ModelRetry) and record.error_summary is not None:
-        record.output = exc.message
-    else:
+    if record.error_summary is None:
         record.output, record.error_summary = format_classified_error(exc, model_name=record.model)
+    elif isinstance(exc, ModelRetry):
+        record.output = exc.message
 
 
 class DelegationTasks:
@@ -1224,7 +1225,7 @@ class DelegationTasks:
             self._queue_held_report(record)
             record.prompt, record.model = prompt, model
             record.background, record.status = background, 'running'
-            record.outcome, record.output, record.finished_at = None, '', None
+            record.outcome, record.output, record.error_summary, record.finished_at = None, '', None, None
             record.started_at, record.delivered = time.time(), False
             self._stopping.discard(record.id)
             self._stops.discard(record.id)

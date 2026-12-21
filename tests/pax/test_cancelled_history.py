@@ -1,5 +1,6 @@
 """Interrupted requests remain available to the next clarification."""
 
+import re
 import signal
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -10,7 +11,6 @@ from unittest.mock import patch
 
 import anyio
 import pytest
-from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, NativeCompaction
@@ -475,12 +475,16 @@ async def test_failed_parent_turn_persists_framework_failure_notice_and_reaches_
         if isinstance(part, TurnFailurePart)
     ]
     assert len(failure_parts) == 1
-    assert str(failure_parts[0].content) == snapshot(
-        'The previous turn failed.\n'
-        'Usage limit reached on openai-codex:gpt-5.4 (resets in 1 hour).\n'
-        'Action: Quota is exhausted for openai-codex:gpt-5.4 (resets in 1 hour); do not retry on it. '
-        'Use another model if one is available, or handle the work directly.'
+    notice = str(failure_parts[0].content)
+    # Saved text states the reset as a UTC time, so it stays true when the conversation is read again later.
+    assert re.fullmatch(
+        r'The previous turn failed\.\n'
+        r'Usage limit reached on openai-codex:gpt-5\.4 \(resets at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\)\.\n'
+        r'Action: Quota is exhausted for openai-codex:gpt-5\.4 \(resets at [^)]+\); do not retry on it\. '
+        r'Use another model if one is available, or handle the work directly\.',
+        notice,
     )
+    assert 'resets in' not in notice
     assert 'SECRET_RAW_BODY' not in str(failure_parts[0].content)
     assert 'INJECTED_MODEL_NAME' not in str(failure_parts[0].content)
 

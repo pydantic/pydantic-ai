@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import logging
-import math
 import sqlite3
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from pydantic_ai.exceptions import ModelQuotaExceededError
-from pydantic_ai_harness.sub_agents._errors import extract_retry_after, format_reset_duration
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai_harness.sub_agents._errors import extract_retry_after, format_reset_duration, format_reset_time
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -44,8 +43,8 @@ class ModelCooldowns:
         now = self._clock()
         try:
             saved = store.model_cooldowns()
-        except sqlite3.Error as error:
-            logging.getLogger(__name__).warning('Could not read the saved quota cooldowns: %s', error)
+        except sqlite3.Error as exc:
+            logging.getLogger(__name__).warning('Could not read the saved quota cooldowns: %s', exc)
             return
         for model_id, resets_at in saved.items():
             if resets_at > now:
@@ -74,12 +73,17 @@ class ModelCooldowns:
         if model_id and self._resets_at.pop(model_id, None) is not None and self._store is not None:
             self._persist(self._store.clear_model_cooldown, model_id)
 
+    def clear_after(self, response: ModelResponse, model_id: str | None) -> None:
+        """Clear `model_id`'s cooldown after `response` answered on it; a fallback model's answer keeps it."""
+        if not any(attempt.kind == 'fallback' for attempt in response.failed_attempts or ()):
+            self.clear(model_id)
+
     @staticmethod
     def _persist(write: Callable[..., None], model_id: str, *args: float) -> None:
         try:
             write(model_id, *args)
-        except sqlite3.Error as error:
-            logging.getLogger(__name__).warning('Could not save the quota cooldown for %s: %s', model_id, error)
+        except sqlite3.Error as exc:
+            logging.getLogger(__name__).warning('Could not save the quota cooldown for %s: %s', model_id, exc)
 
     def resets_at(self, model_id: str) -> float | None:
         """When `model_id`'s quota cooldown ends, or `None` when it is not exhausted."""
@@ -106,11 +110,8 @@ class ModelCooldowns:
         resets_at = self.resets_at(model_id)
         if resets_at is None:
             return None
-        try:
-            until = datetime.fromtimestamp(math.ceil(resets_at), UTC)
-        except (ValueError, OverflowError, OSError):
-            return 'quota exhausted'
-        return f'quota exhausted until {until:%Y-%m-%d %H:%M:%S} UTC'
+        until = format_reset_time(resets_at)
+        return f'quota exhausted until {until}' if until else 'quota exhausted'
 
     def active(self) -> dict[str, float]:
         """All models currently in quota cooldown, mapped to remaining seconds."""

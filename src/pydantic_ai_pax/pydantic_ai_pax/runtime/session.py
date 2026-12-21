@@ -173,16 +173,11 @@ class TurnFailurePart(InstructionCapabilityPart, namespace='pax', name='turn_fai
     """Record why the preceding turn failed so the model sees it after a failure, model switch, or restart."""
 
 
-def _fell_back(response: ModelResponse) -> bool:
-    """Whether a fallback model answered after the selected one failed, which keeps the failed model's cooldown."""
-    return any(attempt.kind == 'fallback' for attempt in response.failed_attempts or ())
-
-
 def _append_turn_failure(
     messages: list[ModelMessage], exc: Exception, *, model_name: str | None, run_id: str
 ) -> list[ModelMessage]:
     """Attach a framework-authored failure notice to the failed turn without adding a new user turn."""
-    classified = classify_model_error(exc, model_name=model_name)
+    classified = classify_model_error(exc, model_name=model_name, absolute=True)
     if classified is not None:
         text = f'The previous turn failed.\n{classified.summary}\nAction: {classified.action}'
     else:
@@ -3449,8 +3444,8 @@ class Session(Generic[DepsT, OutputT]):
                     )
                     self._close_steering()
                     self._messages = result.all_messages()
-                    if self.model_cooldowns is not None and not _fell_back(result.response):
-                        self.model_cooldowns.clear(run_model or self.model)
+                    if self.model_cooldowns is not None:
+                        self.model_cooldowns.clear_after(result.response, run_model or self.model)
                     await self._save_completed_turn()
                     await self._checkpoint.clear()
                     return result

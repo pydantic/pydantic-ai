@@ -91,6 +91,17 @@ def accounts(store: SettingsStore, listed: Sequence[AccountSettings] = ()) -> li
     return found
 
 
+def signed_in_profiles(store: SettingsStore) -> list[Account]:
+    """Saved named-profile accounts that are signed in, without the lookup for new logins that `accounts` saves."""
+    return [
+        Account(
+            provider=row.provider, profile=row.profile, label=row.label, plugin_login=row.plugin_login, signed_in=True
+        )
+        for row in store.accounts()
+        if row.profile and _signed_in(row)
+    ]
+
+
 def _signed_in(row: StoredAccount) -> bool:
     return row.plugin_login is not None or has_credentials(account=account(row.provider, row.profile))
 

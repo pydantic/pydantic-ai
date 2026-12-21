@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from pydantic_ai.exceptions import (
     ContentFilterError,
@@ -43,6 +44,8 @@ def _numeric(value: object) -> float | None:
 
 
 def _body_retry_after(body: object, *, now: float) -> float | None:
+    # The ChatGPT subscription backend's `usage_limit_reached` body (see `pydantic_ai/_model_errors.py`) gives
+    # `resets_in_seconds`, or `resets_at` as a Unix timestamp in seconds, at the top level or under `error`.
     if not is_str_keyed_dict(body):
         return None
     nested = body.get('error')
@@ -62,6 +65,14 @@ def extract_retry_after(exc: BaseException, *, now: float | None = None) -> floa
     if (seconds := _numeric(exc.retry_after)) is not None:
         return seconds
     return _body_retry_after(exc.body, now=time.time() if now is None else now)
+
+
+def format_reset_time(timestamp: float) -> str | None:
+    """`timestamp` as `2026-12-21 15:00:00 UTC`, rounded up to the second, or `None` when out of range."""
+    try:
+        return f'{datetime.fromtimestamp(math.ceil(timestamp), UTC):%Y-%m-%d %H:%M:%S} UTC'
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def format_reset_duration(seconds: float) -> str:
@@ -84,9 +95,20 @@ def _model_label(exc: BaseException, model_name: str | None) -> str:
     return name or 'the model'
 
 
-def _classify_limit_error(exc: BaseException, *, target: str, retry_after: float | None) -> ClassifiedError | None:
+def _when(retry_after: float | None, *, at: float | None, relative: str, absolute: str) -> str:
+    """` (resets in 2 hours)`, or ` (resets at ... UTC)` when `at` is the time now, so saved text stays true."""
+    if retry_after is None:
+        return ''
+    if at is not None and (time_text := format_reset_time(at + retry_after)) is not None:
+        return f' ({absolute} {time_text})'
+    return f' ({relative} {format_reset_duration(retry_after)})'
+
+
+def _classify_limit_error(
+    exc: BaseException, *, target: str, retry_after: float | None, at: float | None
+) -> ClassifiedError | None:
     if isinstance(exc, ModelQuotaExceededError):
-        reset = f' (resets in {format_reset_duration(retry_after)})' if retry_after is not None else ''
+        reset = _when(retry_after, at=at, relative='resets in', absolute='resets at')
         return ClassifiedError(
             summary=f'Usage limit reached on {target}{reset}.',
             action=(
@@ -95,7 +117,7 @@ def _classify_limit_error(exc: BaseException, *, target: str, retry_after: float
             ),
         )
     if isinstance(exc, ModelRateLimitError):
-        wait = f' (retry in {format_reset_duration(retry_after)})' if retry_after is not None else ''
+        wait = _when(retry_after, at=at, relative='retry in', absolute='retry after')
         return ClassifiedError(
             summary=f'Rate limit reached on {target}{wait}.',
             action=f'Wait before retrying on {target}{wait}, or use another model if one is available.',
@@ -147,13 +169,17 @@ def _classify_transient_error(exc: BaseException, *, target: str) -> ClassifiedE
 
 
 def classify_model_error(
-    exc: BaseException, *, model_name: str | None = None, now: float | None = None
+    exc: BaseException, *, model_name: str | None = None, now: float | None = None, absolute: bool = False
 ) -> ClassifiedError | None:
-    """Classify a model or provider exception into a human-readable summary and actionable guidance."""
+    """Classify a model or provider exception into a human-readable summary and actionable guidance.
+
+    `absolute` states reset times as UTC timestamps instead of durations, for text that is saved and read later.
+    """
     target = _model_label(exc, model_name)
+    now = time.time() if now is None else now
     retry_after = extract_retry_after(exc, now=now)
     return (
-        _classify_limit_error(exc, target=target, retry_after=retry_after)
+        _classify_limit_error(exc, target=target, retry_after=retry_after, at=now if absolute else None)
         or _classify_request_error(exc, target=target)
         or _classify_transient_error(exc, target=target)
     )

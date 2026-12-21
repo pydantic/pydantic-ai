@@ -69,7 +69,7 @@ class CommandContext:
     managed: LoadedManaged | None = field(default_factory=load_managed_settings)
     """The managed settings file, read when the session starts; its locked keys cannot be set or reset here."""
     cooldowns: 'ModelCooldowns | None' = None
-    """In-memory quota cooldowns by model ID, shown beside exhausted models in `/model`."""
+    """Process-wide quota cooldowns by model ID, saved in `config.db`, shown beside exhausted models in `/model`."""
 
     def __post_init__(self) -> None:
         """Keep the configured model selectable, including preferences saved before the model list existed."""

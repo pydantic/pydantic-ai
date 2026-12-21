@@ -57,7 +57,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, AccountSettings
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.accounts import Account, accounts as configured_accounts
+from pydantic_ai_pax.models.accounts import Account, signed_in_profiles
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
@@ -891,12 +891,12 @@ def _usable_saved_models(
     """Saved models, their signed-in profile variants and the active model, kept only when their credentials work."""
     from pydantic_ai_pax.models.resolver import model_has_credentials, saved_key_names
 
-    profiles = [acct for acct in configured_accounts(store) if acct.profile and acct.signed_in]
-    candidates = _expand_profile_models([name for name in store.models() if _is_clean_name(name)], profiles)
+    saved = [name for name in store.models() if _is_clean_name(name)]
+    if not saved:
+        return []
+    candidates = _expand_profile_models(saved, signed_in_profiles(store))
     if active and _is_clean_name(active) and active not in candidates:
         candidates.append(active)
-    if not candidates:
-        return []
     all_chains = {**store.chains(), **configured_chains}
     keys = saved_key_names()
     return [
@@ -949,7 +949,7 @@ class _DelegateCooldownTracker(AbstractCapability[DepsT]):
         response: ModelResponse,
     ) -> ModelResponse:
         if (cooldowns := self.get_cooldowns()) is not None:
-            cooldowns.clear(ctx.model_id or response.model_name)
+            cooldowns.clear_after(response, ctx.model_id or response.model_name)
         return response
 
     async def on_model_request_error(

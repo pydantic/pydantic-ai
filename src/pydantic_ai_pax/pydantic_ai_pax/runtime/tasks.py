@@ -68,7 +68,6 @@ from pydantic_ai_harness.sub_agents import (
 from pydantic_ai_harness.sub_agents._errors import error_summary_line
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
-from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import folder_lowered_paths
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
@@ -577,7 +576,6 @@ class Tasks:
         router: TaskRouter | None = None,
         directory: Path | None = None,
         step_store: StepStore | None = None,
-        cooldowns: ModelCooldowns | None = None,
         fire: Callable[[TaskProgress], Awaitable[None]] | None = None,
         listening: Callable[[], bool] = lambda: True,
         send_input: Callable[[str], None] | None = None,
@@ -601,7 +599,6 @@ class Tasks:
         self.presentation = TaskPresentation()
         self.console = console
         self.conversation_id = conversation_id
-        self.cooldowns = cooldowns
         self.router = router or TaskRouter(directory=directory, step_store=step_store)
         self.join()
         self.fire = fire

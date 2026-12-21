@@ -36,7 +36,6 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, api_keys, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
-from pydantic_ai_pax.models.accounts import Account
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
@@ -698,8 +697,6 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
         'openai@work:gpt-keyed',
         'openrouter:keyed-conn',
         'openrouter@default:keyed-conn',
-        'openai-codex@backup:gpt-unavailable',
-        'openai-codex@signed-in:gpt-unavailable',
     ]
 
     # With `accounts.pool` enabled and 2+ signed-in named accounts, unprofiled `openai-codex:` becomes runnable,
@@ -933,18 +930,13 @@ async def test_saved_models_expands_signed_in_provider_profiles_and_skips_signed
         ],
         active='openai-codex:gpt-5.4',
     )
-    SettingsStore(tmp_path / 'config.db').add_account(
-        StoredAccount(provider='claude-code', profile='work', plugin_login='claude')
-    )
-
-    def fake_accounts(_store: SettingsStore) -> list[Account]:
-        return [
-            Account(provider='claude-code', profile='work', label=None, plugin_login='claude', signed_in=True),
-            Account(provider='claude-code', profile='expired', label=None, plugin_login='claude', signed_in=False),
-            Account(provider='claude-code', profile=None, label=None, plugin_login='claude', signed_in=True),
-        ]
-
-    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.coder.configured_accounts', fake_accounts)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    store.add_account(StoredAccount(provider='claude-code', profile='expired'))
+    store.add_account(StoredAccount(provider='claude-code', profile=None, plugin_login='claude'))
+    # A login only the credential store holds is not looked up, so reading the menu saves no account.
+    credential_store.save_credentials(account='claude-code@unsaved', value='tok')
+    saved_accounts = store.accounts()
     enum_values: list[str] = []
 
     def inspect(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -958,6 +950,8 @@ async def test_saved_models_expands_signed_in_provider_profiles_and_skips_signed
     assert 'claude-code@work:claude-sonnet-4-5' in enum_values
     assert enum_values.count('claude-code@work:claude-sonnet-4-5') == 1
     assert 'claude-code@expired:claude-opus-5-5' not in enum_values
+    assert 'claude-code@unsaved:claude-opus-5-5' not in enum_values
+    assert store.accounts() == saved_accounts
 
 
 def test_cooldowns_keep_working_when_the_settings_database_is_locked(tmp_path: Path) -> None:

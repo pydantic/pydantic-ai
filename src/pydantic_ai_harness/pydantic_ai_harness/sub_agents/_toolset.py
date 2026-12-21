@@ -1974,8 +1974,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             _record_ended(
                 telemetry, agent_name=agent_name, record=record, outcome=outcome, model=model, annotate_only=in_unit
             )
+            output, error_summary = _failure_output(exc, model=model, record=record)
             if owner is not None:
-                output, error_summary = format_classified_error(exc, model_name=model)
                 with anyio.move_on_after(5, shield=True):
                     await emit(
                         DelegationFinishedEvent(
@@ -2328,6 +2328,19 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if on_failure is not None:
             return on_failure
         return default
+
+
+def _failure_output(exc: BaseException, *, model: str | None, record: DelegationTask | None) -> tuple[str, str | None]:
+    """A failed delegation's event output and classified summary, saving a classified failure on its task record.
+
+    The record and the event then name the same model. An unclassified failure keeps `str(exc)` as the event output.
+    """
+    output, error_summary = format_classified_error(exc, model_name=model)
+    if error_summary is None:
+        return str(exc), None
+    if record is not None:
+        record.output, record.error_summary = output, error_summary
+    return output, error_summary
 
 
 def _answered_by(
