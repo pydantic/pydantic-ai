@@ -1861,9 +1861,15 @@ async def test_cancel_during_later_turn_start_hook_keeps_earlier_hook_outcome(
         _TURN_HOOK_PAUSE.clear()
     await shell.close('eof')
 
-    summary = _message_summary(shell.session.messages)
-    assert summary[:2] == [('request', 'complete', ['start']), ('response', 'interrupted', [])]
-    assert summary[2:] == ([('request', 'interrupted', saved)] if saved else [])
+    expected: list[tuple[str, str | None, list[object]]] = [
+        ('request', 'complete', ['start']),
+        ('response', 'interrupted', []),
+        *([('request', 'interrupted', list[object](saved))] if saved else []),
+    ]
+    assert _message_summary(shell.session.messages) == expected
+    assert shell.session.conversations is not None
+    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
+    assert _message_summary(reopened.messages) == expected
 
 
 async def test_save_cancelled_prompts_keeps_history_when_store_fails(
