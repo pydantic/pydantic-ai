@@ -492,40 +492,44 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
             priced=priced,
             budgets=tuple(statuses),
         )
-        await ctx.emit(
-            SpendRecordedEvent(
-                model=snapshot.model,
-                usage=snapshot.usage,
-                usd=snapshot.usd,
-                priced=snapshot.priced,
-                failed_attempt=failed_attempt,
-                budgets=tuple(
-                    SpendBudgetStatus(
-                        name=status.budget.name,
-                        window=status.budget.window,
-                        usd_limit=status.usd_limit,
-                        token_limit=status.token_limit,
-                        key=status.key,
-                        spent_usd=status.spent.usd,
-                        spent_tokens=status.spent.tokens,
-                        requests=status.spent.requests,
-                        unpriced_requests=status.spent.unpriced_requests,
-                        remaining_usd=status.remaining_usd,
-                        remaining_tokens=status.remaining_tokens,
-                        warning=status.warning,
-                        exhausted=status.exhausted,
-                    )
-                    for status in snapshot.budgets
-                ),
+        try:
+            await ctx.emit(
+                SpendRecordedEvent(
+                    model=snapshot.model,
+                    usage=snapshot.usage,
+                    usd=snapshot.usd,
+                    priced=snapshot.priced,
+                    failed_attempt=failed_attempt,
+                    budgets=tuple(
+                        SpendBudgetStatus(
+                            name=status.budget.name,
+                            window=status.budget.window,
+                            usd_limit=status.usd_limit,
+                            token_limit=status.token_limit,
+                            key=status.key,
+                            spent_usd=status.spent.usd,
+                            spent_tokens=status.spent.tokens,
+                            requests=status.spent.requests,
+                            unpriced_requests=status.spent.unpriced_requests,
+                            remaining_usd=status.remaining_usd,
+                            remaining_tokens=status.remaining_tokens,
+                            warning=status.warning,
+                            exhausted=status.exhausted,
+                        )
+                        for status in snapshot.budgets
+                    ),
+                )
             )
-        )
+        except Exception as exc:
+            error = exc
         if self.on_spend is not None:
             try:
                 result = self.on_spend(snapshot)
                 if inspect.isawaitable(result):
                     await result
             except Exception as exc:
-                error = exc
+                if error is None:
+                    error = exc
         return error
 
     async def _accrue_boundaries(

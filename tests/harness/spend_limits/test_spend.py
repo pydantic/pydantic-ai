@@ -1400,6 +1400,54 @@ class TestPricing:
         assert events[0].priced is False
         assert events[0].usage.input_tokens == 1000
 
+    async def test_raising_event_listener_does_not_suppress_on_spend(self):
+        """A raising `SpendRecordedEvent` listener does not prevent `on_spend` from running on a priced response."""
+        seen: list[SpendSnapshot] = []
+        hooks = Hooks[None]()
+
+        @hooks.on.event(SpendRecordedEvent)
+        async def fail_listener(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
+            raise RuntimeError('listener failed')
+
+        guard = SpendLimits[None](
+            budgets=[Budget(window='total')],
+            price=lambda response: Decimal('1'),
+            on_spend=seen.append,
+        )
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[guard, hooks])
+
+        with pytest.raises(RuntimeError, match='listener failed'):
+            await agent.run('go')
+
+        assert len(seen) == 1
+        assert seen[0].usd == Decimal('1')
+
+    async def test_raising_event_listener_and_on_spend_preserves_first_error(self):
+        """When both a `SpendRecordedEvent` listener and `on_spend` raise, the listener error propagates."""
+        on_spend_called = False
+        hooks = Hooks[None]()
+
+        @hooks.on.event(SpendRecordedEvent)
+        async def fail_listener(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
+            raise RuntimeError('listener failed')
+
+        def fail_on_spend(snapshot: SpendSnapshot) -> None:
+            nonlocal on_spend_called
+            on_spend_called = True
+            raise RuntimeError('on_spend failed')
+
+        guard = SpendLimits[None](
+            budgets=[Budget(window='total')],
+            price=lambda response: Decimal('1'),
+            on_spend=fail_on_spend,
+        )
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[guard, hooks])
+
+        with pytest.raises(RuntimeError, match='listener failed'):
+            await agent.run('go')
+
+        assert on_spend_called is True
+
     async def test_raising_on_an_unpriceable_response(self):
         guard = SpendLimits(budgets=[Budget(window='total')], on_unpriced='raise')
 
