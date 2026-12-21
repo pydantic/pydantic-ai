@@ -98,7 +98,7 @@ class CompactStreamRenderer(StreamRenderer):
             measure_thinking=smooth,
             clock=clock,
             render_markdown=render_markdown,
-            is_background_handoff=is_background_handoff,
+            is_background_handoff=self._is_background_handoff,
         )
         self._compact_thinking_index: int | None = None
         self._steered_thinking: int | None = None
