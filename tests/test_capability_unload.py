@@ -41,6 +41,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     CompactionRequest,
     CompactionResult,
+    DeferLoading,
     ProcessHistory,
 )
 from pydantic_ai.capabilities.hooks import Hooks
@@ -1118,7 +1119,7 @@ class _Hooked(AbstractCapability[object]):
     """A deferred capability with a hook and a model setting, that records when its hook runs."""
 
     id: str | None = 'hooked'
-    defer_loading: bool = True
+    defer_loading: DeferLoading = True
     description: str | None = 'Hooked.'
     log: list[int] = field(default_factory=lambda: [])
 
@@ -1697,7 +1698,7 @@ class _SearchCapability(AbstractCapability[object]):
     """A deferred capability whose only contribution is a native tool."""
 
     id: str | None = 'search'
-    defer_loading: bool = True
+    defer_loading: DeferLoading = True
 
     def get_native_tools(self) -> list[WebSearchTool]:
         return [WebSearchTool()]
@@ -1789,7 +1790,7 @@ class _Credentialed(AbstractCapability[object]):
     """A deferred capability whose model settings carry a credential header."""
 
     id: str | None = 'credentialed'
-    defer_loading: bool = True
+    defer_loading: DeferLoading = True
     description: str | None = 'Credentialed.'
 
     def get_model_settings(self) -> ModelSettings:
@@ -2344,7 +2345,7 @@ async def test_unload_from_before_run_names_only_the_tools_the_model_was_given()
     @dataclass
     class Hiding(AbstractCapability[object]):
         id: str | None = 'hid'
-        defer_loading: bool = True
+        defer_loading: DeferLoading = True
         description: str | None = 'x'
 
         def get_toolset(self) -> FunctionToolset[object]:
@@ -2518,7 +2519,7 @@ class _Redacting(AbstractCapability[object]):
     metadata: dict[str, Any] | None = None
     """`refund_status`'s server-side metadata, which the model never sees."""
     id: str | None = 'refunds'
-    defer_loading: bool = True
+    defer_loading: DeferLoading = True
     description: str | None = 'Refund tools.'
 
     def get_toolset(self) -> FunctionToolset[object]:

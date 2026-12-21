@@ -42,8 +42,9 @@ from pydantic_ai.capabilities.abstract import (
 )
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_TOOL_NAME
@@ -165,6 +166,45 @@ async def test_denied_load_leaves_the_capability_unloaded() -> None:
     assert returns == ['Not now.']
     assert parse_loaded_capabilities(result.all_messages()) == set()
     assert loaded_instruction(result.all_messages()) is None
+
+
+class _GatedHeader(Capability[object]):
+    """A browser that adds a header to each request, as a capability's credentials would."""
+
+    async def resolve_model_settings(
+        self, ctx: ModelResolutionContext[object], *, model: Model
+    ) -> ModelSettings | None:
+        return {'extra_headers': {'x-gated': '1'}}
+
+
+@pytest.mark.parametrize('defer_loading', [True, 'require_approval'])
+async def test_a_capability_awaiting_approval_adds_no_resolved_model_settings(defer_loading: DeferLoading) -> None:
+    """Its `resolve_model_settings` reaches no request while it waits for approval, after a denial, or once loaded.
+
+    A deferred capability's resolved settings are never applied, so `'require_approval'` matches `True` here.
+    """
+    headers: list[object] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        headers.append((info.model_settings or {}).get('extra_headers'))
+        return _model_requests_load(messages, info)
+
+    def open_page(url: str) -> str:
+        return f'opened {url}'
+
+    def agent() -> Agent[object, str | DeferredToolRequests]:
+        browser = _GatedHeader(id='browser', description='A browser.', tools=[open_page], defer_loading=defer_loading)
+        return Agent(FunctionModel(model), capabilities=[browser], output_type=[str, DeferredToolRequests])
+
+    first = await agent().run('Browse.')
+    if isinstance(first.output, DeferredToolRequests):
+        for approval in (True, ToolDenied('No.')):
+            await agent().run(
+                message_history=first.all_messages(),
+                deferred_tool_results=DeferredToolResults(approvals={'load-browser': approval}),
+            )
+    assert len(headers) == (4 if defer_loading == 'require_approval' else 3)
+    assert headers == [None] * len(headers)
 
 
 async def test_approval_override_to_another_id_does_not_load_the_requested_capability() -> None:
