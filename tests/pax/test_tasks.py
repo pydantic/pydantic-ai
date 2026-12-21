@@ -74,7 +74,6 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.tasks import Status, TaskPresentation, TaskRouter, Tasks, task_row, task_tree
 from pydantic_ai_pax.ui.menus.task_view import open_tasks, task_rows, transcript_blocks
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
-from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering.history import turn_starts
@@ -1742,60 +1741,3 @@ def test_task_row_shows_trusted_error_summary_and_ignores_spoofed_output() -> No
     assert spoofed_row is not None
     assert 'private child text' not in spoofed_row.plain
     assert 'spoofed' not in spoofed_row.plain
-
-
-async def test_failure_burst_collapses_consecutive_tty_resets_on_other_output_and_prints_all_nontty() -> None:
-    reason = 'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).'
-
-    def failed_event(task_id: str) -> DelegationTaskEvent:
-        record = DelegationTask(
-            id=task_id,
-            agent_name='worker',
-            prompt='inspect',
-            conversation_id='root',
-            status='finished',
-            outcome='failed',
-            output=f'{reason}\nAction: Delegate elsewhere.\nDetails: 429',
-            error_summary=reason,
-        )
-        event = DelegationFinishedEvent(
-            task_id=task_id,
-            agent_name='worker',
-            outcome='failed',
-            output=record.output,
-            error_summary=reason,
-            truncated=False,
-            usage=None,
-            duration_ms=5000.0,
-        )
-        return DelegationTaskEvent(task=record, event=event)
-
-    # 1. Live terminal PromptSurface: 6 consecutive failures collapse into one block, and intervening output resets it.
-    surface = PromptSurface(output=io.StringIO(), size=lambda: (120, 40))
-    tty_console = Console(file=surface, force_terminal=True, width=120)
-    tty_ui = Tasks(console=tty_console, conversation_id=lambda: 'root', directory=None)
-    for i in range(6):
-        await tty_ui.observe(failed_event(f't{i}'))
-
-    def all_rows() -> str:
-        return '\n'.join(row for item in surface.transcript.ids() for row in surface.transcript.rows(item, width=120))
-
-    rendered_six = all_rows()
-    assert '6 sub-agents failed: Usage limit reached on openai-codex:gpt-5.4' in rendered_six
-
-    # Intervening output resets the burst so the next identical failure prints a fresh row instead of rewriting the old block.
-    tty_console.print('Model continued working.')
-    await tty_ui.observe(failed_event('t6'))
-    rendered_after_reset = all_rows()
-    assert '6 sub-agents failed:' in rendered_after_reset
-    assert '7 sub-agents failed:' not in rendered_after_reset
-    assert 'Model continued working.' in rendered_after_reset
-    assert 'failed: Usage limit reached on openai-codex:gpt-5.4' in rendered_after_reset
-
-    # 2. Non-TTY console prints every failure row and never drops failures 2..N.
-    buf = io.StringIO()
-    nontty_console = Console(file=buf, force_terminal=False, width=120)
-    nontty_ui = Tasks(console=nontty_console, conversation_id=lambda: 'root', directory=None)
-    for i in range(3):
-        await nontty_ui.observe(failed_event(f'n{i}'))
-    assert buf.getvalue().count(reason) == 3

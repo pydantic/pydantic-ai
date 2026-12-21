@@ -616,11 +616,6 @@ class TranscriptBuffer:
         """The id of the unfinished line, after every completed item."""
         return self._first + len(self._items)
 
-    @property
-    def has_pending(self) -> bool:
-        """Whether an unfinished line has been written since the last completed item."""
-        return bool(self._pending)
-
     def _append(self, item: _Item) -> None:
         self._items.append(item)
         self._count(_size(item))
