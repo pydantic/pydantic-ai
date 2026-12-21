@@ -612,18 +612,20 @@ def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
     ids=['assume-unchanged', 'skip-worktree', 'both'],
 )
 async def test_git_update_index_flags_do_not_hide_edits_from_any_scope(repo: Path, flags: tuple[str, ...]) -> None:
-    """Absent sparse-checkout paths, even under a folder now a file, keep `skip-worktree`; the real index is untouched."""
-    for folder in ('sub', 'gone'):
+    """Absent sparse paths keep `skip-worktree`, even under a file or a symlink loop; the real index is untouched."""
+    for folder in ('sub', 'gone', 'loop'):
         (repo / folder).mkdir()
         (repo / folder / 'nested.py').write_text('x = 1\n')
-    git(repo, 'add', 'sub/nested.py', 'gone/nested.py')
+    git(repo, 'add', 'sub/nested.py', 'gone/nested.py', 'loop/nested.py')
     git(repo, 'commit', '-q', '-m', 'add nested')
     git(repo, 'switch', '-q', '-c', 'feature')
-    git(repo, 'update-index', '--skip-worktree', 'b.py', 'gone/nested.py')
+    git(repo, 'update-index', '--skip-worktree', 'b.py', 'gone/nested.py', 'loop/nested.py')
     (repo / 'b.py').unlink()
     shutil.rmtree(repo / 'gone')
     (repo / 'gone').write_text('not a folder\n')
-    (repo / '.git' / 'info' / 'exclude').write_text('gone\n')
+    shutil.rmtree(repo / 'loop')
+    (repo / 'loop').symlink_to('loop')
+    (repo / '.git' / 'info' / 'exclude').write_text('gone\nloop\n')
 
     history = History()
     history.turn('edit via shell', at=datetime.now(UTC) - timedelta(seconds=5))

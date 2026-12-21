@@ -279,7 +279,7 @@ def _existing_paths(root: Path, paths: Sequence[bytes]) -> list[bytes]:
     for rel in paths:
         try:
             (root / os.fsdecode(rel)).lstat()
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError:  # Missing, under a file or a symlink loop: nothing there to diff.
             continue
         present.append(rel)
     return present
@@ -393,23 +393,17 @@ async def temp_index(
     With `clear_flags=True`, clears `assume-unchanged` and present `skip-worktree` bits on the copy
     before any `intent_to_add` pass so index flags cannot hide working-tree edits.
     """
-    paths = (
-        await git(
-            workspace,
-            'rev-parse',
-            '--git-path',
-            'index',
-            *(['--show-toplevel'] if clear_flags else []),
-            timeout=timeout,
-            isolated=isolated,
-        )
-    ).splitlines()
-    own = workspace / paths[0]
+    own = (
+        workspace
+        / (await git(workspace, 'rev-parse', '--git-path', 'index', timeout=timeout, isolated=isolated)).strip()
+    )
     async with temporary_directory() as folder:
         index = folder / 'index'
         times = await to_thread.run_sync(_copy_index, own, index)
         if clear_flags and times is not None:
-            root = Path(paths[1])
+            root = Path(
+                (await git(workspace, 'rev-parse', '--show-toplevel', timeout=timeout, isolated=isolated)).strip()
+            )
             _, assume_only, skip_only, both_flagged = await inspect_index(
                 root, index, timeout=timeout, isolated=isolated
             )
