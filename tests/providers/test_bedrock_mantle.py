@@ -214,7 +214,11 @@ def test_bedrock_converse_rejects_proprietary_openai() -> None:
         'openai.gpt-5.5',
     ):
         assert BedrockProvider.model_profile(model_name) == snapshot(
-            {'bedrock_supported_on_converse': False, 'supports_video_input': False}
+            {
+                'bedrock_supported_on_converse': False,
+                'supports_video_input': False,
+                'restricts_tool_name_characters': True,
+            }
         )
         with pytest.raises(UserError, match='BedrockMantleProvider'):
             infer_model(f'bedrock:{model_name}')
@@ -257,6 +261,7 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
             'default_cache_retention': timedelta(minutes=30),
             # Converse has no mid-conversation system role; GPT-6.1 Sol's `<system>` blocks are sealed.
             **({'needs_sealed_system_blocks': True} if base_name == 'gpt-6.1-sol' else {}),
+            'restricts_tool_name_characters': True,
         }
         model = BedrockConverseModel(f'us.openai.{base_name}', provider=BedrockProvider(region_name='us-west-2'))
         assert {
@@ -327,7 +332,7 @@ def test_bedrock_converse_gpt_5_6_inference_id_forms() -> None:
 
     # India normalization must still route unsupported proprietary models through the OpenAI profile gate.
     assert BedrockProvider.model_profile('in.openai.gpt-5.6-cyber') == snapshot(
-        {'bedrock_supported_on_converse': False, 'supports_video_input': False}
+        {'bedrock_supported_on_converse': False, 'supports_video_input': False, 'restricts_tool_name_characters': True}
     )
     with pytest.raises(UserError, match='BedrockMantleProvider'):
         BedrockConverseModel('in.openai.gpt-5.6-cyber', provider=BedrockProvider(region_name='ap-south-1'))
