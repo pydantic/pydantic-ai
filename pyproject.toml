@@ -421,6 +421,8 @@ include = [
     ".github/scripts/douwebot_opencode_result.py",
     ".github/scripts/test_douwebot_opencode_run.py",
     ".github/scripts/test_douwebot_opencode_result.py",
+    ".github/scripts/douwebot_secret_guard.py",
+    ".github/scripts/test_douwebot_secret_guard.py",
     ".github/scripts/category_classify_opencode.py",
 ]
 
@@ -538,6 +540,7 @@ quote-style = "single"
 ".github/scripts/test_douwebot_usage_limit.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_run.py" = ["D"]
 ".github/scripts/test_douwebot_opencode_result.py" = ["D"]
+".github/scripts/test_douwebot_secret_guard.py" = ["D"]
 ".github/scripts/test_triage_chain.py" = ["D"]
 "scripts/test_typecheck_changed.py" = ["D"]
 "scripts/test_check_complexity.py" = ["D"]
