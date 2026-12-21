@@ -1768,6 +1768,10 @@ POLICY: dict[type, Fields | Dropped] = {
                     ),
                 ),
             ),
+            '_private_tools': Keep(
+                'Only hides names from what a client is sent back: a client that lists a tool here hides it from its '
+                'own view, and the model and the server see the same tools either way.'
+            ),
             'tool_call_id': _CONVERSATION,
             'part_kind': _KIND,
         }
@@ -2129,7 +2133,9 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
             LoadCapabilityReturnPart('call-3', content={'message': 'Loaded.'}, timestamp=_T),
             RetryFeedbackPart('Fix it.', retry=RetryInfo('validation_error', attempt=2, max_retries=3), timestamp=_T),
             legacy_retry_prompt_part('Try again.', tool_name='look', tool_call_id='call-1', timestamp=_T),
-            ToolAvailabilityDeltaPart(tools_added=['look'], tools_removed=['old'], tool_call_id='call-2'),
+            ToolAvailabilityDeltaPart(
+                tools_added=['look'], tools_removed=['old'], _private_tools=['look'], tool_call_id='call-2'
+            ),
             CapabilityLoadDeltaPart(loaded=['skills'], tool_call_id='call-3'),
             ModelSettingsDeltaPart(settings={'thinking': 'high'}, top_level=True),
         ],

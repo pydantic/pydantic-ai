@@ -4134,6 +4134,16 @@ class ToolAvailabilityDeltaPart:
     empty, so histories recorded before it existed are unchanged.
     """
 
+    _private_tools: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: []
+    )
+    """The names in `tools_added` whose tools are `'private'`, which a client is never sent.
+
+    A reveal can name a tool before any call to it is stamped with its `ui_visibility`, so this keeps what the
+    tool's definition said where the history alone has to answer, as in a UI adapter's `dump_messages`. Left out of
+    the serialized part while empty.
+    """
+
     tool_call_id: str | None = None
     """The tool call associated with the change, if any."""
 

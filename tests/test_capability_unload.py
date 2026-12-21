@@ -2864,6 +2864,30 @@ async def test_a_revocation_a_compaction_records_again_fills_the_request_the_rec
     assert all(message.parts for message in messages)
 
 
+def test_a_compaction_keeps_a_lost_reveal_s_private_tools() -> None:
+    """A reveal compaction records again keeps which of its tools are `'private'`, so a dump still leaves them out.
+
+    Not a VCR test: it pins the record over a hand-built compacted history, which a recorded provider run can't be
+    made to produce.
+    """
+    prompt = ModelRequest(parts=[UserPromptPart('Again?')])
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Open up.')]),
+        ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['secret', 'gadget'], _private_tools=['secret'])]),
+        make_text_response('opened'),
+        prompt,
+    ]
+    summary = ModelRequest(parts=[CompactionPart(content='Summary.')])
+
+    kept = keep_loaded_state(original, [summary, prompt], kept_from=1, deferred_ids=None)
+
+    assert [message.parts for message in kept] == [
+        summary.parts,
+        [ToolAvailabilityDeltaPart(tools_added=['secret', 'gadget'], _private_tools=['secret'])],
+        prompt.parts,
+    ]
+
+
 def test_a_compaction_that_keeps_the_load_gets_the_revocation_back_after_it() -> None:
     """Compaction records a lost revocation after the last load of the capability it kept, not ahead of it.
 
