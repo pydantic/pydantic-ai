@@ -6547,6 +6547,8 @@ async def test_run_stream_captured_history_includes_output_tool_return_when_cons
 
     assert len(captured) == len(streamed_messages)
     assert captured[-1] == streamed_messages[-1]
+    assert isinstance(captured[-2], ModelResponse) and captured[-2].state == 'interrupted'
+    assert isinstance(streamed_messages[-2], ModelResponse) and streamed_messages[-2].state == 'complete'
     last_part = captured[-1].parts[0]
     assert isinstance(last_part, ToolReturnPart)
     assert last_part.content == 'Final result processed.'
@@ -6590,6 +6592,59 @@ async def test_run_stream_captured_history_includes_output_tool_return_when_cons
     assert continued.output == Out(x=1)
     sent_parts = [part for message in seen_by_model for part in message.parts]
     assert any(isinstance(part, ToolReturnPart) and part.content == 'Final result processed.' for part in sent_parts)
+
+
+async def test_run_stream_after_model_request_retry_keeps_tool_return_paired():
+    """A `ModelRetry` rejecting the streamed response cannot leave a tool return without its tool call."""
+
+    class Out(BaseModel):
+        x: int
+
+    hooks = Hooks()
+
+    @hooks.on.after_model_request
+    async def reject_response(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        raise ModelRetry('Response was bad, please try again')
+
+    agent = Agent(TestModel(), output_type=Out, capabilities=[hooks])
+
+    with (
+        capture_run_messages() as captured,
+        pytest.raises(UnexpectedModelBehavior, match=r'retries are not supported in `run_stream\(\)`'),
+    ):
+        async with agent.run_stream('hi') as result:
+            await result.get_output()
+
+    called = {
+        part.tool_call_id for message in captured if isinstance(message, ModelResponse) for part in message.tool_calls
+    }
+    returned = {part.tool_call_id for message in captured for part in message.parts if isinstance(part, ToolReturnPart)}
+    assert returned and returned <= called
+
+
+async def test_run_stream_hook_error_after_streamed_response_leaves_no_orphan_tool_return():
+    """A model request hook error before the streamed response is committed leaves no orphan tool return in the captured history."""
+
+    class Out(BaseModel):
+        x: int
+
+    hooks = Hooks()
+
+    @hooks.on.after_model_request
+    async def fail_response(
+        ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        raise RuntimeError('hook boom')
+
+    agent = Agent(TestModel(), output_type=Out, capabilities=[hooks])
+
+    with capture_run_messages() as captured, pytest.raises(RuntimeError, match='hook boom'):
+        async with agent.run_stream('hi') as result:
+            await result.get_output()
+
+    assert not any(isinstance(part, ToolReturnPart) for message in captured for part in message.parts)
 
 
 async def test_event_stream_handler_propagates_tool_error():

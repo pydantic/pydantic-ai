@@ -2460,9 +2460,23 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Append the requests built from a streamed run's processed tool calls to the run's live history.
 
-        Kept out of `run_stream` to stay under the cognitive complexity limit.
+        A request whose tool returns answer no tool call in the history is skipped, so a response a model
+        request hook kept from being committed leaves no orphan return behind. Kept out of `run_stream` to
+        stay under the cognitive complexity limit.
         """
-        if final_requests:
+        returned = {
+            part.tool_call_id
+            for request in final_requests
+            for part in request.parts
+            if isinstance(part, _messages.ToolReturnPart)
+        }
+        called = {
+            call.tool_call_id
+            for message in state.message_history
+            if isinstance(message, _messages.ModelResponse)
+            for call in message.tool_calls
+        }
+        if final_requests and not returned - called:
             state.appended_messages.append(state.message_history, *final_requests)
 
     def _retried_after_streaming(self, node: _agent_graph.AgentNode[Any, Any]) -> bool:
