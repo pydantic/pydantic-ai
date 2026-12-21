@@ -337,7 +337,7 @@ class TestSubAgentsTaskControl:
         def reports(messages: Sequence[ModelMessage]) -> list[str]:
             return [report for report in task_texts(messages) if 'slow result' in report]
 
-        def agent(*capabilities: AbstractCapability[Any]) -> Agent[None, str]:
+        def agent(*capabilities: AbstractCapability[object]) -> Agent[None, str]:
             return Agent(
                 scripted(call('delegate_task', agent_name='researcher', task='Slow.', background=True), text('Ok.')),
                 capabilities=[
@@ -360,6 +360,19 @@ class TestSubAgentsTaskControl:
                         with pytest.raises(RuntimeError, match='request preparation failed'):
                             await agent(FailRequest()).run('Next.', conversation_id='session')
                     assert len(reports(messages)) == 1
+                    assert not record.delivered
+
+                    # A report of the task's earlier generation, as a resumed task's history holds, or of a task this
+                    # owner doesn't know, isn't the report the owner holds.
+                    held = next(
+                        part
+                        for message in messages
+                        if isinstance(message, ModelRequest)
+                        for part in message.parts
+                        if isinstance(part, TaskOutputPart)
+                    )
+                    stale = replace(held, generation=held.generation - 1)
+                    await owner.held_in_history([ModelRequest(parts=[stale, replace(held, task_id='unknown')])])
                     assert not record.delivered
 
                     result = await agent().run(None, message_history=list(messages), conversation_id='session')
