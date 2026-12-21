@@ -23,6 +23,7 @@ from pydantic_ai._enqueue import (
     says_the_same,
     snapshot_messages,
 )
+from pydantic_ai._held_edit import HeldEdit, held_edit
 from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -1502,12 +1503,12 @@ def _make_run_wrap(
 ) -> Callable[[], Awaitable[AgentRunResult[Any]]]:
     async def wrapped() -> AgentRunResult[Any]:
         cap_ctx = _ctx_for_cap(cap, ctx)
-        with _run_hook_held('wrap_run', cap, cap_ctx) as history:
-            if history is None:
+        with _run_hook_held('wrap_run', cap, cap_ctx) as edit:
+            if edit is None:
                 return await cap.wrap_run(cap_ctx, handler=inner)
 
             async def handler() -> AgentRunResult[Any]:
-                with history.handing_on_the_run():
+                with edit.handing_on_the_run():
                     return await inner()
 
             return await cap.wrap_run(cap_ctx, handler=handler)
@@ -1671,14 +1672,14 @@ def _make_node_run_wrap(
         node: _agent_graph.AgentNode[AgentDepsT, Any],
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         cap_ctx = _ctx_for_cap(cap, ctx)
-        with _run_hook_held('wrap_node_run', cap, cap_ctx) as history:
-            if history is None:
+        with _run_hook_held('wrap_node_run', cap, cap_ctx) as edit:
+            if edit is None:
                 return await cap.wrap_node_run(cap_ctx, node=node, handler=inner)
 
             async def handler(
                 node: _agent_graph.AgentNode[AgentDepsT, Any],
             ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
-                with history.handing_on():
+                with edit.handing_on():
                     return await inner(node)
 
             return await cap.wrap_node_run(cap_ctx, node=node, handler=handler)
@@ -2077,9 +2078,6 @@ class _RunHistory:
     snapshot: MessagesSnapshot
     # The capability that runs the hook, and its ceiling.
     held: tuple[str, Authority]
-    # Set once `wrap_run`'s handler returns: its `ctx.messages` is then the history the run started from, which the run
-    # has replaced, so nothing appended there is stored or held.
-    closed: bool = False
 
     @classmethod
     def of(
@@ -2110,8 +2108,6 @@ class _RunHistory:
 
         Those are held already, as the request's.
         """
-        if self.closed:
-            return
         in_checked = {id(message) for message in checked}
         hold_added_messages(
             [message for message in self.history if id(message) not in in_checked], self.snapshot, *self.held
@@ -2120,28 +2116,6 @@ class _RunHistory:
     def snapshot_again(self) -> None:
         """Take the history as it stands now, so what a handler added to it isn't taken for the hook's."""
         self.snapshot = snapshot_messages(self.history)
-
-    @contextmanager
-    def handing_on(self) -> Generator[None]:
-        """Around a wrap hook's handler: hold what the hook added before calling it, and not what the handler added."""
-        self.hold_added()
-        try:
-            yield
-        finally:
-            self.snapshot_again()
-
-    @contextmanager
-    def handing_on_the_run(self) -> Generator[None]:
-        """Around `wrap_run`'s handler: hold what the hook added before calling it, and nothing after it returns.
-
-        By then the hook's `ctx.messages` is the history the run started from, which the run has replaced, as at
-        `after_run`: a message added to it isn't stored or sent.
-        """
-        self.hold_added()
-        try:
-            yield
-        finally:
-            self.closed = True
 
 
 def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMessage]) -> bool:
@@ -2152,28 +2126,19 @@ def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMes
 @contextmanager
 def _run_hook_held(
     hook: _RunHook, capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT]
-) -> Generator[_RunHistory | None]:
+) -> Generator[HeldEdit | None]:
     """Around `capability`'s run or node `hook`: hold what it adds to the run's history when it's below `'operator'`.
 
     `ctx.messages` is the history list itself, so what the hook appends there is stored with the run and sent from then
     on. The whole history is compared, as for the model request hooks: these hooks run between the run's steps, where
-    the framework adds nothing to it but in a wrap hook's handler, which `_RunHistory.handing_on` leaves out. A tool
+    the framework adds nothing to it but in a wrap hook's handler, which `HeldEdit.handing_on` leaves out. A tool
     call `BackgroundTools` keeps running meanwhile hands its result to `ctx.enqueue`, which the run adds to the history
     itself; only a tool hook in that call that appends to `ctx.messages` would have its message taken for this hook's.
-    Yields the history, for the handler, or `None` when nothing is held.
+    Yields the edit, for the handler, or `None` when nothing is held.
     """
     held = _held_to_ceiling(cap_ctx, hook)
-    if held is None or not _overrides_hook(capability, hook):
-        yield None
-        return
-    history = _RunHistory.of(cap_ctx, held)
-    try:
-        yield history
-    except Exception:
-        # The run can recover from the error, and one driven by `iter` keeps the history the hook appended to.
-        history.hold_added()
-        raise
-    history.hold_added()
+    with held_edit(cap_ctx, held if held is not None and _overrides_hook(capability, hook) else None) as edit:
+        yield edit
 
 
 def _overrides_hook(capability: AbstractCapability[Any], hook: _HeldHook) -> bool:
