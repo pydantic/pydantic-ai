@@ -32,7 +32,6 @@ from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
     LocalPeerInbox,
-    PeerBusyError,
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -80,7 +79,6 @@ def _make_network(
     *,
     allow_discover: Callable[[str, str], bool] | None = None,
     allow_send: Callable[[str, str], bool] | None = None,
-    reject_busy: bool = False,
     lease_ttl: float | None = None,
     max_pending: int = 50,
     max_message_bytes: int = 16_384,
@@ -89,7 +87,6 @@ def _make_network(
         return InMemoryPeerNetwork(
             allow_discover=allow_discover,
             allow_send=allow_send,
-            reject_busy=reject_busy,
             lease_ttl=lease_ttl,
             max_pending=max_pending,
             max_message_bytes=max_message_bytes,
@@ -98,7 +95,6 @@ def _make_network(
         tmp_path / 'peers.sqlite',
         allow_discover=allow_discover,
         allow_send=allow_send,
-        reject_busy=reject_busy,
         lease_ttl=lease_ttl,
         max_pending=max_pending,
         max_message_bytes=max_message_bytes,
@@ -111,10 +107,8 @@ class TestPeerNetworkConformance:
 
     async def test_keyed_take_replay_including_after_ack_and_empty_batch(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
-        assert isinstance(net, PeerNetwork)
         await net.register('bob')
         ep = net.endpoint('bob')
-        assert isinstance(ep, PeerEndpoint)
 
         # Empty batch is recorded and replayed deterministically even if a message arrives later
         empty1 = await ep.take('R1', key='1:before')
@@ -125,16 +119,17 @@ class TestPeerNetworkConformance:
         empty2 = await ep.take('R1', key='1:before')
         assert list(empty2.messages) == []
 
-        # Next read key picks up A; replaying that read key returns A even AFTER acknowledging A
+        # Next read key picks up A; replaying that read key before ack returns A cleanly
         batch1 = await ep.take('R1', key='2:after')
         assert [m.text for m in batch1.messages] == ['A']
         await net.deliver(sender=PeerSender(id='alice', handle='alice'), recipient='bob', text='B', key='k2')
         batch1_replay = await ep.take('R1', key='2:after')
         assert [m.text for m in batch1_replay.messages] == ['A']
 
+        # After acknowledging A, no plaintext body of A is retained in batches
         await ep.acknowledge('R1', [m.id for m in batch1.messages], claim_token=batch1.claim_token)
         batch1_post_ack_replay = await ep.take('R1', key='2:after')
-        assert [m.text for m in batch1_post_ack_replay.messages] == ['A']
+        assert list(batch1_post_ack_replay.messages) == []
 
         batch2 = await ep.take('R1', key='3:before')
         assert [m.text for m in batch2.messages] == ['B']
@@ -226,11 +221,14 @@ class TestPeerNetworkConformance:
         assert p.waiting_for == 'approval'
         assert p.status_since == now
 
-        # Update handle collision rejected; valid handle rename works; unknown address raises LookupError
+        # Update handle collision rejected; valid handle rename & host-reported status='running' work
         with pytest.raises(UserError, match='already in use'):
             await net.update('alice', handle='bob')
-        await net.update('alice', handle='alice2', status='idle', status_since=None)
-        assert (await net.endpoint('bob').peers())[0].handle == 'alice2'
+        await net.update('alice', handle='alice2', status='running', status_since=None)
+        alice_view = (await net.endpoint('bob').peers())[0]
+        assert alice_view.handle == 'alice2' and alice_view.status == 'running'
+        await net.update('alice', status='idle')
+        assert (await net.endpoint('bob').peers())[0].status == 'idle'
         with pytest.raises(LookupError):
             await net.update('missing', title='x')
 
@@ -419,6 +417,7 @@ class TestPeerNetworkConformance:
         seen_per_turn: list[list[str]] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            # Core lowers `PeerMessagePart` into rendered `UserPromptPart` frames before passing messages to models.
             joined = '\n'.join(
                 str(p.content)
                 for m in messages
@@ -528,15 +527,15 @@ class TestPeerNetworkConformance:
         assert await net.pending('bob') == []
 
     async def test_backpressure_oversized_accepting_and_busy(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path, reject_busy=True, max_pending=2, max_message_bytes=10)
-        d_over = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='0123456789!', key='k0')
-        assert d_over.status == 'refused' and d_over.reason == 'too long'
-
-        await net.set_accepting('bob', False)
+        net = _make_network(kind, tmp_path, max_pending=2, max_message_bytes=10)
+        await net.register('bob', accepting=False)
         d_off = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='hi', key='k1')
         assert d_off.status == 'refused' and d_off.reason == 'does not accept messages'
 
-        await net.set_accepting('bob', True)
+        await net.update('bob', accepting=True)
+        d_over = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='0123456789!', key='k0')
+        assert d_over.status == 'refused' and d_over.reason == 'too long'
+
         d1 = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', key='k1')
         d1_dup = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', key='k1')
         d2 = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='2', key='k2')
@@ -547,24 +546,15 @@ class TestPeerNetworkConformance:
 
         ep = net.endpoint('bob')
         b1 = await ep.take('R1', key='1')
-        with pytest.raises(PeerBusyError):
-            await ep.take('R2', key='1')
+        # A concurrent run sees an empty batch while R1 holds the claim.
+        contender = await ep.take('R2', key='1')
+        assert list(contender.messages) == [] and contender.claim_token is None
         await ep.acknowledge('R1', [], claim_token=b1.claim_token)
         await ep.acknowledge('R1', [m.id for m in b1.messages], claim_token=b1.claim_token)
-        # Re-delivering an already-acknowledged key returns delivered without re-inserting
+        # Re-delivering an already-acknowledged key returns delivered without re-inserting.
         d1_late = await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='1', key='k1')
         assert d1_late.status == 'delivered'
         await ep.release('R1', claim_token=b1.claim_token)
-
-        # With reject_busy=False (default), a concurrent run sees an empty batch instead of raising
-        quiet_net = _make_network(kind, tmp_path / 'quiet', reject_busy=False)
-        await quiet_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', key='k1')
-        qep = quiet_net.endpoint('bob')
-        held = await qep.take('R1', key='1')
-        assert [m.text for m in held.messages] == ['held']
-        contender = await qep.take('R2', key='1')
-        assert list(contender.messages) == [] and contender.claim_token is None
-        await qep.release('R1', claim_token=held.claim_token)
 
     async def test_send_and_list_peers_over_network(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
@@ -600,6 +590,25 @@ class TestPeerNetworkConformance:
         res = await bob.run('check')
         assert _peer_texts(res.all_messages()) == ['alice:ready']
 
+    async def test_run_stream_acknowledges_final_turn_messages(self, kind: str, tmp_path: Path) -> None:
+        net = _make_network(kind, tmp_path)
+        await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='stream-msg', key='k1')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'streamed-ok'
+
+        agent = Agent(
+            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')]), stream_function=stream),
+            name='bob',
+            capabilities=[Peers(net, tools=False)],
+        )
+        async with agent.run_stream('go') as streamed:
+            output = await streamed.get_output()
+        assert output == 'streamed-ok'
+        assert _peer_texts(streamed.all_messages()) == ['a:stream-msg']
+        # Streamed final turn MUST acknowledge delivered messages so the next run does not repeat them.
+        assert await net.pending('bob') == []
+
 
 async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -629,20 +638,25 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
 
-    # Verify acknowledged message bodies are scrubbed on disk
+    # Verify acknowledged message bodies are scrubbed across BOTH peer_messages AND peer_take_batches BEFORE release
     await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='alice', text='TOP_SECRET_BODY', key='k1')
     ep = net.endpoint('alice')
     batch = await ep.take('R1', key='1')
     await ep.acknowledge('R1', [m.id for m in batch.messages], claim_token=batch.claim_token)
-    await ep.release('R1', claim_token=batch.claim_token)
 
-    def _read_scrubbed() -> str:
+    def _read_scrubbed_before_release() -> tuple[str, str]:
         with net._open_conn() as conn:  # pyright: ignore[reportPrivateUsage]
-            row = conn.execute('SELECT text FROM peer_messages WHERE recipient = ?', ('alice',)).fetchone()
-            assert row is not None
-            return str(row['text'])
+            msg_row = conn.execute('SELECT text FROM peer_messages WHERE recipient = ?', ('alice',)).fetchone()
+            batch_row = conn.execute(
+                'SELECT message_ids_json FROM peer_take_batches WHERE recipient = ?', ('alice',)
+            ).fetchone()
+            assert msg_row is not None and batch_row is not None
+            return str(msg_row['text']), str(batch_row['message_ids_json'])
 
-    assert await anyio.to_thread.run_sync(_read_scrubbed) == ''
+    msg_text, batch_payload = await anyio.to_thread.run_sync(_read_scrubbed_before_release)
+    assert msg_text == ''
+    assert 'TOP_SECRET_BODY' not in batch_payload
+    await ep.release('R1', claim_token=batch.claim_token)
 
     # Sidecar chmod on a path without -wal/-shm, and with a symlink sidecar, are safe no-ops
     from pydantic_ai_harness.peers._sqlite import _chmod_sidecars  # pyright: ignore[reportPrivateUsage]
@@ -746,6 +760,8 @@ async def test_peers_validation_errors_and_ambiguous_handle(tmp_path: Path) -> N
             capabilities=[Peers(pre_net, inbox=LocalPeerInbox())],  # pyright: ignore[reportDeprecated]
         )
 
+
+async def test_ambiguous_handle_tokenless_endpoint_and_cancel_safety() -> None:
     # Ambiguous handle in a custom PeerNetwork triggers ModelRetry asking for id
     class _AmbiguousEndpoint:
         async def peers(self) -> list[PeerInfo]:
@@ -793,3 +809,60 @@ async def test_peers_validation_errors_and_ambiguous_handle(tmp_path: Path) -> N
         for part in msg.parts
         if isinstance(part, ToolReturnPart)
     )
+
+
+async def test_tokenless_endpoint_and_cancel_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Tokenless custom PeerEndpoint (claim_token=None) still tracks read lifecycle and releases on run end
+    released: list[tuple[str, str | None]] = []
+    take_keys: list[str] = []
+
+    class _TokenlessEndpoint:
+        async def peers(self) -> list[PeerInfo]:  # pragma: no cover
+            return []
+
+        async def send(
+            self, recipient: str, text: str, *, key: str, reply_to: str | None = None
+        ) -> PeerDelivery:  # pragma: no cover
+            raise AssertionError
+
+        async def take(self, run_id: str, *, key: str, limit: int | None = None):
+            from pydantic_ai_harness.peers import PeerTakeResult
+
+            take_keys.append(key)
+            return PeerTakeResult(messages=(), claim_token=None)
+
+        async def acknowledge(
+            self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None
+        ) -> None:  # pragma: no cover
+            pass
+
+        async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
+            released.append((run_id, claim_token))
+
+    def _tokenless_ep(ctx: RunContext[None]) -> PeerEndpoint:
+        return _TokenlessEndpoint()
+
+    tokenless_agent = Agent(
+        FunctionModel(
+            lambda m, i: ModelResponse(parts=[TextPart('ok')]),
+            stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
+        ),
+        deps_type=type(None),
+        capabilities=[Peers(_tokenless_ep, tools=False)],
+    )
+    await tokenless_agent.run('hi', run_id='run-tokenless')
+    assert len(take_keys) == 2  # both before_model_request and after_node_run executed
+    assert released == [('run-tokenless', None)]
+
+    # Cancelling InMemoryPeerNetwork._take during await does not leak owner_run_id
+    cancel_net = InMemoryPeerNetwork()
+    await cancel_net.register('bob')
+    member = cancel_net._members['bob']  # pyright: ignore[reportPrivateUsage]
+
+    async def _cancelling_pending() -> list[object]:
+        raise asyncio.CancelledError('cancelled during pending read')
+
+    monkeypatch.setattr(member.inbox, 'pending', _cancelling_pending)
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_net.endpoint('bob').take('R-cancel', key='1')
+    assert member.owner_run_id is None

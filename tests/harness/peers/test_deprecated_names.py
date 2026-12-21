@@ -13,12 +13,7 @@ from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
     LocalPeerInbox,
-    PeerBusyError,
-    PeerEndpoint,
-    PeerNetwork,
     Peers,
-    PeerTakeResult,
-    SQLitePeerNetwork,
 )
 
 
@@ -49,11 +44,3 @@ async def test_deprecated_handle_and_inbox_kwargs_on_network_warn() -> None:
 
     with pytest.raises(UserError, match='not both'):
         Peers(network, address='a', handle='b')
-
-
-def test_new_public_exports() -> None:
-    assert PeerNetwork is not None
-    assert PeerEndpoint is not None
-    assert PeerTakeResult is not None
-    assert PeerBusyError is not None
-    assert SQLitePeerNetwork is not None

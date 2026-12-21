@@ -113,7 +113,7 @@ async def test_peers_records_durable_operations_and_guards_suspension(tmp_path: 
 
 
 async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_error_releases() -> None:
-    net = InMemoryPeerNetwork(reject_busy=True)
+    net = InMemoryPeerNetwork()
     await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', key='k1')
 
     def suspend_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

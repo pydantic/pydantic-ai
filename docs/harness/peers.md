@@ -97,7 +97,7 @@ network = SQLitePeerNetwork('/path/to/private/peers.sqlite')
 worker = Agent('{{ anthropic:large }}', name='worker', capabilities=[Peers(network)])
 ```
 
-Both [InMemoryPeerNetwork][pydantic_ai_harness.peers.InMemoryPeerNetwork] and [SQLitePeerNetwork][pydantic_ai_harness.peers.SQLitePeerNetwork] share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata and status updates), `unregister(...)`, `set_accepting(...)`, `deliver(...)`, `pending(...)`, and `clear(...)`. Both also accept `allow_discover` and `allow_send` callbacks, `lease_ttl`, and `reject_busy=True` to raise [PeerBusyError][pydantic_ai_harness.peers.PeerBusyError] on concurrent claims instead of returning an empty batch.
+Both [InMemoryPeerNetwork][pydantic_ai_harness.peers.InMemoryPeerNetwork] and [SQLitePeerNetwork][pydantic_ai_harness.peers.SQLitePeerNetwork] share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata, status, and `accepting` updates), `unregister(...)`, `deliver(...)`, `pending(...)`, and `clear(...)`. Both also accept `allow_discover` and `allow_send` callbacks and `lease_ttl`.
 
 For multi-worker servers across machines (such as a Postgres-backed service), implement [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork] and [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint]:
 
@@ -167,8 +167,6 @@ Unlike [Sub-agents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does
 ::: pydantic_ai_harness.peers.PeerEndpoint
 
 ::: pydantic_ai_harness.peers.PeerTakeResult
-
-::: pydantic_ai_harness.peers.PeerBusyError
 
 ::: pydantic_ai_harness.peers.InMemoryPeerNetwork
 

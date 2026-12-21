@@ -91,7 +91,7 @@ network = SQLitePeerNetwork('/path/to/private/peers.sqlite')
 worker = Agent('anthropic:claude-opus-5-5', name='worker', capabilities=[Peers(network)])
 ```
 
-Both `InMemoryPeerNetwork` and `SQLitePeerNetwork` share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata and status updates), `unregister(...)`, `set_accepting(...)`, `deliver(...)`, `pending(...)`, and `clear(...)`. Both also accept `allow_discover` and `allow_send` callbacks, `lease_ttl`, and `reject_busy=True` to raise `PeerBusyError` on concurrent claims instead of returning an empty batch.
+Both `InMemoryPeerNetwork` and `SQLitePeerNetwork` share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata, status, and `accepting` updates), `unregister(...)`, `deliver(...)`, `pending(...)`, and `clear(...)`. Both also accept `allow_discover` and `allow_send` callbacks and `lease_ttl`.
 
 For multi-worker servers across machines (such as a Postgres-backed service), implement `PeerNetwork` and `PeerEndpoint`:
 

@@ -9,7 +9,6 @@ from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
     DeliveryStatus,
-    PeerBusyError,
     PeerConnection,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
     PeerEndpoint,
@@ -28,7 +27,6 @@ __all__ = [
     'DeliveryStatus',
     'InMemoryPeerNetwork',
     'LocalPeerInbox',
-    'PeerBusyError',
     'PeerConnection',
     'PeerDelivery',
     'PeerEndpoint',

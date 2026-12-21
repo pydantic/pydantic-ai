@@ -275,43 +275,46 @@ class Peers(AbstractCapability[AgentDepsT]):
             raise UserError('Pass `address=...`, not both `address=` and deprecated `handle=`.')
 
         is_network = isinstance(self.network, PeerNetwork) and not hasattr(self.network, 'peers')
-        is_factory = callable(self.network) and not is_network
+        if callable(self.network) and not is_network:
+            self._init_factory()
+        elif is_network:
+            self._init_network()
+        else:
+            self._init_legacy()
 
-        if is_factory:
-            if self.address is not None or self.handle is not None or self.inbox is not None:
-                raise UserError(
-                    'An endpoint factory already resolves the endpoint from `RunContext`; '
-                    'do not also pass `address=`, `handle=`, or `inbox=`.'
-                )
-            self._endpoint_factory = self.network  # type: ignore[assignment]
-            self._resolved_network = None
-            self._legacy_connection = False
-            return
+    def _init_factory(self) -> None:
+        if self.address is not None or self.handle is not None or self.inbox is not None:
+            raise UserError(
+                'An endpoint factory already resolves the endpoint from `RunContext`; '
+                'do not also pass `address=`, `handle=`, or `inbox=`.'
+            )
+        self._endpoint_factory = self.network  # type: ignore[assignment]
+        self._resolved_network = None
+        self._legacy_connection = False
 
-        if is_network:
-            if self.handle is not None:
-                warnings.warn(
-                    '`Peers(handle=...)` is deprecated; use `Peers(network, address=...)` instead. '
-                    'It will be removed in V1.',
-                    category=HarnessDeprecationWarning,
-                    stacklevel=3,
-                )
-                self.address = self.handle
-                self.handle = None
-            if self.inbox is not None and not isinstance(self.network, InMemoryPeerNetwork):
-                raise UserError('`inbox=` cannot be passed with a `PeerNetwork`; the network owns each address inbox.')
-            if self.inbox is not None:
-                warnings.warn(
-                    '`Peers(network, inbox=...)` is deprecated; use a `PeerNetwork` implementation '
-                    '(such as `SQLitePeerNetwork`) directly. It will be removed in V1.',
-                    category=HarnessDeprecationWarning,
-                    stacklevel=3,
-                )
-            self._resolved_network = self.network  # type: ignore[assignment]
-            self._legacy_connection = False
-            return
+    def _init_network(self) -> None:
+        if self.handle is not None:
+            warnings.warn(
+                '`Peers(handle=...)` is deprecated; use `Peers(network, address=...)` instead. '
+                'It will be removed in V1.',
+                category=HarnessDeprecationWarning,
+                stacklevel=4,
+            )
+            self.address = self.handle
+            self.handle = None
+        if self.inbox is not None and not isinstance(self.network, InMemoryPeerNetwork):
+            raise UserError('`inbox=` cannot be passed with a `PeerNetwork`; the network owns each address inbox.')
+        if self.inbox is not None:
+            warnings.warn(
+                '`Peers(network, inbox=...)` is deprecated; use a `PeerNetwork` implementation '
+                '(such as `SQLitePeerNetwork`) directly. It will be removed in V1.',
+                category=HarnessDeprecationWarning,
+                stacklevel=4,
+            )
+        self._resolved_network = self.network  # type: ignore[assignment]
+        self._legacy_connection = False
 
-        # Deprecated PeerConnection path
+    def _init_legacy(self) -> None:
         if self.handle is not None:
             raise UserError('`Peers(handle=...)` names a network member; a host `PeerConnection` has its own.')
         if self.address is not None:
@@ -327,7 +330,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             'implementing `endpoint(address) -> PeerEndpoint` (or an endpoint factory) instead. '
             'It will be removed in V1.',
             category=HarnessDeprecationWarning,
-            stacklevel=3,
+            stacklevel=4,
         )
         self._resolved_network = _LegacyAdapterNetwork(self.network, self.inbox)  # type: ignore[arg-type]
         self._legacy_connection = True
@@ -478,10 +481,22 @@ class Peers(AbstractCapability[AgentDepsT]):
         endpoint = self._get_endpoint(ctx, address)
         await endpoint.release(run_id, claim_token=claim_token)
 
+    async def _flush_pending_ack(self, ctx: RunContext[AgentDepsT]) -> None:
+        state = self._read_state(ctx)
+        if state.pending_ack and ctx.run_id is not None:
+            address = self._resolve_address(ctx)
+            to_ack = list(state.pending_ack)
+            state.pending_ack.clear()
+            await self._acknowledge_batch(ctx, address, ctx.run_id, to_ack, state.claim_token)
+
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         run_exc: BaseException | None = None
         try:
-            return await handler()
+            result = await handler()
+            # Flush any remaining pending acknowledgements on clean completion (covers `agent.run_stream()`,
+            # whose final streamed `ModelRequestNode` finishes via `SetFinalResult` rather than `after_node_run`).
+            await self._flush_pending_ack(ctx)
+            return result
         except BaseException as exc:
             run_exc = exc
             raise
@@ -526,14 +541,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         result: AgentNode[AgentDepsT] | End[Any],
     ) -> AgentNode[AgentDepsT] | End[Any]:
         if isinstance(node, ModelRequestNode):
-            assert ctx.run_id is not None
-            state = self._read_state(ctx)
             # Every capability's `after_model_request` has accepted this response, so ack messages it saw.
-            if state.pending_ack:
-                address = self._resolve_address(ctx)
-                to_ack = list(state.pending_ack)
-                state.pending_ack.clear()
-                await self._acknowledge_batch(ctx, address, ctx.run_id, to_ack, state.claim_token)
+            await self._flush_pending_ack(ctx)
         elif (
             isinstance(node, CallToolsNode)
             and isinstance(result, End)
@@ -560,8 +569,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         state.read_seq += 1
         read_key = f'{state.read_seq}:{phase}:{ctx.run_step}:{attempt}'
         batch = await self._take_batch(ctx, address, ctx.run_id, read_key, limit)
-        if batch.claim_token is not None or self._legacy_connection:
-            state.reading = True
+        # Track read lifecycle independently of optional fencing tokens so tokenless endpoints still release cleanly.
+        state.reading = True
         if batch.claim_token is not None:
             state.claim_token = batch.claim_token
         for message in batch.messages:
@@ -620,6 +629,18 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
         summary = f'{peer.handle} [{peer.id}] {status} ({peer.pending} pending; {receiving})'
         return ' '.join(part for part in (summary, peer.title, peer.workspace, peer.branch) if part)
 
+    @staticmethod
+    def _resolve_recipient(peers: Sequence[PeerInfo], to: str) -> PeerInfo:
+        recipient = next((peer for peer in peers if to == peer.id), None)
+        if recipient is not None:
+            return recipient
+        handle_matches = [peer for peer in peers if to == peer.handle]
+        if len(handle_matches) > 1:
+            raise ModelRetry(f'Multiple peers share handle {to!r}. Call `list_peers` and address by id.')
+        if not handle_matches:
+            raise ModelRetry(f'No peer {to!r}. Call `list_peers` for current names.')
+        return handle_matches[0]
+
     async def send_message(self, ctx: RunContext[AgentDepsT], to: str, text: str, reply_to: str | None = None) -> str:
         """Send a message to a peer by handle or id; the peer reads it at its next model request.
 
@@ -633,14 +654,7 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
         send_state = capability._send_state(ctx)  # pyright: ignore[reportPrivateUsage]
         address = capability._resolve_address(ctx)  # pyright: ignore[reportPrivateUsage]
         peers = await capability._list_peers(ctx, address)  # pyright: ignore[reportPrivateUsage]
-        recipient = next((peer for peer in peers if to == peer.id), None)
-        if recipient is None:
-            handle_matches = [peer for peer in peers if to == peer.handle]
-            if len(handle_matches) > 1:
-                raise ModelRetry(f'Multiple peers share handle {to!r}. Call `list_peers` and address by id.')
-            recipient = handle_matches[0] if handle_matches else None
-        if recipient is None:
-            raise ModelRetry(f'No peer {to!r}. Call `list_peers` for current names.')
+        recipient = self._resolve_recipient(peers, to)
         identity = (recipient.id, text)
         if identity in send_state.sent:
             return 'That message was already sent to this peer in this run.'

@@ -22,10 +22,6 @@ MAX_PENDING = 50
 """Default inbox capacity, shared with transports that bound their incoming queues."""
 
 
-class PeerBusyError(Exception):
-    """Raised by `PeerEndpoint.take` when another run holds an active claim and contention is rejected."""
-
-
 @dataclass(frozen=True, kw_only=True)
 class PeerInfo:
     """A peer visible to the agent. `id` addresses it; `handle` is its short display name."""
@@ -133,7 +129,7 @@ class PeerEndpoint(Protocol):
         The first call for a given `(run_id, key)` selects up to `limit` untaken, unacknowledged messages
         (oldest first) and atomically records that batch, including an empty batch. Retrying the same
         `(run_id, key)` after a crash returns the exact same ordered messages. While another run holds
-        an unexpired claim, return an empty batch (or raise `PeerBusyError` if configured to reject contention).
+        an unexpired claim, return an empty batch.
         """
         ...
 

@@ -19,7 +19,6 @@ from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
     DeliveryStatus,
-    PeerBusyError,
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -52,9 +51,7 @@ class _Mailbox:
     owner_epoch: int = 0
     claimed_at: float | None = None
     taken_by: dict[str, str] = field(default_factory=dict[str, str])
-    batches: dict[tuple[str, str], tuple[PeerMessage, ...]] = field(
-        default_factory=dict[tuple[str, str], tuple[PeerMessage, ...]]
-    )
+    batches: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict[tuple[str, str], tuple[str, ...]])
     acked_ids: set[str] = field(default_factory=set[str])
 
     def expected_token(self) -> str | None:
@@ -100,7 +97,6 @@ class InMemoryPeerNetwork:
         *,
         allow_discover: Callable[[str, str], bool] | None = None,
         allow_send: Callable[[str, str], bool] | None = None,
-        reject_busy: bool = False,
         lease_ttl: float | None = None,
         max_pending: int = MAX_PENDING,
         max_message_bytes: int = MAX_MESSAGE_BYTES,
@@ -113,7 +109,6 @@ class InMemoryPeerNetwork:
         self._by_handle: dict[str, str] = {}
         self._allow_discover = allow_discover
         self._allow_send = allow_send
-        self._reject_busy = reject_busy
         self._lease_ttl = lease_ttl
         self._max_pending = max_pending
         self._max_message_bytes = max_message_bytes
@@ -292,13 +287,6 @@ class InMemoryPeerNetwork:
             accepting=accepting,
         )
 
-    async def set_accepting(self, address: str, accepting: bool) -> None:
-        """Enable or disable incoming messages for `address` without discarding pending ones."""
-        member = self._ensure_mailbox(address)
-        async with member.lock:
-            member.inbox.accepting = accepting
-            member.info = replace(member.info, accepts_messages=accepting)
-
     async def pending(self, address: str) -> list[PeerMessage]:
         """Undelivered messages waiting for `address`, oldest first."""
         member = self._members.get(address)
@@ -371,7 +359,7 @@ class InMemoryPeerNetwork:
             running = member.owner_run_id is not None or member.inbox.running
             if member.info.status == 'waiting':
                 effective_status: PeerStatus = 'waiting'
-            elif running:
+            elif member.info.status == 'running' or running:
                 effective_status = 'running'
             else:
                 effective_status = 'idle'
@@ -412,26 +400,48 @@ class InMemoryPeerNetwork:
         )
         return await self._receive(target, message)
 
+    def _is_lease_expired(self, member: _Mailbox, now: float) -> bool:
+        return (
+            self._lease_ttl is not None
+            and member.claimed_at is not None
+            and (now - member.claimed_at) >= self._lease_ttl
+        )
+
+    def _select_batch(
+        self, member: _Mailbox, run_id: str, key: str, limit: int | None, pending_list: list[PeerMessage]
+    ) -> tuple[PeerMessage, ...]:
+        batch_key = (run_id, key)
+        if batch_key in member.batches:
+            by_id = {m.id: m for m in pending_list}
+            return tuple(by_id[mid] for mid in member.batches[batch_key] if mid in by_id)
+        untaken = [m for m in pending_list if m.id not in member.taken_by]
+        if limit is not None:
+            untaken = untaken[:limit]
+        batch = tuple(untaken)
+        for m in batch:
+            member.taken_by[m.id] = run_id
+        member.batches[batch_key] = tuple(m.id for m in batch)
+        return batch
+
     async def _take(self, address: str, run_id: str, *, key: str, limit: int | None = None) -> PeerTakeResult:
         member = self._ensure_mailbox(address)
         now = time.monotonic()
         async with member.lock:
+            expired = False
             if member.owner_run_id is not None and member.owner_run_id != run_id:
-                expired = (
-                    self._lease_ttl is not None
-                    and member.claimed_at is not None
-                    and (now - member.claimed_at) >= self._lease_ttl
-                )
-                if expired:
-                    # Reap stale claim, reset untaken flags, drop old batches, and fence zombie with a new epoch.
-                    member.taken_by.clear()
-                    member.batches.clear()
-                    member.owner_run_id = None
-                    member.claimed_at = None
-                else:
-                    if self._reject_busy:
-                        raise PeerBusyError(f'Inbox {address!r} is held by run {member.owner_run_id!r}.')
+                expired = self._is_lease_expired(member, now)
+                if not expired:
                     return PeerTakeResult(messages=(), claim_token=None)
+
+            # Perform the cancellable read BEFORE publishing claim ownership or mutating state,
+            # so a cancellation mid-await never leaves a leaked `owner_run_id`.
+            pending_list = await member.inbox.pending()
+
+            if expired:
+                member.taken_by.clear()
+                member.batches.clear()
+                member.owner_run_id = None
+                member.claimed_at = None
 
             if member.owner_run_id is None:
                 member.owner_run_id = run_id
@@ -439,18 +449,7 @@ class InMemoryPeerNetwork:
             member.claimed_at = now
 
             token = member.expected_token()
-            batch_key = (run_id, key)
-            if batch_key in member.batches:
-                return PeerTakeResult(messages=member.batches[batch_key], claim_token=token)
-
-            pending_list = await member.inbox.pending()
-            untaken = [m for m in pending_list if m.id not in member.taken_by]
-            if limit is not None:
-                untaken = untaken[:limit]
-            batch = tuple(untaken)
-            for m in batch:
-                member.taken_by[m.id] = run_id
-            member.batches[batch_key] = batch
+            batch = self._select_batch(member, run_id, key, limit, pending_list)
             return PeerTakeResult(messages=batch, claim_token=token)
 
     async def _acknowledge(
