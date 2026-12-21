@@ -180,7 +180,7 @@ def exclude_newer_arguments(root_project: str) -> list[str]:
     uv = _RootProject.model_validate(tomllib.loads(root_project)).tool.uv
     packages = dict(uv.exclude_newer_package)
     for member in uv.workspace.members:
-        project = tomllib.loads((ROOT / member / 'pyproject.toml').read_text())
+        project = tomllib.loads((ROOT / member / 'pyproject.toml').read_text(encoding='utf-8'))
         packages.setdefault(_MemberProject.model_validate(project).project.name, False)
     arguments = ['--exclude-newer', uv.exclude_newer]
     for name, cutoff in packages.items():
@@ -208,24 +208,24 @@ def compile_lock(version: str) -> None:
     text, count = re.subn(
         rf'^({"|".join(re.escape(package) for package in PINNED_PACKAGES)})(\[[a-z,]+\])?==\S+$',
         rf'\g<1>\g<2>=={version}',
-        requirements_in.read_text(),
+        requirements_in.read_text(encoding='utf-8'),
         flags=re.M,
     )
     assert count == len(PINNED_PACKAGES), count
-    requirements_in.write_text(text)
-    python = _frontmatter(definition.read_text()).runtimes.python.version
+    requirements_in.write_text(text, encoding='utf-8')
+    python = _frontmatter(definition.read_text(encoding='utf-8')).runtimes.python.version
     subprocess.run(
         [
             'uv', 'pip', 'compile', '--no-config', '--quiet', '--upgrade', '--universal',
             '--python-version', python, '--only-binary', ':all:', '--generate-hashes',
-            *exclude_newer_arguments((ROOT / 'pyproject.toml').read_text()),
+            *exclude_newer_arguments((ROOT / 'pyproject.toml').read_text(encoding='utf-8')),
             '--custom-compile-command', COMPILE_COMMAND,
             'requirements.in', '-o', 'requirements.txt',
         ],
         cwd=ENGINE,
         check=True,
     )  # fmt: skip
-    definition.write_text(pinned(definition.read_text(), version, (ENGINE / 'requirements.txt').read_bytes()))
+    definition.write_text(pinned(definition.read_text(encoding='utf-8'), version, (ENGINE / 'requirements.txt').read_bytes()), encoding='utf-8')
 
 
 def main() -> int:
@@ -239,8 +239,8 @@ def main() -> int:
         compile_lock(str(arguments.version))
         return 0
     requirements = (ENGINE / 'requirements.txt').read_bytes()
-    stale = problems((ENGINE / 'pydantic.md').read_text(), (ENGINE / 'requirements.in').read_text(), requirements)
-    outside = outside_root_requirements((ROOT / 'pyproject.toml').read_text(), requirements)
+    stale = problems((ENGINE / 'pydantic.md').read_text(encoding='utf-8'), (ENGINE / 'requirements.in').read_text(encoding='utf-8'), requirements)
+    outside = outside_root_requirements((ROOT / 'pyproject.toml').read_text(encoding='utf-8'), requirements)
     for problem in [*stale, *outside]:
         print(problem, file=sys.stderr)
     if stale:
