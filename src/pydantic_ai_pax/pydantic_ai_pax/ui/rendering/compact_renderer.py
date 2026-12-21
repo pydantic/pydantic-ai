@@ -141,6 +141,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def _stream_part(self, index: int, part: TextPart | ThinkingPart) -> None:
         """Start streaming a text part or fold a thinking part into the compact process block."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         await self._drain()
         self.stop_loading()
@@ -186,6 +187,7 @@ class CompactStreamRenderer(StreamRenderer):
         return await super()._render_sandbox_call(event)
 
     async def _render_tool(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> None:
+        self._compaction.cancel()
         self._end_compact_thinking()
         self.stop_loading()
         if isinstance(event, FunctionToolResultEvent):
@@ -199,8 +201,15 @@ class CompactStreamRenderer(StreamRenderer):
             await self._fold_provisional_text()
             self._compact.add_tool_call(event)
 
+    async def _prepare_standalone_block(self) -> None:
+        """Flush the current compact segment before a standalone compaction marker."""
+        self._end_compact_thinking()
+        await self._drain()
+        self._flush_compact_segment(break_only=True)
+
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Flush the current compact segment and print a standalone renderable followed by a blank line."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         await self._drain()
         self._flush_compact_segment(break_only=True)
@@ -253,6 +262,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def finish(self) -> None:
         """Finalize the open turn's compact process block and flush the final reply."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         await self._drain()
         self._flush_compact_segment(break_only=False)
@@ -263,6 +273,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def abort(self) -> None:
         """Freeze partial output on cancellation and flush the compact process block and any buffered reply."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         if self._block is not None:
             self._block.abort()

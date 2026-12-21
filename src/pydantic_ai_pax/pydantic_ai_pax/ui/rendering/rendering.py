@@ -35,6 +35,9 @@ from termflow.syntax import LANGUAGE_ALIASES
 from pydantic_ai import (
     AgentStreamEvent,
     CapabilityEvent,
+    CompactionEndEvent,
+    CompactionPart,
+    CompactionStartEvent,
     EnqueuedMessagesEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -53,6 +56,14 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compaction import (
+    CompactionNotice,
+    compaction_end_label,
+    compaction_part_label,
+    compaction_start_label,
+    compaction_summary,
+    is_effective_compaction,
+)
 from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
@@ -504,6 +515,7 @@ class StreamRenderer:
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
         self._explored = ExploredGroup(self._tool_output)
+        self._compaction = CompactionNotice()
         self._delegations: set[str] = set()
         """Delegation calls in flight, whose outcome the task row already shows."""
         self.smooth_seconds = smooth_seconds
@@ -551,6 +563,8 @@ class StreamRenderer:
             return
         if isinstance(event, CapabilityEvent) and await self._render_capability(event):
             return
+        if await self._render_compaction_event(event):
+            return
         event = native_stream_event(event) or event
         match event:
             case PartStartEvent() if isinstance(event.part, (TextPart, ThinkingPart)):
@@ -569,6 +583,44 @@ class StreamRenderer:
                 await self._render_peer_messages(event)
             case _:
                 pass
+
+    async def _render_compaction_event(self, event: AgentStreamEvent) -> bool:
+        """Render compaction lifecycle events and provider-streamed `CompactionPart` endings."""
+        match event:
+            case CompactionStartEvent():
+                if not event.cancelled:
+                    await self._start_compaction(compaction_start_label(event))
+                return True
+            case CompactionEndEvent():
+                await self._finish_compaction(
+                    label=compaction_end_label(event), summary=compaction_summary(event.record.part)
+                )
+                return True
+            case PartEndEvent() if isinstance(event.part, CompactionPart):
+                if is_effective_compaction(event.part):
+                    await self.render_compaction_part(event.part)
+                return True
+            case _:
+                return False
+
+    async def _prepare_standalone_block(self) -> None:
+        """Flush open output before a standalone compaction marker without clearing an active compaction notice."""
+        await self._drain()
+        self._close_group()
+
+    async def _start_compaction(self, label: str) -> None:
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._compaction.start(self.console, label=label, render_markdown=render_markdown)
+
+    async def _finish_compaction(self, *, label: str, summary: str) -> None:
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        self._compaction.finish(self.console, label=label, summary=summary, render_markdown=render_markdown)
+
+    async def render_compaction_part(self, part: CompactionPart) -> None:
+        """Render a saved or provider-streamed `CompactionPart` as a collapsible marker."""
+        await self._finish_compaction(label=compaction_part_label(part), summary=compaction_summary(part))
 
     async def _render_peer_messages(self, event: EnqueuedMessagesEvent) -> None:
         """Print a row for each peer message `event` delivered."""
@@ -589,6 +641,7 @@ class StreamRenderer:
 
     async def _stream_part(self, index: int, part: TextPart | ThinkingPart) -> None:
         """Start streaming a text or thinking part, unless it is reasoning the user hid."""
+        self._compaction.cancel()
         await self._drain()
         self.stop_loading()
         thinking = isinstance(part, ThinkingPart)
@@ -628,6 +681,7 @@ class StreamRenderer:
         return True
 
     async def _render_tool(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> None:
+        self._compaction.cancel()
         await self._drain()
         self.stop_loading()
         self._render_tool_event(event)
@@ -670,6 +724,7 @@ class StreamRenderer:
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Finish open output and print a standalone renderable followed by a blank line."""
+        self._compaction.cancel()
         await self.finish()
         self.stop_loading()
         self.console.print(renderable)
@@ -791,6 +846,7 @@ class StreamRenderer:
 
     async def finish(self) -> None:
         """Drain rendered Markdown and end any tool-call group before a plugin rendering, a widget, or the prompt appears."""
+        self._compaction.cancel()
         await self._drain()
         self._close_group()
 
@@ -827,6 +883,7 @@ class StreamRenderer:
 
     async def abort(self) -> None:
         """Discard pending output on cancellation and let the drainer terminate."""
+        self._compaction.cancel()
         self._tool_output.abort()
         self._close_group()
         if self._block is not None:

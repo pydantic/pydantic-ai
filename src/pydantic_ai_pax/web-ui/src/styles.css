@@ -1204,12 +1204,25 @@ pre {
   opacity: 1;
 }
 
-.thinking-body {
+.thinking-body,
+.compaction-body {
   margin: 6px 0 4px 6px;
   padding-left: 16px;
   border-left: 2px solid var(--border);
   color: var(--muted);
   font-size: 13.5px;
+}
+
+.compaction-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.compaction-label {
+  color: var(--muted);
 }
 
 .shimmer {

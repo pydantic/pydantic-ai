@@ -3,7 +3,7 @@
 /** The wire version the page names in the WebSocket URL; a page without it gets the tags from before it. */
 export const PROTOCOL = 2
 
-export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool'
+export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool' | 'compaction'
 export type ToolState = 'running' | 'done' | 'error' | 'interrupted'
 
 export interface Diff {
@@ -255,6 +255,7 @@ export type ItemMessage =
   | { type: 'tool_done'; id: string; text: string; state: ToolState }
   | { type: 'shell_done'; id: string; exit_code: number | null }
   | { type: 'diff'; id: string; diff: Diff }
+  | { type: 'compaction_done'; id: string; name: string; text: string; state: ToolState }
 
 /** A transcript's item, turn, and question messages, which the session and the orchestrator chat both get. */
 export type ChatMessage =
