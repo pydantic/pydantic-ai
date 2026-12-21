@@ -255,7 +255,7 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
             assert [c.call_id for c in calls.live() if c.backgrounded] == ['call_fast_1']
 
 
-async def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones() -> None:
+def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones() -> None:
     """Just-finished root reports and children of running parents don't warn; stuck or orphaned ones do until cleared."""
     ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
 
@@ -276,7 +276,7 @@ async def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_
     ui.owner.records[running_parent.id] = running_parent
     ui.owner.records[child_of_running.id] = child_of_running
     assert not any('undelivered' in row for row in ui.rows('*'))
-    assert not await ui.dismiss_orphan(child_of_running.id)
+    assert not ui.acknowledge_orphan(child_of_running.id)
 
     # Once a root report stays undelivered past the 30s window, the panel warns until it is delivered.
     fresh.finished_at = time.time() - 120
@@ -284,14 +284,15 @@ async def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_
     assert any('1 undelivered task report' in row for row in rows)
     assert '/tasks' in rows[-1]
 
-    # Once its parent settles, an undelivered grandchild becomes an orphan and warns immediately until dismissed.
+    # Once its parent settles, an undelivered grandchild becomes an orphan and warns immediately until inspected.
     running_parent.status, running_parent.outcome, running_parent.delivered = 'finished', 'ok', True
     running_parent.finished_at = time.time() - 120
     rows = ui.rows('*')
     assert any('2 undelivered task reports' in row for row in rows)
 
-    assert await ui.dismiss_orphan(child_of_running.id)
-    assert child_of_running.delivered
+    assert ui.acknowledge_orphan(child_of_running.id)
+    assert not ui.acknowledge_orphan(child_of_running.id)
+    assert not child_of_running.delivered, 'acknowledging in Pax leaves harness delivery state intact for parent resume'
     rows = ui.rows('*')
     assert any('1 undelivered task report' in row for row in rows)
 

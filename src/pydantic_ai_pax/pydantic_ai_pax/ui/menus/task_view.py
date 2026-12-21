@@ -206,21 +206,20 @@ def _settled_output_block(
 
 
 def transcript_blocks(
-    task: DelegationTask, messages: Sequence[ModelMessage] | None = None, *, undelivered: bool | None = None
+    task: DelegationTask, messages: Sequence[ModelMessage] | None = None, *, undelivered: bool = False
 ) -> list[str]:
     """`task`'s conversation as Markdown blocks: what it was told, quoted, what it said, and its tool calls as code.
 
     `messages` is its history when `task` doesn't hold it, as a settled task's owner keeps that on disk.
     """
-    show_undelivered = is_undelivered_report(task, {}) if undelivered is None else undelivered
     parts = [part for message in (task.messages if messages is None else messages) for part in message.parts]
     blocks = [f'*Directory: {task.working_directory}*'] if task.working_directory is not None else []
-    if (notice := _undelivered_notice(task, undelivered=show_undelivered)) is not None:
+    if (notice := _undelivered_notice(task, undelivered=undelivered)) is not None:
         blocks.append(notice)
     if not any(isinstance(part, UserPromptPart | ParentMessagePart) for part in parts):
         blocks.append(_quote(task.prompt))
     blocks.extend(_part_block(part) for part in parts)
-    if (output := _settled_output_block(task, parts, undelivered=show_undelivered)) is not None:
+    if (output := _settled_output_block(task, parts, undelivered=undelivered)) is not None:
         blocks.append(output)
     return [terminal_text(block) for block in blocks if block.strip()]
 
@@ -662,11 +661,11 @@ async def open_tasks(tasks: Tasks, *, run: Callable[[LiveApp], object] = _run) -
     def rows() -> list[InspectorRow]:
         return asyncio.run_coroutine_threadsafe(snapshot(), loop).result()
 
-    def dismiss(task_id: str) -> None:
-        asyncio.run_coroutine_threadsafe(tasks.dismiss_orphan(task_id), loop).result()
+    def acknowledge(task_id: str) -> None:
+        loop.call_soon_threadsafe(tasks.acknowledge_orphan, task_id)
 
     def view() -> None:
-        run(TaskView(snapshot=rows, act=act, history=history, on_view=dismiss).app)
+        run(TaskView(snapshot=rows, act=act, history=history, on_view=acknowledge).app)
 
     await run_worker(view)
     return ''

@@ -631,6 +631,8 @@ class Tasks:
         """Each settled task's usage by ID and generation, counted once from the history its owner keeps on disk."""
         self._usage_reads: dict[tuple[str, int], asyncio.Task[None]] = {}
         """In-flight reads of a saved history for usage, so a task's is read once."""
+        self._seen_orphans: set[str] = set()
+        """Orphaned child task IDs already inspected in `/tasks`, excluded from the panel warning without clearing `delivered`."""
         self.sink: Callable[[AgentStreamEvent], Awaitable[None]] | None = None
         self.render_sink: Callable[[RenderableType], Awaitable[None]] | None = None
         self.wake: Callable[[], None] | None = None
@@ -1070,20 +1072,23 @@ class Tasks:
         return [
             record
             for record in pending
-            if record.parent_id is not None
-            or record.finished_at is None
-            or current - record.finished_at >= _RECENT_FINISHED_SECONDS
+            if (record.parent_id is not None and record.id not in self._seen_orphans)
+            or (
+                record.parent_id is None
+                and (record.finished_at is None or current - record.finished_at >= _RECENT_FINISHED_SECONDS)
+            )
         ]
 
-    async def dismiss_orphan(self, task_id: str) -> bool:
-        """Mark an orphaned undelivered child report as delivered after the user inspects it."""
+    def acknowledge_orphan(self, task_id: str) -> bool:
+        """Silence the panel warning for an orphaned child report after the user inspects it, keeping `delivered` intact."""
         records = self.records()
         by_id = {record.id: record for record in records}
         record = by_id.get(task_id)
         if record is None or record.parent_id is None or not is_undelivered_report(record, by_id):
             return False
-        record.delivered = True
-        await self.owner.save(record)
+        if task_id in self._seen_orphans:
+            return False
+        self._seen_orphans.add(task_id)
         return True
 
     def _task_rows(self, glyph: str) -> tuple[list[str], bool]:
