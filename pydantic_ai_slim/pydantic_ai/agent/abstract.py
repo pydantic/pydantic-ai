@@ -2418,13 +2418,15 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
         # To allow this message history to be used in a future run without dangling tool calls,
         # append a new ModelRequest using the tool returns and retries. The run's own history doesn't hold
-        # the response yet, so the node commits the same request right after it.
+        # the response yet, so the node commits the same request right after it, where the history was
+        # recorded with the patch.
         if parts:
             request = _agent_graph.final_tool_results_request(parts, graph_ctx.state, final_result.output)
             messages.append(request)
             from ..durable_exec._base import STREAMED_TOOL_RESULTS_PATCH
             from ..durable_exec._patches import replay_patched
 
+            # Commit only where recorded with the patch: older histories end on the unanswered calls and re-run them.
             if await replay_patched(_agent_graph.build_run_context(graph_ctx), STREAMED_TOOL_RESULTS_PATCH):
                 node._streamed_tool_results = (stream.response.tool_calls, request)  # pyright: ignore[reportPrivateUsage]
 
