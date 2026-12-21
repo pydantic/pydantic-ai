@@ -3,7 +3,7 @@ from __future__ import annotations
 import itertools
 import json
 import sys
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -834,14 +834,26 @@ def withheld_capability_ids(
 ) -> frozenset[str]:
     """The ids of a run's capabilities a trace may not record, other than URL-derived ones.
 
-    With each, its class name, which names what a capability enqueues before the run registers it, as in `for_run`.
+    With each, its class name, which names what a capability enqueues before the run registers it, as in `for_run`,
+    and the class names of the capabilities it wraps: a `DynamicCapability`'s registered wrapper holds the one its
+    factory returned, which is named by its own class there.
     """
     return frozenset(
         name
         for capability_id, capability in capabilities.items()
         if not _may_record_id(capability, capability_id, frozenset(), include_content=include_content)
-        for name in (capability_id, type(capability).__name__)
+        for name in (capability_id, *_class_names_through_wrappers(capability))
     )
+
+
+def _class_names_through_wrappers(capability: AbstractCapability[Any]) -> Iterator[str]:
+    """The class name of `capability` and of each capability it wraps, innermost last."""
+    from pydantic_ai.capabilities.wrapper import WrapperCapability
+
+    yield type(capability).__name__
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+        yield type(capability).__name__
 
 
 def _may_record_id(

@@ -3479,6 +3479,51 @@ def test_a_capability_part_records_the_capability_that_enqueued_it_on_the_run_sp
     )
 
 
+def test_a_dynamic_capabilitys_class_name_is_withheld_from_a_part_it_enqueues_in_for_run(capfire: CaptureLogfire):
+    """A capability a factory returns is registered under the wrapper that stands in for it, yet names a part it
+    enqueues in `for_run` by its own class, which is withheld without content all the same.
+
+    Not a VCR test: what's checked is the run span, which doesn't depend on the model's response.
+    """
+
+    @dataclass
+    class RemindsOnStart(AbstractCapability[object]):
+        async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+            ctx.enqueue(_ReminderPart(content=OperatorText('Be brief.'), source=OperatorSource()))
+            return self
+
+    def reminds_on_start(ctx: RunContext[object]) -> AbstractCapability[object]:
+        return RemindsOnStart()
+
+    agent = Agent(
+        TestModel(),
+        capabilities=[reminds_on_start, Instrumentation(settings=InstrumentationSettings(include_content=False))],
+    )
+    agent.run_sync('Hello')
+    [run_span] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        if 'pydantic_ai.all_messages' in span['attributes']
+    ]
+    identities = [
+        part['pydantic_ai.part']
+        for message in run_span['attributes']['pydantic_ai.all_messages']
+        for part in message['parts']
+        if 'pydantic_ai.part' in part
+    ]
+    assert identities == snapshot(
+        [
+            {
+                'part_kind': 'capability',
+                'kind': 'test_instrumented.reminder',
+                'capability_id': '[REDACTED]',
+                'source': {'source_kind': 'operator', 'authority': 'operator'},
+                'authority': 'operator',
+            }
+        ]
+    )
+
+
 @pytest.mark.parametrize('cached', [False, True])
 @pytest.mark.parametrize('marked_in_history', [False, True])
 def test_a_request_span_redacts_a_capability_parts_url_derived_mcp_id(
