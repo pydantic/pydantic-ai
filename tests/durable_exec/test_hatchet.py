@@ -763,23 +763,19 @@ def _build_rebuilt_dynamic_tool(hatchet: Hatchet, rebuilt: str) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
-async def book(quantity: int, sku: str) -> str:
-    return f'booked {quantity} of {sku}'
-
-
 def _build_dynamic_toolset_replay(hatchet: Hatchet) -> Scenario:
     """A `DynamicToolset` tool whose schema and call arguments have keys out of the order Hatchet stores them in."""
     calls: list[str] = []
 
-    async def booking(quantity: int, sku: str) -> str:
+    async def book(quantity: int, sku: str) -> str:
         calls.append('book')
-        return await book(quantity, sku)
+        return f'booked {quantity} of {sku}'
 
     durability = HatchetDurability[Any](hatchet)
     agent = Agent(
         _call_then_answer({'book': {'quantity': 2, 'sku': 'a'}}),
         name='dynamic_toolset_replay',
-        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([Tool(booking, name='book')]), id='dynamic')],
+        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([book]), id='dynamic')],
         capabilities=[durability],
     )
     return _scenario(hatchet, agent, durability, calls)
