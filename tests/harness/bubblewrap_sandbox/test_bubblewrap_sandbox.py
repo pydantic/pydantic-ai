@@ -128,11 +128,9 @@ async def test_a_command_is_one_span_recording_the_command_the_tool_gave(
     assert all('secret-token' not in str(span.attributes) for span in exporter.get_finished_spans())
 
 
-async def test_the_one_time_setup_is_a_span_under_the_first_call(
-    tools: FakeRemoteTools, tmp_path: Path, instrumented: Instrumented
-) -> None:
+@pytest.mark.usefixtures('tools')
+async def test_the_one_time_setup_is_a_span_under_the_first_call(tmp_path: Path, instrumented: Instrumented) -> None:
     """The host probes the first command waits for show as `bubblewrap setup`; later commands skip them."""
-    del tools
     instrumentation, exporter = instrumented(True)
     agent = Agent(TestModel(call_tools=['list_files']), capabilities=[instrumentation])
 
