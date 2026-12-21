@@ -335,6 +335,8 @@ def test_shell_prefix_skip_and_floor_preserve_buffer_and_folded_paste() -> None:
     buffer.cursor = 0
     buffer.edit('left', floor=1)
     assert buffer.cursor == 0
+    buffer.edit('ctrl-u', floor=1)
+    assert (buffer.text, buffer.cursor) == ('!ls', 0)
 
 
 def test_undo_steps_group_words_and_runs_of_deletion() -> None:

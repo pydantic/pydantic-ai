@@ -1519,13 +1519,15 @@ class LivePrompt:
 
 
 def _shell_prefix(text: str) -> tuple[str, int]:
-    """`(marker, skip)` for a `!` or `!!` draft (including leading whitespace), or `('', 0)`."""
+    """`(marker, skip)` matching `shell_command(text)` (including whitespace before/between bangs), or `('', 0)`."""
     stripped = text.lstrip()
-    if stripped.startswith('!!'):
-        return '!!', len(text) - len(stripped) + 2
-    if stripped.startswith('!'):
-        return '!', len(text) - len(stripped) + 1
-    return '', 0
+    if not stripped.startswith('!'):
+        return '', 0
+    first_end = len(text) - len(stripped) + 1
+    after_first = text[first_end:].lstrip()
+    if after_first.startswith('!'):
+        return '!!', len(text) - len(after_first) + 1
+    return '!', first_end
 
 
 def _capped(rows: list[str], *, limit: int, room: int, more: str) -> list[str]:

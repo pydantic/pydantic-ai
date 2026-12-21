@@ -770,6 +770,7 @@ async def test_shell_draft_shows_bang_prompt_marker() -> None:
             ('! ls', '!', shell, ' ls'),
             ('  !ls', '!', shell, 'ls'),
             (' !!ls', '!!', shell, 'ls'),
+            ('! !ls', '!!', shell, 'ls'),
         ]
         for text, marker, color, visible_body in cases:
             live.buffer.replace(text)
