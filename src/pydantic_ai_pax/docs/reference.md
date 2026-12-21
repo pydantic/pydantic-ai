@@ -1849,7 +1849,10 @@ paste to reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
-edit a queued message, it shows the keys that finish the edit instead.
+edit a queued message, it shows the keys that finish the edit instead. Once you
+press Esc, the rule switches immediately to `─ Interrupting ⠋ 12s ─` without the
+Esc hint, and names the active cleanup stage (such as `saving turn` or `closing model`)
+if cleanup runs past a second.
 A turn that finishes ends with a muted `Done in 12s` row; an interrupted one with
 `Interrupted. Type what to do instead.`
 Each submitted prompt is echoed into the transcript after a `>` marker in the theme's
@@ -2149,8 +2152,13 @@ editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
 before pressing Up comes back.
-Tool cleanup finishes before the next queued message starts. Esc does not request
-exit, even when pressed repeatedly. Arrow keys and Alt+key shortcuts keep their
+Tool cleanup finishes before the next queued message starts. Pressing Esc switches
+the rule above the draft to `Interrupting` right away (naming the cleanup stage once
+cleanup passes a second) and updates the footer's `activity` field to `interrupting`
+(or `interrupting: <stage>`). Pressing Esc again while cleanup is still running shows
+`Still interrupting...` (or `Still interrupting (<stage>)...`) in the footer notice
+rather than being ignored silently. Esc does not request exit, even when pressed
+repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
 than passing it to the agent turn; its behavior depends on that interface.
 After cancelling with Ctrl+C, press Ctrl+C again within two seconds to exit,
@@ -2584,7 +2592,7 @@ Every field is independently selectable and reorderable:
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
-| `activity` | Current activity, including the tool name while one runs and the sub-agent it belongs to |
+| `activity` | Current activity, including the tool name while one runs, the sub-agent it belongs to, and `interrupting` / `interrupting: <stage>` while a turn cleans up after Esc |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |

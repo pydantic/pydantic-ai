@@ -1,4 +1,7 @@
-"""SIGINT cancels operations without cancelling the interactive application."""
+"""SIGINT cancels operations without cancelling the interactive application.
+
+Not VCR tests: they drive `Interrupts`, `Status`, and local `FunctionModel` turns directly with no provider request.
+"""
 
 import asyncio
 import signal
@@ -552,7 +555,7 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
 
     unsub = shell.process.live.subscribe(record_activity)
     try:
-        async with editor() as (live, _, _):
+        async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
             live.interrupts = shell.interrupts
             live.images = shell.images
             live.commands = shell.commands

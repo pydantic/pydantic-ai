@@ -22,7 +22,6 @@ class Interrupts:
         *,
         signals: bool = True,
         clock: Callable[[], float] = time.monotonic,
-        on_change: Callable[[], None] | None = None,
     ) -> None:
         """Use a monotonic clock so wall-clock changes cannot alter the window.
 
@@ -32,7 +31,7 @@ class Interrupts:
         """
         self.signals = signals
         self._clock = clock
-        self.on_change = on_change
+        self.on_change: Callable[[], None] | None = None
         self._last: float | None = None
         self.exit_requested = False
         self._runs: list[_Run] = []
@@ -56,7 +55,7 @@ class Interrupts:
     @property
     def visible(self) -> bool:
         """Whether the newest active operation should show the working/interrupting rule."""
-        return bool(self._runs) and self._runs[-1].visible
+        return self.active and (not self._runs or self._runs[-1].visible)
 
     @property
     def interrupting(self) -> bool:

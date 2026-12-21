@@ -753,7 +753,7 @@ class LivePrompt:
         previous, self._last_escape = self._last_escape, None
         if self._editing is not None:
             self.stop_editing()
-        elif self.interrupts.active:
+        elif self.interrupts.visible:
             already = self.interrupts.interrupting
             cancelled = self.interrupts.cancel(exit_on_repeat=False)
             telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)

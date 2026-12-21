@@ -1870,7 +1870,7 @@ async def test_escape_switches_working_rule_to_interrupting_and_second_escape_re
             release_cleanup.set()
             await done.wait()
 
-        # Invisible runs (such as TurnEnd hooks) do not render the Working rule.
+        # Invisible runs (such as TurnEnd hooks) do not render the Working rule, and Esc falls through to overlays.
         hidden_started, hidden_done = anyio.Event(), anyio.Event()
 
         async def hidden() -> None:
@@ -1881,4 +1881,9 @@ async def test_escape_switches_working_rule_to_interrupting_and_second_escape_re
             tasks.start_soon(lambda: live.interrupts.run(hidden(), visible=False))
             await hidden_started.wait()
             assert not any('Working' in Text.from_ansi(row).plain for row in live.frame())
+            live.feed('ctrl-r')
+            assert live.buffer.search is not None
+            live.feed('escape')
+            assert live.buffer.search is None
+            assert not live.interrupts.interrupting
             hidden_done.set()
