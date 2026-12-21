@@ -1371,18 +1371,14 @@ class _SerializesItself:
     __pydantic_serializer__: ClassVar[Any] = _OwnSerializer()
 
 
-def _forward_selection(selection: pydantic_core.core_schema.IncExCall | bool) -> pydantic.main.IncEx | None:
+def _forward_selection(selection: pydantic_core.core_schema.IncExCall) -> pydantic.main.IncEx | None:
     """A `SerializationInfo` field selection in the shape `dump_python` takes.
 
     pydantic-core types the selection as its own `IncExCall` and `dump_python` takes pydantic's
     `IncEx`: the same shapes under different names, with the latter allowing a `bool` leaf where
     the former allows `None`. A `None` leaf means the whole subtree, which is `True` in the
-    `IncEx` spelling. `dump_python` rejects a `False` leaf outright, so a top-level `False`
-    becomes the empty selection and `False` leaves under a key are dropped by the dict builder:
-    each spelling means the same selection.
+    `IncEx` spelling.
     """
-    if isinstance(selection, bool):
-        return None if selection else set()
     if selection is None:
         return None
     if isinstance(selection, set):
@@ -1395,8 +1391,18 @@ def _forward_spec(spec: pydantic_core.core_schema.IncExCall | bool) -> pydantic.
         return spec
     if spec is None:
         return True
-    forwarded = _forward_selection(spec)
-    return True if forwarded is None else forwarded
+    if isinstance(spec, set):
+        return _forward_set_selection(spec)
+    return _forward_dict_selection(spec)
+
+
+def _has_callable_selection(selection: pydantic_core.core_schema.IncExCall | bool) -> bool:
+    """Whether a field selection holds a callable at any level, which `dump_python` can't take."""
+    if callable(selection):
+        return True
+    if isinstance(selection, dict):
+        return any(_has_callable_selection(spec) for spec in selection.values())
+    return False
 
 
 def _forward_set_selection(selection: set[int | str]) -> pydantic.main.IncEx:
@@ -1475,14 +1481,20 @@ class _RecordsContentFiles:
         outer_digests = _dumped_file_digests.get()
         token = _dumped_file_digests.set(record.digests)
         try:
-            if info.mode_is_json():
+            if (
+                info.mode_is_json()
+                and not _has_callable_selection(info.include)
+                and not _has_callable_selection(info.exclude)
+            ):
                 # The model-facing text of a tool return is always dumped with aliases (see
                 # `_tool_return_text`); dump the stored form the same way so a history round trip
                 # reloads content whose keys match the text resumed runs send. Every other dump
                 # setting the caller gave this field is forwarded, as a plain serializer's return
                 # isn't shaped by them: without `include`/`exclude` a filtered export would dump
                 # the keys it was asked to omit, and without `context` a context-aware serializer
-                # in the content couldn't redact itself.
+                # in the content couldn't redact itself. A callable selection at any level can't
+                # be forwarded (`dump_python` takes only a set or dict), so those dumps keep the
+                # handler's form.
                 return tool_return_ta.dump_python(
                     value,
                     mode='json',

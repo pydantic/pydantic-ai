@@ -5116,6 +5116,22 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
     assert content_of(exclude=pet_spec(False))['pet'] == {'name': 'Tom', 'lives': 9}
     assert content_of(include=pet_spec(set()))['pet'] == {}
     assert content_of(exclude=pet_spec(set()))['pet'] == {'name': 'Tom', 'lives': 9}
+    assert content_of(include=pet_spec({'name': False, 'lives': True}))['pet'] == {'lives': 9}
+    assert content_of(include=pet_spec({'name': False}))['pet'] == {}
+    assert content_of(exclude=pet_spec({'name': True}))['pet'] == {'lives': 9}
+
+    # A callable selection nested under the content can't be forwarded to the JSON dump, so the
+    # dump keeps the handler's form rather than failing.
+    callable_messages: list[ModelMessage] = [
+        ModelRequest(parts=[ToolReturnPart(tool_name='get_note', content={'a': 1, 'b': 2}, tool_call_id='c1')])
+    ]
+
+    def select_a(name: str) -> bool:
+        return name == 'a'
+
+    callable_include: Any = {'__all__': {'parts': {'__all__': {'content': select_a}}}}
+    dumped_callable = ModelMessagesTypeAdapter.dump_python(callable_messages, mode='json', include=callable_include)
+    assert dumped_callable[0]['parts'][0]['content'] == {'a': 1, 'b': 2}
 
 
 def test_forward_selection_converter_leaves():
