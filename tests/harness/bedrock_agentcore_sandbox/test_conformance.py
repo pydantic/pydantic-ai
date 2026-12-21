@@ -17,6 +17,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .conftest import LIVE_REGION
 from .fake_agentcore import FakeAgentCore
 
@@ -27,7 +28,9 @@ async def _stop(backend: WorkspaceBackend) -> None:
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-class TestFakeBedrockAgentCoreSandboxBackend(WorkspaceBackendSuite):
+class TestFakeBedrockAgentCoreSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
+    attaching_is_traced = False  # A ref names a running session: nothing is started.
+
     @pytest.fixture
     def backend(self, fake_agentcore: FakeAgentCore) -> BedrockAgentCoreSandboxBackend:
         return BedrockAgentCoreSandboxBackend()

@@ -1,4 +1,4 @@
-"""Replay compatibility helpers for code that changes what a durable run records.
+"""Replay patches for code that changes what a durable run records.
 
 Internal, not public API: it can change in any release. It's the entry point for Pydantic AI's own packages, like the
 harness, that gate a change to the durable units a run records.
@@ -12,7 +12,17 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .._run_context import RunContext
 
-__all__ = ('default_sleep_records_timer', 'replay_patched')
+__all__ = ('WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH', 'default_sleep_records_timer', 'replay_patched')
+
+WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH = 'pydantic_ai:wrapper_relays_lowered_instructions'
+"""Patch ID marking durable histories in which a wrapper states the lowered capabilities inside what it wraps.
+
+A wrapper below operator authority, not lowered by its own `with_authority`, once stated only its own block, leaving
+out those of the lowered capabilities it wraps, such as a lowered container's children; a deferred one, such as a
+wrapper over a deferred container, stated none of them, even once loaded. Resolving those blocks runs
+their toolsets' `get_instructions`, such as an MCP server's, in durable units a history recorded before doesn't have,
+so a run recorded before replays without them: see `replay_patched`. Asked only when a wrapper would relay them.
+"""
 
 
 def default_sleep_records_timer() -> bool:

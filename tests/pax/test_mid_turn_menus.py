@@ -738,7 +738,8 @@ async def test_speculation_toggled_mid_turn_shows_at_once_and_binds_on_the_next_
             assert 'Speculative Execution  0 hits' in frames[-1]
             assert 'on from the next prompt' in frames[-1]
             finish.set()
-            pipe.send_text('again\r')
+            # The follow-up key, so the prompt is its own turn even if the first one is still running.
+            pipe.send_text('again\x1b\r')
             await answered.wait()
             assert 'next prompt' not in frames[-1]
             pipe.send_text('/exit\r')
@@ -957,7 +958,7 @@ async def test_auto_compact_menu_reloads_mid_turn_and_args_queue(
             return super().write(text)
 
         def paint(self, rows: tuple[str, ...], *, select_pinned: bool = False) -> None:
-            if any('Command: /auto-compact 60%' in Text.from_ansi(row).plain for row in rows):
+            if any('Command (after turn): /auto-compact 60%' in Text.from_ansi(row).plain for row in rows):
                 queued.set()
             super().paint(rows, select_pinned=select_pinned)
 

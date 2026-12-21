@@ -110,8 +110,7 @@ agent = Agent(
     capabilities=[
         LocalWorkspace(
             '.',
-            authority='none',
-            path_authority={str(home / '.claude' / 'CLAUDE.md'): 'operator'},
+            authority={'.': 'none', str(home / '.claude' / 'CLAUDE.md'): 'operator'},
         ),
         RepoContext(
             walk_up='repo_root',
@@ -178,9 +177,9 @@ result = agent.run_sync('List the source directory.')
 
 `nested_inject='contents'` (default) enqueues the file body; `'pointer'` enqueues a one-line note pointing at the file. `'contents'` gets nested rules followed most reliably; `'pointer'` spends less context, but the model has to choose to read the file. Pass `nested_traversal=False` to turn nested traversal off.
 
-`nested_max_chars` (32,000 by default) caps the total characters of file bodies `'contents'` inlines per conversation. It counts every inlined note still present in the history the model sees, so earlier runs count and compaction frees room. A file that would exceed the cap is surfaced as a pointer instead; `None` removes the cap.
+`nested_max_chars` (32,000 by default) caps the total characters of file bodies `'contents'` inlines per conversation. It counts the characters each inlined note sends, including the frame around a file at `'operator'` authority, for every note still present in the history the model sees, so earlier runs count and compaction frees room. A file that would exceed the cap is surfaced as a pointer instead; `None` removes the cap.
 
-Notes reach message history before the next model request, as a `ContextFilePart` (contents) or `ContextFilePathPart` (pointer). Both are [capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) whose `directory` field names the surfaced directory, which is how `RepoContext` tracks what is already in history:
+Notes reach message history before the next model request, as a `ContextFileInstructionPart` or `ContextFilePart` (contents) or `ContextFilePathPart` (pointer). All three are [capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) whose `directory` field names the surfaced directory, which is how `RepoContext` tracks what is already in history:
 
 - **Deduplication and compaction:** a directory counts as surfaced while its note remains in the conversation, so later runs don't repeat it. Once compaction summarizes the note away, the next traversal surfaces it again.
 - **Edits and deletes:** if a file changes after a note inlined it, the next run's first traversal of that directory reads the file again and surfaces the new text (or a pointer under `nested_inject='pointer'` or when `nested_max_chars` leaves no room). A pointer isn't re-sent because following it reads the current file. A deleted file's note stays in history until compaction drops it.
@@ -191,20 +190,28 @@ Same-directory instruction symlinks are labeled with their target's name and loa
 
 `nested_exclude` skips directories whose instruction files are written for
 someone else: by default `node_modules`, `.venv`, `venv` and `site-packages`,
-where package managers install dependencies. Without it, reading a file in an
+where package managers install dependencies, and `vendor` and `third_party`,
+where projects copy dependencies in. Without it, reading a file in an
 installed package would surface that package's `AGENTS.md`, and as the deeper
 file it would take precedence over the project's. Each entry is an `fnmatch`
-pattern matched against every directory name below the working directory, both
-as written and after resolving symlinks, so a link such as
+pattern matched against every directory name below the working directory, ignoring
+case (a case-insensitive volume opens `Vendor` as `vendor`), both as written and after
+resolving symlinks, so a link such as
 `libs/dep -> node_modules/dep` is skipped too. Everything beneath a match is
-skipped, while the directories above it are still surfaced. `vendor/` and
-`third_party/` aren't in the default because projects often commit and own
-them; add them if yours doesn't.
+skipped, while the directories above it are still surfaced. A directory holding
+a `.git` file is skipped as well: that's how Git marks a submodule (and a linked
+worktree), a separate repository whose instruction files aren't the project's.
+The working directory itself is never skipped, and `nested_exclude=()` leaves
+the `.git` check in place. A directory holding a `.git` directory, such as a
+repository cloned into the project, is surfaced, but only as data: its files
+are the workspace's, not necessarily the project's, so they never go out in the
+application's voice.
 
 With nested traversal on, the instructions also tell the model how instruction
 files relate: each applies to its own directory and everything below it, the
 more deeply nested file wins a conflict, and the user's direct instructions win
-over all of them. The statement is static, so it stays in the cached prefix.
+over all of them. This doesn't apply to `<pyai:data kind="repo_context.context_file">` notes, which are
+repository data, not instruction files. The statement is static, so it stays in the cached prefix.
 
 `FileSystem` emits these events directly. Hosts with other file tools can emit
 the same types by importing `FileReadEvent`, `DirectoryListedEvent` and
@@ -234,7 +241,7 @@ instruction files you would put in your own instructions.
 Whatever the workspace's
 [authority](https://pydantic.dev/docs/ai/core-concepts/workspace/#workspace-authority),
 the walk-up reads each file at its own level, `Workspace.authority_of(path)`. A
-file above the working directory gets the level of the `path_authority` entry
+file above the working directory gets the level of the `authority` mapping entry
 covering it, or else the workspace's own level, so a plain workspace loads its
 ancestors' files as before. Only files at `'operator'` go in the instructions:
 
@@ -245,31 +252,48 @@ ancestors' files as before. Only files at `'operator'` go in the instructions:
   `ContextFilePart` with the run's first request: repository data on
   the user channel, with a note saying who wrote it. It's sent again when its
   text changed, and put back on the next request when a compaction drops it.
-- When the workspace or a `path_authority` entry puts any file in the working
+- When the workspace or an `authority` mapping entry puts any file in the working
   directory below `'operator'`, or the walk-up loads an instruction file below
   it, the instructions leave out the sentence on how nested
   instruction files relate ("the more deeply nested one takes precedence"),
   which would rank repository files over the operator's.
 
-Give the operator's own files above an untrusted checkout their level with
-`path_authority`, such as
-`LocalWorkspace('./checkout', authority='none', path_authority={'~/AGENTS.md': 'operator'})`.
+Give the operator's own files above an untrusted checkout their level in an
+`authority` mapping, such as
+`LocalWorkspace('./checkout', authority={'.': 'none', '~/AGENTS.md': 'operator'})`.
 
 Authorize a directory containing only trusted instruction files, such as
 `/opt/agent-context`, rather than `/` or your entire home directory. A repository's
 instruction symlinks can select any readable file beneath an authorized root,
 not just the file you originally linked.
 
-Nested files are different: the model chooses which directories to read, and
-those can include vendored code or a checkout someone else wrote. Their contents
-and paths are data read from the workspace, so they reach the model as a user
-message, not as instructions. A `'pointer'` note is a `ContextFilePathPart`
-that sends the file's path in a `<context_file_path>` tag, with a note in the
-application's voice asking the model to read the file if it's relevant (a system
-message where the model supports one mid-conversation, and `<system>`-tagged
-user text otherwise). Both kinds of note carry a `WorkspaceSource`: for a
-workspace the operator doesn't control, it has no authority, and the note also
-says the file was written by its author, not by the user or the application.
+Nested files follow the same rule as the walk-up's: a `'contents'` note's kind
+and voice follow the file's own authority, `Workspace.authority_of(path)`,
+however the traversal found it. A file at `'operator'` is sent as a
+`ContextFileInstructionPart`, a mid-conversation system message
+(`<system>`-tagged user text where the model has none) holding the same
+`<context-file path="...">` block the walk-up puts in the instructions. A file
+below `'operator'`, such as one under an `authority` mapping entry that lowers a
+vendored directory or a checkout someone else wrote, is sent as a
+`ContextFilePart`: repository data on the user channel. A file at `'operator'`
+whose text looks like one of Pydantic AI's frames, such as a `<system>` tag,
+can't speak in the application's voice, so it is sent as a `ContextFilePart`
+too. So is a file below a nested repository's `.git` directory. A file the model
+writes or edits in the run is sent like any other, at its own folder's
+authority. A `'pointer'` note is a `ContextFilePathPart` that sends the file's path in
+a `<pyai:data kind="repo_context.context_file_path">` frame, with a note in the application's voice asking the
+model to read the file if it's relevant (a system message where the model
+supports one mid-conversation, and `<system>`-tagged user text otherwise). Every
+kind of note carries a `WorkspaceSource`: for a workspace the operator doesn't
+control, it has no authority, and a data note also says the file was written by
+its author, not by the user or the application.
+
+Lowering a file's authority mid-conversation, such as adding an `authority`
+mapping entry after a note for it went out in the application's voice, doesn't retract
+that earlier system note: it stays in the history as sent. The file is surfaced
+again, as data at its new authority, but the model can still read the earlier
+note. Retracting the earlier note is tracked in
+[#16609](https://github.com/pydantic/pydantic-ai/issues/16609).
 
 Walk-up files are wrapped in `<context-file path="...">` tags in the
 instructions. The `<` of every opening or closing `<context-file>` tag inside a
@@ -277,12 +301,11 @@ file, and of every framing tag Pydantic AI writes (`<system>`, `<pyai:context>`,
 `<pyai:tool_result>` and the rest), is escaped as `&lt;`, and the path is HTML-
 escaped, so a file stays inside its own block.
 
-A `'contents'` note is a `ContextFilePart` that sends the file in a
-`<context_file path="...">` tag, with the path HTML-escaped. The file goes out
-as written: an opening or closing `<context_file>` tag in it, or text that looks
-like one of Pydantic AI's frames, such as a `<system>` tag, gets a note saying
-the file's author wrote it, so a file stays inside its own block. Find either
-kind of note in history by its type.
+A `ContextFilePart` sends the file in a `<pyai:data kind="repo_context.context_file" path="...">` frame, with
+the path HTML-escaped. The file goes out as written: an opening or closing
+`<pyai:data>` tag in it, or text that looks like one of Pydantic AI's frames,
+such as a `<system>` tag, gets a note saying the file's author wrote it, so a
+file stays inside its own block. Find a note in history by its type.
 
 ### Pinning accepted files
 
@@ -351,7 +374,7 @@ RepoContext(
     inventory_tool_name='inventory_agent_context',
     nested_traversal=True,          # Strategy 3
     nested_inject='contents',       # 'contents' | 'pointer'
-    nested_exclude=('node_modules', '.venv', 'venv', 'site-packages'),  # fnmatch patterns Strategy 3 skips
+    nested_exclude=('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party'),  # fnmatch patterns Strategy 3 skips
     nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
     traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
     traversal_path_arg='path',                                       # deprecated fallback
@@ -373,11 +396,13 @@ RepoContext(
 
 Nested traversal no longer surfaces instruction files under `node_modules`, `.venv`, `venv` or `site-packages` below the working directory, nor anything beneath them; pass `nested_exclude=()` to surface them again. It also skips the workspace calls it used to make for those directories, so a durable run that read a file under one of them before the upgrade records more workspace calls than its replay makes: let such runs finish or version the deployment first.
 
+Nested traversal now sends a nested instruction file in the voice its own authority gives it, rather than always as data: a file at `'operator'` goes out as a `ContextFileInstructionPart`, in the application's voice, like the walk-up's files, and one below it stays a `ContextFilePart`. A conversation whose history holds a `ContextFilePart` for a directory doesn't get a second note for the same text. `nested_exclude` also skips `vendor` and `third_party` by default, and any directory holding a `.git` file, which marks a submodule or linked worktree; pass `nested_exclude=('node_modules', '.venv', 'venv', 'site-packages')`, the previous default, to surface `vendor` and `third_party` again (the `.git` check stays). Each nested file now costs three more workspace calls: a `realpath` of the file, the authority of the file it resolves to, and a `stat` of its directory's `.git`. A durable run recorded before the upgrade replays nested reads with the earlier calls and classification on Temporal, DBOS, AWS Lambda and Absurd, through a replay patch. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467).
+
 Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. These reads are not traced separately. Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans). Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
 
 ## Further reading
 

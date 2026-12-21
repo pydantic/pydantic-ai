@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -76,7 +77,10 @@ from pydantic_ai.capabilities import (
     NativeTool,
     ProcessHistory,
 )
-from pydantic_ai.direct import model_request as direct_model_request
+from pydantic_ai.direct import (
+    model_request as direct_model_request,
+    model_request_stream as direct_model_request_stream,
+)
 from pydantic_ai.exceptions import (
     ContentFilterError,
     IncompleteToolCall,
@@ -172,6 +176,7 @@ with try_import() as imports_successful:
     from openai.types.responses.response_refusal_done_event import ResponseRefusalDoneEvent
     from openai.types.responses.response_status import ResponseStatus
     from openai.types.responses.response_usage import ResponseUsage
+    from openai.types.responses.tool_param import Mcp
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.models.openai import (
@@ -369,6 +374,36 @@ def test_openai_citations_kept_with_logprobs():
     assert isinstance(part, TextPart)
     assert part.provider_details is not None
     assert part.provider_details.keys() == {'citations', 'logprobs'}
+
+
+@pytest.mark.parametrize('stream', [False, True], ids=['non-streaming', 'streaming'])
+async def test_openai_responses_unsupported_output_item_warns(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """An `mcp_approval_request` warns the same way with and without streaming, instead of being dropped silently."""
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key))
+    # The setting's type lists only some tools, but any Responses tool sent through it reaches the API.
+    settings = OpenAIResponsesModelSettings(
+        openai_native_tools=[
+            Mcp(  # pyright: ignore[reportArgumentType]
+                type='mcp',
+                server_label='deepwiki',
+                server_url='https://mcp.deepwiki.com/mcp',
+                require_approval='always',
+            )
+        ]
+    )
+    messages: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Use deepwiki to say what the pydantic/pydantic-ai repo is about.')
+    ]
+
+    with pytest.warns(UserWarning, match=r'Handling of this item type is not yet implemented.*mcp_approval_request'):
+        if stream:
+            async with direct_model_request_stream(model, messages, model_settings=settings) as streamed:
+                async for _ in streamed:
+                    pass
+        else:
+            await direct_model_request(model, messages, model_settings=settings)
 
 
 async def test_openai_response_with_null_text_and_citation(allow_model_requests: None):
@@ -12938,6 +12973,11 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
 
     agent = Agent(m, output_type=ToolOutput(CityLocation))
 
+    # The agent has the tool the history calls, so no removal is recorded.
+    @agent.tool_plain
+    def get_user_country() -> str:
+        return 'Mexico'  # pragma: no cover
+
     messages = [
         ModelRequest(
             parts=[
@@ -17399,7 +17439,7 @@ async def test_openai_responses_sanitized_compaction_reinserts_standing_prompt(a
         ModelRequest.user_text_prompt('keep tail'),
     ]
 
-    sanitized = sanitize_messages(messages, strip_system_prompts=False)
+    sanitized = sanitize_messages(messages, max_authority='operator')
     _, mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
         sanitized, cast(OpenAIResponsesModelSettings, {}), ModelRequestParameters()
     )
@@ -17477,8 +17517,10 @@ async def test_openai_responses_pre_compaction_introduced_tool_keeps_its_tools_d
 
     The trim drops the delta along with the rest of the pre-compaction history, so a plain tool it names
     keeps its regular `tools` declaration rather than vanishing from the request. This calls the model
-    directly; `test_openai_responses_newcomer_before_a_compaction_is_declared_in_tools` in
-    `test_tool_population_diff.py` covers the agent run, where the newcomer tracking decides it."""
+    directly, with a history that records nothing after the compaction. In an agent run, the next request
+    records the delta again after the compaction, so the newcomer arrives as an `additional_tools` item
+    while `tools` stays as it was: `test_openai_responses_newcomer_before_a_compaction_is_added_again_after_it`
+    in `test_tool_population_diff.py` covers that."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=mock_client))
     tool = ToolDefinition(
@@ -18949,7 +18991,7 @@ async def test_background_mode_reasoning_vcr(allow_model_requests: None, openai_
                     output_tokens=12,
                     output_reasoning_tokens=0,
                     details={'reasoning_tokens': 0},
-                    cost=Decimal('0.000296'),
+                    cost=Decimal('0.00043'),
                 ),
                 model_name='gpt-5.6-sol',
                 model_id='openai:gpt-5.6-sol',
@@ -21553,3 +21595,99 @@ async def test_openai_service_tier_fast_and_ultrafast(
     model = OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(api_key=openai_api_key))
     result = await Agent(model).run('Say hi.', model_settings=OpenAIResponsesModelSettings(openai_service_tier=tier))
     assert (result.response.provider_details or {}).get('service_tier') == tier
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('output_format', 'image_data', 'media_type'),
+    [
+        pytest.param('omitted', b'\x89PNG\r\n\x1a\n', 'image/png', id='omitted-png'),
+        pytest.param('omitted', b'\xff\xd8\xff\xe0', 'image/jpeg', id='omitted-jpeg'),
+        pytest.param('null', b'RIFF\x00\x00\x00\x00WEBP', 'image/webp', id='null-webp'),
+        pytest.param('null', b'not a recognized image', 'image/png', id='null-unrecognized'),
+        pytest.param('jpeg', b'\x89PNG\r\n\x1a\n', 'image/jpeg', id='explicit-kept'),
+    ],
+)
+async def test_openai_responses_image_generation_output_format_missing(
+    allow_model_requests: None, stream: bool, output_format: str, image_data: bytes, media_type: str
+):
+    """An omitted or null `output_format` takes the media type from the returned bytes, not `image/None`.
+
+    A mock transport stands in for a cassette because the API's recorded image generation calls all report
+    an `output_format` (https://github.com/pydantic/pydantic-ai/issues/18358). An explicit `output_format` stays as sent.
+    """
+    item: dict[str, str | None] = {
+        'id': 'ig_1',
+        'type': 'image_generation_call',
+        'status': 'completed',
+        'result': base64.b64encode(image_data).decode(),
+    }
+    if output_format != 'omitted':
+        item['output_format'] = None if output_format == 'null' else output_format
+    completed = {**_failed_response_json(None), 'status': 'completed', 'output': [item]}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if stream:
+            content = _sse(
+                _CREATED_EVENT,
+                {'type': 'response.output_item.done', 'output_index': 0, 'item': item, 'sequence_number': 1},
+                {'type': 'response.completed', 'response': completed, 'sequence_number': 2},
+            )
+            return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+        return httpx2.Response(200, json=completed)
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://api.openai.com/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, output_type=BinaryImage)
+        if stream:
+            async with agent.run_stream('Draw a square') as result:
+                image = await result.get_output()
+        else:
+            image = (await agent.run('Draw a square')).output
+
+    assert image.data == image_data
+    assert image.media_type == media_type
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_responses_image_generation_partial_image_output_format_null(allow_model_requests: None):
+    """A partial image whose `output_format` is null takes its media type from the bytes, not `image/None`.
+
+    A mock transport stands in for a cassette because the API's recorded partial images all report an
+    `output_format` (https://github.com/pydantic/pydantic-ai/issues/18358).
+    """
+    partial = {
+        'type': 'response.image_generation_call.partial_image',
+        'item_id': 'ig_1',
+        'output_index': 0,
+        'partial_image_b64': base64.b64encode(b'\xff\xd8\xff\xe0').decode(),
+        'partial_image_index': 0,
+        'output_format': None,
+        'sequence_number': 1,
+    }
+    completed = {**_failed_response_json(None), 'status': 'completed'}
+    content = _sse(_CREATED_EVENT, partial, {'type': 'response.completed', 'response': completed, 'sequence_number': 2})
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://api.openai.com/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        async with model.request_stream(
+            [ModelRequest(parts=[UserPromptPart(content='Draw a square')])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+        ) as streamed:
+            async for _ in streamed:
+                pass
+
+    assert [part.content.media_type for part in streamed.get().parts if isinstance(part, FilePart)] == ['image/jpeg']
