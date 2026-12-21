@@ -755,6 +755,12 @@ async def test_duplicate_model_carries_inherited_connection_settings(tmp_path: P
     assert 'Duplicated openai@work:my-vllm as openai@work:my-vllm-2.' in result
     # base_url inherits from the plain row; api_key does not cross profiles.
     assert context.store.model_settings('openai@work:my-vllm-2') == {'base_url': 'https://vllm.internal/v1'}
+    # The default profile does inherit the plain row's api_key.
+    context.store.duplicate_model(source='openai:my-vllm', name='openai@default:my-vllm-2')
+    assert context.store.model_settings('openai@default:my-vllm-2') == {
+        'base_url': 'https://vllm.internal/v1',
+        'api_key': 'WORK_KEY',
+    }
 
 
 async def test_duplicate_model_refuses_a_destination_inheriting_a_different_endpoint(tmp_path: Path) -> None:

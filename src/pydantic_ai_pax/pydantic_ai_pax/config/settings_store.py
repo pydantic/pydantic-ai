@@ -363,7 +363,11 @@ class SettingsStore:
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
 
     def duplicate_model(self, *, source: str, name: str, live_models: Iterable[str] = ()) -> None:
-        """Copy `source`'s saved settings to `name`, carrying inherited connection bindings."""
+        """Copy `source`'s saved settings to `name`, carrying inherited connection bindings.
+
+        The copy inherits the source's saved settings verbatim, display label included,
+        so it opens as a renamed twin the user can relabel in its settings.
+        """
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             if _name_taken(connection, name):

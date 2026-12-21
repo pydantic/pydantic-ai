@@ -18,6 +18,7 @@ from termflow.tui.menu import Menu, MenuResult
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.api_keys import load_keys
+from pydantic_ai_pax.config.model_references import DISPLAY_NAME, request_overrides
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, compatible, github_copilot, openrouter
 from pydantic_ai_pax.models.chains import chain_name
@@ -40,13 +41,7 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import (
-    DISPLAY_LABEL_ROW,
-    DISPLAY_NAME,
-    display_label_problem,
-    model_label,
-    request_overrides,
-)
+from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_LABEL_ROW, display_label_problem, model_label
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -57,7 +52,9 @@ _CONNECTS = ('github-copilot', 'openrouter', *COMPATIBLE)
 
 
 class _AddModel(Enum):
-    CUSTOM = 'custom'
+    """The `Custom model...` row's value, kept apart from provider names, which never contain a colon."""
+
+    CUSTOM = 'pax:custom'
 
 
 @dataclass(frozen=True)
@@ -257,9 +254,9 @@ class ModelMenu:
         self, context: CommandContext, *, provider: str | None = None, discovered: Iterable[CatalogModel] = ()
     ) -> None:
         """Keep the current model unless authenticated discovery excludes it."""
-        self.context = context
-        self.provider = provider
-        self.discovered = tuple(discovered)
+        self._context = context
+        self._provider = provider
+        self._discovered = tuple(discovered)
         saved: list[str] = [name for name in context.store.models() if '@' not in name.partition(':')[0]]
         self.models = [
             model
@@ -273,6 +270,21 @@ class ModelMenu:
             )
             if provider is None or model.provider == provider
         ]
+
+    @property
+    def context(self) -> CommandContext:
+        """The session context the menus read and save through."""
+        return self._context
+
+    @property
+    def provider(self) -> str | None:
+        """The provider whose catalog this menu lists, when narrowed to one."""
+        return self._provider
+
+    @property
+    def discovered(self) -> tuple[CatalogModel, ...]:
+        """Catalog models discovery found beyond the bundled snapshot."""
+        return self._discovered
 
     @property
     def current(self) -> str | None:
@@ -452,7 +464,11 @@ async def open_add_model_menu(
         except _CreateCustom as request:
             result = await _create_and_configure(context, request, runners, accumulated)
         except _OpenSettings as request:
-            result = await _edit_and_browse(context, request, runners, accumulated)
+            accumulated += await edit_model_settings(context, request.model, runners)
+            refreshed = ModelMenu(context, provider=request.menu.provider, discovered=request.menu.discovered)
+            result = (
+                '\n'.join(accumulated) if await _browse(refreshed, runners, accumulated, focus=request.model) else None
+            )
         except _ConnectProvider as request:
             accumulated.extend(request.messages)
             result = await _connect(context, request.provider, console=console, runners=runners, messages=accumulated)
@@ -472,15 +488,6 @@ async def _create_and_configure(
     messages += edited
     messages.append(context.set_setting(['model', name]))
     return '\n'.join(messages)
-
-
-async def _edit_and_browse(
-    context: CommandContext, request: '_OpenSettings', runners: Runners, messages: list[str]
-) -> str | None:
-    edited = await edit_model_settings(context, request.model, runners)
-    messages += edited
-    refreshed = ModelMenu(context, provider=request.menu.provider, discovered=request.menu.discovered)
-    return '\n'.join(messages) if await _browse(refreshed, runners, messages, focus=request.model) else None
 
 
 async def _connect(

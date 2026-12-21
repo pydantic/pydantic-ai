@@ -6,9 +6,11 @@ from anyio import to_thread
 from pydantic import JsonValue
 
 from pydantic_ai_pax.cli.command_context import CommandContext
+from pydantic_ai_pax.config.model_references import DISPLAY_NAME
+from pydantic_ai_pax.models.chains import PREFIX
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
-from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_NAME, display_label_problem, model_id_problem
+from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_id_problem
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
@@ -25,7 +27,7 @@ def provider_problem(provider: str) -> str | None:
         ref = parse_model(f'{provider}:model')
     except ValueError as exc:
         return str(exc)
-    return 'Use /model chains to create a fallback chain.' if ref.provider == 'chain' else None
+    return 'Use /model chains to create a fallback chain.' if ref.provider == PREFIX else None
 
 
 async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, provider: str | None = None) -> str | None:

@@ -40,7 +40,7 @@ CLOSE = MenuResult(cancelled=True)
 async def test_create_custom_model_and_select_without_command_syntax(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     dialogs = ScriptedDialogs(
-        [Pick(value='custom'), Type(text='openai'), Type(text='my-deployment'), Type(text='Work')]
+        [Pick(value='pax:custom'), Type(text='openai'), Type(text='my-deployment'), Type(text='Work')]
     )
     assert await add_model(context, dialogs) == ['Saved model. Applied.']
     assert not dialogs.unused
@@ -154,7 +154,7 @@ async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(
     cancelled = Script(lists=[custom, CLOSE], choices=[], texts=[TextInputResult(cancelled=True)])
     assert await model_command(context, ['add'], console=QUIET, runners=cancelled.runners) == 'No changes.'
     assert context.store.models() == before
-    dialogs = ScriptedDialogs([Pick(value='custom'), Back(), Back()])
+    dialogs = ScriptedDialogs([Pick(value='pax:custom'), Back(), Back()])
     assert await add_model(context, dialogs) == []
     assert not dialogs.unused
 
@@ -317,3 +317,4 @@ def test_display_label_is_not_a_request_setting_in_previews(tmp_path: Path) -> N
     assert 'Temperature: 0.5' in summary
     assert 'display_name=' not in details
     assert 'Display Name:' not in summary
+    assert context.model_settings('openai:custom') == {'temperature': 0.5, 'cache': True}

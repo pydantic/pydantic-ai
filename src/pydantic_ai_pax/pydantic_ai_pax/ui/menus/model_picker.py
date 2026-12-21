@@ -12,8 +12,8 @@ from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
-from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES
-from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES, request_overrides
+from pydantic_ai_pax.models.chains import PREFIX, chain_name
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import fit_hints
@@ -21,7 +21,7 @@ from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, RowHandlers, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_LABEL_ROW, model_id_problem, model_label, request_overrides
+from pydantic_ai_pax.ui.menus.model_identity import DISPLAY_LABEL_ROW, model_id_problem, model_label
 from pydantic_ai_pax.ui.menus.slash_search import SEARCH_HINT, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
@@ -367,7 +367,7 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
             ref = parse_model(text)
         except ValueError as exc:
             return str(exc)
-        if ref.provider == 'chain':
+        if ref.provider == PREFIX:
             return 'Name the copy as a model, not a fallback chain.'
         if not ref.provider or not ref.name:
             return 'Enter the full provider model ID, such as openai:my-deployment.'

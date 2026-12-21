@@ -10,6 +10,14 @@ MODEL_PREFERENCES = ('model', 'sessions.naming_model', 'run.decision_model')
 MODEL_REFERENCES = (*MODEL_PREFERENCES, 'models.chains')
 """Preferences that refer to saved model IDs, chains included."""
 
+DISPLAY_NAME = 'display_name'
+"""The `model_settings` row key holding a model's cosmetic label, which request settings never carry."""
+
+
+def request_overrides(saved: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    """Saved settings without the cosmetic label: the overrides a request-settings reader may list."""
+    return {key: value for key, value in saved.items() if key != DISPLAY_NAME}
+
 
 def _plugin_model_references(settings: JsonValue) -> set[str]:
     """Known plugin model selections."""

@@ -8,6 +8,7 @@ read, so model IDs that contain `@` themselves, such as Vertex's `claude-...@202
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 _NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}')
 
@@ -96,7 +97,7 @@ def with_profile(model: str, profile: str | None) -> str:
     return f'{prefix}@{profile}:{name}'
 
 
-def connection_candidates(model: str) -> dict[str, tuple[str, ...]]:
+def connection_candidates(model: str) -> dict[Literal['base_url', 'api_key'], tuple[str, ...]]:
     """Saved connection lookup order for a model, shared by resolution and identity edits."""
     plain = base_model(model)
     return {

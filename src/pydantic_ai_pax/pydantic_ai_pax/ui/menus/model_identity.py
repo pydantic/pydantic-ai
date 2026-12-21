@@ -1,15 +1,11 @@
 """Cosmetic model labels and validation for the model menus."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 
-from pydantic import JsonValue
-
+from pydantic_ai_pax.config.model_references import DISPLAY_NAME
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins.menus import FieldRow
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
-
-DISPLAY_NAME = 'display_name'
-"""The `model_settings` row key holding a model's cosmetic label, which request settings never carry."""
 
 DISPLAY_LABEL_ROW = FieldRow(
     key=DISPLAY_NAME,
@@ -26,18 +22,9 @@ def model_label(store: SettingsStore, model: str) -> str:
     return f'{label} ({model})' if isinstance(label, str) and label else model
 
 
-def request_overrides(saved: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
-    """Saved settings without the cosmetic label: the overrides a request-settings reader may list."""
-    return {key: value for key, value in saved.items() if key != DISPLAY_NAME}
-
-
 def display_label_problem(text: str) -> str | None:
     """Display labels occupy one inert line in model menus."""
-    return (
-        'Use a single line without control characters.'
-        if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in text)
-        else None
-    )
+    return 'Use a single line without control characters.' if terminal_text(text, keep='') != text else None
 
 
 def model_id_problem(
