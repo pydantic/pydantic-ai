@@ -962,6 +962,9 @@ async def test_task_view_highlights_and_selects_undelivered_background_reports()
         seen_frames.append(frame(app))
         seen_frames.append(frame(app, 0.3))
 
+    assert '*Report not yet delivered: resume its parent task to deliver it.*' in transcript_blocks(
+        grandchild, [], undelivered=True
+    )
     await open_tasks(orphan_ui, run=render_twice)
-    assert all('parent task' in screen and 'orphaned child output' in screen for screen in seen_frames)
+    assert all('not yet delivered' in screen and 'orphaned child output' in screen for screen in seen_frames)
     assert not grandchild.delivered

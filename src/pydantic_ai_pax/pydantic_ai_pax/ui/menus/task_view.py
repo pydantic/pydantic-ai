@@ -189,7 +189,7 @@ def _undelivered_notice(task: DelegationTask, *, undelivered: bool) -> str | Non
     if not undelivered:
         return None
     if task.parent_id is not None:
-        return '*Report was not delivered to its parent task.*'
+        return '*Report not yet delivered: resume its parent task to deliver it.*'
     return '*Report not yet delivered to the parent conversation.*'
 
 
