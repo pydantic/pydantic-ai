@@ -477,12 +477,18 @@ async def test_tasks_preview_and_handoff_public_api() -> None:
     assert ui.consume_background_handoff('missing') is False
     assert ui.consume_completion_info('missing') is None
 
-    # Reusing a `tool_call_id` with no string preview clears the prior preview.
+    # Reusing a `tool_call_id` with no string preview clears the prior preview; `grep` and `read_file` reuse header helpers.
     ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('read_file', {'path': 'old.py'}, tool_call_id='c-clear')))
     ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('other', {'count': 3}, tool_call_id='c-clear')))
-    async with live_tools(('c-clear', 'other'), calls=ui.calls) as (_, release):
-        assert ui.promote() == 'Moved `other` to background.'
-        assert [record.preview for record in ui.tool_records()] == ['']
+    ui.note_tool_call(
+        FunctionToolCallEvent(part=ToolCallPart('grep', {'pattern': 'needle', 'path': 'src'}, tool_call_id='c-grep'))
+    )
+    async with live_tools(('c-clear', 'other'), ('c-grep', 'grep'), calls=ui.calls) as (_, release):
+        assert ui.background_all(ui.background_candidates())
+        assert {record.call_id: record.preview for record in ui.tool_records()} == {
+            'c-clear': '',
+            'c-grep': "'needle' in 'src'",
+        }
         release.set()
     # `clear_turn_tracking` drops unconsumed handoff markers and previews when a turn ends without consuming them.
     ui.clear_turn_tracking()

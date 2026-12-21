@@ -74,10 +74,12 @@ from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
+from pydantic_ai_pax.ui.rendering.grep_output import grep_argument
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.tool_output import (
     BackgroundCompletionInfo,
     BackgroundOutcome,
+    inspection_argument,
     one_line,
     terminal_text,
 )
@@ -382,9 +384,12 @@ def _first_preview(text: str) -> str:
 
 
 def _tool_call_preview(event: FunctionToolCallEvent) -> str:
-    args = event.part.args_as_dict()
-    for key in ('command', 'path', 'pattern', 'query'):
-        if isinstance(value := args.get(key), str) and (preview := _first_preview(value)):
+    if (grep := grep_argument(event.part)) is not None:
+        return one_line(grep)
+    if (inspected := inspection_argument(event.part)) is not None:
+        return one_line(inspected)
+    for value in event.part.args_as_dict().values():
+        if isinstance(value, str) and (preview := _first_preview(value)):
             return preview
     return ''
 

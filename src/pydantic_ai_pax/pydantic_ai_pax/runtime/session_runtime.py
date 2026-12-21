@@ -2892,7 +2892,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             steering=(steering_send, steering_receive),
                             run_ended=self._end_run,
                             tasks=self.tasks if self.session.delegations is not None else None,
-                            tool_tasks=self.tasks,
+                            background_tools=self.tasks,
                         )
                     finally:
                         self._end_run()
@@ -3107,7 +3107,7 @@ async def _run_prompt(
     images: Sequence[BinaryContent] = (),
     extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
-    tool_tasks: Tasks,
+    background_tools: Tasks,
     turn_text: str | None = None,
 ) -> TurnEnd:
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
@@ -3115,8 +3115,8 @@ async def _run_prompt(
         console,
         settings=settings,
         renderers=[*renderers, tasks.row if tasks is not None else question_row],
-        is_background_handoff=tool_tasks.consume_background_handoff,
-        background_completion=tool_tasks.consume_completion_info,
+        is_background_handoff=background_tools.consume_background_handoff,
+        background_completion=background_tools.consume_completion_info,
     )
     status.streamed_chars = 0
     status.output_tokens = None
@@ -3126,7 +3126,7 @@ async def _run_prompt(
 
     async def observe(event: AgentStreamEvent) -> None:
         async with render_lock:
-            tool_tasks.note_tool_call(event)
+            background_tools.note_tool_call(event)
             status.observe(event)
             await renderer.on_stream_event(event)
 
@@ -3199,6 +3199,6 @@ async def _run_prompt(
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None
-            tool_tasks.clear_turn_tracking()
+            background_tools.clear_turn_tracking()
             status.activity = 'ready'
             await renderer.finish()
