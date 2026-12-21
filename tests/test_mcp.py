@@ -894,21 +894,21 @@ class TestMCPToolsetIntegration:
                 await call()
                 done.set_result(None)
 
-        async def make(self, call: Callable[[], Awaitable[object]]) -> None:
+        def submit(self, call: Callable[[], Awaitable[object]]) -> asyncio.Future[None]:
             done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._calls.put_nowait((call, done))
-            await done
+            return done
+
+        async def make(self, call: Callable[[], Awaitable[object]]) -> None:
+            await self.submit(call)
+
+        async def inside(self, toolset: MCPToolset[Any], entered: asyncio.Event, release: asyncio.Event) -> None:
+            async with toolset:
+                entered.set()
+                await release.wait()
 
         def stop(self) -> None:
             self._calls.put_nowait(None)
-
-    @staticmethod
-    async def _leave(toolset: MCPToolset[Any]) -> None:
-        await toolset.__aexit__(None, None, None)
-
-    @staticmethod
-    async def _enter(toolset: MCPToolset[Any]) -> None:
-        await toolset.__aenter__()
 
     async def test_session_closes_after_overlapping_runs_of_long_lived_tasks(self):
         toolset = MCPToolset(FastMCP('server'))
@@ -919,11 +919,16 @@ class TestMCPToolsetIntegration:
                 workers = self._Worker(tg), self._Worker(tg)
                 # The run that opened the session ends first each time, and the workers take turns opening it.
                 for first, second in (workers, workers[::-1], workers):
-                    await first.make(toolset.__aenter__)
-                    await second.make(toolset.__aenter__)
-                    await first.make(lambda: self._leave(toolset))
+                    first_in, second_in, first_out, second_out = (asyncio.Event() for _ in range(4))
+                    first_done = first.submit(lambda: first.inside(toolset, first_in, first_out))
+                    await first_in.wait()
+                    second_done = second.submit(lambda: second.inside(toolset, second_in, second_out))
+                    await second_in.wait()
+                    first_out.set()
+                    await first_done
                     assert toolset.client.is_connected()
-                    await second.make(lambda: self._leave(toolset))
+                    second_out.set()
+                    await second_done
                     connected_after.append(toolset.client.is_connected())
                 for worker in workers:
                     worker.stop()
@@ -937,10 +942,15 @@ class TestMCPToolsetIntegration:
                 workers = self._Worker(tg), self._Worker(tg)
                 async with client:
                     for first, second in (workers, workers[::-1]):
-                        await first.make(toolset.__aenter__)
-                        await second.make(toolset.__aenter__)
-                        await first.make(lambda: self._leave(toolset))
-                        await second.make(lambda: self._leave(toolset))
+                        first_in, second_in, first_out, second_out = (asyncio.Event() for _ in range(4))
+                        first_done = first.submit(lambda: first.inside(toolset, first_in, first_out))
+                        await first_in.wait()
+                        second_done = second.submit(lambda: second.inside(toolset, second_in, second_out))
+                        await second_in.wait()
+                        first_out.set()
+                        await first_done
+                        second_out.set()
+                        await second_done
                         assert await client.list_tools() == []
                 assert not client.is_connected()
                 for worker in workers:
@@ -967,21 +977,26 @@ class TestMCPToolsetIntegration:
         async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
             for ticks in itertools.count():  # pragma: no branch
                 toolset = MCPToolset(FastMCP('server'))
+                toolset_ref = weakref.ref(toolset)
                 with no_leaked_tasks():
                     entry = asyncio.create_task(toolset.__aenter__())
                     # real-wait: each iteration yields one scheduler tick, so the entry is cancelled at every tick
                     for _ in range(ticks):
                         await asyncio.sleep(0)
                     if entry.done():
-                        await self._leave(toolset)
+                        await toolset.__aexit__(None, None, None)
                         assert not toolset.is_running
                         assert not toolset.client.is_connected()
+                        del entry, toolset
+                        # No collection needed: the holder's outcome is read, so nothing cycles back to it.
+                        assert toolset_ref() is None
                         break
                     entry.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await entry
                 assert not toolset.is_running
                 assert not toolset.client.is_connected()
+                del entry, toolset
 
     async def test_closed_session_releases_the_run_that_opened_it(self):
         class Deps:
@@ -1027,19 +1042,19 @@ class TestMCPToolsetIntegration:
         assert not toolset.is_running
         assert not toolset.client.is_connected()
 
-        asyncio.run(self._enter(toolset))
+        asyncio.run(toolset.__aenter__())
         assert toolset.is_running
-        asyncio.run(self._leave(toolset))
+        asyncio.run(toolset.__aexit__(None, None, None))
         assert not toolset.is_running
 
     def test_exit_on_another_event_loop_does_not_wait_for_the_first(self):
         toolset = MCPToolset(MCPServer('server'))  # pyright: ignore[reportUnknownArgumentType]
         first_loop = asyncio.new_event_loop()
         try:
-            first_loop.run_until_complete(self._enter(toolset))
+            first_loop.run_until_complete(toolset.__aenter__())
             # The session's tasks belong to `first_loop`, which isn't running.
             with pytest.raises(RuntimeError, match='attached to a different loop'):
-                asyncio.run(asyncio.wait_for(self._leave(toolset), READINESS_WAIT_TIMEOUT))
+                asyncio.run(asyncio.wait_for(toolset.__aexit__(None, None, None), READINESS_WAIT_TIMEOUT))
             assert not toolset.is_running
         finally:
             for task in asyncio.all_tasks(first_loop):
@@ -1062,7 +1077,7 @@ class TestMCPToolsetIntegration:
         with no_leaked_tasks():
             async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
                 await toolset.__aenter__()
-                closer = asyncio.create_task(self._leave(toolset))
+                closer = asyncio.create_task(toolset.__aexit__(None, None, None))
                 await shutting_down.wait()
                 holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
                 assert len(holders) == 1

@@ -2200,11 +2200,21 @@ async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -
             await release.wait()
 
     holder = asyncio.create_task(hold(), name='mcp-client-holder')
+    cancellation: asyncio.CancelledError | None = None
     try:
         await asyncio.wait((holder, opened), return_when=asyncio.FIRST_COMPLETED)
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as e:
+        cancellation = e
         await _utils.cancel_and_drain(holder)
-        raise
+    if cancellation is not None:
+        # Read the holder's outcome outside the except block: until it's read, a cancelled task keeps its
+        # CancelledError, whose traceback holds hold()'s frame and, through it, the client.
+        with suppress(asyncio.CancelledError):
+            holder.exception()
+        try:
+            raise cancellation
+        finally:
+            del cancellation, holder
     if holder.done():
         holder.result()
 
