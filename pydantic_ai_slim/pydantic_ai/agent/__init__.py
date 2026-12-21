@@ -509,6 +509,20 @@ def _ends_in_suspended_response(messages: Sequence[_messages.ModelMessage]) -> b
     return bool(messages) and isinstance(messages[-1], _messages.ModelResponse) and messages[-1].state == 'suspended'
 
 
+def _conversation_owner(run_ctx: RunContext[Any]) -> str | None:
+    """The capability whose code starts this run, which holds the run's conversation (see `conversation_owner`).
+
+    `None` for a run the application starts, and for one that registers a capability with the owner's id: what that
+    capability builds would carry the owner's stamp, so the run frames every system prompt below `'operator'`, the
+    owner's own included.
+    """
+    running = running_capability()
+    # Read via `__dict__`: a durable unit's context doesn't carry the registry and raises on regular attribute access.
+    if running is None or running[0] in (run_ctx.__dict__.get('capabilities') or {}):
+        return None
+    return running[0]
+
+
 def _step_context_values(wrap_context: ContextValues) -> list[tuple[ContextVar[Any], Any]]:
     """The values `wrap_run` and `before_run` set, to apply again for each of the run's steps.
 
@@ -560,8 +574,6 @@ async def _run_lifecycle_hooks(
     restores on its own exit.
     """
     _install_run_dispatch(run_capability, run_ctx)
-    # A run a capability's code starts, such as from its tool, is that capability's own conversation with the model.
-    running = running_capability()
     handoff = _WrapRunHandoff(
         run_capability,
         run_ctx,
@@ -570,7 +582,7 @@ async def _run_lifecycle_hooks(
         extract_error=extract_error,
         result_ready=result_ready,
         outer_context=contextvars.copy_context(),
-        conversation_owner=None if running is None else running[0],
+        conversation_owner=_conversation_owner(run_ctx),
     )
     # Teardown after the run body returns, raises, or exits early waits for `wrap_run` through `ScopedTask`, so a
     # cancellation of the caller reaches it in the form it arrived: shielded cleanup in `wrap_run` finishes under a
