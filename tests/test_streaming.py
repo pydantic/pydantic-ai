@@ -6504,7 +6504,19 @@ async def test_run_stream_captured_history_includes_output_tool_return_when_cons
     class Out(BaseModel):
         x: int
 
-    agent = Agent(TestModel(), output_type=Out)
+    seen_by_model: list[ModelMessage] = []
+
+    def function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_by_model[:] = messages
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args={'x': 1}, tool_call_id='call_continued')]
+        )
+
+    async def stream_function(_messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        assert info.output_tools is not None and len(info.output_tools) == 1
+        yield {0: DeltaToolCall(info.output_tools[0].name, '{"x": 1}')}
+
+    agent = Agent(FunctionModel(function=function, stream_function=stream_function), output_type=Out)
     streamed_messages: list[ModelMessage] = []
 
     with capture_run_messages() as captured, pytest.raises(RuntimeError, match='consumer boom'):
@@ -6518,6 +6530,46 @@ async def test_run_stream_captured_history_includes_output_tool_return_when_cons
     last_part = captured[-1].parts[0]
     assert isinstance(last_part, ToolReturnPart)
     assert last_part.content == 'Final result processed.'
+    assert captured[-2:] == snapshot(
+        [
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"x": 1}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(output_tokens=3, input_tokens=50),
+                model_name='function:function:stream_function',
+                model_id='function:function:function:stream_function',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+                state='interrupted',
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+    continued = await agent.run('again', message_history=list(captured))
+    assert continued.output == Out(x=1)
+    sent_parts = [part for message in seen_by_model for part in message.parts]
+    assert any(isinstance(part, ToolReturnPart) and part.content == 'Final result processed.' for part in sent_parts)
 
 
 async def test_event_stream_handler_propagates_tool_error():

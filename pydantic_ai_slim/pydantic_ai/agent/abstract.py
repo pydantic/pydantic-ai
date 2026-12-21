@@ -1438,9 +1438,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                                 break
                     finally:
                         # The streamed response reached the live history when `node.stream()` exited, so the
-                        # processed tool calls' request can follow it there now, on this exit path too, before
-                        # `iter()` exits. Appending it in `_complete_streamed_run` would put it before the response.
-                        # A no-op until the final result's stream completes them.
+                        # processed tool calls' request follows it there, including when the consumer raises,
+                        # before `iter()` exits. Appending it in `_complete_streamed_run` would put it before the
+                        # response. A no-op until the final result's stream completes them.
                         self._append_final_requests(graph_ctx.state, final_requests)
                 elif self.is_call_tools_node(node):
                     async with node.stream(agent_run.ctx) as stream:
@@ -2460,7 +2460,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     ) -> None:
         """Append the requests built from a streamed run's processed tool calls to the run's live history.
 
-        Extracted from `run_stream` to keep it under the cognitive complexity limit.
+        Kept out of `run_stream` to stay under the cognitive complexity limit.
         """
         if final_requests:
             state.appended_messages.append(state.message_history, *final_requests)
