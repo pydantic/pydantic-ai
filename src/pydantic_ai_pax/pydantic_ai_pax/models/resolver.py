@@ -127,9 +127,8 @@ def _credential_usable(account_name: str, *, keys: Collection[str], checked: dic
     if has_credentials(account=account_name):
         try:
             raw = load_credentials(account=account_name)
-            if raw is not None:
-                key_name = referenced_key_name(raw)
-                usable = key_name is None or key_name in keys
+            key_name = None if raw is None else referenced_key_name(raw)
+            usable = raw is not None and (key_name is None or key_name in keys)
         except (KeyringError, UserError, OSError, ValueError):
             usable = False
     checked[account_name] = usable
@@ -214,8 +213,6 @@ def _pool_member_usable(
     checked: dict[str, bool],
 ) -> bool:
     """Whether a pooled `Account` can run `model_name`, by the same rule as a single account."""
-    if member.plugin_login is not None:
-        return True
     pinned = member.pinned(model_name)
     return _account_has_credentials(store, parse_model(pinned), name=pinned, keys=keys, checked=checked)
 
