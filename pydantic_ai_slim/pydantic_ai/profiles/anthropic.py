@@ -108,7 +108,7 @@ class AnthropicModelProfile(ModelProfile, total=False):
     Currently Claude Opus 4.6, 4.7, 4.8, 5, and 5.5, Fable 5.2, and Mythos 5.2 support fast mode. Claude Opus
     5.6 is excluded: the Claude API rejects `speed: 'fast'` on it (verified live), and Anthropic documents
     fast mode for it on Claude Models on Google Cloud first, where the Google Cloud client enables it.
-    The Bedrock, Vertex AI, and Foundry clients never send `speed` for any model, Opus 5.5 included,
+    The Bedrock, Bedrock Mantle, Vertex AI, and Foundry clients never send `speed` for any model, Opus 5.5 included,
     whatever this flag says. See the Anthropic docs for the latest list.
     """
 
@@ -299,10 +299,10 @@ class AnthropicModelProfile(ModelProfile, total=False):
     """Whether the API enforces Claude 5.6's raised strict-schema limits instead of the standard ones. Default: `False`.
 
     On Claude Opus 5.6 and Sonnet 5.6, the Claude API allows up to 256 strict tools and doesn't apply the
-    optional-parameter or union-parameter limits; recursive schemas are still rejected. `AnthropicProvider`
-    sets it for the 5.6 models on the Messages API transports it serves (the Claude API and the Bedrock
-    Messages API, which follows Anthropic-hosted rules); Bedrock Converse keeps the standard limits, its 5.6
-    limits being unverified.
+    optional-parameter or union-parameter limits; recursive schemas are still rejected (verified live on the
+    plain `AsyncAnthropic` client). `AnthropicProvider` sets it for the 5.6 models; `AnthropicModel` turns it
+    off for the Google Cloud, Bedrock, and Bedrock Mantle clients, whose 5.6 limits are unverified, and
+    Bedrock Converse keeps the standard limits.
     """
 
     anthropic_supports_strict_tool_definition: bool
@@ -455,17 +455,6 @@ def resolve_anthropic_thinking_display(
     return 'summarized' if thinking_summary else 'omitted'
 
 
-# Fast mode is documented for these models on Claude Models on Google Cloud but not on the Claude API,
-# where the API rejects `speed: 'fast'`; the Google Cloud client opts them back in.
-# https://platform.claude.com/docs/en/build-with-claude/fast-mode
-_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS = ('claude-opus-5-6',)
-
-
-def anthropic_google_cloud_supports_fast_speed(model_name: str) -> bool:
-    """Whether fast mode is documented for `model_name` on Claude Models on Google Cloud."""
-    return model_name.startswith(_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS)
-
-
 def anthropic_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Anthropic model."""
     models_that_support_json_schema_output = (
@@ -490,8 +479,7 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
     supports_json_schema_output = model_name.startswith(models_that_support_json_schema_output)
     # Claude Opus 5.6 is excluded from the `claude-opus-5` prefix: the Claude API rejects `speed: 'fast'`
     # on it (verified live, with and without the `fast-mode-2026-02-01` beta), where Anthropic documents
-    # fast mode for it on Claude Models on Google Cloud first; the Google Cloud client opts it back in
-    # (see `anthropic_google_cloud_supports_fast_speed`).
+    # fast mode for it on Claude Models on Google Cloud first; the Google Cloud client opts it back in.
     # https://platform.claude.com/docs/en/build-with-claude/fast-mode
     anthropic_supports_fast_speed = model_name.startswith(
         (

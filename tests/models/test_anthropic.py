@@ -7384,6 +7384,36 @@ async def test_claude_opus_5_6_raised_strict_tool_limit_live(allow_model_request
     assert response.finish_reason != 'error'
 
 
+async def test_claude_sonnet_5_6_raised_strict_tool_limit_live(allow_model_requests: None, anthropic_api_key: str):
+    """25 strict tools fit Claude Sonnet 5.6's raised limit of 256, where Sonnet 5.5 rejects over 20.
+
+    Recorded against the live API; the raised limit is wired through the provider's profile.
+    """
+    m = AnthropicModel('claude-sonnet-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+    tools = [
+        ToolDefinition(
+            name=f'tool_{i}',
+            description=f'Use {i}',
+            strict=True,
+            parameters_json_schema={
+                'type': 'object',
+                'properties': {'x': {'type': 'string'}},
+                'required': ['x'],
+                'additionalProperties': False,
+            },
+        )
+        for i in range(25)
+    ]
+
+    response = await m.request(
+        [ModelRequest(parts=[UserPromptPart(content='Call tool_0 with x set to hello.')])],
+        {'max_tokens': 256},
+        ModelRequestParameters(function_tools=tools),
+    )
+
+    assert response.finish_reason != 'error'
+
+
 @pytest.mark.parametrize(
     'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
 )

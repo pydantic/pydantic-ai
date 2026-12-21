@@ -86,7 +86,6 @@ from ...profiles.anthropic import (
     AnthropicEffort,
     AnthropicModelProfile,
     AnthropicThinkingDisplay,
-    anthropic_google_cloud_supports_fast_speed,
     resolve_anthropic_effort,
     resolve_anthropic_thinking_display,
 )
@@ -513,6 +512,25 @@ _COUNT_TOKENS_SERVER_TOOLS_UNVERIFIED_CLIENTS = (
 # Anthropic's explicit strict-schema limits were verified live on the Messages API and on both Bedrock clients. Vertex
 # and Foundry weren't reachable with our credentials, so they keep sending such requests for the API to judge.
 _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (AsyncAnthropicFoundry, AsyncAnthropicVertex)
+# Claude 5.6's raised strict-schema limits were verified live only on the plain `AsyncAnthropic` client (the
+# Claude API, the Pydantic AI Gateway's proxied plain client included). The Google Cloud, Bedrock, and Bedrock
+# Mantle clients keep the standard limits until theirs are verified.
+_RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (
+    AsyncAnthropicBedrock,
+    AsyncAnthropicBedrockMantle,
+    AsyncAnthropicGoogleCloud,
+)
+# Fast mode is documented for these models on Claude Models on Google Cloud but not on the Claude API, where
+# the API rejects `speed: 'fast'`; the Google Cloud client opts them back in.
+# https://platform.claude.com/docs/en/build-with-claude/fast-mode
+_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS = ('claude-opus-5-6',)
+
+
+def _google_cloud_supports_fast_speed(model_name: str) -> bool:
+    """Whether fast mode is documented for `model_name` on Claude Models on Google Cloud."""
+    return model_name.startswith(_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS)
+
+
 # Citations route the `20260209` and `20260318` web tools to direct calls on the direct API, where uncited sandbox
 # results were reproduced and the direct calls recorded. Foundry and Claude Platform on AWS (`AsyncAnthropicAWS`, an
 # `AsyncAnthropic` subclass) also send those versions but aren't verified to accept `allowed_callers` with citations,
@@ -1157,6 +1175,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
         Anthropic's strict-schema limits are only checked on the clients they were verified on, and a user whose
         Vertex or Foundry deployment is known to enforce them can opt in with `anthropic_enforces_strict_schema_limits`.
+        Claude 5.6's raised limits are likewise only kept on the plain `AsyncAnthropic` client they were verified
+        on; the Google Cloud, Bedrock, and Bedrock Mantle clients keep the standard limits.
 
         `ComputerTool` is left out of `supported_native_tools` on the Vertex AI, Foundry and Claude Platform on AWS
         clients, where it is unverified. A user who has checked it there can add it to `supported_native_tools`.
@@ -1230,8 +1250,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     anthropic_supports_message_threads=not isinstance(client, _MESSAGE_THREADS_UNSUPPORTED_CLIENTS)
                 ),
             )
-        if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
-            profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
+        profile = self._strict_schema_limits_profile_defaults(profile, client)
         if isinstance(client, _COMPUTER_UNSUPPORTED_CLIENTS):
             profile = merge_profile(
                 profile,
@@ -1282,6 +1301,23 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             )
         return profile
 
+    def _strict_schema_limits_profile_defaults(
+        self, profile: ModelProfile, client: AsyncAnthropicClient
+    ) -> ModelProfile:
+        """Turn the strict-schema limit checks off on the clients they were not verified on.
+
+        Vertex and Foundry keep the standard limits unchecked; the Google Cloud, Bedrock, and Bedrock Mantle
+        clients keep the standard limits checked, because Claude 5.6's raised limits were verified live only
+        on the plain `AsyncAnthropic` client.
+        """
+        if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
+            profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
+        if isinstance(client, _RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
+            profile = merge_profile(
+                profile, AnthropicModelProfile(anthropic_enforces_raised_strict_schema_limits=False)
+            )
+        return profile
+
     def _with_google_cloud_fast_speed(self, profile: ModelProfile) -> ModelProfile:
         """Opt fast mode back in for the models Anthropic documents it for on Claude Models on Google Cloud.
 
@@ -1289,9 +1325,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         Anthropic documents fast mode for it on Claude Models on Google Cloud first, so the Google Cloud
         client enables it for the listed models. Every other client keeps the profile's value.
         """
-        if isinstance(self.client, AsyncAnthropicGoogleCloud) and anthropic_google_cloud_supports_fast_speed(
-            self._model_name
-        ):
+        if isinstance(self.client, AsyncAnthropicGoogleCloud) and _google_cloud_supports_fast_speed(self._model_name):
             return merge_profile(profile, AnthropicModelProfile(anthropic_supports_fast_speed=True))
         return profile
 

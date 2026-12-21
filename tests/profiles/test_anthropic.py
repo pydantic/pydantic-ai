@@ -1339,7 +1339,9 @@ def test_opus_5_6_fast_speed_by_client_kind():
     )
     assert bedrock_messages.profile.get('anthropic_supports_fast_speed') is False
 
-    bedrock_converse = BedrockProvider(region_name='us-east-1').model_profile('global.anthropic.claude-opus-5-6')
+    bedrock_converse = BedrockProvider(api_key='test', region_name='us-east-1').model_profile(
+        'global.anthropic.claude-opus-5-6'
+    )
     assert bedrock_converse is not None
     assert bedrock_converse.get('anthropic_supports_fast_speed') is False
 

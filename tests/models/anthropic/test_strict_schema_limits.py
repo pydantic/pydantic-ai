@@ -39,6 +39,7 @@ with try_import() as imports_successful:
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,
     )
     from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaToolUseBlock, BetaUsage
@@ -335,6 +336,34 @@ def test_strict_schema_limits_per_client(client: Callable[[], Any], enforced: bo
     else:
         _, prepared = model.prepare_request(None, params)
         assert prepared.output_mode == 'native'
+
+
+@pytest.mark.parametrize(
+    ('client', 'raised'),
+    [
+        pytest.param(lambda: AsyncAnthropic(api_key='test'), True, id='anthropic'),
+        pytest.param(lambda: AsyncAnthropicBedrock(api_key='test', aws_region='us-east-1'), False, id='bedrock-invoke'),
+        pytest.param(
+            lambda: AsyncAnthropicBedrockMantle(api_key='test', aws_region='us-east-1'), False, id='bedrock-mantle'
+        ),
+        pytest.param(
+            lambda: AsyncAnthropicGoogleCloud(
+                project='test', location='us-east5', workspace_id='ws-test', skip_auth=True
+            ),
+            False,
+            id='google-cloud',
+        ),
+    ],
+)
+def test_raised_strict_schema_limits_per_client(client: Callable[[], Any], raised: bool):
+    """Claude 5.6's raised limits are kept only on the plain client they were verified live on.
+
+    The Google Cloud, Bedrock, and Bedrock Mantle clients keep the standard limits until theirs are verified.
+    A unit test, as it checks profile resolution, which sends no request.
+    """
+    model = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client()))
+
+    assert model.profile.get('anthropic_enforces_raised_strict_schema_limits') is raised
 
 
 def test_unverified_client_can_opt_in_to_strict_schema_limits():

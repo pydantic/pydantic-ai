@@ -229,7 +229,9 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # rendering, as it did before this was supported anywhere.
             # Claude 5.6's raised strict-schema limits are a fact about Anthropic's hosted Messages API
             # (verified live: 25 strict tools and 30 optional parameters accepted where Opus 5.5 is rejected),
-            # so they are set here rather than in the shared profile; Bedrock Converse keeps the standard limits.
+            # so they are set here rather than in the shared profile. `AnthropicModel` narrows the flag per
+            # client to the plain `AsyncAnthropic` client the recording verified; the Google Cloud, Bedrock,
+            # and Bedrock Mantle clients keep the standard limits, as does Bedrock Converse.
             AnthropicModelProfile(
                 anthropic_enforces_raised_strict_schema_limits=model_name.startswith(
                     ('claude-opus-5-6', 'claude-sonnet-5-6')
