@@ -80,7 +80,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._regex_steps import linearity_failure
-from .conftest import IsStr, try_import
+from .conftest import IsStr, no_leaked_tasks, try_import
 
 with try_import() as logfire_imports_successful:
     import logfire
@@ -1991,14 +1991,13 @@ class TestMCPToolsetIntegration:
                 list_changed.set()
 
         toolset = MCPToolset(server, message_handler=record_list_changed)  # pyright: ignore[reportUnknownArgumentType]
-        tasks_before = asyncio.all_tasks()
-        async with toolset:
-            assert {tool.name for tool in await toolset.list_tools()} == {'add_tool', 'ping'}
-            assert await toolset.direct_call_tool('add_tool', {}) == 'added'
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await list_changed.wait()
-            assert {tool.name for tool in await toolset.list_tools()} == {'add_tool', 'ping', 'late_tool'}
-        assert asyncio.all_tasks() <= tasks_before
+        with no_leaked_tasks():
+            async with toolset:
+                assert {tool.name for tool in await toolset.list_tools()} == {'add_tool', 'ping'}
+                assert await toolset.direct_call_tool('add_tool', {}) == 'added'
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await list_changed.wait()
+                assert {tool.name for tool in await toolset.list_tools()} == {'add_tool', 'ping', 'late_tool'}
 
     async def test_tools_list_changed_during_list_tools_is_not_lost(self):
         """A tools `list_changed` notification that arrives while `tools/list` is in flight isn't lost.
