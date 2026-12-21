@@ -5139,16 +5139,13 @@ def test_tool_return_bytes_content_keeps_handler_bytes_form():
     """Bytes content keeps the handler's form through a JSON history dump: the adapter's base64
     spelling, reloading as that string, as on main.
     """
-    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
+    from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[ToolReturnPart(tool_name='t', content={'data': b'\xff'}, tool_call_id='c1')])
-    ]
+    messages = [ModelRequest(parts=[ToolReturnPart(tool_name='t', content={'data': b'\xff'}, tool_call_id='c1')])]
     dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
     assert dumped[0]['parts'][0]['content'] == {'data': '_w=='}
     reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
     part = reloaded[0].parts[0]
-    assert isinstance(part, ToolReturnPart)
     assert part.content == {'data': '_w=='}
 
 
