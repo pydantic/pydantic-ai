@@ -2581,6 +2581,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.status.activity = 'ready'
         self.live_session.changed()
         if self.editor is not None:
+            if not self.interrupts.interrupting and self.editor.notice.startswith('Still interrupting'):
+                self.editor.notice = ''
             self.editor.paint()
 
     async def _turn(

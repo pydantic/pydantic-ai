@@ -577,6 +577,8 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
                     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                         await streaming.wait()
                     live.feed('escape')
+                    live.feed('escape')
+                    assert live.notice == 'Still interrupting...'
                     # Status immediately reflects interrupting before cleanup finishes.
                     assert shell.status.activity.startswith('interrupting')
                     # Late stream events must not overwrite `interrupting`.
@@ -586,6 +588,7 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
                         await turn_end_entered.wait()
                     assert shell.interrupts.active
                     assert not shell.interrupts.visible
+                    assert live.notice == ''
                     assert not any('Working' in row for row in turn_end_frames)
                     release_turn_end.set()
                     live.submit(EOFError())
