@@ -60,6 +60,8 @@ _FOOTER_LINES = 10
 """Output lines shown when a `!` line that ran out of the transcript ends."""
 _SECRET_POLL = 0.1
 """Seconds between checks whether a `!` line beside the editor reads a password."""
+_ENDED_GRANT_GRACE = 0.1
+"""Seconds a `!` line whose command has ended still waits for a terminal no other line holds."""
 
 
 def _shell_output(command: str, *, exit_code: int | None, content: str) -> list[ModelRequestPart]:
@@ -365,7 +367,7 @@ async def _granted(
 
             async def stop() -> None:
                 await finished.wait()
-                await anyio.sleep(_SECRET_POLL)
+                await anyio.sleep(_ENDED_GRANT_GRACE)
                 race.cancel_scope.cancel()
 
             race.start_soon(stop)
