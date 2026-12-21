@@ -27,6 +27,7 @@ from importlib.machinery import ModuleSpec
 from itertools import count
 from pathlib import Path
 from types import ModuleType
+from typing import Protocol
 
 import pytest
 
@@ -40,8 +41,14 @@ _record_numbers = count()
 _owner: tuple[pytest.Config, str] | None = None
 """The run that created the records directory, and the directory: the controller, or a run without `pytest-xdist`."""
 
-_original_create_builtin: Callable[[ModuleSpec], ModuleType] | None = None
-"""The `_imp.create_builtin` the wrapper replaced, while it's installed."""
+class CreatesBuiltins(Protocol):
+    """What `install` patches: the `_imp` module, or a stand-in for it in the probe's own tests."""
+
+    create_builtin: Callable[[ModuleSpec], ModuleType]
+
+
+_installed: tuple[CreatesBuiltins, Callable[[ModuleSpec], ModuleType]] | None = None
+"""Where the wrapper is installed and the `create_builtin` it replaced, while it's installed."""
 
 
 def recording(
@@ -83,34 +90,34 @@ def records(config: pytest.Config) -> list[str]:
     return [path.read_text(encoding='utf-8') for path in sorted(Path(_owner[1]).glob('*.txt'))]
 
 
-def install(config: pytest.Config) -> None:
-    """Wrap `_imp.create_builtin` to record `_io` creations for `config`'s run, once per process."""
-    global _original_create_builtin
-    if _original_create_builtin is not None:
+def install(config: pytest.Config, imp: CreatesBuiltins) -> None:
+    """Wrap `imp.create_builtin` to record `_io` creations for `config`'s run, once per process."""
+    global _installed
+    if _installed is not None:
         return
-    import _imp
-
-    _original_create_builtin = _imp.create_builtin
-    _imp.create_builtin = recording(_original_create_builtin, claim_records_directory(config))
+    original = imp.create_builtin
+    _installed = (imp, original)
+    imp.create_builtin = recording(original, claim_records_directory(config))
 
 
 def pytest_configure(config: pytest.Config) -> None:
     if sys.version_info < (3, 12):  # pragma: lax no cover
-        install(config)
+        import _imp
+
+        install(config, _imp)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    global _original_create_builtin
+    global _installed
     if _owner is None or _owner[0] is not config:
         return
     shutil.rmtree(_owner[1], ignore_errors=True)
     # A later run in this interpreter creates a directory of its own, and installs the wrapper again for it.
     os.environ.pop(RECORDS_ENV, None)
-    if _original_create_builtin is not None:
-        import _imp
-
-        _imp.create_builtin = _original_create_builtin
-        _original_create_builtin = None
+    if _installed is not None:
+        imp, original = _installed
+        imp.create_builtin = original
+        _installed = None
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:

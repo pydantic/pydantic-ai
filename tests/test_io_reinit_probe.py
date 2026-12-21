@@ -6,8 +6,9 @@ the class `BytesIO` raises for the rest of this worker on Python 3.11, which is 
 
 from __future__ import annotations as _annotations
 
-import _imp
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.machinery import ModuleSpec
 from io import StringIO
 from pathlib import Path
@@ -18,6 +19,13 @@ import pytest
 from . import io_reinit_probe
 
 pytest_plugins = ['pytester']
+
+
+@dataclass
+class _Imp:
+    """Stands in for the `_imp` module, so installing the probe in a test never touches the real one."""
+
+    create_builtin: Callable[[ModuleSpec], ModuleType]
 
 
 class _CreateBuiltin:
@@ -48,18 +56,18 @@ def test_installs_the_wrapper_once_and_the_owner_restores_it(
 ) -> None:
     config = pytester.parseconfig()
     create_builtin = _CreateBuiltin()
-    monkeypatch.setattr(io_reinit_probe, '_original_create_builtin', None)
-    monkeypatch.setattr(_imp, 'create_builtin', create_builtin)
+    imp = _Imp(create_builtin)
+    monkeypatch.setattr(io_reinit_probe, '_installed', None)
 
-    io_reinit_probe.install(config)
-    io_reinit_probe.install(config)
-    _imp.create_builtin(ModuleSpec('_io', None))
+    io_reinit_probe.install(config, imp)
+    io_reinit_probe.install(config, imp)
+    imp.create_builtin(ModuleSpec('_io', None))
 
     assert create_builtin.specs == ['_io']
     # Installed once, so one creation writes one record.
     assert len(io_reinit_probe.records(config)) == 1
     io_reinit_probe.pytest_unconfigure(config)
-    assert _imp.create_builtin is create_builtin
+    assert imp.create_builtin is create_builtin
 
 
 def test_records_an_io_creation_with_the_running_test(tmp_path: Path) -> None:
