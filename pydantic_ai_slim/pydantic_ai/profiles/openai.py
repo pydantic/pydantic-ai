@@ -758,7 +758,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     sets `'paths'`, the key OpenAI's hosted tool search contract takes
     (https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search). A provider
     built on `OpenAIProvider` for another host sets `'queries'` back unless a recording shows that
-    host taking `paths`.
+    host taking `paths`. `OpenAIResponsesModel` sets `'queries'` for an Azure OpenAI client;
+    `OpenAIProvider(base_url=...)` keeps `'paths'`, as a proxy to OpenAI should.
     """
 
     openai_supports_input_token_counting: bool

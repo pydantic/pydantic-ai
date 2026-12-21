@@ -39,8 +39,9 @@ def openai_codex_model_profile(model_name: str) -> ModelProfile:
             # Not verified against the Codex backend, which rejects fields the standard endpoint accepts.
             openai_responses_supports_prompt_cache_diagnostics=False,
             openai_responses_supports_max_reasoning_effort=False,
-            # The Codex backend accepted hosted tool search replayed under `queries` in its recording;
-            # `paths` is unverified there, so it does not inherit the OpenAI API's `paths`.
+            # The Codex backend accepted hosted tool search replayed under `queries` in the
+            # `test_codex_deferred_tool_search` recording; `paths` is unverified there, so it does
+            # not inherit the OpenAI API's `paths`.
             openai_hosted_tool_search_replay_key='queries',
         ),
     )

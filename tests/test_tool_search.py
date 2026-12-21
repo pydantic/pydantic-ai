@@ -163,6 +163,7 @@ with try_import() as anthropic_available:
     from .models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as openai_available:
+    from openai import AsyncAzureOpenAI
     from openai.types.responses import (
         FunctionTool,
         ResponseFunctionToolCall,
@@ -188,10 +189,13 @@ with try_import() as openai_available:
         normalize_tool_search_args,
         tool_search_namespace_for_synthesis,
     )
+    from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
+    from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.gateway import gateway_provider
     from pydantic_ai.providers.ollama import OllamaProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexProvider
 
     from .models.mock_openai import (
         MockOpenAIResponses,
@@ -4489,48 +4493,67 @@ async def test_openai_replays_legacy_tool_search_history_call_only(
 
 
 async def test_openai_hosted_tool_search_replay_key_follows_provider_profile() -> None:
-    """`OpenAIProvider` sends `paths`; a plain `openai_model_profile` provider sends `queries`.
+    """Each real route replays a hosted search under its own profile's key.
 
-    The plain arm stands in for the Azure fallback, whose profile is `openai_model_profile`:
-    the hosted contract is verified only on the OpenAI surface, so the signed-in OpenAI
-    provider opts into `paths` and every other surface keeps the recorded `queries`. Checked
-    on the wire through the mapper because no recording covers the plain-profile surface.
+    `OpenAIProvider` (custom `base_url` and the Gateway's OpenAI route included) sends `paths`;
+    an Azure client on `OpenAIProvider`, `AzureProvider`, Doubleword and Codex send `queries`.
+    Checked through the mapper on each route's own hosted response because no recording covers
+    most of these surfaces.
     """
 
-    class PlainOpenAIProfileProvider(OpenAIProvider):
-        @staticmethod
-        def model_profile(model_name: str) -> ModelProfile | None:
-            return openai_model_profile(model_name)
-
-    history: list[ModelMessage] = [
-        ModelResponse(
-            parts=[
-                NativeToolSearchCallPart(
-                    args={'queries': ['get_exchange_rate']},
-                    tool_call_id='ts_1',
-                    id='ts_1',
-                    provider_name='openai',
-                    provider_details={'call_id': None, 'execution': 'server', 'status': 'completed'},
-                )
-            ],
-            provider_name='openai',
+    def azure_client() -> AsyncAzureOpenAI:
+        return AsyncAzureOpenAI(
+            azure_endpoint='https://example.openai.azure.com', api_version='2025-04-01-preview', api_key='unused'
         )
+
+    codex_credentials = OpenAICodexCredentials(access_token='unused', refresh_token='unused', account_id='unused')
+    cases: list[tuple[OpenAIResponsesModel, str]] = [
+        (OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key='unused')), 'paths'),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4', provider=OpenAIProvider(api_key='unused', base_url='https://proxy.example/v1')
+            ),
+            'paths',
+        ),
+        (OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=azure_client())), 'queries'),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4',
+                provider=AzureProvider(
+                    azure_endpoint='https://example.openai.azure.com',
+                    api_version='2025-04-01-preview',
+                    api_key='unused',
+                ),
+            ),
+            'queries',
+        ),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4', provider=gateway_provider('openai', api_key='unused', base_url=_GATEWAY_BASE_URL)
+            ),
+            'paths',
+        ),
+        (
+            OpenAIResponsesModel(
+                'gpt-5.4', provider=gateway_provider('doubleword', api_key='unused', base_url=_GATEWAY_BASE_URL)
+            ),
+            'queries',
+        ),
+        (OpenAICodexModel('gpt-5.4', provider=OpenAICodexProvider(credentials=codex_credentials)), 'queries'),
     ]
-    cases = [
-        (OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(())), 'paths'),
-        (PlainOpenAIProfileProvider(openai_client=MockOpenAIResponses.create_mock(())), 'queries'),
-    ]
-    for provider, expected_key in cases:
-        model = OpenAIResponsesModel('gpt-5.4', provider=provider)
-        if expected_key == 'paths':
-            assert model.profile.get('openai_hosted_tool_search_replay_key') == 'paths'
+    calls, outputs = _openai_hosted_tool_search_items()
+    for model, expected_key in cases:
+        response = model._process_response(  # pyright: ignore[reportPrivateUsage]
+            response_message([calls[0], outputs[0]]), OpenAIResponsesModelSettings(), ModelRequestParameters()
+        )
+        history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([response]))
         _, openai_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
             history,
             OpenAIResponsesModelSettings(),
-            ModelRequestParameters(native_tools=[ToolSearchTool()]),
+            ModelRequestParameters(),
         )
         [call] = [item for item in openai_messages if isinstance(item, dict) and item.get('type') == 'tool_search_call']
-        assert call.get('arguments') == {expected_key: ['get_exchange_rate']}
+        assert call.get('arguments') == {expected_key: ['get_exchange_rate']}, model
 
 
 async def test_openai_replay_falls_back_from_invalid_provider_call_id() -> None:

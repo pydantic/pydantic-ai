@@ -779,7 +779,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
         compaction. Azure clients lose the text form of a cut-off reasoning item. Azure clients and every provider
-        class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the
+        class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. Azure clients also
+        replay a hosted tool search under `queries`. The check is on the
         provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
@@ -809,8 +810,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # while HTTP succeeds (live, 2026-10-22).
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_supports_websocket=False))
         if is_azure_client:
-            # Whether Azure rejects an unfinished reasoning item is unverified.
-            profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
+            # Whether Azure rejects an unfinished reasoning item, or takes a hosted tool search back under `paths`,
+            # is unverified.
+            profile = merge_profile(
+                profile,
+                OpenAIModelProfile(
+                    openai_responses_rejects_cut_off_reasoning=False,
+                    openai_hosted_tool_search_replay_key='queries',
+                ),
+            )
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
             # Checked live only on OpenAI's API and Bedrock Mantle. Other providers get `ComputerUse`'s function
             # tool, even when the model's profile lists `ComputerTool` for its own provider's API (Claude's does).
@@ -3575,9 +3583,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         replays_inline_state = from_same_provider or self.accepts_stateless_artifacts(response_context.message, item)
         if replays_inline_state and item.tool_name == ToolSearchTool.kind and item.tool_call_id:
             call_id, status, _ = tool_search_replay_details(item)
-            # Hosted tool search takes `paths`.
-            # https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search
-            # Stored history keeps them canonically as `queries`.
+            # Stored history keeps the searched names as `queries`; the profile names the key this API
+            # takes them back under.
             replay_key = self.profile.get('openai_hosted_tool_search_replay_key', 'queries')
             search_args = {replay_key if k == 'queries' else k: v for k, v in (item.args_as_dict() or {}).items()}
             tool_search_call = responses.response_input_item_param.ToolSearchCall(

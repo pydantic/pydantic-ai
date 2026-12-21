@@ -123,7 +123,8 @@ class OpenAIProvider(_OpenAISDKProvider):
                 tool_deferral_mode='with_tool_search',
                 # Hosted tool search takes `paths` on the OpenAI API. Set here rather than in
                 # `openai_model_profile`, which Azure and other OpenAI-compatible endpoints share
-                # without a recording either way, so they keep the `queries` default.
+                # without a recording either way, so they keep the `queries` default, as does an
+                # Azure OpenAI client on `OpenAIProvider`, which sets `queries` back by client class.
                 # https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search
                 openai_hosted_tool_search_replay_key='paths',
                 # GPT-5.6 and later document a model-determined floor: a cached prefix stays eligible for
