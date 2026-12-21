@@ -1455,13 +1455,15 @@ class TestDynamicOutput:
     @pytest.mark.parametrize('via', ['run', 'capability'])
     async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
         # It reports the local backend's ref, but the authored modules would be imported outside `bwrap`.
-        capabilities: list[AbstractCapability[None]] = [DynamicOutput(tmp_path / 'models')]
         workspace: Workspace | None = None
         if via == 'run':
+            agent = Agent(TestModel(), capabilities=[DynamicOutput(tmp_path / 'models')])
             workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
         else:
-            capabilities.insert(0, BubblewrappedWorkspace(LocalWorkspace(tmp_path)))
-        agent = Agent(TestModel(), capabilities=capabilities)
+            agent = Agent(
+                TestModel(),
+                capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), DynamicOutput(tmp_path / 'models')],
+            )
         with pytest.raises(UserError, match='imports generated and hand-edited Python modules'):
             await agent.run('go', workspace=workspace)
 

@@ -1252,13 +1252,15 @@ class TestEndToEnd:
     @pytest.mark.parametrize('via', ['run', 'capability'])
     async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
         # It reports the local backend's ref, but authored code would run outside `bwrap`.
-        capabilities: list[AbstractCapability[None]] = [CapabilityCreation(tmp_path / 'store')]
         workspace: Workspace | None = None
         if via == 'run':
+            agent = Agent(_authoring_model(tmp_path), capabilities=[CapabilityCreation(tmp_path / 'store')])
             workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
         else:
-            capabilities.insert(0, BubblewrappedWorkspace(LocalWorkspace(tmp_path)))
-        agent = Agent(_authoring_model(tmp_path), capabilities=capabilities)
+            agent = Agent(
+                _authoring_model(tmp_path),
+                capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), CapabilityCreation(tmp_path / 'store')],
+            )
         with pytest.raises(UserError, match='imports model-written Python into the agent process'):
             await agent.run('go', workspace=workspace)
         assert not (tmp_path / 'store').exists()
