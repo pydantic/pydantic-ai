@@ -5119,8 +5119,6 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
     assert content_of(include=pet_spec({'name': False, 'lives': True}))['pet'] == {'lives': 9}
     assert content_of(include=pet_spec({'name': False}))['pet'] == {}
     assert content_of(exclude=pet_spec({'name': True}))['pet'] == {'lives': 9}
-    assert content_of(include=pet_spec(...))['pet'] == {'name': 'Tom', 'lives': 9}
-    assert 'pet' not in content_of(exclude=pet_spec(...))
 
     # A callable selection nested under the content can't be forwarded to the JSON dump, so the
     # dump keeps the handler's form rather than failing.

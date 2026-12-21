@@ -18,7 +18,6 @@ from datetime import datetime, timedelta
 from functools import cached_property, wraps
 from os import PathLike
 from pathlib import Path
-from types import EllipsisType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -1372,7 +1371,7 @@ class _SerializesItself:
     __pydantic_serializer__: ClassVar[Any] = _OwnSerializer()
 
 
-def _forward_selection(selection: pydantic_core.core_schema.IncExCall | EllipsisType) -> pydantic.main.IncEx | None:
+def _forward_selection(selection: pydantic_core.core_schema.IncExCall) -> pydantic.main.IncEx | None:
     """A `SerializationInfo` field selection in the shape `dump_python` takes.
 
     pydantic-core types the selection as its own `IncExCall` and `dump_python` takes pydantic's
@@ -1380,8 +1379,6 @@ def _forward_selection(selection: pydantic_core.core_schema.IncExCall | Ellipsis
     the former allows `None`. A `None` leaf means the whole subtree, which is `True` in the
     `IncEx` spelling.
     """
-    if isinstance(selection, EllipsisType):
-        return None
     if selection is None:
         return None
     if isinstance(selection, set):
@@ -1389,11 +1386,9 @@ def _forward_selection(selection: pydantic_core.core_schema.IncExCall | Ellipsis
     return _forward_dict_selection(selection)
 
 
-def _forward_spec(spec: pydantic_core.core_schema.IncExCall | bool | EllipsisType) -> pydantic.main.IncEx | bool:
+def _forward_spec(spec: pydantic_core.core_schema.IncExCall | bool) -> pydantic.main.IncEx | bool:
     if isinstance(spec, bool):
         return spec
-    if isinstance(spec, EllipsisType):
-        return True
     if spec is None:
         return True
     if isinstance(spec, set):
