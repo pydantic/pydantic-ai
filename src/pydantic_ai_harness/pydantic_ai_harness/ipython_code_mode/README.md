@@ -7,6 +7,8 @@
 > [!WARNING]
 > **Not a sandbox: do not serve it from a webserver.** Model-written code runs as a full Python process with the permissions of the user running the agent: it can read and write files, reach the network, read environment variables and credentials, and start processes. Do not run `IPythonCodeMode` in a webserver, or anywhere it handles untrusted input such as user prompts, documents, or web pages, unless the whole agent runs inside a sandbox (a container or VM with only the access it needs). For production and web-facing agents, use the Monty-based [Code Mode](../code_mode/).
 
+The kernel always runs on this machine. A run whose workspace is a sandbox (Docker, E2B, Daytona, and the like) or read-only is therefore refused with `UserError` before any code runs, until the kernel can run through the workspace: otherwise the model's Python would run on the host, outside the sandbox, or could write here despite the read-only workspace. Use `IPythonCodeMode` with a local, writable workspace or no workspace, and [Code Mode](../code_mode/) for sandboxed runs.
+
 ```mermaid
 flowchart TB
     accTitle: IPython Code Mode: run_code in a local IPython kernel

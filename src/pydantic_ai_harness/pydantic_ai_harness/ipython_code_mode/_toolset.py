@@ -19,6 +19,7 @@ from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnContent, To
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
+from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     RunEndingError,
@@ -37,6 +38,34 @@ from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
 RUN_CODE_TOOL_NAME = 'run_code'
+
+_HOST_PROVIDERS = frozenset({'local', 'windows'})
+"""The workspace providers that name this machine: `LocalWorkspace`'s and `WindowsWorkspace`'s."""
+
+
+def check_workspace(workspace: Workspace, owner: str) -> None:
+    """Raise `UserError` when an attached `workspace` is not this machine, writable.
+
+    The kernel is a host process, so under a sandbox workspace the model's code would run on the
+    host, outside the sandbox, and under a read-only one it could still write here. A run with no
+    workspace is left alone: the kernel on the host is what such a run signed up for.
+    """
+    if not workspace.attached:
+        return
+    ref = workspace.ref
+    if ref is None or ref.provider not in _HOST_PROVIDERS:
+        where = f'`{ref.provider}:{ref.id}`' if ref is not None else 'an attached workspace with no ref'
+        raise UserError(
+            f'`{owner}` runs its kernel on this machine, so it cannot run with the {where} workspace: '
+            "the model's code would run on the host, outside that workspace. Use it with a local, writable "
+            'workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
+        )
+    if workspace.read_only:
+        raise UserError(
+            f'`{owner}` runs its kernel on this machine, so it cannot run with a read-only workspace: '
+            'the kernel could write here even though the workspace is read-only. Use it with a writable '
+            'local workspace or no workspace.'
+        )
 
 
 class _RunCodeArgs(TypedDict):
@@ -239,6 +268,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 f"`IPythonCodeModeToolset` does not support durable execution with {durability.name}: a kernel's "
                 f'state cannot be replayed. Use it on an agent that runs outside the {durability.container_noun}.'
             )
+        check_workspace(ctx.workspace, 'IPythonCodeModeToolset')
         return replace(self, wrapped=await self.wrapped.for_run(ctx))
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
@@ -271,7 +301,11 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 await kernel.shutdown()
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """Return the `run_code` tool plus the tools that stay native."""
+        """Return the `run_code` tool plus the tools that stay native.
+
+        Checks the workspace again: a deferred `IPythonCodeMode` loaded mid-run skips `for_run`.
+        """
+        check_workspace(ctx.workspace, 'IPythonCodeModeToolset')
         wrapped_tools = await self.wrapped.get_tools(ctx)
         in_kernel: dict[str, ToolsetTool[AgentDepsT]] = {}
         native: dict[str, ToolsetTool[AgentDepsT]] = {}

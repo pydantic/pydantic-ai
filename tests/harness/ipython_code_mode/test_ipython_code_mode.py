@@ -41,7 +41,13 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import WorkspaceUnavailableError
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    Workspace,
+    WorkspaceRef,
+    WorkspaceUnavailableError,
+)
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
 from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
@@ -83,6 +89,14 @@ class _NewEachStep(WrapperToolset[None]):
 class Trip(BaseModel):
     city: str
     nights: int
+
+
+class _SandboxWorkspace(LocalWorkspaceBackend):
+    """A backend that names a provider other than this machine, as a sandbox workspace's does."""
+
+    @property
+    def ref(self) -> WorkspaceRef:
+        return WorkspaceRef(provider='sandbox', id='box-1')
 
 
 class _OutsideRecordingDurability(RecordingDurability):
@@ -1069,6 +1083,51 @@ class TestIPythonCodeModeConfiguration:
             capabilities=[_OutsideRecordingDurability()],
         )
         result = await agent.run('Hi')
+        assert _returns(result.all_messages()) == [2]
+        assert result.output == 'done'
+
+    async def test_a_sandbox_workspace_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError, match='runs its kernel on this machine'):
+            await agent.run('Hi', workspace=_SandboxWorkspace(tmp_path))
+
+    async def test_a_read_only_workspace_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError, match='read-only'):
+            await agent.run('Hi', workspace=ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    async def test_the_bare_toolset_is_refused_in_a_sandbox_workspace(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        agent = Agent(
+            _scripted('1 + 1'),
+            toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'), kernel=kernel)],
+        )
+        with pytest.raises(UserError, match='runs its kernel on this machine'):
+            await agent.run('Hi', workspace=_SandboxWorkspace(tmp_path))
+
+    async def test_a_deferred_code_mode_is_refused_in_a_sandbox_workspace(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            turn = sum(isinstance(message, ModelResponse) for message in messages)
+            call = (
+                ToolCallPart('load_capability', {'id': 'code'})
+                if turn == 0
+                else ToolCallPart('run_code', {'code': '1 + 1'})
+            )
+            return ModelResponse(parts=[call])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[IPythonCodeMode(kernel=kernel, id='code', defer_loading=True)],
+        )
+        with pytest.raises(UserError, match='runs its kernel on this machine'):
+            await agent.run('Hi', workspace=_SandboxWorkspace(tmp_path))
+
+    async def test_a_local_writable_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        result = await agent.run('Hi', workspace=LocalWorkspaceBackend(tmp_path))
         assert _returns(result.all_messages()) == [2]
         assert result.output == 'done'
 
