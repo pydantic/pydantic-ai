@@ -50,7 +50,7 @@ from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.menu_script import Script, pick
 from tests.pax.surface_terminal import SurfaceTerminal
-from tests.pax.test_live_prompt import editor, highlighted, popup_shows
+from tests.pax.test_live_prompt import editor, highlighted, pasted, popup_shows
 from tests.pax.test_permissions import request as permission_request
 from tests.pax.test_session_runtime import runtime_over
 from tests.pax.test_steering import running
@@ -1889,14 +1889,14 @@ async def test_an_empty_paste_while_choosing_answer_or_follow_up_leaves_the_draf
             live.buffer.replace('first')
             live.feed('enter')
             await anyio.lowlevel.checkpoint()
-            # An empty paste reads the clipboard for an image: none here, so the draft is left as it was.
-            no_images: list[BinaryContent] = []
-            monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: no_images)
+            # An empty paste reads the clipboard for an image, which goes into the draft, not into a new entry.
+            image = BinaryContent(data=b'png', media_type='image/png')
+            monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
             live.feed('paste', '')
-            await anyio.wait_all_tasks_blocked()
+            await pasted(live)
             assert not live.questions.routing
             assert live.queued_prompts() == []
-            assert live.buffer.text == 'first'
+            assert live.images.resolve(live.buffer.text) == ('first', [image])
             live.questions.submit(None)
         assert responses[0].cancelled
 
