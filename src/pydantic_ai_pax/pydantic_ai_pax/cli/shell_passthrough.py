@@ -332,22 +332,18 @@ async def _terminal_on_demand(
         # Checked on the clock, not on output: a prompt may go to stderr, or be followed by none.
         if pty.reading_secret() and not line.backgrounded:
             await _relay_secret(pty, released, finished)
+        # Woken by the switch to full screen too, not only by the next check: nothing reads the command while it
+        # waits, so its output drain runs out and ends the line, screen unshown, if this checked later.
         with anyio.move_on_after(_SECRET_POLL):
-            # Woken by the switch to full screen too, not only by the next check: nothing reads the command while
-            # it waits, so its output drain runs out and ends the line, screen unshown, if this checked later.
-            await _either(finished, pty.wants_terminal)
+            async with anyio.create_task_group() as race:
 
+                async def switched() -> None:
+                    await pty.wants_terminal.wait()
+                    race.cancel_scope.cancel()
 
-async def _either(first: anyio.Event, second: asyncio.Event) -> None:
-    """Return once either event is set."""
-    async with anyio.create_task_group() as group:
-
-        async def wait(event: anyio.Event | asyncio.Event) -> None:
-            await event.wait()
-            group.cancel_scope.cancel()
-
-        group.start_soon(wait, first)
-        group.start_soon(wait, second)
+                race.start_soon(switched)
+                await finished.wait()
+                race.cancel_scope.cancel()
 
 
 @asynccontextmanager
