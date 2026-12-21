@@ -696,7 +696,8 @@ class MontyExecutor:
     dispatch: DispatchFn
     valid_names: Container[str]
     # Whether a name in `valid_names` used as a value binds as that callable; off keeps it undefined.
-    bind_tool_values: bool = True
+    # CodeMode passes its replay-gated answer; every other caller keeps the undefined behaviour.
+    bind_tool_values: bool = False
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
     # Functions resolved inline like sync module functions: a call returns at once instead of a future.
