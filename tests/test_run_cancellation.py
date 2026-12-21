@@ -3931,7 +3931,7 @@ class _PostHandlerStopper(AbstractCapability[None]):
         response = await handler(request_context)
         if self.position == 'wrap-post':
             await self._act(ctx)
-        return response
+        return response  # pragma: no cover
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
