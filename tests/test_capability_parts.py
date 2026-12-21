@@ -5460,6 +5460,9 @@ def test_a_tool_whose_capability_cant_be_found_is_held_to_no_authority(
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
+            if ceiling in ('user', 'none'):
+                # Lowered, the capability's tools are called through its gate tool.
+                return ModelResponse(parts=[gated_call('plugin', 'note', {}, tool_call_id='c1')])
             return ModelResponse(parts=[ToolCallPart('note', {}, tool_call_id='c1')])
         return ModelResponse(parts=[TextPart('Done.')])
 
