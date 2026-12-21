@@ -963,7 +963,6 @@ class SelectionFallback(ModelFallback[DepsT]):
     def __init__(self, *models: str) -> None:
         # Every model, the first included: an inherited model may be any of them, and core skips the ones tried.
         super().__init__(*models)
-        self._ordered_models: tuple[str, ...] = models
         self.selection = frozenset(models)
         self._reselect = object()  # token: unique per instance, shared with for_run copies
         self._ran_as = []
@@ -977,7 +976,7 @@ class SelectionFallback(ModelFallback[DepsT]):
 
     def for_delegate(self) -> 'SelectionFallback[object]':
         """A `SelectionFallback` sharing this selection's identity and ran-as map, usable by any delegate."""
-        copy: SelectionFallback[object] = SelectionFallback(*self._ordered_models)
+        copy: SelectionFallback[object] = SelectionFallback(*(model for model in self.models if isinstance(model, str)))
         copy._reselect = self._reselect
         copy._ran_as = self._ran_as
         return copy

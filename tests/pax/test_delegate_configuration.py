@@ -32,7 +32,7 @@ from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceR
 from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.config import Settings, api_keys, credential_store
+from pydantic_ai_pax.config import SETTING_FIELDS, Settings, api_keys, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
@@ -414,6 +414,8 @@ def _saved_models_host(
     store = SettingsStore(tmp_path / 'config.db')
     for name in saved:
         store.add_model(name=name)
+        if name.startswith('chain:'):
+            store.save_chain(name=name.removeprefix('chain:'), models=['fixture:light', 'fixture:deep'])
     resolved: list[str] = []
 
     async def resolve(name: str) -> Model | str:
@@ -616,6 +618,8 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
         'fixture:active',
         'fixture:other',
         'bare-alias',
+        'chain:live',
+        'chain:cfg-live',
         'openai-codex:gpt-unavailable',
         'openai-codex@signed-out:gpt-nope',
         'openai-codex@signed-in:gpt-ok',
@@ -638,6 +642,7 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
         overrides = settings_map or {}
 
         def read_setting(key: str) -> JsonValue:
+            assert key in SETTING_FIELDS, f'not a Pax setting: {key}'
             if key in overrides:
                 return overrides[key]
             raise KeyError(key)
@@ -686,16 +691,30 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
     assert 'openrouter:missing-conn' not in pooled_and_env
     assert 'openai@work:gpt-5' not in pooled_and_env
 
-    # With `accounts.pool` + explicit `accounts` listing a signed-out provider, unprofiled models stay excluded.
+    # With `accounts.pool` + `accounts.list` listing a signed-out account, unprofiled models stay excluded.
     listed_signed_out = await offered_enum(
-        {
-            'accounts.pool': True,
-            'accounts': [{'account': 'openai-codex@signed-out'}],
-            'models.chains': {'cfg-live': ['fixture:other']},
-        }
+        {'accounts.pool': True, 'accounts.list': [{'account': 'openai-codex@signed-out'}]}
     )
     assert 'openai-codex:gpt-unavailable' not in listed_signed_out
     assert 'openai-codex@*:gpt-pooled-ok' not in listed_signed_out
+
+    # Listing only a signed-in account runs an unprofiled model on it, though the default account is signed out.
+    listed_signed_in = await offered_enum(
+        {'accounts.pool': True, 'accounts.list': [{'account': 'openai-codex@signed-in'}]}
+    )
+    assert 'openai-codex:gpt-unavailable' in listed_signed_in
+
+    # A configured chain replaces a saved one of the same name.
+    configured = await offered_enum(
+        {
+            'models.chains': {
+                'cfg-live': ['fixture:other', 'fixture:active'],
+                'live': ['openai-codex@signed-out:gpt-nope', 'fixture:other'],
+            }
+        }
+    )
+    assert 'chain:cfg-live' in configured
+    assert 'chain:live' not in configured
 
 
 def test_delegate_model_credentials_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

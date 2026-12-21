@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from anyio import CancelScope, Lock, to_thread
 from rich.console import Console
@@ -113,16 +113,32 @@ def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str) 
     )
 
 
+def _pooling(
+    ref: ModelRef, *, pool_accounts: bool, listed_accounts: Sequence[AccountSettings]
+) -> Literal['all', 'several'] | None:
+    """How `ref` runs across accounts, as `ModelResolver._accounts` and the delegate filter both decide it.
+
+    `'all'` runs on every pooled account, `'several'` on them once two or more are signed in, and `None` on
+    the one account `ref` names. A pooled name whose provider `accounts.list` lists runs on those accounts alone, as `@*` does.
+    """
+    listed = any(item.provider == ref.provider for item in listed_accounts)
+    if ref.profile == ALL or (ref.profile is None and listed and pool_accounts):
+        return 'all'
+    if ref.profile is None and ref.provider and pool_accounts:
+        return 'several'
+    return None
+
+
 def _pool_has_credentials(
     store: SettingsStore, ref: ModelRef, *, pool_accounts: bool, listed_accounts: Sequence[AccountSettings]
 ) -> bool | None:
     """`bool` when `ref` resolves through account pooling, else `None` to check a single account."""
     from pydantic_ai_pax.models.accounts import pool
 
-    listed = any(item.provider == ref.provider for item in listed_accounts)
-    if ref.profile == ALL or (ref.profile is None and pool_accounts and listed):
+    mode = _pooling(ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
+    if mode == 'all':
         return bool(pool(store, ref.provider, listed_accounts))
-    if ref.profile is None and pool_accounts and len(pool(store, ref.provider, listed_accounts)) > 1:
+    if mode == 'several' and len(pool(store, ref.provider, listed_accounts)) > 1:
         return True
     return None
 
@@ -137,7 +153,7 @@ def model_has_credentials(
 ) -> bool:
     """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
 
-    Mirrors `ModelResolver._accounts`, `_api_key`, and provider token rules without importing provider SDKs.
+    Shares `ModelResolver`'s account pooling and saved-setting lookups, without importing provider SDKs.
     """
     from pydantic_ai_pax.models.chains import chain_name
 
@@ -145,15 +161,11 @@ def model_has_credentials(
     if (chain := chain_name(name)) is not None:
         # Resolving a chain builds every member, so one unusable member fails it.
         members = all_chains.get(chain)
-        return (
-            members is None
-            or bool(members)
-            and all(
-                model_has_credentials(
-                    store, member, pool_accounts=pool_accounts, listed_accounts=listed_accounts, chains=all_chains
-                )
-                for member in members
+        return bool(members) and all(
+            model_has_credentials(
+                store, member, pool_accounts=pool_accounts, listed_accounts=listed_accounts, chains=all_chains
             )
+            for member in members
         )
     try:
         ref = parse_model(name)
@@ -331,12 +343,12 @@ class ModelResolver:
         A pooled name whose provider `accounts.list` lists runs on those accounts alone, as `@*` does.
         """
         settings = self.settings()
-        listed = any(item.provider == ref.provider for item in settings.accounts)
-        if ref.profile == ALL or (ref.profile is None and listed and settings.pool_accounts):
+        mode = _pooling(ref, pool_accounts=settings.pool_accounts, listed_accounts=settings.accounts)
+        if mode == 'all':
             if not (members := await self._pool(ref.provider)):
                 raise UserError(f'No {ref.provider} account is signed in. Add one with /accounts.')
             return await self._usable(ref, members, probed)
-        if ref.profile is None and ref.provider and settings.pool_accounts:
+        if mode == 'several':
             members = await self._pool(ref.provider)
             return await self._usable(ref, members, probed) if len(members) > 1 else []
         return []
@@ -387,17 +399,17 @@ class ModelResolver:
 
     async def _base_url(self, name: str) -> str | None:
         """The endpoint saved for `name`, or else for its pooled `PROVIDER@*:NAME` or plain `PROVIDER:NAME`."""
-        plain = base_model(name)
-        for candidate in dict.fromkeys((name, with_profile(plain, ALL), plain)):
-            if (base_url := await self._saved(candidate, 'base_url')) is not None:
-                return base_url
-        return None
+        return await self._read(_saved_base_url, name)
 
     async def _api_key(self, name: str) -> str | None:
         """The `/keys` entry saved for `name`, or for its plain `PROVIDER:NAME` on the default account it replaces."""
-        if (api_key := await self._saved(name, 'api_key')) is not None or _parse(name).profile != DEFAULT:
-            return api_key
-        return await self._saved(base_model(name), 'api_key')
+        return await self._read(_saved_api_key, name)
+
+    async def _read(self, read: Callable[[SettingsStore, str], str | None], name: str) -> str | None:
+        """`read(store, name)` off the loop; `None` without a settings store."""
+        if (store := self.store) is None:
+            return None
+        return await to_thread.run_sync(partial(read, store, name), abandon_on_cancel=True)
 
     async def _saved(self, name: str, setting: str) -> str | None:
         """A setting `/model settings` saved for `name` itself."""

@@ -636,7 +636,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     def _model_filter_options(self) -> tuple[bool, list[AccountSettings], dict[str, list[str]]]:
         pool_raw = self._host_setting('accounts.pool')
         pool_accounts = pool_raw if isinstance(pool_raw, bool) else False
-        accounts_raw = self._host_setting('accounts')
+        accounts_raw = self._host_setting('accounts.list')
         listed_accounts = (
             [AccountSettings.model_validate(item) for item in accounts_raw] if isinstance(accounts_raw, list) else []
         )
