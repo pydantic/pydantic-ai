@@ -1166,14 +1166,21 @@ async def _git_state(
     state = states.get(node, 'plain')
     for node in reversed(unchecked):
         if state != 'submodule':
-            if node.relative_to(real_working_dir) in recorded_submodules:
-                state = 'submodule'
-            else:
-                marker = await stat_or_none(workspace, str(node / '.git'))
-                if marker is not None:
-                    state = 'clone' if marker.is_dir else 'submodule'
+            state = await _own_git_state(workspace, node, real_working_dir, recorded_submodules) or state
         states[node] = state
     return state
+
+
+async def _own_git_state(
+    workspace: Workspace, node: Path, real_working_dir: Path, recorded_submodules: frozenset[Path]
+) -> _GitState | None:
+    """What `node` itself is, from `.gitmodules` or its `.git` entry, or `None` for a directory with neither."""
+    if node.relative_to(real_working_dir) in recorded_submodules:
+        return 'submodule'
+    marker = await stat_or_none(workspace, str(node / '.git'))
+    if marker is None:
+        return None
+    return 'clone' if marker.is_dir else 'submodule'
 
 
 async def _read_gitmodules(workspace: Workspace, working_dir: Path) -> frozenset[Path]:
