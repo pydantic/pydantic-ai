@@ -28,6 +28,7 @@ from pydantic_ai.models.function import (
 )
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     ArgsDelta,
@@ -55,6 +56,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnSummary,
     history_entries,
 )
+from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.manifests import assert_classified, union_members
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, make_web as make_web, receive_until
@@ -72,9 +74,6 @@ class LiveOnly:
     """An `Item` field only the watching browser fills, because the saved history does not hold it."""
 
     reason: str
-    tools: frozenset[str] | None = None
-    """The tools whose items the saved history cannot fill this field for; other tools' items compare it. `None` for
-    every tool."""
 
 
 COMPARED: dict[str, Compared] = {
@@ -96,10 +95,6 @@ COMPARED: dict[str, Compared] = {
 KNOWN_LIVE_ONLY: dict[str, LiveOnly] = {
     'output': LiveOnly("a shell command's printout as it ran; the saved result holds what the model got back"),
     'calls': LiveOnly("the tools a `run_code` cell called from its sandbox; the saved history holds the cell's result"),
-    'diffs': LiveOnly(
-        'the saved history holds no file content from before a write, so a reload cannot rebuild its diff',
-        tools=frozenset({'write_file'}),
-    ),
 }
 
 
@@ -148,8 +143,9 @@ CELL = "await lookup(query='y')\nawait shell(command='echo sub')\n"
 async def turns(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls | BuiltinToolCallsReturns]:
-    last = messages[-1].parts[-1]
-    if isinstance(last, UserPromptPart) and last.content == TOOLS:
+    # Instruction baselines can follow the prompt in its request, so look the prompt up rather than take the last part.
+    prompt = next((part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)), None)
+    if prompt == TOOLS:
         yield {0: DeltaThinkingPart(content='Planning')}
         yield {0: DeltaThinkingPart(content=' the edits.')}
         yield {
@@ -171,7 +167,7 @@ async def turns(
             index: DeltaToolCall(name=name, json_args=json.dumps(args), tool_call_id=f'call{index}')
             for index, (name, args) in enumerate(calls, start=1)
         }
-    elif isinstance(last, UserPromptPart) and last.content == CODE:
+    elif prompt == CODE:
         yield {0: DeltaToolCall(name='run_code', json_args='{"code": "', tool_call_id='cell')}
         for line in CELL.splitlines(keepends=True):
             yield {0: DeltaToolCall(json_args=json.dumps(line)[1:-1])}
@@ -192,9 +188,8 @@ def live_transcript(messages: Sequence[ServerMessage]) -> list[Item | TurnSummar
     log = ItemLog()
     for message in messages:
         if isinstance(message, TurnStarted):
-            # Every scripted turn starts from a prompt; only a turn a finished task wakes has none.
-            assert message.item is not None
-            log.apply(ItemAdded(item=message.item))
+            if message.item is not None:
+                log.apply(ItemAdded(item=message.item))
         elif isinstance(message, TurnEnded):
             assert message.outcome == 'completed' and message.usage is not None
             entries += [
@@ -220,20 +215,15 @@ def compared(entry: Item | TurnSummary) -> Item | TurnSummary:
         'diffs': [Diff(path=path, diff='\n'.join(lines)) for path, lines in changed.items()],
     }
     unset = Item(id='', kind='tool')
-    for name, live in KNOWN_LIVE_ONLY.items():
-        if live.tools is None or entry.name in live.tools:
-            shown[name] = getattr(unset, name)
+    for name in KNOWN_LIVE_ONLY:
+        shown[name] = getattr(unset, name)
     return replace(entry, **shown)
 
 
 @pytest.mark.moves_cache_prefix(reason='`/set run.code_mode true` between the turns replaces the offered tools')
 def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     pytest.importorskip('pydantic_monty')
-    partly_live = {name for name, live in KNOWN_LIVE_ONLY.items() if live.tools is not None}
-    assert partly_live <= COMPARED.keys(), (
-        'a field live-only for some tools is compared on the rest: add it to COMPARED'
-    )
-    assert COMPARED.keys() & KNOWN_LIVE_ONLY.keys() == partly_live, (
+    assert COMPARED.keys() & KNOWN_LIVE_ONLY.keys() == set(), (
         'a field live-only for every tool is not compared: remove it from COMPARED'
     )
     assert_classified(
@@ -264,6 +254,8 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         return ToolReturn('1 failed', metadata={'exit_code': 2})
 
     web_ = make_web(agent)
+    # The scripted model can't review commands for `auto`, and no one answers the approvals that leaves.
+    web_.shell.context.set_setting([PERMISSIONS_SETTING, 'full'])
     url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'
     with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
         socket.receive_text()
@@ -273,6 +265,22 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         web_.post('/api/input', {'text': '/set run.code_mode true'})
         messages += receive_until(socket, Notice)[0]
         web_.post('/api/input', {'text': CODE})
+        messages += receive_until(socket, TurnEnded)[0]
+        receive_until(socket, SessionsChanged)
+        # Deliver a settled background task report as an automated turn so `task_report` is tested live and on reload.
+        web_.shell.session.delegations = web_.shell.tasks.owner
+        report_record = DelegationTask(
+            id='abcd1234' + '0' * 24,
+            agent_name='Explore',
+            prompt='check status',
+            conversation_id=web_.shell.session.summary.id,
+            status='finished',
+            outcome='ok',
+            output='Background check complete.',
+            background=True,
+        )
+        web_.shell.tasks.owner.records[report_record.id] = report_record
+        web_.shell.tasks.wake_if_waiting()
         messages += receive_until(socket, TurnEnded)[0]
         receive_until(socket, SessionsChanged)
         with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as reloaded:
@@ -301,23 +309,26 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         '`history_entries` drifted, or add the field to `KNOWN_LIVE_ONLY` with why a reload cannot show it'
     )
     # Equal transcripts prove nothing if both lost the diffs: each edit must show its changed lines live.
-    edited: set[str] = set()
-    for entry in live:
-        if isinstance(entry, Item) and entry.name == 'edit_file' and isinstance(shown := compared(entry), Item):
-            edited |= {diff.path for diff in shown.diffs if diff.diff}
-    assert edited == EDITS.keys(), f'live `edit_file` cards show changed lines for {sorted(edited)} only'
+    edited = {
+        diff.path
+        for entry in live
+        if isinstance(entry, Item)
+        and entry.name in ('edit_file', 'write_file')
+        and isinstance(shown := compared(entry), Item)
+        for diff in shown.diffs
+        if diff.diff
+    }
+    assert edited == EDITS.keys() | {'new.py'}, (
+        f'live edit_file/write_file cards show changed lines for {sorted(edited)}; want exactly the edited '
+        'files plus new.py'
+    )
 
     # Each known difference still is one: a fix that lets the reload show it must drop its entry.
     pairs = [
         (seen, loaded) for seen, loaded in zip(live, reload) if isinstance(seen, Item) and isinstance(loaded, Item)
     ]
-    for name, live_only in KNOWN_LIVE_ONLY.items():
-        differs = [
-            seen.name
-            for seen, loaded in pairs
-            if (live_only.tools is None or seen.name in live_only.tools)
-            and getattr(seen, name) != getattr(loaded, name)
-        ]
+    for name in KNOWN_LIVE_ONLY:
+        differs = [seen.name for seen, loaded in pairs if getattr(seen, name) != getattr(loaded, name)]
         assert differs, (
             f'`KNOWN_LIVE_ONLY[{name!r}]` no longer differs: remove it, and give the field a `COMPARED` entry with '
             'what the browser shows from it if it has none'

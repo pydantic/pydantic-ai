@@ -184,6 +184,7 @@ LatestGoogleModelNames = Literal[
     'gemini-4-argon',
     'gemini-4-hydrogen',
     'gemini-4-neon',
+    'gemini-helium',
     'gemini-3.1-pro-preview',
     'gemini-3.8-flash',
     'gemini-3.5-flash-lite',
@@ -1430,14 +1431,17 @@ class GoogleModel(Model[Client]):
             parts = candidate.content.parts or []
 
         usage = _metadata_as_usage(response, provider=self._provider.name, provider_url=self._provider.base_url)
-        web_search_queries, returned_web_source = _grounding_searches(response)
-        _set_web_search_usage(
-            usage,
-            web_search_queries,
-            returned_web_source,
-            billed_per_prompt=self.profile.get('google_web_search_billed_per_prompt', False),
-        )
         grounding_metadata = candidate.grounding_metadata if candidate else None
+        web_search_queries, returned_web_source = _grounding_searches(response)
+        billed_per_prompt = self.profile.get('google_web_search_billed_per_prompt', False)
+        # A Gemini 3 response that searches and then calls a function carries `web_search` tool-call parts but no
+        # grounding metadata (https://github.com/pydantic/pydantic-ai/issues/15148, live on `gemini-3.8-flash`).
+        # Per-prompt billing (Gemini 2.5 and older) is excluded: it charges only when a web source came back, which
+        # these parts can't show, and `GoogleModel` doesn't send those models `include_server_side_tool_invocations`,
+        # without which live `gemini-2.5-flash` returned none (2026-12-11). See `_set_web_search_usage` for pricing.
+        if grounding_metadata is None and not billed_per_prompt:
+            web_search_queries = _tool_call_search_queries(response)
+        _set_web_search_usage(usage, web_search_queries, returned_web_source, billed_per_prompt=billed_per_prompt)
         url_context_metadata = candidate.url_context_metadata if candidate else None
 
         model_response = _process_response_from_parts(
@@ -1563,9 +1567,8 @@ class GoogleModel(Model[Client]):
     ) -> list[ContentDict]:
         """Map a request to user contents, and add its system prompts to `system_parts`."""
         message_parts: list[PartDict] = []
-        # Held back so the split below can't leave framed tool media sharing a `Content` with
-        # a `function_response`, which Gemini reads as model-authored (#4210) — the opposite
-        # of the attribution the framing exists to give it.
+        # Held back so the media stays together after the last `function_response`, rather than
+        # being interleaved between the returns.
         tool_return_media: list[PartDict] = []
 
         for part in _sendable_request_parts(m.parts):
@@ -1593,8 +1596,6 @@ class GoogleModel(Model[Client]):
             # After the last `function_response`, not after every part: a `ToolReturn.content`
             # user part trails the tool returns in the same request, and appending to the end
             # would put the developer's message between a call and the file it produced.
-            # Anywhere earlier and the split below would leave media sharing a `Content` with
-            # a later `function_response`.
             after_last_response = max(i for i, p in enumerate(message_parts) if 'function_response' in p) + 1
             message_parts[after_last_response:after_last_response] = tool_return_media
 
@@ -1831,6 +1832,8 @@ class GeminiStreamedResponse(StreamedResponse):
     )
     _pending_web_search_return: NativeToolReturnPart | None = field(default=None, init=False)
     _grounding_metadata: GroundingMetadata | None = field(default=None, init=False)
+    # Counted when the stream ends without grounding metadata; any chunk can carry a search.
+    _stream_search_queries: set[str] = field(default_factory=set[str], init=False)
     # google-genai streams a long decode's continuation requests as one stream, each request's chunks under its own
     # `response_id`. The first text or thinking of a new request starts a new part, as in the unary response, which
     # the SDK merges from each request's parts.
@@ -1855,6 +1858,9 @@ class GeminiStreamedResponse(StreamedResponse):
                     yield event
             for event in self._map_trailing_grounding():
                 yield event
+            # Same fallback and exclusion as in `GoogleModel._process_response`.
+            if self._grounding_metadata is None and not self._web_search_billed_per_prompt:
+                _set_web_search_usage(self._usage, self._stream_search_queries, False, billed_per_prompt=False)
         except (errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError) as e:
             raise _map_api_error(e, self._model_name, self._model_id_namespace) from e
 
@@ -1909,6 +1915,7 @@ class GeminiStreamedResponse(StreamedResponse):
         )
         if (initial_input_tokens := _initial_input_tokens(chunk)) is not None:
             mark_context_input_tokens(self, initial_input_tokens)
+        self._stream_search_queries.update(_tool_call_search_queries(chunk))
         # Grounding is counted from each chunk alone, and `web_searches` isn't carried forward like the token
         # fields in `_usage_metadata_as_usage`: Gemini sends all grounding metadata once, on the final chunk,
         # with the last `usage_metadata`. Seen in every grounded stream cassette and in live streams on
@@ -1979,14 +1986,7 @@ class GeminiStreamedResponse(StreamedResponse):
         elif part.function_call and (computer_call := _map_computer_call(part, self._computer, self.provider_name)):
             yield self._parts_manager.handle_part(vendor_part_id=uuid4(), part=computer_call)
         elif part.function_call:
-            yield from self._parts_manager.handle_tool_call_delta_events(
-                vendor_part_id=uuid4(),
-                tool_name=part.function_call.name,
-                args=part.function_call.args,
-                tool_call_id=part.function_call.id,
-                provider_name=self.provider_name if provider_details else None,
-                provider_details=provider_details,
-            )
+            yield from self._map_function_call(part, provider_details)
         elif part.inline_data is not None:
             yield from self._map_inline_data(part.inline_data, part.thought, provider_details)
         elif part.tool_call:
@@ -2005,15 +2005,30 @@ class GeminiStreamedResponse(StreamedResponse):
             # See the signature-only media-processing comment in `_map_response_part`.
             pass
         else:
-            assert part.function_response is not None, f'Unexpected part: {part}'
+            raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
+
+    def _map_function_call(
+        self, part: Part, provider_details: dict[str, Any] | None
+    ) -> Iterator[ModelResponseStreamEvent]:
+        assert part.function_call is not None
+        if part.function_call.name is None:
+            raise UnexpectedModelBehavior(f'Unsupported response from Gemini: {part!r}')
+        yield from self._parts_manager.handle_tool_call_delta_events(
+            vendor_part_id=uuid4(),
+            tool_name=part.function_call.name,
+            args=part.function_call.args,
+            tool_call_id=part.function_call.id,
+            provider_name=self.provider_name if provider_details else None,
+            provider_details=provider_details,
+        )
 
     def _track_text_run(self, part: Part) -> None:
         # A new request's first text starts a new part, like any text after a non-text part.
         is_text = part.text is not None and not part.thought
         if is_text and (not self._continue_text_run or self._new_request_vendor_part_id is not None):
             self._text_runs.append(_GoogleStreamTextRun(part_id=uuid4()))
-        # Parts that make no part of their own, such as function responses, leave the text run going.
-        if is_text or not (_is_signature_only_part(part) or part.function_response is not None):
+        # Signature-only parts make no part of their own, so they leave the text run going.
+        if is_text or not _is_signature_only_part(part):
             self._continue_text_run = is_text
 
     def _map_text(
@@ -2187,7 +2202,7 @@ def _apply_tool_choice(
 
 
 def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict]:
-    """Split a request's parts into user contents wherever `function_response` parts give way to other parts.
+    """Split a request's parts into user contents at every boundary between `function_response` parts and other parts.
 
     This works around a Gemini bug where content objects containing functionResponse parts are treated as
     role=model even when role=user is explicitly specified.
@@ -2198,7 +2213,7 @@ def _split_function_responses(message_parts: list[PartDict]) -> list[ContentDict
     contents: list[ContentDict] = []
     content_parts: list[PartDict] = []
     for part in message_parts:
-        if content_parts and 'function_response' in content_parts[-1] and 'function_response' not in part:
+        if content_parts and ('function_response' in content_parts[-1]) != ('function_response' in part):
             contents.append({'role': 'user', 'parts': content_parts})
             content_parts = []
 
@@ -2563,8 +2578,7 @@ def _map_response_part(part: Part, provider_name: str) -> ModelResponsePart | No
         if part.thought:
             return ThinkingPart(content=part.text)
         return TextPart(content=part.text)
-    if part.function_call:
-        assert part.function_call.name is not None
+    if part.function_call and part.function_call.name is not None:
         item = ToolCallPart(tool_name=part.function_call.name, args=part.function_call.args)
         if part.function_call.id is not None:
             item.tool_call_id = part.function_call.id
@@ -2986,6 +3000,26 @@ def _grounding_searches(response: GenerateContentResponse) -> tuple[set[str], bo
     queries = {query for g in grounding for query in g.web_search_queries or [] if query.strip()}
     returned_web_source = any(chunk.web and chunk.web.uri for g in grounding for chunk in g.grounding_chunks or [])
     return queries, returned_web_source
+
+
+def _tool_call_search_queries(response: GenerateContentResponse) -> set[str]:
+    """Return the unique non-empty queries of the `web_search` tool-call parts.
+
+    A Gemini 3 response that searches and then calls a function has these parts but no grounding metadata.
+    """
+    return {
+        query
+        for candidate in response.candidates or []
+        if candidate.content
+        for part in candidate.content.parts or []
+        if part.tool_call and part.tool_call.tool_type == ToolType.GOOGLE_SEARCH_WEB
+        # `args` is untyped provider JSON, so `queries` may be missing, null or not a list.
+        # Pyright can't type the list's items; `isinstance(query, str)` checks each one.
+        for queries in [(part.tool_call.args or {}).get('queries')]
+        if isinstance(queries, list)
+        for query in queries  # pyright: ignore[reportUnknownVariableType]
+        if isinstance(query, str) and query.strip()
+    }
 
 
 def _set_web_search_usage(

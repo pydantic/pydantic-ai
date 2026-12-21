@@ -7,13 +7,14 @@ import warnings
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, assert_never
+from typing import Any, Literal, NotRequired, assert_never
 
 from genai_prices.types import PriceCalculation
 from opentelemetry.metrics import MeterProvider, get_meter_provider
 from opentelemetry.trace import Span, Tracer, TracerProvider, get_tracer_provider
 from opentelemetry.util.types import AttributeValue
 from pydantic_core import to_json
+from typing_extensions import TypedDict
 
 from pydantic_ai._instrumentation import (
     DEFAULT_INSTRUMENTATION_VERSION,
@@ -21,7 +22,7 @@ from pydantic_ai._instrumentation import (
     TOKEN_HISTOGRAM_BOUNDARIES,
     CachedMessageJson,
     MessageJsonCache,
-    get_instructions,
+    get_instruction_parts,
     mcp_telemetry_history_ids,
     message_json_fragment,
     model_request_telemetry_url_ids,
@@ -36,10 +37,12 @@ from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import (
     BaseToolReturnPart,
+    CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -52,6 +55,7 @@ from ..messages import (
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
+    ToolsetInstructionSource,
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
 )
@@ -79,6 +83,32 @@ def instrument_model(model: Model, instrument: InstrumentationSettings | bool) -
         model = InstrumentedModel(model, instrument)
 
     return model
+
+
+class _InstructionSourceIdentity(TypedDict):
+    kind: str
+    id: NotRequired[str]
+
+
+class _InstructionIdentity(TypedDict):
+    source: _InstructionSourceIdentity | None
+    name: str | None
+    dynamic: bool
+
+
+def _instruction_identity(part: InstructionPart) -> _InstructionIdentity:
+    """Who contributed an instruction part, as `pydantic_ai.instructions` records it."""
+    instruction_id = part.id
+    source: _InstructionSourceIdentity | None = None
+    if instruction_id is not None:
+        source = {'kind': instruction_id.source.kind}
+        if isinstance(instruction_id.source, ToolsetInstructionSource | CapabilityInstructionSource):
+            source['id'] = instruction_id.source.id
+    return {
+        'source': source,
+        'name': instruction_id.name if instruction_id is not None else None,
+        'dynamic': part.dynamic,
+    }
 
 
 @dataclass(init=False)
@@ -150,10 +180,12 @@ class InstrumentationSettings:
                 Defaults to version 5. Versions 2, 3, and 4 are deprecated compatibility formats
                 and emit a `PydanticAIDeprecationWarning` when used.
                 Version 2 uses the newer OpenTelemetry GenAI spec and stores messages in the following attributes:
-                    - `gen_ai.system_instructions` for instructions passed to the agent.
+                    - `gen_ai.system_instructions` for instructions passed to the agent, one text part per instruction.
                     - `gen_ai.input.messages` and `gen_ai.output.messages` on model request spans.
                     - `pydantic_ai.all_messages` on agent run spans.
-                Version 3 is the same as version 2, with additional support for thinking tokens.
+                Version 3 is the same as version 2, but names spans `invoke_agent {agent_name}` and
+                    `execute_tool {tool_name}` (output functions included), and tool attributes
+                    `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`.
                 Version 4 is the same as version 3, with GenAI semantic conventions for multimodal content:
                     URL-based media uses type='uri' with uri and mime_type fields (and modality for image/audio/video).
                     Inline binary content uses type='blob' with mime_type and content fields (and modality for image/audio/video).
@@ -261,20 +293,27 @@ class InstrumentationSettings:
         for message in messages:
             match message:
                 case ModelRequest():
-                    result.extend(self._request_otel_messages(message))
+                    result.extend(self._request_otel_messages(message, mcp_url_ids))
                 case ModelResponse():
                     result.append(self._response_otel_message(message, sensitive_names))
                 case _:
                     assert_never(message)
         return result
 
-    def _request_otel_messages(self, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+    def _request_otel_messages(
+        self, message: ModelRequest, mcp_url_ids: frozenset[str]
+    ) -> list[_otel_messages.ChatMessage]:
         otel_messages: list[_otel_messages.ChatMessage] = []
         for role, group in self._request_part_groups(message):
             message_parts: list[_otel_messages.MessagePart] = []
             for part in group:
                 if hasattr(part, 'otel_message_parts'):
                     message_parts.extend(part.otel_message_parts(self))
+            for otel_part in message_parts:
+                # A capability whose id is derived from an MCP server's URL is masked here as it is in the request's
+                # tools and instructions.
+                if 'capability_id' in otel_part and otel_part['capability_id'] in mcp_url_ids:
+                    otel_part['capability_id'] = '[REDACTED]'
 
             otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
         return otel_messages
@@ -359,6 +398,7 @@ class InstrumentationSettings:
         self,
         input_messages: list[ModelMessage],
         message_json_cache: MessageJsonCache | None,
+        withheld_ids: frozenset[str] = frozenset(),
     ) -> bytes:
         """Serialize the input message history to a JSON array.
 
@@ -369,14 +409,15 @@ class InstrumentationSettings:
         bounded by the current history even when a history processor prunes or rebuilds messages.
         Without a cache (one-off requests), the whole history is serialized in a single call.
         Historical MCP names lack their original request provenance, so each cached fragment
-        withholds those names without rescanning every part on subsequent requests.
+        withholds those names without rescanning every part on subsequent requests. `withheld_ids` are
+        withheld as well, such as the ids of state statements from capabilities the caller no longer has.
         """
         current_request_start = _current_request_start(input_messages)
         if not self.include_message_history:
             input_messages = input_messages[current_request_start:]
             current_request_start = 0
         if message_json_cache is None:
-            history_ids = mcp_telemetry_history_ids(input_messages, frozenset())
+            history_ids = mcp_telemetry_history_ids(input_messages, withheld_ids)
             return safe_to_json(
                 self._span_input_messages(
                     input_messages, mcp_url_ids=history_ids, current_request_start=current_request_start
@@ -394,8 +435,9 @@ class InstrumentationSettings:
                 entry is None
                 or entry.parts is not message.parts
                 or (entry.request_scoped and entry.answered != answered)
+                or not withheld_ids <= entry.mcp_url_ids
             ):
-                history_ids = mcp_telemetry_history_ids([message], frozenset())
+                history_ids = mcp_telemetry_history_ids([message], withheld_ids)
                 request_scoped = _holds_request_scoped_prompt(message)
                 answered = answered and request_scoped
                 entry = CachedMessageJson(
@@ -421,6 +463,7 @@ class InstrumentationSettings:
         parameters: ModelRequestParameters | None = None,
         *,
         message_json_cache: MessageJsonCache | None = None,
+        withheld_ids: frozenset[str] = frozenset(),
     ):
         mcp_url_ids: frozenset[str] = (
             frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
@@ -429,11 +472,18 @@ class InstrumentationSettings:
         assert len(output_messages) == 1
         output_message = output_messages[0]
 
-        instructions = get_instructions(input_messages, parameters)
-        system_instructions_attributes = self.system_instructions_attributes(instructions)
+        instruction_parts = get_instruction_parts(
+            input_messages,
+            parameters,
+            url_ids=set(mcp_url_ids),
+            toolset_ids=parameters._telemetry_mcp_url_toolset_ids if parameters is not None else None,  # pyright: ignore[reportPrivateUsage]
+        )
+        system_instructions_attributes = self.system_instructions_attributes(instruction_parts)
 
         attributes: dict[str, AttributeValue] = {
-            'gen_ai.input.messages': self._input_messages_json(input_messages, message_json_cache).decode(),
+            'gen_ai.input.messages': self._input_messages_json(
+                input_messages, message_json_cache, withheld_ids
+            ).decode(),
             'gen_ai.output.messages': safe_to_json([output_message]).decode(),
             **system_instructions_attributes,
             'logfire.json_schema': to_json(
@@ -442,7 +492,7 @@ class InstrumentationSettings:
                     'properties': {
                         'gen_ai.input.messages': {'type': 'array'},
                         'gen_ai.output.messages': {'type': 'array'},
-                        **({'gen_ai.system_instructions': {'type': 'array'}} if system_instructions_attributes else {}),
+                        **{key: {'type': 'array'} for key in system_instructions_attributes},
                         **(
                             {'model_request_parameters': {'type': 'object'}}
                             if self.include_model_request_parameters
@@ -454,14 +504,31 @@ class InstrumentationSettings:
         }
         span.set_attributes(attributes)
 
-    def system_instructions_attributes(self, instructions: str | None) -> dict[str, str]:
-        if instructions and self.include_content:
-            return {
-                'gen_ai.system_instructions': safe_to_json(
-                    [_otel_messages.TextPart(type='text', content=instructions)]
-                ).decode(),
-            }
-        return {}
+    def system_instructions_attributes(self, instructions: str | Sequence[InstructionPart] | None) -> dict[str, str]:
+        """The `gen_ai.system_instructions` and `pydantic_ai.instructions` attributes for `instructions`.
+
+        Each non-blank instruction part becomes its own `gen_ai.system_instructions` text part, recorded when
+        `include_content` is set. `pydantic_ai.instructions` lists the same parts' identities by index and is
+        recorded either way, as it holds ids rather than text. A plain string, which has no parts to identify,
+        becomes one text part and no `pydantic_ai.instructions`.
+        """
+        if isinstance(instructions, str):
+            parts = [InstructionPart(content=instructions)]
+            record_ids = False
+        else:
+            parts = list(instructions or ())
+            record_ids = True
+        parts = [part for part in parts if part.content.strip()]
+        attributes: dict[str, str] = {}
+        if parts and self.include_content:
+            attributes['gen_ai.system_instructions'] = safe_to_json(
+                [_otel_messages.TextPart(type='text', content=part.content) for part in parts]
+            ).decode()
+        if parts and record_ids:
+            attributes['pydantic_ai.instructions'] = safe_to_json(
+                [_instruction_identity(part) for part in parts]
+            ).decode()
+        return attributes
 
     def aggregated_usage_attributes(self, usage: UsageBase) -> dict[str, int]:
         """Cumulative-usage OpenTelemetry attributes for a run/session span.

@@ -326,10 +326,25 @@ convenient: a reason like "one per rooted directory" is wrong if the toolset's
 fixed tool names make two unreachable.
 
 The same entry is what the conformance contracts run: a capability whose
-toolset or tool hooks run when a tool is called also declares `calls`, and
+toolset or tool hooks run when a tool is called also declares `calls`, written
+in `pydantic_ai_harness.conformance.CALLS` so third-party durable engines run
+them too, and
 each area in
 [Capability Conformance](../../../agent_docs/capability-conformance.md) says
 what else the entry must pass.
+
+### Decide From The Record, Not The Text
+
+When a capability treats text differently by who wrote it, it decides from the
+record: `effective_authority(part)` for a part, or the `WorkspaceSource` it
+built with `WorkspaceSource.from_workspace` when it read a file. It never reads
+`.authority` off another object's source, and never looks for a frame tag such
+as `<pyai:...>` or `<system>` in text: the text, or a lower-authority author,
+can shape both. `tests/test_capability_decides_from_the_record.py` finds those
+sites in core's `capabilities/`, the Harness and Pax's `builtin_plugins/`; a new
+one fails until it is listed in `DECISION_SITES` with the reason it is safe.
+[Capability Conformance](../../../agent_docs/capability-conformance.md) has the
+full rules, under "Voice and authority".
 
 ## Telemetry
 
@@ -391,7 +406,10 @@ Where the tracer comes from:
 - Record from `before_run` or the tool and model request hooks. `for_run` runs before the run's tracing
   settings are final and before its `invoke_agent` span opens, so it can use a tracer or content setting
   the run then drops. In a realtime session, `before_run` also runs before the session span opens.
-  `Skills` still records its scan from `for_run`; moving it is a follow-up.
+  `Skills` is a known exception, not a pattern to copy: it records the skills its scan skips from
+  `for_run`, where it reads them, so these records sit outside the run's `invoke_agent` span. Recording
+  them later would mean `Skills` adding a capability to the run, and that capability would still have to
+  pass the checks a per-step `DynamicCapability` makes on what it returns, since one can return `Skills`.
 - Replayed work is not exported twice only on Temporal, and only from `wrap_run` on. DBOS and Prefect
   don't report replay to these helpers.
 
@@ -440,9 +458,9 @@ Content:
 - Record structured content as JSON, never as a Python `repr` or `str()` of a dict: tool arguments as
   `call.args_as_json_str()`, other values through `pydantic_core.to_json`.
 - `content=` and `attributes=` are built even when nothing is recorded, so pass plain values. When
-  building a content value costs something or can raise, such as `str()` of an object a guard returned
-  or a serialized message, build it only `if ctx.trace_include_content` and pass `None` otherwise:
-  `content={'pydantic_ai.guardrail.replacement': str(replacement)} if ctx.trace_include_content else None`. Don't
+  building a content value costs something or can raise, such as serializing an object a guard returned
+  or a message, build it only `if ctx.trace_include_content` and pass `None` otherwise:
+  `content={'pydantic_ai.guardrail.arguments': to_json(args, fallback=str).decode()} if ctx.trace_include_content else None`. Don't
   test `span.is_recording()` for this: `record_decision` gives you no span, and a span records when the
   run is traced without content too.
 
@@ -456,7 +474,7 @@ Names:
   `compact_messages`) don't follow this; they stay, since dashboards filter on them.
 - Name attributes `pydantic_ai.<namespace>.*`, where `<namespace>` is the capability's `telemetry_namespace`,
   chosen once and not necessarily the package (`pydantic_ai.guardrail.action` for `guardrails`,
-  `pydantic_ai.artifact_scan.threats` for `artifact_scanning`). OpenTelemetry's naming guidance reserves
+  `pydantic_ai.spend.limit_usd` for `spend_limits`). OpenTelemetry's naming guidance reserves
   bare top-level namespaces for the conventions themselves, so a `telemetry_namespace` whose first segment
   is one of its registry's (`browser`, `db`, `rpc`, `user`, ...) raises a `UserError`.
   A capability adding an attribute to core's `execute_tool` span uses the same `pydantic_ai.<namespace>.*`

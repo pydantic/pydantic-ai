@@ -97,7 +97,7 @@
 <!-- rule:464 -->
 - Place all imports at the top of the file, not inline within functions or test bodies — Ensures imports are visible at module load time, prevents hidden dependencies, and follows Python conventions for clarity and consistency
 <!-- rule:77 -->
-- Handle optional dependencies: (1) import inside functions to defer requirements, OR (2) use `try`/`except ImportError` at module level with helpful errors directing to install groups like `[web]`, `[bedrock]` — Keeps the package installable without all dependencies while providing clear guidance when optional features are used
+- Handle optional dependencies: (1) import inside functions to defer requirements, OR (2) use `try`/`except ImportError` at module level with helpful errors directing to install groups like `[web]`, `[bedrock]` — Keeps the package installable without all dependencies while providing clear guidance when optional features are used. Apart from imports under `if TYPE_CHECKING:` and optional ones a module carries on without after catching `ImportError`, all of a module's module-level imports must be installed by one extra that requires one of them, since an SDK release can stop installing a package its SDK used to bring in: `tests/test_extra_imports.py` enforces it from the installed metadata
 <!-- rule:141 -->
 - Remove unused imports — reduces dependency bloat and keeps the module namespace clean — Prevents accidental dependencies, reduces cognitive load when reading code, and avoids circular import issues
 <!-- rule:223 -->
@@ -135,9 +135,14 @@ Check these when working in specific areas:
 - **[Async & Concurrency](concurrency.md)**: When spawning tasks, using task groups or cancel scopes, creating locks/events/streams, writing async context managers or generators, crossing a thread or event-loop boundary, or testing any of it
 - **[Capability Conformance](capability-conformance.md)**: When adding a capability, changing what one contributes (tools, tool hooks, instructions, parts it enqueues, a workspace), or reviewing a PR that does
 - **[Conversation Storage](conversation-storage.md)**: When changing `Conversation`, `ConversationStore` or a backend, editing a run's history from framework code, or changing how a harness capability stores or searches conversations
-- **[Message History & Prompt Caching](message-history-and-caching.md)**: When enqueuing, editing, or rendering messages, contributing instructions or tools, wrapping content in tags, or converting history to or from a UI protocol
+- **[Message History & Prompt Caching](message-history-and-caching.md)**: When enqueuing, editing, or rendering messages, contributing instructions or tools, wrapping content in tags, or converting history to or from a UI protocol; also when compacting history, showing the model state that changes, or reviewing any of it (its "This check" section, and the [architecture](message-history/architecture.md), [compaction](message-history/compaction.md), [capability state](message-history/capability-state.md) and [failure classes](message-history/failure-classes.md) pages)
 - **[Agent Loop, Run and Output](agent-loop.md)**: When changing how a run starts, steps, retries, streams, pauses or ends, how tool calls and output are processed under `end_strategy`, or the run methods and their results
+- **[Instrumentation](instrumentation.md)**: When changing what a run exports to OpenTelemetry (spans, attributes, events, metrics, content flags, `InstrumentationSettings`, `RunContext.instrumentation`), or reviewing a PR that does
+- **[Pydantic Evals](evals.md)**: When changing `pydantic_evals`, its docs or tests, a span or attribute name that evals reads, or the spec loader in `pydantic_ai/_spec.py`
+- **[Pydantic Graph](graph.md)**: When changing `pydantic_graph`, its docs or tests, or how `pydantic_ai` builds and drives its agent graph
+- **[Tools, Toolsets and MCP](tools-and-mcp.md)**: When changing how a tool is defined, listed, validated, called or deferred, a toolset or wrapper, the MCP client, a native tool or a common tool
 - **[Pydantic AI Slim Architecture](pydantic-ai-slim.md)**: When changing agents, tools, output, message history, providers, profiles, capabilities, toolsets, UI adapters, or durable execution
-- **[Provider Adapters](provider-adapters.md)**: When mapping messages to or from a provider's wire format in a model adapter, adding a capability check, or adding a profile flag an adapter reads
+- **[UI Adapters](../pydantic_ai_slim/pydantic_ai/ui/AGENTS.md)**: When changing the AG-UI or Vercel AI adapter, the event streams, the web chat UI, what a client may send, or what is sent to it
+- **[Provider Adapters](provider-adapters.md)**: When changing anything under `models/`, `providers/`, `profiles/`, `embeddings/` or `images/`, or `_model_errors.py`, `_fallback.py` or `direct.py`, or reviewing a pull request that changes any of them
 - **[Cognitive Complexity](complexity.md)**: When pre-commit or CI reports a function's cognitive complexity, or before you add a branch to a function that is already over the limit
 <!-- /braindump -->

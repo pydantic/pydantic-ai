@@ -50,6 +50,7 @@ from ._batch_codec import (
     BatchJobError,
     batch_priced,
     check_batch_bytes,
+    credential_hash,
     group_matches,
     prepare_decode,
     refuse_http_client_auth,
@@ -349,27 +350,30 @@ def _to_batch(
     )
 
 
-_CREDENTIAL_HEADERS = ('x-goog-api-key', 'authorization')
-"""The headers a Gemini API request authenticates with; the SDK adds and changes its other headers as it goes."""
-
-
 def _batch_group(model: GoogleModel) -> str:
     api_client = _batch_client(model)._api_client  # pyright: ignore[reportPrivateUsage]
     # The SDK sends the API key as a header, which `http_options.headers` can override, and which joins the HTTP
-    # client's own headers, so the credential is what those headers end up sending rather than the client's `api_key`.
+    # client's own headers, so the group is what those headers end up sending rather than the client's `api_key`.
     http_client = api_client._async_httpx_client  # pyright: ignore[reportPrivateUsage]
     # google-genai leaves it unset only for Google Cloud over mTLS, which `_batch_client` refuses.
     assert http_client is not None
-    client_headers = http_client.headers
-    request_headers = (api_client._http_options.headers or {}).items()  # pyright: ignore[reportPrivateUsage]
-    credential: list[list[str]] = []
-    for name in _CREDENTIAL_HEADERS:
-        # A request's headers replace the client's of the same name, and differently cased ones are each sent.
-        sent = sorted(value for key, value in request_headers if key.lower() == name)
-        credential.append(sent or client_headers.get_list(name))
+    request_headers = api_client._http_options.headers or {}  # pyright: ignore[reportPrivateUsage]
     group: _Group = {
         'endpoint': hashlib.sha256(model.base_url.encode()).hexdigest(),
-        'credential': hashlib.sha256(json.dumps(credential).encode()).hexdigest(),
+        # A request's headers replace the HTTP client's of the same name. The HTTP library sets `accept-encoding`, so
+        # SDK-built and caller-supplied clients send different values.
+        'credential': credential_hash(
+            [
+                {name: value for name, value in http_client.headers.items() if name != 'accept-encoding'},
+                # Differently cased names are each sent, so a request's header layer keeps every value under a
+                # lowercased name.
+                {
+                    name: '\n'.join(sorted(value for key, value in request_headers.items() if key.lower() == name))
+                    for name in {key.lower() for key in request_headers}
+                },
+            ],
+            None,
+        ),
         'model': model.model_name,
     }
     return json.dumps(group, sort_keys=True)

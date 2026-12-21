@@ -32,7 +32,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
-    _host as host_module,
+    _host as host_module,  # pyright: ignore[reportPrivateUsage]
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 

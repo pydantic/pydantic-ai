@@ -65,6 +65,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
     run_to_completion,
     running_on_asyncio,
     stop_shielded,
@@ -308,15 +309,15 @@ _NONE = TypeAdapter(None)
 _TAIL = TypeAdapter(tuple[str, str])
 
 
-def new_client(region_name: str | None, *, retry: bool) -> BedrockAgentCoreClient:
-    """A `bedrock-agentcore` client, retrying idempotent calls or making one attempt only.
+def new_client(session: boto3.Session | None, region_name: str | None, *, retry: bool) -> BedrockAgentCoreClient:
+    """A `bedrock-agentcore` client from `session`, or boto3's default one, retrying idempotent calls or making one attempt only.
 
     Building one reads files: do it off the event loop.
     """
     config = _RETRYING_CONFIG if retry else _SINGLE_ATTEMPT_CONFIG
     # boto3-stubs types `client` as one overload per AWS service, and those whose stubs are not
     # installed return an unknown type, which leaves the overloaded member partly unknown.
-    return boto3.client('bedrock-agentcore', region_name=region_name, config=config)  # pyright: ignore[reportUnknownMemberType]
+    return (session or boto3).client('bedrock-agentcore', region_name=region_name, config=config)  # pyright: ignore[reportUnknownMemberType]
 
 
 async def _complete(call: Callable[[], Awaitable[None]]) -> None:
@@ -388,11 +389,11 @@ def translated(session_id: str | None) -> Generator[None]:
         raise mapped from error
 
 
-async def stop_session(ref: WorkspaceRef, *, region_name: str | None) -> None:
+async def stop_session(ref: WorkspaceRef, *, session: boto3.Session | None, region_name: str | None) -> None:
     """Stop the session `ref` names; one that has already ended returns quietly."""
     code_interpreter, session_id = split_ref(ref)
     # Stopping twice is harmless: the second attempt finds the session terminated.
-    client = await anyio.to_thread.run_sync(lambda: new_client(region_name, retry=True))
+    client = await anyio.to_thread.run_sync(lambda: new_client(session, region_name, retry=True))
 
     def stop() -> None:
         try:
@@ -425,8 +426,9 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
 
     Args:
         ref: Identity of a running session to attach to.
-        region_name: AWS region of the code interpreter; boto3's configured region when `None`. A ref
-            does not record its region, so attach with the region the session was started in.
+        session: A `boto3.Session` whose credentials and region to use; boto3's default chain when `None`.
+        region_name: AWS region of the code interpreter; `session`'s, or boto3's configured region, when
+            `None`. A ref does not record its region, so attach with the region the session was started in.
         code_interpreter: The AWS-managed `aws.codeinterpreter.v1`, or the id of a code interpreter
             you created, for example one with network access. An unknown one raises
             `WorkspaceUnavailableError` on first use.
@@ -443,6 +445,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         self,
         *,
         ref: WorkspaceRef | None = None,
+        session: boto3.Session | None = None,
         region_name: str | None = None,
         code_interpreter: str = DEFAULT_CODE_INTERPRETER,
         session_timeout: int = DEFAULT_SESSION_TIMEOUT,
@@ -459,6 +462,7 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
         if ref is not None:
             self._code_interpreter, self._session_id = split_ref(ref)
         self._ref = ref
+        self._aws_session = session
         self._region_name = region_name
         self._session_timeout = session_timeout
         self._working_dir = absolute_path('working_dir', working_dir)
@@ -477,32 +481,46 @@ class BedrockAgentCoreSandboxBackend(WorkspaceBackend, SupportsCommands, Support
 
     async def _session(self) -> tuple[tuple[BedrockAgentCoreClient, BedrockAgentCoreClient], str]:
         async with self._lock:
-            if self._clients is None:
-                region_name = self._region_name
-                self._clients = await anyio.to_thread.run_sync(
-                    lambda: (new_client(region_name, retry=True), new_client(region_name, retry=False))
-                )
-            clients = self._clients
-            client = clients[0]
             if self._session_id is None:
-
-                async def start() -> None:
-                    with translated(None):
-                        response = await anyio.to_thread.run_sync(
-                            lambda: client.start_code_interpreter_session(
-                                codeInterpreterIdentifier=self._code_interpreter,
-                                sessionTimeoutSeconds=self._session_timeout,
-                            )
-                        )
-                    # Recorded inside the call that outlives a cancelled caller, so the billed
-                    # session can always be found and stopped.
-                    session_id = self._session_id = response['sessionId']
-                    self._ref = WorkspaceRef(provider=PROVIDER, id=f'{self._code_interpreter}/{session_id}')
-                    logger.info('Started AgentCore Code Interpreter session %s', session_id)
-
-                await _complete(start)
+                with lifecycle_span(self, PROVIDER, attach=False):
+                    clients = await self._clients_locked()
+                    await self._start_session_locked(clients[0])
+            else:
+                clients = await self._clients_locked()
             assert self._session_id is not None
             return clients, self._session_id
+
+    async def _clients_locked(self) -> tuple[BedrockAgentCoreClient, BedrockAgentCoreClient]:
+        """The retrying and single-attempt clients, made on first use; the caller holds `_lock`."""
+        if self._clients is None:
+            session, region_name = self._aws_session, self._region_name
+            self._clients = await anyio.to_thread.run_sync(
+                lambda: (
+                    new_client(session, region_name, retry=True),
+                    new_client(session, region_name, retry=False),
+                )
+            )
+        return self._clients
+
+    async def _start_session_locked(self, client: BedrockAgentCoreClient) -> None:
+        """Start the Code Interpreter session; the caller holds `_lock`."""
+
+        async def start() -> None:
+            with translated(None):
+                response = await anyio.to_thread.run_sync(
+                    lambda: client.start_code_interpreter_session(
+                        codeInterpreterIdentifier=self._code_interpreter,
+                        sessionTimeoutSeconds=self._session_timeout,
+                    )
+                )
+            # Recorded inside the call that outlives a cancelled caller, so the billed
+            # session can always be found and stopped.
+            session_id = self._session_id = response['sessionId']
+            self._ref = WorkspaceRef(provider=PROVIDER, id=f'{self._code_interpreter}/{session_id}')
+            logger.info('Started AgentCore Code Interpreter session %s', session_id)
+
+        # A ref names a session that is already running, so there is nothing to attach to.
+        await _complete(start)
 
     async def _invoke(
         self, name: ToolNameType, arguments: ToolArgumentsTypeDef, *, retry: bool

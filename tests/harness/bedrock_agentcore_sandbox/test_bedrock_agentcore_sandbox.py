@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import re
 import sys
+from collections.abc import Callable
+from dataclasses import fields
 
 import pytest
 
@@ -51,6 +53,32 @@ def test_env_is_not_shown_in_repr() -> None:
     assert secret not in repr(BedrockAgentCoreSandbox(env={'TOKEN': secret}))
 
 
+def test_session_is_not_shown_in_repr(fake_agentcore: FakeAgentCore) -> None:
+    assert 'tenant-a' not in repr(BedrockAgentCoreSandbox(session=fake_agentcore.aws_session('tenant-a')))  # pyright: ignore[reportArgumentType]
+
+
+async def test_session_reaches_start_attach_and_destroy(fake_agentcore: FakeAgentCore) -> None:
+    capability = BedrockAgentCoreSandbox[None](session=fake_agentcore.aws_session('tenant-a'))  # pyright: ignore[reportArgumentType]
+    new = capability.get_workspace(_ctx(), ref=None)
+    assert isinstance(new, BedrockAgentCoreSandboxBackend)
+    await new.working_dir()
+    assert new.ref is not None
+    for backend in (capability.get_workspace(_ctx(), ref=new.ref), capability.backend(new.ref)):
+        assert isinstance(backend, BedrockAgentCoreSandboxBackend)
+        await backend.working_dir()
+    await capability.destroy(new.ref)
+    assert [settings['session'] for settings in fake_agentcore.clients] == ['tenant-a'] * 7
+    assert not any(session.active for session in fake_agentcore.sessions.values())
+
+
+async def test_no_session_leaves_it_to_the_default_chain(fake_agentcore: FakeAgentCore) -> None:
+    backend = BedrockAgentCoreSandboxBackend()
+    await backend.working_dir()
+    assert backend.ref is not None
+    await BedrockAgentCoreSandbox[None]().destroy(backend.ref)
+    assert [settings['session'] for settings in fake_agentcore.clients] == [None] * 3
+
+
 @pytest.mark.parametrize(
     ('settings', 'message'),
     [
@@ -62,8 +90,8 @@ def test_env_is_not_shown_in_repr() -> None:
         ({'env': {'A=B': 'x'}}, '`env`: env keys must be non-empty without `=` or NUL'),
         ({'defer_loading': True}, '`BedrockAgentCoreSandbox` does not support `defer_loading=True`'),
         (
-            {'path_authority': {'~/repo': 'none'}},
-            "`path_authority` paths are paths on the sandbox or host, so `~` is not expanded: got '~/repo'",
+            {'authority': {'~/repo': 'none'}},
+            "`authority` paths are paths on the sandbox or host, so `~` is not expanded: got '~/repo'",
         ),
     ],
 )
@@ -113,7 +141,7 @@ async def test_agent_runs_start_fresh_sessions_without_history(fake_agentcore: F
 
 
 async def test_a_session_with_lowered_authority_keeps_it_when_attached_again(fake_agentcore: FakeAgentCore) -> None:
-    capability = BedrockAgentCoreSandbox(authority='none', path_authority={'own': 'operator'})
+    capability = BedrockAgentCoreSandbox(authority={'.': 'none', 'own': 'operator'})
     agent = Agent(TestModel(call_tools=['authority_of']), capabilities=[capability])
     seen: list[tuple[str, str]] = []
 
@@ -130,7 +158,8 @@ async def test_a_session_with_lowered_authority_keeps_it_when_attached_again(fak
     assert len(fake_agentcore.sessions) == 1
 
 
-def test_agent_spec_schema_publishes_the_settings() -> None:
+def test_agent_spec_schema_publishes_every_field_but_the_session() -> None:
+    """`from_spec` lists its fields by hand, so each new field must be added there too."""
     definitions = AgentSpec.model_json_schema_with_capabilities([BedrockAgentCoreSandbox])['$defs']
     assert sorted(definitions['spec_params_BedrockAgentCoreSandbox']['properties']) == [
         'authority',
@@ -144,31 +173,25 @@ def test_agent_spec_schema_publishes_the_settings() -> None:
         'session_timeout',
         'working_dir',
     ]
+    published = set(definitions['spec_params_BedrockAgentCoreSandbox']['properties'])
+    # Fields set outside `__init__`, such as the `_authority_ceiling` every capability has, aren't spec fields.
+    assert published == {field.name for field in fields(BedrockAgentCoreSandbox) if field.init} - {'session'}
 
 
 def test_from_spec_forwards_the_settings() -> None:
-    settings: dict[str, object] = {
-        'id': 'sandbox',
-        'description': 'a sandbox',
-        'region_name': 'eu-central-1',
-        'code_interpreter': 'my-interpreter-abc',
-        'session_timeout': 3600,
-        'working_dir': '/work',
-        'env': {'FOO': 'bar'},
-        'authority': 'user',
-        'path_authority': {'/work/vendor': 'none'},
-    }
-    assert BedrockAgentCoreSandbox[None].from_spec(**settings) == BedrockAgentCoreSandbox[None](
-        id='sandbox',
-        description='a sandbox',
-        region_name='eu-central-1',
-        code_interpreter='my-interpreter-abc',
-        session_timeout=3600,
-        working_dir='/work',
-        env={'FOO': 'bar'},
-        authority='user',
-        path_authority={'/work/vendor': 'none'},
-    )
+    def build(make: Callable[..., BedrockAgentCoreSandbox[None]]) -> BedrockAgentCoreSandbox[None]:
+        return make(
+            id='sandbox',
+            description='a sandbox',
+            region_name='eu-central-1',
+            code_interpreter='my-interpreter-abc',
+            session_timeout=3600,
+            working_dir='/work',
+            env={'FOO': 'bar'},
+            authority={'.': 'user', '/work/vendor': 'none'},
+        )
+
+    assert build(BedrockAgentCoreSandbox[None].from_spec) == build(BedrockAgentCoreSandbox[None])
 
 
 async def test_agent_without_workspace_use_starts_no_session(fake_agentcore: FakeAgentCore) -> None:

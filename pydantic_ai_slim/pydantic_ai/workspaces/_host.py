@@ -4,7 +4,9 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import errno
+import ntpath
 import os
+import re
 import shutil
 import stat as stat_module
 import tempfile
@@ -12,6 +14,7 @@ from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from importlib.metadata import version
+from os import PathLike, fspath
 from pathlib import Path
 from typing import ClassVar, NoReturn, cast
 
@@ -37,7 +40,7 @@ from .protocol import (
     validate_timeout,
 )
 
-__all__ = ('HostWorkspaceBackend',)
+__all__ = ('HostWorkspaceBackend', 'host_realpath')
 
 _MAX_CAPTURE_BYTES = 10 * 1024 * 1024
 """Ceiling on the combined stdout and stderr a single command may produce."""
@@ -135,6 +138,52 @@ def _raise_command_timeout(
     ) from error
 
 
+_MAX_SYMLINKS = 40
+"""Symlinks `_share_target` follows before failing, so a long chain can't stop short of its target."""
+_LOCAL_DRIVE = re.compile(r'(\\\\[?.]\\)?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
+"""A drive on this machine: a letter or volume, maybe with the extended-length prefix, or none (a relative path)."""
+
+
+def host_realpath(path: str | PathLike[str]) -> str:
+    """`os.path.realpath`, except that on Windows a symlink from a local drive to a network share stops at its target.
+
+    Following such a link would make Windows connect to the share, which can send the user's credentials to its host.
+    The result is then the share path joined with the rest of `path`, unresolved, so that part may still hold links.
+    Raises `OSError` past 40 links on the way, where `os.path.realpath` would not. Elsewhere it is `os.path.realpath`.
+    """
+    raw = fspath(path)
+    return (os.name == 'nt' and _share_target(raw)) or os.path.realpath(raw)
+
+
+def _share_target(path: str) -> str | None:
+    """Where the Windows `path` leads when a symlink on the way from a local drive points at a network share.
+
+    `None` when none does, or when `path` is on a share already, which resolving it connects to anyway.
+    """
+    drive, rest = ntpath.splitdrive(os.path.abspath(path))
+    if not _LOCAL_DRIVE.fullmatch(drive):
+        return None
+    # Components still to walk, last first, so each step pops in constant time.
+    location, parts, links = drive + '\\', rest.split('\\')[:0:-1], 0
+    while parts:
+        location = ntpath.join(location, parts.pop())
+        try:
+            target = os.readlink(location)
+        except FileNotFoundError:
+            return None  # Nothing under a missing component is a link.
+        except OSError:
+            continue
+        links += 1
+        if links > _MAX_SYMLINKS:
+            raise OSError(errno.ELOOP, 'too many symbolic links', path)
+        if not _LOCAL_DRIVE.fullmatch(ntpath.splitdrive(target)[0]):
+            return ntpath.normpath(ntpath.join(target, *reversed(parts)))
+        drive, rest = ntpath.splitdrive(ntpath.normpath(ntpath.join(ntpath.dirname(location), target)))
+        location = drive + '\\'
+        parts += rest.split('\\')[:0:-1]
+    return None
+
+
 @dataclass
 class _FileLock:
     lock: anyio.Lock = field(default_factory=anyio.Lock)
@@ -213,7 +262,7 @@ class HostWorkspaceBackend(
         path so aliases share a lock; an entry lives only while someone holds or waits on it.
         Several files are locked in order of their keys, so two calls on the same files can't deadlock.
         """
-        keys = sorted({await run_in_executor(os.path.realpath, path) for path in paths})
+        keys = sorted({await run_in_executor(host_realpath, path) for path in paths})
         entries = [self._file_locks.setdefault(key, _FileLock()) for key in keys]
         for entry in entries:
             entry.users += 1
@@ -389,7 +438,7 @@ class HostWorkspaceBackend(
     async def realpath(self, path: str) -> str:
         def resolve() -> str:
             self._ensure_alive()
-            return os.path.realpath(self._path(path))
+            return host_realpath(str(self._path(path)))
 
         return await run_in_executor(resolve)
 

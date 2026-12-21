@@ -159,6 +159,8 @@ const EntryView = memo(function EntryView({
       return <Markdown className={`assistant ${live ? 'streaming' : ''}`} text={entry.text} live={live} />
     case 'thinking':
       return <Thinking text={entry.text} live={live} />
+    case 'task_report':
+      return <TaskReport item={entry} />
     case 'tool':
       return <ToolCard item={entry} />
     case 'notice':
@@ -180,6 +182,29 @@ const EntryView = memo(function EntryView({
       )
   }
 })
+
+/** A delivered background task report, collapsed to one summary line until opened. */
+function TaskReport({ item }: { item: Item }) {
+  const [open, setOpen] = useState(false)
+  const body = item.text.trim()
+  const preview = body.split(/\r?\n/, 1)[0] ?? ''
+  return (
+    <div className={`task-report ${item.state} ${open ? 'open' : ''}`}>
+      {body ? (
+        <button className="row-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <span className="task-report-label">{item.name}</span>
+          {!open && preview && <span className="task-report-preview">: {preview}</span>}
+          <ChevronIcon size={12} className="chevron" />
+        </button>
+      ) : (
+        <div className="task-report-row">
+          <span className="task-report-label">{item.name}</span>
+        </div>
+      )}
+      {body && open && <Markdown className="task-report-body" text={body} live={false} />}
+    </div>
+  )
+}
 
 /** What a finished turn used, in one quiet line. */
 function TurnUsage({ turn }: { turn: TurnSummary }) {
@@ -228,7 +253,7 @@ function actions(tool: Item): string[] {
   return calls.length ? calls : ['run_code']
 }
 
-export function groupSummary(tools: Item[]): string {
+function groupSummary(tools: Item[]): string {
   const names = tools.flatMap(actions)
   const explored = names.filter((name) => EXPLORING.has(name)).length
   const commands = names.filter((name) => COMMANDS.has(name)).length

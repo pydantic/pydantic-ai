@@ -4,26 +4,38 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
+from anthropic import AsyncAnthropic
+from keyring.errors import KeyringError
 from rich.console import Console
+from termflow.tui.menu import MenuResult
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
-from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers import Provider
+from pydantic_ai_pax.builtin_plugins.web.menu_forms import menu_info, run_action
+from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import KeyReference, save_key
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import key_profiles
+from pydantic_ai_pax.models import compatible, key_profiles, openrouter
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider
+from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu
-from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource
+from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, model_settings_menu
+from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
+from tests.pax.menu_script import Script, pick, typed
 
 
 @pytest.fixture
@@ -31,7 +43,7 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SettingsStore:
     """The environment's key, a saved `/keys` entry, and a `work` profile with a key of its own."""
     monkeypatch.setenv('OPENAI_API_KEY', 'sk-env')
     save_key(name='TEAM_KEY', value='sk-team')
-    save_codex_credentials(account='openai@work', value=json.dumps({'token': 'sk-work'}))
+    save_credentials(account='openai@work', value=json.dumps({'token': 'sk-work'}))
     return SettingsStore(tmp_path / 'config.db')
 
 
@@ -70,7 +82,7 @@ async def test_models_that_take_their_key_elsewhere_fail_clearly(store: Settings
     models = resolver(store, {'single': ModelProvider(prefix='single', resolve=lambda name: TestModel())})
     store.save_chain(name='both', models=['openai:gpt-5', 'openai:gpt-4.1'])
     for name, provider in (
-        ('openrouter:openai/gpt-5', 'openrouter'),
+        ('github-copilot:gpt-5', 'github-copilot'),
         ('openai-codex:gpt-5', 'openai-codex'),
         ('snowflake:claude-sonnet-4-5', 'snowflake'),
         ('single:x', 'single'),
@@ -80,6 +92,81 @@ async def test_models_that_take_their_key_elsewhere_fail_clearly(store: Settings
         store.save_model_settings(name, {'api_key': 'TEAM_KEY'})
         with pytest.raises(UserError, match=f'{provider} takes no API key from /model settings'):
             await models.resolve(name)
+
+
+async def test_connection_models_accept_saved_api_key_in_model_settings(
+    store: SettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenRouter and compatible servers accept per-model `/keys` overrides in `/model settings`."""
+    models = resolver(store)
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'never-sent')
+    monkeypatch.setenv('OPENAI_API_KEY', 'never-sent')
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'never-sent')
+
+    # Unset row notes point to the connection or profile sign-in, never environment variables.
+    or_row = FieldMenu(ModelSettingsSource(store, 'openrouter:openai/gpt-5', offer_keys=True)).row_for('api_key')
+    assert or_row is not None and (or_row.choices, or_row.note) == (('TEAM_KEY',), 'from the openrouter connection')
+    oc_row = FieldMenu(ModelSettingsSource(store, 'openai-compatible:my/model', offer_keys=True)).row_for('api_key')
+    assert oc_row is not None and (oc_row.choices, oc_row.note) == (
+        ('TEAM_KEY',),
+        'from the openai-compatible connection',
+    )
+    ac_row = FieldMenu(ModelSettingsSource(store, 'anthropic-compatible:glm-5.3')).row_for('api_key')
+    assert ac_row is not None and ac_row.note == 'from the anthropic-compatible connection'
+    or_work_row = FieldMenu(ModelSettingsSource(store, 'openrouter@work:openai/gpt-5')).row_for('api_key')
+    assert or_work_row is not None and or_work_row.note == 'from the openrouter@work sign-in'
+
+    # OpenRouter with per-model api_key works even without a saved connection.
+    store.save_model_settings('openrouter:openai/gpt-5', {'api_key': 'TEAM_KEY'})
+    built_or = await models.resolve('openrouter:openai/gpt-5')
+    assert isinstance(built_or, OpenRouterModel) and built_or.client.api_key == 'sk-team'
+    # `@default` inherits the plain model's api_key.
+    default_or = FieldMenu(ModelSettingsSource(store, 'openrouter@default:openai/gpt-5')).row_for('api_key')
+    assert default_or is not None and default_or.note == 'from TEAM_KEY, saved for openrouter:openai/gpt-5'
+    built_or_default = await models.resolve('openrouter@default:openai/gpt-5')
+    assert isinstance(built_or_default, OpenRouterModel) and built_or_default.client.api_key == 'sk-team'
+
+    # OpenAI-compatible and Anthropic-compatible with both base_url + api_key work without a saved connection.
+    store.save_model_settings(
+        'openai-compatible:my/model', {'base_url': 'https://lab.example/v1', 'api_key': 'TEAM_KEY'}
+    )
+    built_oc = await models.resolve('openai-compatible:my/model')
+    assert isinstance(built_oc, OpenAIChatModel)
+    assert (
+        built_oc.client.api_key == 'sk-team' and str(built_oc.client.base_url).rstrip('/') == 'https://lab.example/v1'
+    )
+
+    store.save_model_settings(
+        'anthropic-compatible:glm-5.3', {'base_url': 'https://lab.example/v1', 'api_key': 'TEAM_KEY'}
+    )
+    built_ac = await models.resolve('anthropic-compatible:glm-5.3')
+    assert isinstance(built_ac, AnthropicModel) and isinstance(built_ac.client, AsyncAnthropic)
+    assert built_ac.client.api_key == 'sk-team' and built_ac.base_url == 'https://lab.example'
+
+    # Compatible server with saved connection + api_key override uses connection URL and overridden key.
+    save_token_connection(
+        compatible.Connection(url='http://localhost:8000', token=KeyReference(name='TEAM_KEY')),
+        account='openai-compatible',
+    )
+    save_key(name='OTHER_KEY', value='sk-other')
+    store.save_model_settings('openai-compatible:served', {'api_key': 'OTHER_KEY'})
+    built_override = await models.resolve('openai-compatible:served')
+    assert isinstance(built_override, OpenAIChatModel)
+    assert built_override.client.api_key == 'sk-other'
+    assert str(built_override.client.base_url).rstrip('/') == 'http://localhost:8000/v1'
+
+    # Deprecated `vllm:` prefix accepts api_key too.
+    save_token_connection(compatible.Connection(url='http://vllm.local:8000'), account='vllm')
+    store.save_model_settings('vllm:llama', {'api_key': 'OTHER_KEY'})
+    built_vllm = await models.resolve('vllm:llama')
+    assert isinstance(built_vllm, OpenAIChatModel) and built_vllm.client.api_key == 'sk-other'
+
+    # Deleted key fails closed for both OpenRouter and compatible connections.
+    save_token_connection(openrouter.Connection(token=KeyReference(name='TEAM_KEY')), account='openrouter')
+    for model_name in ('openrouter:openai/gpt-5', 'openai-compatible:served'):
+        store.save_model_settings(model_name, {'api_key': 'GONE_KEY'})
+        with pytest.raises(UserError, match='Saved API key GONE_KEY is missing'):
+            await models.resolve(model_name)
 
 
 def test_the_row_offers_saved_keys_and_names_the_environment_key(
@@ -106,7 +193,7 @@ def test_the_row_offers_saved_keys_and_names_the_environment_key(
     monkeypatch.delenv('OPENAI_API_KEY')
     unset = FieldMenu(ModelSettingsSource(store, 'openai:gpt-4.1')).row_for('api_key')
     assert unset is not None and unset.note == ''
-    for name, settings_as in (('openrouter:openai/gpt-5', None), ('single:x', None), ('chain:both', 'openai:gpt-5')):
+    for name, settings_as in (('github-copilot:gpt-5', None), ('single:x', None), ('chain:both', 'openai:gpt-5')):
         assert FieldMenu(ModelSettingsSource(store, name, settings_as=settings_as)).row_for('api_key') is None
 
 
@@ -126,6 +213,7 @@ def test_each_provider_names_its_key_variable(monkeypatch: pytest.MonkeyPatch) -
     assert key_profiles.key_variables('google-cloud') == key_profiles.key_variables('litellm') == ()
     assert key_profiles.key_variables('cloudflare') == ('CLOUDFLARE_API_TOKEN',)
     assert key_profiles.key_variables('cloudflare-decisions') == ('CLOUDFLARE_API_TOKEN',)
+    assert key_profiles.key_variables('openrouter-decisions') == ('OPENROUTER_API_KEY',)
     assert [key_profiles.key_variables(provider) for provider in ('orcarouter', 'refuseless')] == [
         ('ORCAROUTER_API_KEY',),
         ('REFUSELESS_API_KEY',),
@@ -141,3 +229,139 @@ def test_each_provider_names_its_key_variable(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(key_profiles, 'infer_provider_class', missing_extra)
     assert key_profiles.takes_key('mistral')
+
+
+@pytest.mark.parametrize('existing', [False, True])
+async def test_create_and_select_key(tmp_path: Path, existing: bool) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    if existing:
+        api_keys.save_key(name='OLD', value='old-secret')
+        store.save_model_settings('openai:gpt-5', {'api_key': 'OLD'})
+    menu = model_settings_menu(store, 'openai:gpt-5')
+    dialogs = ScriptedDialogs([Pick(value='add'), Type(text='my_key'), Type(text='new-secret')])
+    messages = await run_action(menu, path=[], key='api_key', dialogs=dialogs, owner='/model')
+    assert store.model_settings('openai:gpt-5') == {'api_key': 'MY_KEY'}
+    assert key(await resolver(store).resolve('openai:gpt-5')) == 'new-secret'
+    assert api_keys.load_keys()['MY_KEY'].get_secret_value() == 'new-secret'
+    assert [option.value for option in dialogs.asked[0].options] == (['OLD', 'add'] if existing else ['add'])
+    assert [asked.secret for asked in dialogs.asked] == [False, False, True]
+    assert 'Saved MY_KEY' in messages[0] and 'Saved api_key for openai:gpt-5' in messages[0]
+    assert 'new-secret' not in str(messages) + str(menu_info(menu, [])) + str(dialogs.asked)
+    assert not dialogs.unused
+    if existing:
+        assert api_keys.load_keys()['OLD'].get_secret_value() == 'old-secret'
+    # Reopening reads the new key and focuses its name.
+    dialogs = ScriptedDialogs([Back()])
+    assert await menu.actions['api_key'](dialogs) == []
+    assert [option.value for option in dialogs.asked[0].options][-2:] == ['MY_KEY', 'add']
+    assert dialogs.asked[0].current == 'MY_KEY'
+
+
+@pytest.mark.parametrize(
+    'answers',
+    [[Back()], [Pick(value='add'), Back()], [Pick(value='add'), Type(text='NEW'), Back()]],
+)
+async def test_cancellation_keeps_current_key(store: SettingsStore, answers: list[Answer]) -> None:
+    store.save_model_settings('openai:gpt-5', {'api_key': 'TEAM_KEY', 'base_url': 'https://example.test/v1'})
+    menu = model_settings_menu(store, 'openai:gpt-5')
+    assert await menu.actions['api_key'](ScriptedDialogs(answers)) == []
+    assert store.model_settings('openai:gpt-5') == {'api_key': 'TEAM_KEY', 'base_url': 'https://example.test/v1'}
+    assert list(api_keys.load_keys()) == ['TEAM_KEY']
+
+
+async def test_terminal_selects_saved_key_and_resets(store: SettingsStore) -> None:
+    store.save_model_settings('openai:gpt-5', {'base_url': 'https://example.test/v1'})
+    menu = model_settings_menu(store, 'openai:gpt-5')
+    script = Script(lists=[pick('api_key'), MenuResult(cancelled=True)], choices=[pick('TEAM_KEY')], texts=[])
+    assert await run_settings_menu(menu, script.runners) == [
+        'Saved api_key for openai:gpt-5. Applies when this model is selected.'
+    ]
+    assert store.model_settings('openai:gpt-5') == {'base_url': 'https://example.test/v1', 'api_key': 'TEAM_KEY'}
+    row = next(row for row in menu.source.rows() if row.key == 'api_key')
+    menu.source.reset(row)
+    assert store.model_settings('openai:gpt-5') == {'base_url': 'https://example.test/v1'}
+
+
+async def test_terminal_creates_key(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    script = Script(
+        lists=[pick('api_key'), MenuResult(cancelled=True)],
+        choices=[pick('add')],
+        texts=[typed('TEAM'), typed('team-secret')],
+    )
+    messages = await run_settings_menu(model_settings_menu(store, 'openai:gpt-5'), script.runners)
+    assert store.model_settings('openai:gpt-5') == {'api_key': 'TEAM'}
+    assert key(await resolver(store).resolve('openai:gpt-5')) == 'team-secret'
+    assert script.opened == ['list', 'choice', 'text', 'text', 'list']
+    assert 'team-secret' not in str(messages)
+
+
+@pytest.mark.parametrize('failure', [OSError('private-secret'), KeyringError('private-secret')])
+async def test_storage_error_is_sanitized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+
+    def broken(*, name: str, value: str, replace: bool = True) -> str:
+        raise failure
+
+    monkeypatch.setattr(api_keys, 'save_key', broken)
+    dialogs = ScriptedDialogs([Pick(value='add'), Type(text='TEAM'), Type(text='new-secret')])
+    with pytest.raises(ValueError, match=r'^Credential operation failed\. Check your credential backend\.$'):
+        await model_settings_menu(store, 'openai:gpt-5').actions['api_key'](dialogs)
+    assert store.model_settings('openai:gpt-5') == {}
+    assert api_keys.load_keys() == {}
+
+
+@pytest.mark.parametrize('create', [False, True])
+@pytest.mark.parametrize('failure', [OSError('private-secret'), sqlite3.OperationalError('private-secret')])
+async def test_selection_failure_preserves_saved_key_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create: bool, failure: Exception
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    api_keys.save_key(name='OLD', value='old-secret')
+    store.save_model_settings('openai:gpt-5', {'api_key': 'OLD'})
+    if not create:
+        api_keys.save_key(name='TEAM', value='new-secret')
+
+    def broken(model: str, settings: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(store, 'save_model_settings', broken)
+    answers: list[Answer] = (
+        [Pick(value='add'), Type(text='TEAM'), Type(text='new-secret')] if create else [Pick(value='TEAM')]
+    )
+    menu = model_settings_menu(store, 'openai:gpt-5')
+    with pytest.raises(ValueError) as error:
+        await run_action(menu, path=[], key='api_key', dialogs=ScriptedDialogs(answers), owner='/model')
+    message = str(error.value)
+    assert 'Could not select API key `TEAM` for `openai:gpt-5`.' in message
+    assert ('Saved TEAM' in message) is create
+    assert 'private-secret' not in message and 'new-secret' not in message
+    assert 'credential backend' not in message
+    assert api_keys.load_keys()['TEAM'].get_secret_value() == 'new-secret'
+    assert store.model_settings('openai:gpt-5') == {'api_key': 'OLD'}
+
+
+async def test_concurrent_creation_does_not_replace_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    save = api_keys.save_key
+
+    def concurrently_saved(*, name: str, value: str, replace: bool = True) -> str:
+        save(name=name, value='other-session-secret')
+        return save(name=name, value=value, replace=replace)
+
+    monkeypatch.setattr(api_keys, 'save_key', concurrently_saved)
+    dialogs = ScriptedDialogs([Pick(value='add'), Type(text='TEAM'), Type(text='new-secret')])
+    with pytest.raises(ValueError, match='TEAM is already saved'):
+        await model_settings_menu(store, 'openai:gpt-5').actions['api_key'](dialogs)
+    assert store.model_settings('openai:gpt-5') == {}
+    assert api_keys.load_keys()['TEAM'].get_secret_value() == 'other-session-secret'
+
+
+async def test_models_without_api_key_have_no_picker(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    menu = model_settings_menu(store, 'openai-codex:gpt-5')
+    assert 'api_key' not in [row.key for row in menu.source.rows()]
+    dialogs = ScriptedDialogs([])
+    with pytest.raises(ValueError, match='This model takes no API key'):
+        await menu.actions['api_key'](dialogs)
+    assert dialogs.asked == []
