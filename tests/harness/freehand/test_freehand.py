@@ -277,9 +277,9 @@ class TestFreehandBasics:
                 args: ValidatedToolArgs,
                 result: object,
             ) -> object:
-                if ctx.conversation_id == 'conv-a':
-                    a_started.set()
-                    await b_done.wait()
+                assert ctx.conversation_id == 'conv-a'
+                a_started.set()
+                await b_done.wait()
                 return result
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -288,8 +288,8 @@ class TestFreehandBasics:
             first_part = first_req.parts[0]
             assert isinstance(first_part, UserPromptPart)
             prompt = str(first_part.content)
-            if info.instructions is not None:
-                observed_instructions[prompt] = info.instructions
+            assert info.instructions is not None
+            observed_instructions[prompt] = info.instructions
             if prompt == 'task A':
                 observed_a.append(list(messages))
                 if len(observed_a) == 1:
