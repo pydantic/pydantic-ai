@@ -14,7 +14,8 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,7 +45,10 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings
+from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone, ToolCall
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
@@ -70,6 +74,7 @@ from tests.harness._legacy_durable_wrappers import (
     wrap_in_legacy_durable_agent,
 )
 from tests.harness.conftest import IsDatetime, IsStr
+from tests.realtime_connections import InferredConnection
 
 from ...gated_calls import gate_tool, gated_call
 from .._recording_durability import RecordingDurability
@@ -143,6 +148,49 @@ class _LateWorkspace(AbstractCapability[object]):
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
         return _SuppliesBackend(self._backend)
+
+
+class _ScriptedConnection(InferredConnection):
+    """A realtime connection that yields scripted codec events and ignores inputs."""
+
+    def __init__(self, events: Sequence[RealtimeCodecEvent]) -> None:
+        self._events = events
+
+    async def send_input(self, content: RealtimeInput) -> None:
+        pass
+
+    async def codec_events(self) -> AsyncIterator[RealtimeCodecEvent]:
+        for event in self._events:
+            yield event
+
+
+class _ScriptedRealtimeModel(RealtimeModel):
+    """A realtime model whose connection plays back scripted codec events."""
+
+    def __init__(self, events: Sequence[RealtimeCodecEvent]) -> None:
+        self._events = events
+
+    @property
+    def model_name(self) -> str:
+        return 'scripted-realtime'
+
+    @property
+    def system(self) -> str:
+        return 'openai'
+
+    @property
+    def profile(self) -> RealtimeModelProfile:
+        return RealtimeModelProfile(supports_manual_turn_control=True, supports_session_seeding=True)
+
+    @asynccontextmanager
+    async def connect(
+        self,
+        *,
+        messages: Sequence[ModelMessage],
+        model_settings: RealtimeModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> AsyncGenerator[RealtimeConnection]:
+        yield _ScriptedConnection(self._events)
 
 
 class _OutsideRecordingDurability(RecordingDurability):
@@ -1227,6 +1275,25 @@ class TestIPythonCodeModeConfiguration:
         result = await agent.run('Hi', workspace=LocalWorkspaceBackend(tmp_path))
         assert _returns(result.all_messages()) == [2]
         assert result.output == 'done'
+
+    async def test_a_realtime_session_with_a_sandbox_workspace_is_refused(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        """Realtime swaps in an explicit `UnavailableWorkspace`; the supplied sandbox workspace still refuses."""
+        marker = tmp_path / 'marker.txt'
+        code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
+        events: list[RealtimeCodecEvent] = [
+            ToolCall(tool_call_id='tc_1', tool_name='run_code', args=json.dumps({'code': code})),
+            ResponseDone(),
+        ]
+        agent = Agent(
+            capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), IPythonCodeMode(kernel=kernel)],
+        )
+        with pytest.raises(UserError, match='sandbox:box-1'):
+            async with agent.realtime(_ScriptedRealtimeModel(events)).session() as session:
+                async for _ in session:
+                    pass
+        assert not marker.exists()
 
     async def test_an_unavailable_workspace_still_runs_code(self, kernel: IPythonKernel) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])

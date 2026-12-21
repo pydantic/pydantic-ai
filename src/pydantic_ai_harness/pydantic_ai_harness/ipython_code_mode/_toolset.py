@@ -35,6 +35,7 @@ from pydantic_ai_harness._code_tools import (
     strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
+from pydantic_ai_harness._workspace import is_unattached
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
@@ -50,8 +51,8 @@ def check_workspace(workspace: Workspace) -> None:
 
     The kernel is a host process, so under a sandbox workspace the model's code would run on the
     host, outside the sandbox, and under a read-only one it could still write here. A run with no
-    workspace, including an explicit `UnavailableWorkspace`, is left alone: the kernel on the host is
-    what such a run signed up for.
+    workspace is left alone here; `for_run` checks the capability-supplied workspace instead when
+    the run's workspace is an explicit `UnavailableWorkspace`.
     """
     if not workspace.attached:
         return
@@ -273,15 +274,23 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         when its agent is built or its run starts; this covers the toolset used without the capability.
         Refuses a sandbox or read-only workspace, or one attached with no ref, here too: the workspace
         is selected before toolset `for_run`, including one only a capability `for_run` returns, and a
-        deferred instance's wrapper `for_run` runs at run start, so this one check covers every path
-        that can start the kernel.
+        deferred instance's wrapper `for_run` runs at run start. A realtime session's explicit
+        `UnavailableWorkspace` is checked against the workspace the run's capabilities supply instead.
         """
         if (durability := ctx.durability).active:
             raise UserError(
                 f"`IPythonCodeModeToolset` does not support durable execution with {durability.name}: a kernel's "
                 f'state cannot be replayed. Use it on an agent that runs outside the {durability.container_noun}.'
             )
-        check_workspace(ctx.workspace)
+        workspace = ctx.workspace
+        if not workspace.attached and not is_unattached(workspace) and ctx.root_capability is not None:
+            # Realtime replaces the workspace with an explicit `UnavailableWorkspace` exactly when a
+            # workspace capability exists; check the workspace the capabilities supply instead.
+            # Selection does no I/O, so asking again here is harmless.
+            supplied = ctx.root_capability.get_workspace(ctx, ref=None)
+            if supplied is not None:
+                workspace = supplied if isinstance(supplied, Workspace) else Workspace(supplied)
+        check_workspace(workspace)
         return replace(self, wrapped=await self.wrapped.for_run(ctx))
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:

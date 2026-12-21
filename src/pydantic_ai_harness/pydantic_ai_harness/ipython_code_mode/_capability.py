@@ -43,10 +43,12 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[IPythonCodeMode()])
     ```
 
-    The kernel runs on this machine, so a run whose workspace is a sandbox (including bubblewrap
-    over a local workspace), read-only, or attached with no ref is refused with `UserError` before
-    any code runs: the code would run on the host, outside the sandbox, or could write here despite
-    the read-only workspace. A local, writable workspace and a run with no workspace are unaffected.
+    The kernel runs on this machine, so a run whose workspace isn't this machine's own folder
+    (another provider's, bubblewrap-wrapped, or attached with no ref), or that is read-only, is
+    refused with `UserError` before any code runs: the code would run on the host, outside that
+    workspace, or could write here despite the read-only workspace. A local, writable workspace and
+    a run with no workspace are unaffected; a realtime session is checked against the workspace its
+    capabilities supply.
     """
 
     tools: ToolSelector[AgentDepsT] = field(default='all')
