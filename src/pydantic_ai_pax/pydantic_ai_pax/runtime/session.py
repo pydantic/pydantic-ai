@@ -560,6 +560,10 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         """
         return None
 
+    def shell_line_workspace_name(self, messages: Sequence[ModelMessage]) -> str | None:
+        """Human-readable name of where `!` lines run for `messages`, without opening the workspace."""
+        return None
+
     def local_wrapper(self) -> 'LocalWrapper[DepsT] | None':
         """What wraps the session's directory, such as a bubblewrap wrapper; `None` for nothing.
 
@@ -569,6 +573,10 @@ class ConversationWorkspace(AbstractCapability[DepsT]):
         Pax asks it each time it attaches the directory, so a conversation keeps its history and its folder
         while the wrapper changes how commands run there. `!` lines run in it too (`local_shell_line_workspace`).
         """
+        return None
+
+    def local_wrapper_name(self) -> str | None:
+        """Human-readable name of `local_wrapper()`, when one wraps this machine's folder."""
         return None
 
     def local_shell_line_workspace(self, local: WorkspaceBackend) -> 'ShellLineWorkspace':
@@ -608,6 +616,22 @@ def shell_line_workspace(
     for supplier in _conversation_workspaces(plugins):
         if supplier.supplies(messages):
             return supplier.shell_line_workspace(messages)
+    return None
+
+
+def shell_line_workspace_name(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> str | None:
+    """Display name of the non-local workspace a `!` line would run in, without opening it; `None` for local."""
+    workspaces = _conversation_workspaces(plugins)
+    for supplier in workspaces:
+        if supplier.supplies(messages):
+            return supplier.shell_line_workspace_name(messages)
+    if (remote := unreachable_workspace(plugins, messages)) is not None:
+        return type(remote).__name__
+    for supplier in workspaces:
+        if (name := supplier.local_wrapper_name()) and supplier.local_wrapper() is not None:
+            return name
     return None
 
 

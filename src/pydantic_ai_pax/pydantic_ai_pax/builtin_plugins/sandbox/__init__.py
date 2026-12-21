@@ -280,6 +280,9 @@ class _ConversationSandbox(ConversationWorkspace[None]):
     def local_wrapper(self) -> LocalWrapper[None] | None:
         return wrap_in_bubblewrap if self.plugin.bubblewrap() else None
 
+    def local_wrapper_name(self) -> str | None:
+        return 'the bubblewrap wrapper' if self.plugin.bubblewrap() else None
+
     def local_shell_line_workspace(self, local: WorkspaceBackend) -> ShellLineWorkspace:
         return ShellLineWorkspace(workspace=bubblewrapped(local), name='the bubblewrap wrapper')
 
@@ -401,6 +404,11 @@ class _ConversationSandbox(ConversationWorkspace[None]):
             workspace=_TrustSavingWorkspace(self._workspace(ref, messages), save=partial(self.plugin.sync_trust, ref)),
             name=f'the {self.plugin.sandbox(ref, messages).provider.title} sandbox',
         )
+
+    def shell_line_workspace_name(self, messages: Sequence[ModelMessage]) -> str | None:
+        if (ref := history_sandbox(messages)) is None:
+            return None
+        return f'the {self.plugin.sandbox(ref, messages).provider.title} sandbox'
 
     def _workspace(self, ref: WorkspaceRef, messages: Sequence[ModelMessage]) -> Workspace:
         """The sandbox `ref` names, with the variables `request_env` gave it; agent runs and `!` lines both use it."""

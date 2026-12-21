@@ -21,6 +21,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi import make_clipboard_copy
+from termflow.ansi.utils import visible_length
 from termflow.tui.completion import Completion
 
 from pydantic_ai import (
@@ -754,44 +755,106 @@ async def test_draft_rows_follow_a_prompt_marker() -> None:
 
 async def test_shell_draft_shows_bang_prompt_marker() -> None:
     async with editor() as (live, _, _):
+        live.shell_workspace = lambda: 'demo-repo'
         accent = theme.sgr(theme.ACCENT)
+        shell = theme.sgr(theme.SHELL)
+        assert shell != accent
         cases = [
-            ('', '❯'),
-            ('hello', '❯'),
-            ('/help', '❯'),
-            ('!', '❯'),
-            ('!!', '❯'),
-            ('!ls', '!'),
-            ('!!ls', '!'),
-            ('! ls', '!'),
-            ('  !ls', '!'),
+            ('', '❯', accent, ''),
+            ('hello', '❯', accent, 'hello'),
+            ('/help', '❯', accent, '/help'),
+            ('!', '!', shell, ''),
+            ('!!', '!!', shell, ''),
+            ('!ls', '!', shell, 'ls'),
+            ('!!ls', '!!', shell, 'ls'),
+            ('! ls', '!', shell, ' ls'),
+            ('  !ls', '!', shell, '  !ls'),
         ]
-        for text, marker in cases:
+        for text, marker, color, visible_body in cases:
             live.buffer.replace(text)
-            row = live.frame()[1]
-            assert row.startswith(f'{accent}{marker}\x1b[0m '), f'draft {text!r}: got {row!r}'
-            assert Text.from_ansi(row).plain == f'{marker} {text} '
+            frame = live.frame()
+            row = frame[1]
+            assert row.startswith(f'{color}{marker}\x1b[0m '), f'draft {text!r}: got {row!r}'
+            assert Text.from_ansi(row).plain == f'{marker} {visible_body} '
+            is_shell = color == shell
+            assert frame[0].startswith(shell if is_shell else theme.sgr(theme.MUTED))
+            bottom = Text.from_ansi(frame[2]).plain
+            if marker == '!!':
+                assert 'shell mode (terminal)' in bottom
+                assert 'output not saved' in bottom
+            elif is_shell:
+                assert 'shell mode' in bottom
+                assert 'runs in demo-repo' in bottom
+            else:
+                assert 'shell mode' not in bottom
 
-        # Typing a shell command and deleting back flips the marker both ways with no sticky state.
+        # Typing `!` enters shell mode at once; Backspace on the empty shell draft exits back to `❯`.
         live.buffer.replace('')
-        for key, marker in [
-            ('!', '❯'),
-            ('l', '!'),
-            ('s', '!'),
-            ('backspace', '!'),
-            ('backspace', '❯'),
-            ('backspace', '❯'),
+        for key, marker, color, visible_body in [
+            ('!', '!', shell, ''),
+            ('!', '!!', shell, ''),
+            ('backspace', '!', shell, ''),
+            ('l', '!', shell, 'l'),
+            ('s', '!', shell, 'ls'),
+            ('backspace', '!', shell, 'l'),
+            ('backspace', '!', shell, ''),
+            ('backspace', '❯', accent, ''),
         ]:
             live.feed(key)
-            assert live.frame()[1].startswith(f'{accent}{marker}\x1b[0m ')
+            row = live.frame()[1]
+            assert row.startswith(f'{color}{marker}\x1b[0m ')
+            assert Text.from_ansi(row).plain == f'{marker} {visible_body} '
 
-        # Multi-line and wrapped shell drafts keep the two-space continuation indent.
-        live.buffer.replace('!' + 'a' * 78 + '\nxy')
+        # Pasting text that starts with `!` enters shell mode without duplicating `!`.
+        live.buffer.replace('')
+        live.feed('paste', '!git status')
+        assert live.buffer.text == '!git status'
+        assert Text.from_ansi(live.frame()[1]).plain == '! git status '
+
+        # Cursor movement stays after the hidden `!`; Backspace at the start exits shell mode.
+        live.feed('home')
+        assert live.buffer.cursor == 1
+        live.feed('left')
+        assert live.buffer.cursor == 1
+        live.feed('backspace')
+        assert live.buffer.text == 'git status'
+        assert live.frame()[1].startswith(f'{accent}❯\x1b[0m ')
+
+        # Ctrl+W deletes words inside shell mode without stripping the `!` prefix.
+        live.buffer.replace('!git status')
+        live.feed('ctrl-w')
+        assert live.buffer.text == '!git '
+        live.feed('ctrl-w')
+        assert live.buffer.text == '!'
+        assert live.frame()[1].startswith(f'{shell}!\x1b[0m ')
+
+        # Pressing Enter on bare `!` or `!!` still submits it as a plain prompt.
+        for bare in ('!', '!!'):
+            live.buffer.replace(bare)
+            live.feed('enter')
+            assert await live.read() == bare
+
+        # Multi-line and wrapped shell drafts indent continuation rows under the marker.
+        live.buffer.replace('!' + 'a' * 79 + '\nxy')
         draft = live.frame()[1:-2]
-        assert draft[0].startswith(f'{accent}!\x1b[0m ')
-        assert [Text.from_ansi(row).plain for row in draft] == ['! !' + 'a' * 77, '  a', '  xy ']
+        assert draft[0].startswith(f'{shell}!\x1b[0m ')
+        assert [Text.from_ansi(row).plain for row in draft] == ['! ' + 'a' * 78, '  a', '  xy ']
 
-        # Narrow terminals keep the markerless single-row fallback.
+        live.buffer.replace('!!' + 'a' * 78 + '\nxy')
+        draft = live.frame()[1:-2]
+        assert draft[0].startswith(f'{shell}!!\x1b[0m ')
+        assert [Text.from_ansi(row).plain for row in draft] == ['!! ' + 'a' * 77, '   a', '   xy ']
+
+        # Narrow shell-mode bottom rule falls back cleanly without overflowing.
+        for narrow_width in (24, 10):
+            live.console.size = (narrow_width, 24)
+            live.buffer.replace('!ls')
+            narrow_shell = live.frame()
+            assert all(visible_length(line) <= narrow_width for line in narrow_shell)
+            if narrow_width >= 20:
+                assert 'shell mode' in Text.from_ansi(narrow_shell[2]).plain
+
+        # Very narrow terminals keep the markerless single-row fallback.
         live.console.size = (5, 24)
         narrow = live.frame()
         assert len(narrow) == 1

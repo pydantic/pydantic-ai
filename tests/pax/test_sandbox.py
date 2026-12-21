@@ -4018,10 +4018,17 @@ async def test_a_sandbox_never_lowered_keeps_operator_trust_beside_one_that_was(
     assert await store.lower(WorkspaceRef(provider='fake', id='other'), 'operator') == 'operator'
 
 
-def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: Path) -> None:
+def test_a_shell_line_runs_locally_while_the_history_names_no_sandbox(tmp_path: Path, provider: FakeProvider) -> None:
     plugin = plugin_of(load(tmp_path))
     [workspace] = [c for c in plugin.get_capabilities() if isinstance(c, ConversationWorkspace)]
     assert workspace.shell_line_workspace([]) is None
+    assert workspace.shell_line_workspace_name([]) is None
+    assert workspace.local_wrapper_name() is None
+    plugin._bubblewrap_on = True  # pyright: ignore[reportPrivateUsage]
+    assert workspace.local_wrapper_name() == 'the bubblewrap wrapper'
+    ref = WorkspaceRef(provider=provider.name, id='sbx-1')
+    history = [ModelResponse(parts=[TextPart('ok')], workspace_ref=ref)]
+    assert workspace.shell_line_workspace_name(history) == f'the {provider.title} sandbox'
 
 
 async def test_forgetting_a_trust_never_saved_makes_no_database(tmp_path: Path) -> None:
