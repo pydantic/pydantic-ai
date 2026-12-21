@@ -539,7 +539,9 @@ class DeepSeekChatModel(OpenAIChatModel):
     @override
     def _get_tool_choice(
         self, model_settings: OpenAIChatModelSettings, model_request_parameters: ModelRequestParameters
-    ) -> tuple[list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None]:
+    ) -> tuple[
+        list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None, dict[str, ToolDefinition]
+    ]:
         web_tools = self._web_tools(model_request_parameters)
         if web_tools:
             # DeepSeek ignores `strict` on its default endpoint, but rejects it beside its web tools.
@@ -548,8 +550,8 @@ class DeepSeekChatModel(OpenAIChatModel):
                 function_tools=[replace(tool, strict=None) for tool in model_request_parameters.function_tools],
                 output_tools=[replace(tool, strict=None) for tool in model_request_parameters.output_tools],
             )
-        tools, tool_choice = super()._get_tool_choice(model_settings, model_request_parameters)
-        return [*web_tools, *tools], tool_choice
+        tools, tool_choice, tool_defs = super()._get_tool_choice(model_settings, model_request_parameters)
+        return [*web_tools, *tools], tool_choice, tool_defs
 
     @override
     def _map_tool_choice_restriction(

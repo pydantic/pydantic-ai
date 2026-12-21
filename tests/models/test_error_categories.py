@@ -3947,6 +3947,35 @@ async def test_openai_chat_tool_name_hint_tool_choice_filter(allow_model_request
     assert 'other.dotted.tool' not in exc_info.value.hint
 
 
+async def test_openai_chat_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
+    """A partly invalid `tool_choice` list warns once per request, as on main; resolving it twice warns twice."""
+    import warnings
+
+    body: dict[str, Any] = {
+        'error': {
+            'message': "Invalid 'tools[0].function.name': string does not match pattern.",
+            'type': 'invalid_request_error',
+            'code': 'invalid_value',
+            'param': 'tools[0].function.name',
+        }
+    }
+    params = ModelRequestParameters(
+        output_mode='text',
+        function_tools=[ToolDefinition(name='ok_tool'), ToolDefinition(name='sent.dotted.tool')],
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(ModelHTTPError):
+            await _openai(_json(400, body)).request(
+                [ModelRequest(parts=[UserPromptPart('hello')])],
+                model_request_parameters=params,
+                model_settings={'tool_choice': ['ok_tool', 'typo_tool']},
+            )
+
+    unavailable = [w for w in caught if 'not currently available' in str(w.message)]
+    assert len(unavailable) == 1
+
+
 def test_bedrock_tool_name_rejection_hint():
     """Bedrock Converse maps the same rejection to the same hint, keeping its class and status."""
     error = _bedrock_error(

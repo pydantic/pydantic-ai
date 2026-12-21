@@ -1393,8 +1393,10 @@ class OpenRouterModel(OpenAIChatModel):
         self,
         model_settings: OpenAIChatModelSettings,
         model_request_parameters: ModelRequestParameters,
-    ) -> tuple[list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None]:
-        tools, tool_choice = super()._get_tool_choice(model_settings, model_request_parameters)
+    ) -> tuple[
+        list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None, dict[str, ToolDefinition]
+    ]:
+        tools, tool_choice, tool_defs = super()._get_tool_choice(model_settings, model_request_parameters)
 
         if (
             tools
@@ -1424,7 +1426,7 @@ class OpenRouterModel(OpenAIChatModel):
                 )
             )
 
-        return tools, tool_choice
+        return tools, tool_choice, tool_defs
 
     @override
     async def _map_messages(

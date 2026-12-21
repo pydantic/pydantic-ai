@@ -584,8 +584,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     ) -> chat.ChatCompletion | AsyncStream[ChatCompletionChunk] | ModelResponse:
         tool_choice: ChatCompletionToolChoiceOptionParam | None
 
-        sent_tool_defs = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
-        tools, tool_choice = self._get_tool_choice(model_settings, model_request_parameters)
+        tools, tool_choice, sent_tool_defs = self._get_tool_choice(model_settings, model_request_parameters)
         web_search_options = self._get_web_search_options(model_request_parameters)
         profile = self.profile
 
@@ -1037,11 +1036,14 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         self,
         model_settings: OpenAIChatModelSettings,
         model_request_parameters: ModelRequestParameters,
-    ) -> tuple[list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None]:
+    ) -> tuple[
+        list[chat.ChatCompletionToolParam], ChatCompletionToolChoiceOptionParam | None, dict[str, ToolDefinition]
+    ]:
         """Determine which tools to send and the API tool_choice value.
 
         Returns:
-            A tuple of (tools, tool_choice), built from `_tool_choice_declarations`.
+            A tuple of (tools, tool_choice, tool_defs), built from `_tool_choice_declarations`. The definitions
+            are the ones the tools were built from, so error hints name only what this request sent.
         """
         tool_defs, tool_choice = self._tool_choice_declarations(model_settings, model_request_parameters)
 
@@ -1049,9 +1051,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             self._map_tool_definition(t, model_settings) for t in tool_defs.values()
         ]
         if not tools:
-            return tools, None
+            return tools, None, tool_defs
 
-        return tools, tool_choice
+        return tools, tool_choice, tool_defs
 
     def _map_tool_choice_restriction(
         self,
