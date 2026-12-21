@@ -65,7 +65,7 @@ class DynamicToolset(AbstractToolset[AgentDepsT]):
         if inspect.isawaitable(toolset):
             toolset = await toolset
         if toolset is not None and (authority := self._lowest_owner_authority) is not None:
-            toolset.apply(lambda leaf: leaf._note_lowered_owner(authority))  # pyright: ignore[reportPrivateUsage]
+            toolset.apply(lambda leaf: leaf._note_lowered_owner(authority))
         return toolset
 
     def _note_lowered_owner(self, authority: Authority) -> None:

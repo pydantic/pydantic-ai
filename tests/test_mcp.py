@@ -3865,7 +3865,11 @@ class TestSamplingSystemPromptAuthority:
         factory builds in the run is told it then, and refuses sampling served outside a run afterwards."""
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
         dynamic = DynamicToolset[None](lambda _ctx: toolset, per_run_step=per_run_step, id='docs')
-        agent = Agent(TestModel(call_tools=[]), capabilities=[Toolset(dynamic, id='docs').with_authority('none')])
+        agent = Agent(
+            TestModel(call_tools=[]),
+            deps_type=type(None),
+            capabilities=[Toolset(dynamic, id='docs').with_authority('none')],
+        )
         # Outside any run, before the factory has run, nothing has told the server's toolset the authority yet.
         assert toolset._lowest_owner_authority is None  # pyright: ignore[reportPrivateUsage]
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -3897,6 +3901,7 @@ class TestSamplingSystemPromptAuthority:
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
         agent = Agent(
             TestModel(call_tools=[]),
+            deps_type=type(None),
             capabilities=[Toolset(DynamicToolset[None](lambda _ctx: toolset, id='docs'), id='docs')],
         )
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):

@@ -91,10 +91,14 @@ async def test_a_toolset_a_lowered_capabilitys_dynamic_toolset_builds_in_a_durab
 
     payloads: list[dict[str, Any]] = []
     dynamic = DynamicToolset[None](build, per_run_step=False, id='docs')
-    agent = Agent(TestModel(call_tools=['capture']), capabilities=[Toolset(dynamic, id='docs').with_authority('none')])
+    agent = Agent(
+        TestModel(call_tools=['capture']),
+        deps_type=type(None),
+        capabilities=[Toolset(dynamic, id='docs').with_authority('none')],
+    )
 
     @agent.tool
-    def capture(ctx: RunContext[object]) -> str:
+    def capture(ctx: RunContext[None]) -> str:
         serialized = DurableRunContext.serialize_run_context(ctx)
         payloads.append(JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], serialized)))
         return 'ok'
