@@ -50,12 +50,13 @@ class PaxProcess(Generic[DepsT]):
     trusts: dict[Path, WorkspaceTrust] = field(default_factory=dict[Path, WorkspaceTrust])
     """Shared folder trust per `TrustScope.key`, accessed on the event loop so every live session in scope shares it."""
     model_cooldowns: ModelCooldowns = field(default_factory=ModelCooldowns)
-    """In-memory quota cooldowns by model ID, shared across sessions, `/model`, and sub-agent delegation."""
+    """Persisted quota cooldowns by model ID, shared across sessions, `/model`, and sub-agent delegation."""
     _trust_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
     """Serializes async store reads and writes across `resolve_trust`, `decide_trust`, and `run_trust_command`."""
 
     def __post_init__(self) -> None:
         self._codex_hold = CodexProviderHold(self.codex_providers)
+        self.model_cooldowns.bind_store(self.store)
 
     async def hold_codex_provider(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
         """Hold one entry on `provider` until it is released or this process closes, so turns exiting a model leave it open."""

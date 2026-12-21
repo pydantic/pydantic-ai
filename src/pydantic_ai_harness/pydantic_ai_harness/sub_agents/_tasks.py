@@ -47,7 +47,7 @@ from pydantic_ai_harness._report_delivery import enqueue_while_open, unregister_
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
-from pydantic_ai_harness.sub_agents._errors import format_task_error
+from pydantic_ai_harness.sub_agents._errors import format_classified_error
 from pydantic_ai_harness.sub_agents._events import DelegationOutcome, bounded_text
 from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 
@@ -151,6 +151,8 @@ class DelegationTask:
     status: TaskStatus = 'running'
     outcome: DelegationOutcome | None = None
     output: str = ''
+    error_summary: str | None = None
+    """Framework-authored one-line summary for a classified model/provider error, or `None`."""
     pending_question: str | None = None
     """The question a running task is waiting on an answer to, saved so a process exit doesn't lose it."""
     messages: Annotated[list[ModelMessage], WrapSerializer(_dump_messages, when_used='json')] = field(
@@ -509,6 +511,14 @@ def _log_failures(workers: Mapping[str, asyncio.Task[str]]) -> None:
     for task_id, worker in workers.items():
         if not worker.cancelled() and (exc := worker.exception()) is not None:
             logging.getLogger(__name__).error('Delegation task %s failed while closing', task_id, exc_info=exc)
+
+
+def _record_task_failure(record: DelegationTask, exc: Exception) -> None:
+    record.outcome = record.outcome or 'failed'
+    if isinstance(exc, ModelRetry) and record.error_summary is not None:
+        record.output = exc.message
+    else:
+        record.output, record.error_summary = format_classified_error(exc, model_name=record.model)
 
 
 class DelegationTasks:
@@ -1145,8 +1155,7 @@ class DelegationTasks:
         except (asyncio.CancelledError, RunCancelled):
             record.outcome, record.output = 'cancelled', STOPPED_OUTPUT
         except Exception as exc:
-            record.outcome = record.outcome or 'failed'
-            record.output = format_task_error(exc, model_name=record.model)
+            _record_task_failure(record, exc)
             if (tracked := self._tracked.get(record.id)) is not None:
                 tracked.error = exc
         finally:

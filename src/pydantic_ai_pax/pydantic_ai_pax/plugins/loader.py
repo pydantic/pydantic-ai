@@ -125,6 +125,7 @@ from pydantic_ai_pax.plugins.process_plugins import (
 )
 from pydantic_ai_pax.plugins.sign_in import SignInMethod
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering import theme
@@ -305,6 +306,7 @@ class SessionPlugins(Generic[DepsT]):
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
+        model_cooldowns: ModelCooldowns | None = None,
         composer: ComposerAnswerer | None = None,
         settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
@@ -360,6 +362,7 @@ class SessionPlugins(Generic[DepsT]):
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
         self._model_settings = model_settings
+        self._model_cooldowns = model_cooldowns
         self._composer = composer
         self._settings_overrides: dict[str, dict[str, JsonValue]] = {
             name: dict(values) for name, values in (settings_overrides or {}).items()
@@ -429,6 +432,7 @@ class SessionPlugins(Generic[DepsT]):
             default_model_name=default_model_name,
             resolve_model=resolve_model,
             model_settings=model_settings,
+            model_cooldowns=model_cooldowns,
             composer=composer,
             append_to_draft=append_to_draft,
             transcript_blocks=transcript_blocks,
@@ -987,6 +991,7 @@ class SessionPlugins(Generic[DepsT]):
             else self._default_model_name,
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
+            model_cooldowns=self._model_cooldowns,
             composer=ask_here if process else self._composer,
             append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,
             transcript_blocks=(lambda: here().transcript_blocks()) if process else self._transcript_blocks,

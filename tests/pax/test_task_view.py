@@ -868,3 +868,18 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
     assert all(outcome != 'ok' for snap in mid_refresh for _, _, outcome in snap)
     by_id = {r.id: (r.status, r.outcome) for r in shell.tasks.tool_records()}
     assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
+
+
+async def test_failed_task_shows_error_summary_in_sidebar_and_details() -> None:
+    """A failed task shows its error summary in the `/tasks` sidebar and full details in the transcript pane."""
+    record = task('f', agent='researcher', outcome='failed')
+    record.output = (
+        'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).\n'
+        'Action: Delegate on another available model.\n'
+        'Details: ModelQuotaExceededError: 429'
+    )
+    record.error_summary = 'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).'
+    screen = Driver(record).screen()
+    assert 'Usage limit reached on openai-codex:gpt-5.4' in screen
+    assert 'Action: Delegate on another available model.' in screen
+    assert 'Details: ModelQuotaExceededError: 429' in screen

@@ -29,11 +29,8 @@ from pydantic_ai_harness._typeguards import is_str_keyed_dict
 class ClassifiedError:
     """Structured classification of a provider or model failure."""
 
-    kind: str
     summary: str
     action: str
-    retry_after: float | None = None
-    model_name: str | None = None
 
 
 def _numeric(value: object) -> float | None:
@@ -82,7 +79,7 @@ def format_reset_duration(seconds: float) -> str:
 
 
 def _model_label(exc: BaseException, model_name: str | None) -> str:
-    name = model_name or (exc.model_name if isinstance(exc, ModelAPIError) and exc.model_name else None)
+    name = (exc.model_name if isinstance(exc, ModelAPIError) and exc.model_name else None) or model_name
     return name or 'the model'
 
 
@@ -90,23 +87,17 @@ def _classify_limit_error(exc: BaseException, *, target: str, retry_after: float
     if isinstance(exc, ModelQuotaExceededError):
         reset = f' (resets in {format_reset_duration(retry_after)})' if retry_after is not None else ''
         return ClassifiedError(
-            kind='quota',
             summary=f'Usage limit reached on {target}{reset}.',
             action=(
                 f'Quota is exhausted for {target}{reset}; do not retry on it. '
                 'Delegate on another available model or handle the work directly.'
             ),
-            retry_after=retry_after,
-            model_name=target,
         )
     if isinstance(exc, ModelRateLimitError):
         wait = f' (retry in {format_reset_duration(retry_after)})' if retry_after is not None else ''
         return ClassifiedError(
-            kind='rate_limit',
             summary=f'Rate limit reached on {target}{wait}.',
             action=f'Wait before retrying on {target}{wait}, or delegate on another available model.',
-            retry_after=retry_after,
-            model_name=target,
         )
     return None
 
@@ -114,58 +105,42 @@ def _classify_limit_error(exc: BaseException, *, target: str, retry_after: float
 def _classify_request_error(exc: BaseException, *, target: str) -> ClassifiedError | None:
     if isinstance(exc, ModelContextWindowExceededError):
         return ClassifiedError(
-            kind='context_window',
             summary=f'Context window exceeded on {target}.',
             action='Split the task into smaller pieces, pass less context, or delegate to a model with a larger context window.',
-            model_name=target,
         )
     if isinstance(exc, ModelAuthenticationError):
         return ClassifiedError(
-            kind='auth',
             summary=f'Authentication failed on {target}.',
             action='Credentials for this model are missing or invalid; delegate on another available model.',
-            model_name=target,
         )
     if isinstance(exc, ModelNotFoundError):
         return ClassifiedError(
-            kind='not_found',
             summary=f'Model not found: {target}.',
             action='This model is unavailable on the current account; delegate on another available model.',
-            model_name=target,
         )
     if isinstance(exc, ContentFilterError):
         return ClassifiedError(
-            kind='content_filter',
             summary=f'Content filtered by {target}.',
             action='The provider blocked the response; rephrase the prompt or delegate on another model.',
-            model_name=target,
         )
     if isinstance(exc, (ModelFeatureUnsupportedError, ModelSchemaTooComplexError)):
         return ClassifiedError(
-            kind='unsupported',
             summary=f'Request rejected by {target} (unsupported feature or schema).',
             action='Delegate on another available model that supports these parameters.',
-            model_name=target,
         )
     return None
 
 
-def _classify_transient_error(exc: BaseException, *, target: str, retry_after: float | None) -> ClassifiedError | None:
+def _classify_transient_error(exc: BaseException, *, target: str) -> ClassifiedError | None:
     if isinstance(exc, (ModelOverloadedError, ModelUnavailableError, ModelServerError)):
         return ClassifiedError(
-            kind='unavailable',
             summary=f'Provider temporarily unavailable on {target}.',
             action='Retry shortly or delegate on another available model.',
-            retry_after=retry_after,
-            model_name=target,
         )
     if isinstance(exc, (ModelTimeoutError, ModelRequestTimeout, ModelConnectionError)):
         return ClassifiedError(
-            kind='timeout',
             summary=f'Request timed out or lost connection on {target}.',
             action='Retry the task or delegate on another available model.',
-            retry_after=retry_after,
-            model_name=target,
         )
     return None
 
@@ -179,17 +154,19 @@ def classify_model_error(
     return (
         _classify_limit_error(exc, target=target, retry_after=retry_after)
         or _classify_request_error(exc, target=target)
-        or _classify_transient_error(exc, target=target, retry_after=retry_after)
+        or _classify_transient_error(exc, target=target)
     )
 
 
-def format_task_error(exc: BaseException, *, model_name: str | None = None, now: float | None = None) -> str:
-    """Format a task exception: classified model errors include summary, action, and details; others stay raw."""
+def format_classified_error(
+    exc: BaseException, *, model_name: str | None = None, now: float | None = None
+) -> tuple[str, str | None]:
+    """Format a task exception, returning `(output, error_summary)` with `error_summary` set only when classified."""
     classified = classify_model_error(exc, model_name=model_name, now=now)
     raw = f'{type(exc).__name__}: {exc}'
     if classified is None:
-        return raw
-    return f'{classified.summary}\nAction: {classified.action}\nDetails: {raw}'
+        return raw, None
+    return f'{classified.summary}\nAction: {classified.action}\nDetails: {raw}', classified.summary
 
 
 def error_summary_line(output: str, *, max_len: int = 120) -> str:
@@ -198,10 +175,3 @@ def error_summary_line(output: str, *, max_len: int = 120) -> str:
     if len(line) <= max_len:
         return line
     return line[: max_len - 1].rstrip() + '…'
-
-
-def classified_error_summary(output: str, *, max_len: int = 120) -> str:
-    """Trusted one-line summary for a classified provider/model error, or `''` for untrusted raw child output."""
-    if '\nAction: ' not in output:
-        return ''
-    return error_summary_line(output, max_len=max_len)

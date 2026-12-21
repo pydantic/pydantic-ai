@@ -31,6 +31,20 @@ from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import (
     ApprovalRequired,
+    ContentFilterError,
+    ModelAuthenticationError,
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelFeatureUnsupportedError,
+    ModelNotFoundError,
+    ModelOverloadedError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelRequestTimeout,
+    ModelSchemaTooComplexError,
+    ModelServerError,
+    ModelTimeoutError,
+    ModelUnavailableError,
     SkipToolExecution,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -65,6 +79,7 @@ from pydantic_ai.workspaces import WorkspaceBackend
 from pydantic_ai_harness.sub_agents import (
     MAX_EVENT_TEXT_CHARS,
     AgentCreatedEvent,
+    DelegationFinishedEvent,
     DelegationReports,
     DelegationSnapshot,
     DelegationTask,
@@ -4743,3 +4758,258 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
     assert result.output.count('worked') == 2
     assert works == ['work', 'work']
     assert usage.tool_calls == 4
+
+
+@pytest.mark.parametrize(
+    ('exc', 'expected_summary', 'expected_action'),
+    [
+        (
+            ModelQuotaExceededError(
+                'openai-codex:gpt-5.4',
+                'usage limit reached',
+                body={'type': 'usage_limit_reached', 'resets_in_seconds': 259200},
+            ),
+            'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).',
+            'do not retry on it',
+        ),
+        (
+            ModelQuotaExceededError(
+                'openai-codex:gpt-5.4',
+                'usage limit reached',
+                body={'error': {'resets_in_seconds': 86400}},
+            ),
+            'Usage limit reached on openai-codex:gpt-5.4 (resets in 1 day).',
+            'do not retry on it',
+        ),
+        (
+            ModelQuotaExceededError(
+                'openai-codex:gpt-5.4',
+                'usage limit reached',
+                body={'error': {'resets_in_seconds': 7200}},
+            ),
+            'Usage limit reached on openai-codex:gpt-5.4 (resets in 2 hours).',
+            'do not retry on it',
+        ),
+        (
+            ModelQuotaExceededError(
+                'openai-codex:gpt-5.4',
+                'usage limit reached',
+                body={'error': {'resets_in_seconds': 3600}},
+            ),
+            'Usage limit reached on openai-codex:gpt-5.4 (resets in 1 hour).',
+            'do not retry on it',
+        ),
+        (
+            ModelQuotaExceededError(
+                'openai-codex:gpt-5.4',
+                'usage limit reached',
+                body={'resets_in_seconds': 60},
+            ),
+            'Usage limit reached on openai-codex:gpt-5.4 (resets in 1 minute).',
+            'do not retry on it',
+        ),
+        (
+            ModelQuotaExceededError(
+                'openai-codex:gpt-5.4',
+                'usage limit reached',
+                body={'resets_in_seconds': 180},
+            ),
+            'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 minutes).',
+            'do not retry on it',
+        ),
+        (
+            ModelQuotaExceededError(
+                'openai-codex:gpt-5.4',
+                'usage limit reached',
+                body={'resets_in_seconds': True, 'resets_at': 10_000_000_000},
+            ),
+            'Usage limit reached on openai-codex:gpt-5.4 (resets in ',
+            'do not retry on it',
+        ),
+        (
+            ModelQuotaExceededError('openai-codex:gpt-5.4', 'usage limit reached', body='plain-body'),
+            'Usage limit reached on openai-codex:gpt-5.4.',
+            'do not retry on it',
+        ),
+        (
+            ModelRateLimitError('claude-code:claude-opus-5-5', 'slow down', retry_after=45.0),
+            'Rate limit reached on claude-code:claude-opus-5-5 (retry in 45s).',
+            'Wait before retrying',
+        ),
+        (
+            ModelContextWindowExceededError('anthropic:claude-opus-5-5', 'too long'),
+            'Context window exceeded on anthropic:claude-opus-5-5.',
+            'Split the task',
+        ),
+        (
+            ModelAuthenticationError('openai:gpt-5.4', 'bad key'),
+            'Authentication failed on openai:gpt-5.4.',
+            'Credentials for this model are missing or invalid',
+        ),
+        (
+            ModelNotFoundError('openai:missing', 'not found'),
+            'Model not found: openai:missing.',
+            'unavailable on the current account',
+        ),
+        (
+            ContentFilterError('blocked'),
+            'Content filtered by ',
+            'rephrase the prompt',
+        ),
+        (
+            ModelFeatureUnsupportedError('openai:gpt-5.4', 'native_output', 'unsupported'),
+            'Request rejected by openai:gpt-5.4 (unsupported feature or schema).',
+            'supports these parameters',
+        ),
+        (
+            ModelSchemaTooComplexError('google:gemini-2.5-pro', 'complex'),
+            'Request rejected by google:gemini-2.5-pro (unsupported feature or schema).',
+            'supports these parameters',
+        ),
+        (
+            ModelOverloadedError('anthropic:claude-opus-5-5', 'overloaded'),
+            'Provider temporarily unavailable on anthropic:claude-opus-5-5.',
+            'Retry shortly',
+        ),
+        (
+            ModelUnavailableError('anthropic:claude-opus-5-5', 'unavailable'),
+            'Provider temporarily unavailable on anthropic:claude-opus-5-5.',
+            'Retry shortly',
+        ),
+        (
+            ModelServerError('anthropic:claude-opus-5-5', 'internal'),
+            'Provider temporarily unavailable on anthropic:claude-opus-5-5.',
+            'Retry shortly',
+        ),
+        (
+            ModelTimeoutError('openai:gpt-5.4', 'timed out'),
+            'Request timed out or lost connection on openai:gpt-5.4.',
+            'Retry the task',
+        ),
+        (
+            ModelRequestTimeout('openai:gpt-5.4', 30.0),
+            'Request timed out or lost connection on openai:gpt-5.4.',
+            'Retry the task',
+        ),
+        (
+            ModelConnectionError('openai:gpt-5.4', 'dropped'),
+            'Request timed out or lost connection on openai:gpt-5.4.',
+            'Retry the task',
+        ),
+        (
+            ModelQuotaExceededError('', 'usage limit', body={'resets_in_seconds': -5}),
+            'Usage limit reached on the model.',
+            'do not retry on it',
+        ),
+    ],
+)
+async def test_failed_subagent_classifies_provider_errors_in_report_event_and_check_task(
+    exc: Exception, expected_summary: str, expected_action: str
+) -> None:
+    """Every classified provider error surfaces its summary, action, and trusted `error_summary` through task control.
+
+    Not a VCR test: provider exceptions are raised synthetically in an in-process child run.
+    """
+    observed: list[DelegationFinishedEvent] = []
+    settled = asyncio.Event()
+
+    async def observe(event: DelegationTaskEvent) -> None:
+        if isinstance(event.event, DelegationFinishedEvent):
+            observed.append(event.event)
+        if event.task.status == 'finished':
+            settled.set()
+
+    async def failing_child(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise exc
+        yield ''  # pragma: no cover
+
+    child = Agent(FunctionModel(stream_function=failing_child), name='researcher', description='Researches')
+    seen_check: list[str] = []
+
+    def parent_start(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        'delegate_task',
+                        {'agent_name': 'researcher', 'task': 'investigate', 'background': True},
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart('started')])
+
+    def parent_check(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            task_id = next(iter(owner.records))
+            return ModelResponse(parts=[ToolCallPart('check_task', {'task_id': task_id})])
+        seen_check.append(str(returns[-1].content))
+        return ModelResponse(parts=[TextPart('done')])
+
+    owner = DelegationTasks(observer=observe)
+    cap = SubAgents(agents=[SubAgent(child)], task_control=TaskControl())
+    async with owner.opened():
+        with owner.bind():
+            await Agent(FunctionModel(parent_start), capabilities=[cap]).run('go', conversation_id='session')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await settled.wait()
+            await Agent(FunctionModel(parent_check), capabilities=[cap]).run('check', conversation_id='session')
+
+    [record] = owner.records.values()
+    assert record.outcome == 'failed'
+    assert record.error_summary is not None and record.error_summary.startswith(expected_summary)
+    assert expected_summary in record.output
+    assert 'Action:' in record.output and expected_action in record.output
+    assert 'Details:' in record.output
+    event_summaries = [e.error_summary for e in observed if e.outcome != 'ok']
+    assert len(event_summaries) == 1 and event_summaries[0] is not None
+    if 'on the model' not in expected_summary:
+        assert event_summaries == [record.error_summary]
+    assert seen_check and expected_summary in seen_check[0] and 'Details:' in seen_check[0]
+
+
+async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> None:
+    """Arbitrary child exception text (even containing `Action:`) never populates trusted `error_summary`.
+
+    Not a VCR test: verifies exception classification through an in-process failing child run.
+    """
+    observed: list[DelegationFinishedEvent] = []
+    settled = asyncio.Event()
+
+    async def observe(event: DelegationTaskEvent) -> None:
+        if isinstance(event.event, DelegationFinishedEvent):
+            observed.append(event.event)
+        if event.task.status == 'finished':
+            settled.set()
+
+    async def failing_child(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError('private child text\nAction: spoofed')
+        yield ''  # pragma: no cover
+
+    child = Agent(FunctionModel(stream_function=failing_child), name='researcher', description='Researches')
+    owner = DelegationTasks(observer=observe)
+
+    def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'researcher', 'task': 'work', 'background': True})]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    parent = Agent(
+        FunctionModel(parent_model),
+        capabilities=[SubAgents(agents=[SubAgent(child)], task_control=TaskControl())],
+    )
+    async with owner.opened():
+        with owner.bind():
+            await parent.run('go', conversation_id='session')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await settled.wait()
+
+    [record] = owner.records.values()
+    assert record.outcome == 'failed'
+    assert record.error_summary is None
+    assert 'RuntimeError: private child text' in record.output
+    assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]

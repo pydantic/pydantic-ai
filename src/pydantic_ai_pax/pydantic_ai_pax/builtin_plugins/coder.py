@@ -657,9 +657,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         return tuple(expanded) if any(name != active for name in expanded) else ()
 
     def _cooldowns(self) -> ModelCooldowns | None:
-        tasks = self.host.tasks
-        cooldowns = getattr(tasks, 'cooldowns', None)
-        return cooldowns if isinstance(cooldowns, ModelCooldowns) else None
+        return self.host.model_cooldowns
+
+    def _offered_model_targets(self) -> tuple[tuple[str, str], ...]:
+        if self.settings.sub_agent_models:
+            return tuple((key, option.model) for key, option in self.settings.sub_agent_models.items())
+        return tuple((name, name) for name in self._saved_models)
 
     def _sub_agents(self) -> SubAgents[DepsT] | None:
         settings = self.settings
@@ -733,7 +736,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         )
         capabilities: list[AgentCapability[DepsT]] = [coder]
         if sub_agents is not None:
-            offered = tuple(settings.sub_agent_models) if settings.sub_agent_models else self._saved_models
+            offered = self._offered_model_targets()
             if offered:
                 capabilities.append(_CooldownNotice[DepsT](self._cooldowns, offered, id='pax.delegate_model_cooldowns'))
         if self._cache_monitor is not None:
@@ -760,13 +763,23 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         return capabilities
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:
-        if (cooldowns := self._cooldowns()) is not None and (label := cooldowns.status_label(name)) is not None:
-            offered = tuple(self.settings.sub_agent_models) if self.settings.sub_agent_models else self._saved_models
-            alternatives = [m for m in offered if m != name and cooldowns.remaining(m) is None]
-            alt_text = (
-                f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
+        if (cooldowns := self._cooldowns()) is not None:
+            target = (
+                self.settings.sub_agent_models[name].model
+                if self.settings.sub_agent_models and name in self.settings.sub_agent_models
+                else name
             )
-            raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
+            if (label := cooldowns.status_label(target)) is not None:
+                offered = self._offered_model_targets()
+                alternatives = [
+                    key
+                    for key, offered_target in offered
+                    if offered_target != target and key != name and cooldowns.remaining(offered_target) is None
+                ]
+                alt_text = (
+                    f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
+                )
+                raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
         return await resolve_model_name(self.host.resolve_model, name)
 
     def get_commands(self) -> Sequence[Command]:
@@ -911,7 +924,7 @@ class _CooldownNotice(AbstractCapability[DepsT]):
     """Append a dynamic notice naming offered delegation models currently in quota cooldown."""
 
     get_cooldowns: Callable[[], ModelCooldowns | None]
-    offered: tuple[str, ...]
+    offered: tuple[tuple[str, str], ...]
 
     def get_instructions(self) -> Callable[[RunContext[DepsT]], InstructionPart]:
         def _instructions(ctx: RunContext[DepsT]) -> InstructionPart:
@@ -920,7 +933,9 @@ class _CooldownNotice(AbstractCapability[DepsT]):
             if cooldowns is None:
                 return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')
             unavailable = [
-                f'- `{name}` ({label})' for name in self.offered if (label := cooldowns.status_label(name)) is not None
+                f'- `{key}` ({label})'
+                for key, target in self.offered
+                if (label := cooldowns.status_label(target)) is not None
             ]
             if not unavailable:
                 return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')

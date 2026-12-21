@@ -65,7 +65,7 @@ from pydantic_ai_harness.sub_agents import (
     SubAgents,
     TaskQuestionAskedEvent,
 )
-from pydantic_ai_harness.sub_agents._errors import classified_error_summary
+from pydantic_ai_harness.sub_agents._errors import error_summary_line
 from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
@@ -78,7 +78,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.status import Status
-from pydantic_ai_pax.ui.rendering.tool_output import color_system, render_to_ansi, terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import ColorSystemName, color_system, render_to_ansi, terminal_text
 from pydantic_graph import End
 
 PromptTask = Callable[[DelegationTask, str], Coroutine[object, object, object]]
@@ -184,7 +184,7 @@ def task_row(
         return question_row(event)
     if isinstance(event, DelegationFinishedEvent) and event.outcome != 'ok':
         duration = format_duration(event.duration_ms / 1000, started_at=started_at)
-        reason = classified_error_summary(terminal_text(event.output, keep='\n')) if event.output else ''
+        reason = error_summary_line(terminal_text(event.error_summary)) if event.error_summary else ''
         detail = f'{event.outcome}: {reason}' if reason else event.outcome
         return Text(
             f'  └ {detail} · {duration} · /tasks to inspect',
@@ -198,9 +198,10 @@ class _FailureBurst:
     """Consecutive sub-agent failures sharing one summary line, updated in place on a live terminal."""
 
     reason: str
-    count: int = 1
-    block: MarkdownBlock | None = None
-    surface: PromptSurface | None = None
+    count: int
+    block: MarkdownBlock
+    surface: PromptSurface
+    end_id: int
 
 
 def _burst_row_text(count: int, reason: str, *, fallback: Text) -> Text:
@@ -209,6 +210,15 @@ def _burst_row_text(count: int, reason: str, *, fallback: Text) -> Text:
     return Text(
         f'  └ {count} sub-agents failed: {reason} · /tasks to inspect',
         style=theme.color(theme.WARNING),
+    )
+
+
+def _render_burst_ansi(burst: _FailureBurst, *, fallback: Text, width: int, colors: ColorSystemName | None) -> str:
+    return render_to_ansi(
+        lambda c: c.print(_burst_row_text(burst.count, burst.reason, fallback=fallback)),
+        width=width,
+        colors=colors,
+        height=4,
     )
 
 
@@ -877,8 +887,8 @@ class Tasks:
             self._failure_burst = None
             await self.sink(event)
             return
-        if isinstance(event, DelegationFinishedEvent) and event.outcome != 'ok':
-            reason = classified_error_summary(terminal_text(event.output, keep='\n')) if event.output else ''
+        if isinstance(event, DelegationFinishedEvent) and event.outcome != 'ok' and event.error_summary:
+            reason = error_summary_line(terminal_text(event.error_summary))
             if reason and self._show_failure_burst(event, reason):
                 return
         self._failure_burst = None
@@ -892,37 +902,32 @@ class Tasks:
         surface = (
             self.console.file if self.console.is_terminal and isinstance(self.console.file, PromptSurface) else None
         )
+        if surface is None:
+            return False
+        colors = color_system(self.console)
         burst = self._failure_burst
-        if burst is not None and burst.reason == reason and burst.surface is surface:
+        if (
+            burst is not None
+            and burst.reason == reason
+            and burst.surface is surface
+            and surface.transcript.end == burst.end_id
+            and not surface.transcript.has_pending
+        ):
             burst.count += 1
-            if surface is not None and burst.block is not None:
-                text = _burst_row_text(burst.count, reason, fallback=row)
-                colors = color_system(self.console)
-                rendered = render_to_ansi(lambda c: c.print(text), width=self.console.width, colors=colors, height=4)
-                burst.block.clear()
-                burst.block.write(rendered)
+            burst.block.clear()
+            burst.block.write(_render_burst_ansi(burst, fallback=row, width=self.console.width, colors=colors))
             return True
-        if surface is not None:
-            colors = color_system(self.console)
-            burst_state = _FailureBurst(reason=reason, count=1, surface=surface)
-            rendered = render_to_ansi(lambda c: c.print(row), width=self.console.width, colors=colors, height=4)
+        burst_state: _FailureBurst | None = None
 
-            def _render_burst(*, source: str, width: int) -> str:
-                del source
-                return render_to_ansi(
-                    lambda c: c.print(_burst_row_text(burst_state.count, reason, fallback=row)),
-                    width=width,
-                    colors=colors,
-                    height=4,
-                )
+        def _render_burst(*, source: str, width: int) -> str:
+            del source
+            assert burst_state is not None
+            return _render_burst_ansi(burst_state, fallback=row, width=width, colors=colors)
 
-            block = surface.markdown(render=_render_burst, width=self.console.width)
-            block.write(rendered)
-            burst_state.block = block
-            self._failure_burst = burst_state
-            return True
-        self._failure_burst = _FailureBurst(reason=reason, count=1)
-        self.console.print(row)
+        block = surface.markdown(render=_render_burst, width=self.console.width)
+        burst_state = _FailureBurst(reason=reason, count=1, block=block, surface=surface, end_id=surface.transcript.end)
+        block.write(_render_burst(source='', width=self.console.width))
+        self._failure_burst = burst_state
         return True
 
     def row(self, event: AgentStreamEvent) -> Text | None:

@@ -448,6 +448,8 @@ class Relaunch(SystemExit):
         `only_plugins` are the plugins a `--minimal` launch may load by now, with those enabled or added since, which
         the new build's `--minimal` launch may load too.
         `workspace` is the directory to start in, when the session may have left the one Pax started in.
+        `model` replaces the launch's `--model` flag with the model the session switched to, and only when the
+        launch passed `--model`.
         """
         super().__init__(0)
         self.executable = executable

@@ -1098,6 +1098,8 @@ def relaunch_argv(
     read from the process rather than `args.plugin`, so one disabled or removed meanwhile stays off.
     `relaunch_only` adds `--relaunch-only` to an `--agent -x` launch, the one way it takes the handed-over
     `PAX_RELAUNCH_ONLY`, so an ambient one from `.env` never widens a fresh `--agent` launch.
+    `model` replaces the launch's `--model` flag with the model the session switched to, and only when the
+    launch passed `--model`.
     """
     argv = [executable]
     if args.web:

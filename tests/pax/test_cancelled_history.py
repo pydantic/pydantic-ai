@@ -9,10 +9,11 @@ from unittest.mock import patch
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, NativeCompaction
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelHTTPError, ModelQuotaExceededError
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -28,10 +29,13 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.code_mode import RunCodeCallPart
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.session import (
     UNKNOWN_OUTCOME_TOOL_RETURN,
     ClampOversizedParts,
+    TurnFailurePart,
     stopped_tool_calls,
     unknown_outcome_notice,
 )
@@ -134,6 +138,7 @@ async def test_a_failed_turn_keeps_its_tool_results_without_a_store() -> None:
         ('ModelResponse', 'complete', ['ToolCallPart']),
         ('ModelRequest', 'complete', ['ToolReturnPart']),
         ('ModelResponse', 'interrupted', []),
+        ('ModelRequest', 'complete', ['TurnFailurePart']),
     ]
     result = await session.prompt('continue')
     assert result.output == 'done'
@@ -208,7 +213,7 @@ async def test_a_failed_turn_marks_the_tool_it_left_running_unknown_and_never_ru
     assert _turn_shape(session.messages) == [
         ('ModelRequest', 'complete', ['UserPromptPart']),
         ('ModelResponse', 'complete', ['push', 'send']),
-        ('ModelRequest', 'interrupted', ['push', 'send']),
+        ('ModelRequest', 'interrupted', ['push', 'send', 'TurnFailurePart']),
     ]
     assert session.unknown_outcome_calls == ('send',)
 
@@ -410,3 +415,118 @@ async def test_compact_beside_a_sole_group_adds_no_clamp(tmp_path: Path) -> None
 
     assert compact.call_args is not None
     assert compact.call_args.kwargs['capabilities'] == [group]
+
+
+async def test_failed_parent_turn_persists_framework_failure_notice_and_reaches_next_request(tmp_path: Path) -> None:
+    """A failed turn saves a framework-authored `TurnFailurePart` without raw details and sends it after reload.
+
+    Also verifies a one-turn `model=` override failure records the quota cooldown against the override model rather
+    than the session's default model.
+
+    Not a VCR test: uses scripted `ModelQuotaExceededError` and `RuntimeError` failures in process.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    cooldowns = ModelCooldowns(clock=lambda: 1000.0)
+    seen_next: list[list[ModelMessage]] = []
+
+    async def fail_quota(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelQuotaExceededError(
+            'openai-codex:gpt-5.4',
+            'usage limit reached',
+            body={'type': 'usage_limit_reached', 'message': 'SECRET_RAW_BODY', 'resets_in_seconds': 3600},
+        )
+        yield ''  # pragma: no cover
+
+    async def fail_unclassified(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise RuntimeError('SECRET_TOOL_NAME_IN_EXC')
+        yield ''  # pragma: no cover
+
+    async def capture_next(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen_next.append(list(messages))
+        yield 'switched and continued'
+
+    async def resolve(name: str) -> FunctionModel:
+        if name == 'openai-codex:gpt-5.4':
+            return FunctionModel(stream_function=fail_quota, model_name=name)
+        return FunctionModel(stream_function=capture_next, model_name=name)
+
+    session = Session(
+        Agent(FunctionModel(stream_function=capture_next), deps_type=type(None)),
+        deps=None,
+        conversations=store,
+    )
+    session.model = 'anthropic:claude-opus-5-5'
+    session.model_cooldowns = cooldowns
+    session.resolve_model = resolve
+    with pytest.raises(ModelQuotaExceededError):
+        await session.prompt('run on override', model='openai-codex:gpt-5.4')
+
+    # Cooldown is recorded against the turn's actual model (`openai-codex:gpt-5.4`), not `session.model`.
+    assert cooldowns.remaining('openai-codex:gpt-5.4') == pytest.approx(3600.0)
+    assert cooldowns.remaining('anthropic:claude-opus-5-5') is None
+
+    failure_parts = [
+        part
+        for message in session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, TurnFailurePart)
+    ]
+    assert len(failure_parts) == 1
+    assert str(failure_parts[0].content) == snapshot(
+        'The previous turn failed.\n'
+        'Usage limit reached on openai-codex:gpt-5.4 (resets in 1 hour).\n'
+        'Action: Quota is exhausted for openai-codex:gpt-5.4 (resets in 1 hour); do not retry on it. '
+        'Delegate on another available model or handle the work directly.'
+    )
+    assert 'SECRET_RAW_BODY' not in str(failure_parts[0].content)
+
+    # Reload the saved conversation from SQLite into a fresh Session and verify the next model request receives it.
+    saved = await store.get(conversation_id=session.conversation_id)
+    reloaded_parts = [
+        part
+        for message in saved.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, TurnFailurePart)
+    ]
+    assert [str(p.content) for p in reloaded_parts] == [str(failure_parts[0].content)]
+    reloaded = Session(
+        Agent(FunctionModel(stream_function=capture_next), deps_type=type(None)),
+        deps=None,
+        conversations=store,
+        summary=saved.summary,
+        message_history=saved.messages,
+    )
+    reloaded.model = 'anthropic:claude-opus-5-5'
+    reloaded.model_cooldowns = cooldowns
+    reloaded.resolve_model = resolve
+    result = await reloaded.prompt('continue on anthropic')
+    assert result.output == 'switched and continued'
+    assert seen_next
+    sent_texts = [
+        str(part.content)
+        for message in seen_next[-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert any(str(failure_parts[0].content) in text for text in sent_texts)
+
+    # Unclassified exceptions record only the exception class name, never raw exception text.
+    unclassified_session = Session(
+        Agent(FunctionModel(stream_function=fail_unclassified), deps_type=type(None)),
+        deps=None,
+        conversations=store,
+    )
+    with pytest.raises(RuntimeError, match='SECRET_TOOL_NAME_IN_EXC'):
+        await unclassified_session.prompt('boom')
+    unclassified_parts = [
+        part
+        for message in unclassified_session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, TurnFailurePart)
+    ]
+    assert [str(p.content) for p in unclassified_parts] == ['The previous turn failed (RuntimeError).']
+    assert 'SECRET_TOOL_NAME_IN_EXC' not in str(unclassified_parts[0].content)

@@ -11,8 +11,15 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.exceptions import ModelQuotaExceededError, ModelRetry
+from pydantic_ai.messages import (
+    Authority,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -33,11 +40,15 @@ from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.accounts import Account
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.session import ClampOversizedParts
 from pydantic_ai_pax.runtime.tasks import review_workspace
+from pydantic_ai_pax.ui.menus.model_picker import build_model_picker
+from tests.pax.menu_script import make_context
 from tests.pax.pretend_windows import pretend_windows
 
 
@@ -584,3 +595,187 @@ def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
     (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
     (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
     assert any(isinstance(cap, ClampOversizedParts) for cap in delegation.shared_capabilities)
+
+
+async def test_saved_models_expands_signed_in_provider_profiles_and_skips_signed_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signed-in provider profiles expand bare saved models, keep already-qualified ones, and ignore signed-out profiles.
+
+    Not a VCR test: inspects the `delegate_task` schema produced from local account and settings metadata.
+    """
+    host, _ = _saved_models_host(
+        tmp_path,
+        [
+            'claude-code:claude-opus-5-5',
+            'claude-code@work:claude-sonnet-4-5',
+            'openai-codex:gpt-5.4',
+        ],
+        active='openai-codex:gpt-5.4',
+    )
+
+    def fake_accounts(_store: SettingsStore) -> list[Account]:
+        return [
+            Account(provider='claude-code', profile='work', label=None, plugin_login='claude', signed_in=True),
+            Account(provider='claude-code', profile='expired', label=None, plugin_login='claude', signed_in=False),
+            Account(provider='claude-code', profile=None, label=None, plugin_login='claude', signed_in=True),
+        ]
+
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.coder.configured_accounts', fake_accounts)
+    enum_values: list[str] = []
+
+    def inspect(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        enum_values.extend(delegation.parameters_json_schema['properties']['model']['enum'])
+        return ModelResponse(parts=[TextPart('checked')])
+
+    agent = await _stock_agent(host, FunctionModel(inspect))
+    await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert 'claude-code@work:claude-opus-5-5' in enum_values
+    assert 'claude-code@work:claude-sonnet-4-5' in enum_values
+    assert enum_values.count('claude-code@work:claude-sonnet-4-5') == 1
+    assert 'claude-code@expired:claude-opus-5-5' not in enum_values
+
+
+async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persists_across_reload(
+    tmp_path: Path,
+) -> None:
+    """Quota cooldowns persist across store reload, mark `/model`, reject exhausted models/aliases, and expire on reset.
+
+    Not a VCR test: exercises local `ModelCooldowns`, `SettingsStore`, `build_model_picker`, and in-process delegation.
+    """
+    now = [10_000.0]
+    context, _ = make_context(tmp_path)
+    store = context.store
+    store.add_model(name='openai-codex:gpt-5.4')
+    store.add_model(name='anthropic:claude-opus-5-5')
+    cooldowns = ModelCooldowns(store=store, clock=lambda: now[0])
+    context.cooldowns = cooldowns
+
+    # Non-quota errors, missing model IDs, and already-passed `resets_at` do not start a cooldown.
+    assert cooldowns.record_error(None, RuntimeError('boom')) is None
+    assert cooldowns.record_error('openai-codex:gpt-5.4', RuntimeError('boom')) is None
+    past_err = ModelQuotaExceededError('openai-codex:gpt-5.4', 'usage limit reached', body={'resets_at': 9_000.0})
+    assert cooldowns.record_error('openai-codex:gpt-5.4', past_err) is None
+    assert cooldowns.remaining('openai-codex:gpt-5.4') is None
+
+    # A future quota error persists to the store and shows in the `/model` picker; default fallback applies when no reset is given.
+    quota_err = ModelQuotaExceededError('openai-codex:gpt-5.4', 'usage limit reached', body={'resets_in_seconds': 7200})
+    assert cooldowns.record_error('openai-codex:gpt-5.4', quota_err) == pytest.approx(17_200.0)
+    fallback_err = ModelQuotaExceededError('google:gemini-2.5-pro', 'usage limit reached')
+    assert cooldowns.record_error('google:gemini-2.5-pro', fallback_err) == pytest.approx(10_900.0)
+    assert cooldowns.active() == {
+        'openai-codex:gpt-5.4': pytest.approx(7200.0),
+        'google:gemini-2.5-pro': pytest.approx(900.0),
+    }
+
+    picker = build_model_picker(context, focus='openai-codex:gpt-5.4')
+    assert picker.highlighted is not None
+    assert 'quota exhausted, resets in 2 hours' in picker.highlighted.label
+
+    # `bind_store` loads active entries and prunes already-expired ones; `clear` removes stored entries.
+    store.save_model_cooldown('stale:model', 5_000.0)
+    reloaded_cooldowns = ModelCooldowns(clock=lambda: now[0])
+    reloaded_cooldowns.bind_store(store)
+    reloaded_cooldowns.bind_store(store)
+    assert reloaded_cooldowns.remaining('stale:model') is None
+    assert reloaded_cooldowns.status_label('openai-codex:gpt-5.4') == 'quota exhausted, resets in 2 hours'
+    reloaded_cooldowns.clear(None)
+    reloaded_cooldowns.clear('google:gemini-2.5-pro')
+    assert reloaded_cooldowns.remaining('google:gemini-2.5-pro') is None
+    assert 'google:gemini-2.5-pro' not in store.model_cooldowns()
+
+    resolved: list[str] = []
+
+    async def resolve(name: str) -> Model | str:
+        resolved.append(name)
+        return TestModel(call_tools=[], custom_output_text=f'ran on {name}')
+
+    host = PluginHost[object](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={
+            'repo_context': False,
+            'skill_folders': [],
+            'agent_folders': [],
+            'sub_agents': True,
+            'delegate_models': {
+                'fast': {'model': 'openai-codex:gpt-5.4'},
+                'safe': {'model': 'anthropic:claude-opus-5-5'},
+            },
+        },
+        settings_database=store.path,
+        resolve_model=resolve,
+        default_model_name=lambda: _async_val('anthropic:claude-opus-5-5'),
+        model_cooldowns=reloaded_cooldowns,
+    )
+
+    seen_instructions: list[str] = []
+    tool_outputs: list[str] = []
+
+    def parent_for_aliases(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_instructions.append(info.instructions or '')
+        returns = [str(part.content) for m in messages for part in m.parts if isinstance(part, ToolReturnPart)]
+        tool_outputs[:] = returns
+        if not returns:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 't1', 'model': 'fast'})]
+            )
+        if len(returns) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 't2', 'model': 'safe'})]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = await _stock_agent(host, FunctionModel(parent_for_aliases))
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            result = await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert result.output == 'done'
+    assert any('- `fast` (quota exhausted, resets in 2 hours)' in instr for instr in seen_instructions)
+    assert any(
+        "Model 'openai-codex:gpt-5.4' is unavailable" in msg and 'Try one of: safe.' in msg for msg in tool_outputs
+    )
+    assert resolved == ['anthropic:claude-opus-5-5']
+
+    # Once the clock advances past `resets_at`, both `remaining()` and `active()` prune expired rows from the store.
+    reloaded_cooldowns.record_error(
+        'extra:model', ModelQuotaExceededError('extra:model', 'limit', body={'resets_in_seconds': 100})
+    )
+    now[0] = 20_000.0
+    assert reloaded_cooldowns.remaining('extra:model') is None
+    assert reloaded_cooldowns.active() == {}
+    assert store.model_cooldowns() == {}
+    # Also exercise `active()` with a non-expired model remaining in memory.
+    reloaded_cooldowns.record_error(
+        'extra:model', ModelQuotaExceededError('extra:model', 'limit', body={'resets_in_seconds': 100})
+    )
+    assert reloaded_cooldowns.active() == {'extra:model': pytest.approx(100.0)}
+    reloaded_cooldowns.clear('extra:model')
+
+    # Also exercise expiry on an in-memory `ModelCooldowns` without a backing store.
+    memory_clock = [100.0]
+    memory_only = ModelCooldowns(clock=lambda: memory_clock[0])
+    memory_only.record_error('a:m', ModelQuotaExceededError('a:m', 'limit', body={'resets_in_seconds': 10}))
+    memory_only.record_error('b:m', ModelQuotaExceededError('b:m', 'limit', body={'resets_in_seconds': 10}))
+    memory_clock[0] = 200.0
+    assert memory_only.remaining('a:m') is None
+    assert memory_only.active() == {}
+
+    def parent_after_reset(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 't3', 'model': 'fast'})]
+            )
+        return ModelResponse(parts=[TextPart('recovered')])
+
+    agent_after = await _stock_agent(host, FunctionModel(parent_after_reset))
+    async with DelegationTasks().opened() as owner:
+        with owner.bind():
+            after = await agent_after.run('go again', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert after.output == 'recovered'
+    assert resolved == ['anthropic:claude-opus-5-5', 'openai-codex:gpt-5.4']
+
+
+async def _async_val(value: str) -> str:
+    return value

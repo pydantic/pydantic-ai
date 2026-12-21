@@ -74,6 +74,7 @@ if TYPE_CHECKING:
         sign_in_subcommands,
         warn_if_signed_out,
     )
+    from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
     from pydantic_ai_pax.runtime.session import WorkspacelessCapability
     from pydantic_ai_pax.ui.prompt.line_input import read_line
 
@@ -1363,6 +1364,7 @@ class PluginHost(Generic[DepsT]):
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
+        model_cooldowns: 'ModelCooldowns | None' = None,
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
         transcript_blocks: Callable[[], Sequence[TranscriptBlock]] | None = None,
@@ -1425,6 +1427,8 @@ class PluginHost(Generic[DepsT]):
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
         self._model_settings = model_settings
+        self.model_cooldowns = model_cooldowns
+        """Shared quota cooldowns for this process; `None` on a host built outside the shell."""
         self._composer = composer
         self._append_to_draft = append_to_draft
         self._transcript_blocks = transcript_blocks

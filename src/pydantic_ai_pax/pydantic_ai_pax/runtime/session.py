@@ -109,7 +109,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTask, DelegationTasks
-from pydantic_ai_harness.sub_agents._errors import format_task_error
+from pydantic_ai_harness.sub_agents._errors import classify_model_error
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 from pydantic_ai_pax.config import DEFAULT_UNTRUSTED_PATHS
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -158,6 +158,13 @@ from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
+OutputT = TypeVar('OutputT')
+
+STEERING = 'pax_steering'
+"""Request metadata marking the user's steering message, so a UI can tell it from input a capability enqueues."""
+FORMER_STEERING = 'clai2_steering'
+"""`STEERING` in histories saved before the `pax_` name."""
+_CURRENT_SESSION_ID: ContextVar[str | None] = ContextVar('pax_session_id', default=None)
 
 
 @dataclass(kw_only=True)
@@ -168,23 +175,17 @@ class TurnFailurePart(InstructionCapabilityPart, namespace='pax', name='turn_fai
 def _append_turn_failure(
     messages: list[ModelMessage], exc: Exception, *, model_name: str | None, run_id: str
 ) -> list[ModelMessage]:
-    """Attach a model-visible failure notice to the failed turn without adding a new user turn."""
-    detail = format_task_error(exc, model_name=model_name)
-    text = f'The previous turn failed.\n{detail}'
+    """Attach a framework-authored failure notice to the failed turn without adding a new user turn."""
+    classified = classify_model_error(exc, model_name=model_name)
+    if classified is not None:
+        text = f'The previous turn failed.\n{classified.summary}\nAction: {classified.action}'
+    else:
+        text = f'The previous turn failed ({type(exc).__name__}).'
     part = TurnFailurePart(content=OperatorText(text), source=OperatorSource())
     if messages and isinstance(messages[-1], ModelRequest):
         last = messages[-1]
         return [*messages[:-1], replace(last, parts=[*last.parts, part])]
     return [*messages, ModelRequest(parts=[part], run_id=run_id)]
-
-
-OutputT = TypeVar('OutputT')
-
-STEERING = 'pax_steering'
-"""Request metadata marking the user's steering message, so a UI can tell it from input a capability enqueues."""
-FORMER_STEERING = 'clai2_steering'
-"""`STEERING` in histories saved before the `pax_` name."""
-_CURRENT_SESSION_ID: ContextVar[str | None] = ContextVar('pax_session_id', default=None)
 
 
 def current_session_id() -> str | None:
@@ -3326,6 +3327,7 @@ class Session(Generic[DepsT, OutputT]):
                 # prompt still fails it closed instead of running on top of unprocessed tool calls.
                 self._checkpoint.requests = pending
                 raise
+            turn_model: str | None = model or self.model
             with (
                 capture_run_messages() as messages,
                 self.delegations.bind() if self.delegations is not None else nullcontext(),
@@ -3337,6 +3339,7 @@ class Session(Generic[DepsT, OutputT]):
                     run_model, active_models, capabilities, workspace = await self._bind_prompt(
                         text, previous, model=model, override_active=override_active
                     )
+                    turn_model = run_model or self.model
                     if len(prompt_parts) > 1 and not _would_flatten_group(capabilities):
                         capabilities.insert(0, _SplitBatchedPrompt[DepsT](list(prompt_parts)))
                     if content is not None and self._monty_notes:
@@ -3369,7 +3372,7 @@ class Session(Generic[DepsT, OutputT]):
                     await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted], run_id=run_id)
                     raise
                 except Exception as exc:
-                    await self._save_failed_turn(exc, messages, run_id=run_id)
+                    await self._save_failed_turn(exc, messages, run_id=run_id, model_name=turn_model)
                     raise
         finally:
             # Name held steering for close while pending and the last run context are still
@@ -3396,12 +3399,14 @@ class Session(Generic[DepsT, OutputT]):
             cancelled.add_note(f'Could not save cancelled turn: {exc}')
             logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
 
-    async def _save_failed_turn(self, exc: Exception, messages: list[ModelMessage], *, run_id: str) -> None:
+    async def _save_failed_turn(
+        self, exc: Exception, messages: list[ModelMessage], *, run_id: str, model_name: str | None
+    ) -> None:
         """Report a failed turn's setup errors, keep what it produced, and save it as `failed` in a stored session."""
         self._close_steering()
         self._report_setup_errors(exc)
         if self.model_cooldowns is not None:
-            self.model_cooldowns.record_error(self.model, exc)
+            self.model_cooldowns.record_error(model_name, exc)
         await self._checkpoint.clear()
         # A stored session keeps every failed turn. Without a store, keep one only once the model answered
         # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
@@ -3415,7 +3420,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                 self._messages, run_id=run_id, response_ran=False
             )
-            self._messages = _append_turn_failure(self._messages, exc, model_name=self.model, run_id=run_id)
+            self._messages = _append_turn_failure(self._messages, exc, model_name=model_name, run_id=run_id)
         if self.conversations is not None:
             await self._save_turn(outcome='failed')
 

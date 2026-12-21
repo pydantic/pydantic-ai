@@ -32,6 +32,7 @@ from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ContentFilterError,
     ModelRetry,
     RunCancelled,
     SkipModelRequest,
@@ -119,7 +120,7 @@ from pydantic_ai_harness.sub_agents._deferred import (
     deferral_metadata,
     resume_state,
 )
-from pydantic_ai_harness.sub_agents._errors import format_task_error
+from pydantic_ai_harness.sub_agents._errors import format_classified_error
 from pydantic_ai_harness.sub_agents._events import (
     AgentCreatedEvent,
     DelegationFinishedEvent,
@@ -579,6 +580,8 @@ class _Ended:
     """Set when `output` is raised to the parent as a `ModelRetry` rather than returned."""
     deferral: dict[str, Any] | None = None
     """Set when the child's deferred tool calls go to the parent's caller: the metadata of the `ApprovalRequired` raised."""
+    error_summary: str | None = None
+    """Framework-authored one-line summary for a classified model/provider error, or `None`."""
 
     def result(self) -> str:
         """The output, raised as a `ModelRetry` when `cause` is set, or as `ApprovalRequired` when `deferral` is."""
@@ -1967,15 +1970,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 telemetry, agent_name=agent_name, record=record, outcome=outcome, model=model, annotate_only=in_unit
             )
             if owner is not None:
+                output, error_summary = format_classified_error(exc, model_name=model)
                 with anyio.move_on_after(5, shield=True):
                     await emit(
                         DelegationFinishedEvent(
                             agent_name=agent_name,
                             outcome=outcome,
-                            output=format_task_error(exc, model_name=model),
+                            output=output,
                             truncated=False,
                             usage=child_usage,
                             duration_ms=_elapsed_ms(started),
+                            error_summary=error_summary,
                         )
                     )
             raise
@@ -1989,6 +1994,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         )
         if record is not None:
             record.outcome = ended.outcome
+            record.error_summary = ended.error_summary
         if emits:
             text, truncated = bounded_text(ended.output)
             await emit(
@@ -1999,6 +2005,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     truncated=truncated,
                     usage=child_usage,
                     duration_ms=_elapsed_ms(started),
+                    error_summary=ended.error_summary,
                 )
             )
         return ended
@@ -2261,12 +2268,20 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         self, agent_name: str, sub_agent: SubAgent[AgentDepsT], exc: ModelRetry | UnexpectedModelBehavior
     ) -> _Ended:
         """Return a child's soft model error to the parent, or raise it as a retry, per `on_model_error`."""
-        failure = f'Sub-agent {agent_name!r} failed: {exc}'
+        error_summary: str | None = None
+        if isinstance(exc, ContentFilterError):
+            failure, error_summary = format_classified_error(exc)
+        else:
+            failure = f'Sub-agent {agent_name!r} failed: {exc}'
         if sub_agent.on_model_error == 'return':
-            return _Ended(outcome='failed', output=f'{failure}\n\n{self._steer(sub_agent.on_failure, _RECOVERABLE)}')
+            return _Ended(
+                outcome='failed',
+                output=f'{failure}\n\n{self._steer(sub_agent.on_failure, _RECOVERABLE)}',
+                error_summary=error_summary,
+            )
         if sub_agent.on_model_error is None and sub_agent.on_failure is not None:
-            return _Ended(outcome='failed', output=sub_agent.on_failure)
-        return _Ended(outcome='failed', output=failure, cause=exc)
+            return _Ended(outcome='failed', output=sub_agent.on_failure, error_summary=error_summary)
+        return _Ended(outcome='failed', output=failure, cause=exc, error_summary=error_summary)
 
     def _crash_outcome(self, agent_name: str, sub_agent: SubAgent[AgentDepsT], exc: Exception) -> _Ended:
         """Contain an unexpected child crash, or let it abort the parent."""
