@@ -51,30 +51,52 @@ def _content_argument(call: ast.Call) -> ast.expr | None:
     return next((keyword.value for keyword in call.keywords if keyword.arg == 'content'), None)
 
 
-def _vouched(content: ast.expr | None) -> bool:
-    """Whether `content` is explicitly `OperatorText(...)`, or copied from an existing system part's `content`."""
-    if isinstance(content, ast.Call):
-        return _called_name(content) == 'OperatorText'
-    # Retyping an existing system part, as `prepare_messages` marks a state statement, copies text that was vouched
-    # for when it was built.
-    return isinstance(content, ast.Attribute) and content.attr == 'content'
+COPY_SITES: set[tuple[str, str, str]] = {
+    ('models/__init__.py', '_with_plain_state_statements', 'part.content'),
+    ('models/__init__.py', '_state_statements', 'new.content'),
+    ('models/__init__.py', '_rendered_capability_part', 'rendering.note.content'),
+}
+"""The places that retype an existing system part, copying text that was vouched for when it was built: the module,
+the function and the attribute the text is copied from."""
+
+
+class _Constructions(ast.NodeVisitor):
+    """Collect each system part a module builds directly with text it doesn't vouch for."""
+
+    def __init__(self, module: str, source: str, classes: set[str]) -> None:
+        self.module, self.source, self.classes = module, source, classes
+        self.function = ''
+        self.found: list[tuple[int, str]] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        outer, self.function = self.function, node.name
+        self.generic_visit(node)
+        self.function = outer
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Call(self, node: ast.Call) -> None:
+        name = _called_name(node)
+        if name in self.classes and not self._vouched(name, _content_argument(node)):
+            segment = ast.get_source_segment(self.source, node)
+            self.found.append((node.lineno, f'{self.module}:{node.lineno}: {segment}'))
+        self.generic_visit(node)
+
+    def _vouched(self, name: str, content: ast.expr | None) -> bool:
+        if isinstance(content, ast.Call):
+            # A plain system part is built through `system_voice`, which types its text; a marked subclass vouches
+            # inline.
+            return name != 'SystemPromptPart' and _called_name(content) == 'OperatorText'
+        return content is not None and (self.module, self.function, ast.unparse(content)) in COPY_SITES
 
 
 def _new_text_constructions(module: str) -> list[str]:
-    """The system parts `module` builds directly with text it doesn't vouch for, and every direct `SystemPromptPart`."""
+    """The system parts `module` builds with text it doesn't vouch for, including a direct `SystemPromptPart`."""
     source = (PACKAGE / module).read_text()
     tree = ast.parse(source)
-    classes = _system_part_classes(tree)
-    found: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or _called_name(node) not in classes:
-            continue
-        content = _content_argument(node)
-        # A plain system part is built through `system_voice`, which types its text; a marked subclass vouches inline.
-        if _vouched(content) and not (_called_name(node) == 'SystemPromptPart' and isinstance(content, ast.Call)):
-            continue
-        found.append((node.lineno, f'{module}:{node.lineno}: {ast.get_source_segment(source, node)}'))
-    return [text for _, text in sorted(found)]
+    visitor = _Constructions(module, source, _system_part_classes(tree))
+    visitor.visit(tree)
+    return [text for _, text in sorted(visitor.found)]
 
 
 @pytest.mark.parametrize('module', COVERED_MODULES)
@@ -93,7 +115,7 @@ def test_the_check_finds_a_direct_construction(tmp_path: Path, monkeypatch: pyte
         'class _Other(Exception):\n'
         '    pass\n'
         '\n'
-        'def announce(name: str, part: SystemPromptPart, handlers: list):\n'
+        'async def announce(name: str, part: SystemPromptPart, handlers: list):\n'
         '    handlers[0]()\n'
         "    yield SystemPromptPart(f'Use {name}')\n"
         '    yield messages.SystemPromptPart(name)\n'
@@ -111,8 +133,10 @@ def test_the_check_finds_a_direct_construction(tmp_path: Path, monkeypatch: pyte
         'renderer.py:13: messages.SystemPromptPart(name)',
         'renderer.py:14: _Marked(content=name)',
         'renderer.py:15: _Marked()',
+        'renderer.py:16: _Marked(content=part.content)',
         'renderer.py:18: _Marked(content=str(name))',
         'renderer.py:19: SystemPromptPart(OperatorText(name))',
+        'renderer.py:20: SystemPromptPart(part.content)',
     ]
 
 

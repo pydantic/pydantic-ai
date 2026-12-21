@@ -41,8 +41,10 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Final,
     Generic,
     Literal,
+    LiteralString,
     NamedTuple,
     ParamSpec,
     Self,
@@ -7073,8 +7075,8 @@ def _unconverted_speech_part_error() -> UserError:  # pyright: ignore[reportUnus
     )
 
 
-TOOL_AVAILABILITY_ANNOUNCEMENT = 'The following tool(s) are now available: {names}'
-TOOL_REMOVAL_ANNOUNCEMENT = 'The following tool(s) are no longer available: {names}'
+TOOL_AVAILABILITY_ANNOUNCEMENT: Final = 'The following tool(s) are now available: {names}'
+TOOL_REMOVAL_ANNOUNCEMENT: Final = 'The following tool(s) are no longer available: {names}'
 """What a tool-availability change says to a model whose API can't express one itself.
 
 Deliberately states only the fact. The tools appear in the request's `tools` list on this path, so
@@ -7284,7 +7286,7 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
-def _tool_change_announcement(announcement: str, names: Sequence[str]) -> list[SystemPromptPart]:
+def _tool_change_announcement(announcement: LiteralString, names: Sequence[str]) -> list[SystemPromptPart]:
     """`announcement` naming `names`, or nothing if there are none.
 
     A name can come from a remote MCP server or a history a client supplied, so only an identifier-shaped one is named
