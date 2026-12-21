@@ -516,8 +516,8 @@ def _step(path: Path, job: str, action: str) -> tuple[_Job, _Step]:
     return workflow.jobs[job], step
 
 
-def _canary_matrix_legs(job: _Job) -> list[tuple[str, str]]:
-    """Each `(python, suffix)` leg declared by `latest-versions-canary.yml`'s strategy matrix."""
+def _canary_matrix_entries(job: _Job) -> list[tuple[str, str, str]]:
+    """Each `(python, suite, shard)` entry declared by `latest-versions-canary.yml`'s strategy matrix."""
     assert job.strategy is not None
     matrix = job.strategy.matrix
     pythons = matrix['python-version']
@@ -527,15 +527,26 @@ def _canary_matrix_legs(job: _Job) -> list[tuple[str, str]]:
     assert isinstance(pythons, list) and isinstance(suites, list) and isinstance(shards, list)
     assert isinstance(excludes, list)
     excluded = {(entry.get('suite'), entry.get('shard')) for entry in excludes if isinstance(entry, dict)}
-    legs: list[tuple[str, str]] = []
+    entries: list[tuple[str, str, str]] = []
     for python in pythons:
         for suite in suites:
             for shard in shards:
                 if (suite, shard) in excluded:
                     continue
-                suffix = f'-{suite}-{shard}' if suite == 'all-extras' else f'-{suite}'
-                legs.append((str(python), suffix))
-    return legs
+                entries.append((str(python), str(suite), str(shard)))
+    return entries
+
+
+def _render_report_name(template: str, python: str, suite: str, shard: str) -> str:
+    """Evaluate `latest-versions-canary.yml`'s `REPORT_NAME` expression for one matrix entry."""
+    rendered = template.strip()
+    rendered = rendered.replace('${{ matrix.python-version }}', python)
+    rendered = rendered.replace('${{ matrix.suite }}', suite)
+    shard_expr = re.compile(r"\$\{\{\s*matrix\.suite == 'all-extras' && format\('-?\{0\}', matrix\.shard\) \|\| ''\s*\}\}")
+    rendered, count = shard_expr.subn(f'-{shard}' if suite == 'all-extras' else '', rendered)
+    assert count == 1, f'unexpected REPORT_NAME template: {template!r}'
+    assert '${{' not in rendered, f'unresolved expression in REPORT_NAME: {rendered!r}'
+    return rendered
 
 
 def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: Path, root: Path):
@@ -548,22 +559,27 @@ def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: 
     outside = re.compile(r'canary-report/(?!\$\{REPORT_NAME\}|\$\{\{ env\.REPORT_NAME \}\}|$)', re.MULTILINE)
     assert outside.findall(CANARY.read_text(encoding='utf-8')) == []
 
-    all_legs = _canary_matrix_legs(leg)
-    assert len(all_legs) == 12
+    all_entries = _canary_matrix_entries(leg)
+    all_names = [
+        (python, _render_report_name(leg.env['REPORT_NAME'], python, suite, shard))
+        for python, suite, shard in all_entries
+    ]
+    assert len(all_names) == 12
+    assert len({name for _, name in all_names}) == 12
     # A runner lost mid-run leaves a subset of artifacts, as in https://github.com/pydantic/pydantic-ai/actions/runs/45775560566.
-    for subset in (all_legs, [all_legs[-1]]):
+    for subset in (all_names, [all_names[-1]]):
         label = f'{len(subset)}-legs'
         reports = tmp_path / label / 'reports'
-        for python, suffix in subset:
-            name = f'latest-versions-canary-{python}{suffix}'
-            assert report._LEG.fullmatch(name) is not None
+        for python, name in subset:
+            assert report._match_leg(name) is not None
+            suffix = name.removeprefix(f'latest-versions-canary-{python}')
             # The leg's `canary-report/`.
-            uploaded = tmp_path / label / f'{python}{suffix}'
+            uploaded = tmp_path / label / name
             write_leg(
                 uploaded,
                 python,
                 suffix=suffix,
-                legs=len(all_legs),
+                legs=len(all_names),
                 cases=[case('tests/models/test_anthropic.py', 'test_request', UNION_311)],
                 moved='anthropic  0.60.0 -> 0.70.0\n',
             )
@@ -577,25 +593,67 @@ def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: 
         assert {signature: sorted(failure.pythons) for signature, failure in observation.failures.items()} == {
             UNION: expected_pythons
         }
-        assert observation.complete == (len(subset) == len(all_legs))
+        assert observation.complete == (len(subset) == len(all_names))
         assert report.read_moved(reports) == {python: ['anthropic  0.60.0 -> 0.70.0'] for python in expected_pythons}
+
+
+def test_unexpected_leg_cannot_stand_in_for_a_missing_shard(tmp_path: Path, root: Path):
+    leg, _ = _step(CANARY, 'latest-versions', 'upload-artifact')
+    all_names = [
+        (python, _render_report_name(leg.env['REPORT_NAME'], python, suite, shard))
+        for python, suite, shard in _canary_matrix_entries(leg)
+    ]
+    # Drop one real shard and substitute an unexpected directory name or an unsharded directory.
+    for bogus_suffix in ('-bogus', ''):
+        reports = tmp_path / f'bogus{bogus_suffix or "-unsharded"}'
+        for python, name in all_names[:-1]:
+            suffix = name.removeprefix(f'latest-versions-canary-{python}')
+            write_leg(reports, python, suffix=suffix, test='success', legs=len(all_names))
+        write_leg(reports, '3.15', suffix=bogus_suffix, test='success', legs=len(all_names))
+        assert not report.collect(reports, root).complete
+
+
+def test_read_moved_merges_divergent_reports_across_shards(tmp_path: Path):
+    reports = tmp_path / 'reports'
+    write_leg(
+        reports,
+        '3.15',
+        suffix='-all-extras-1',
+        test='success',
+        legs=12,
+        moved='anthropic  0.60.0 -> 0.70.0\n',
+    )
+    write_leg(
+        reports,
+        '3.15',
+        suffix='-all-extras-2',
+        test='success',
+        legs=12,
+        moved='anthropic  0.60.0 -> 0.70.0\nopenai     1.0.0 -> 2.0.0\n',
+    )
+    assert report.read_moved(reports) == {
+        '3.15': ['anthropic  0.60.0 -> 0.70.0', 'openai     1.0.0 -> 2.0.0']
+    }
 
 
 def test_canary_splits_suites_and_shards_without_dropping_tests():
     workflow = _Workflow.model_validate(yaml.load(CANARY.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
     job = workflow.jobs['latest-versions']
     assert workflow.permissions == {'contents': 'read'}
-    legs = _canary_matrix_legs(job)
-    assert legs == [
-        (python, suffix)
+    names = [
+        _render_report_name(job.env['REPORT_NAME'], python, suite, shard)
+        for python, suite, shard in _canary_matrix_entries(job)
+    ]
+    assert names == [
+        f'latest-versions-canary-{python}-{suffix}'
         for python in ('3.11', '3.15')
         for suffix in (
-            '-all-extras-1',
-            '-all-extras-2',
-            '-all-extras-3',
-            '-all-extras-4',
-            '-durable-exec',
-            '-harness-temporal',
+            'all-extras-1',
+            'all-extras-2',
+            'all-extras-3',
+            'all-extras-4',
+            'durable-exec',
+            'harness-temporal',
         )
     ]
     test_step = next(step for step in job.steps if 'junit-xml' in step.run)

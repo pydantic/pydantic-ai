@@ -66,7 +66,15 @@ _OPEN_PAGE_LIMIT = 10
 _CLOSED_SEARCH_LIMIT = 30
 # A maintainer decided these closes; the canary neither refiles them nor reports their passes.
 _SETTLED_CLOSES = frozenset({'not_planned', 'duplicate'})
-_LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})(?:-[a-z0-9-]+)?')
+_LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})(?:-([a-z0-9-]+))?')
+_SUITES = frozenset({
+    'all-extras-1',
+    'all-extras-2',
+    'all-extras-3',
+    'all-extras-4',
+    'durable-exec',
+    'harness-temporal',
+})
 # pytest's traceback location lines: `path:line: ` closing a long entry's source, `path:line: in function`
 # opening a short one, and `path:line: ExceptionName` closing the last entry of each chained traceback.
 _LOCATION = re.compile(r'^(\S+\.py):\d+: (.*)$', re.MULTILINE)
@@ -210,13 +218,25 @@ class Tracked:
         return [*markers, (self.body, self.issue.created_at)]
 
 
+def _match_leg(name: str) -> tuple[str, str | None] | None:
+    """Return `(python, suite)` if `name` is a recognized canary leg directory."""
+    if not (match := _LEG.fullmatch(name)):
+        return None
+    python, suite = match.group(1), match.group(2)
+    if suite is not None and suite not in _SUITES:
+        return None
+    return python, suite
+
+
 def collect(reports: Path, root: Path) -> Observation:
     """Reduce every leg's uploaded report to failure signatures."""
-    legs = [(match.group(1), leg) for leg in _children(reports) if (match := _LEG.fullmatch(leg.name))]
+    legs = [(parsed[0], parsed[1], leg) for leg in _children(reports) if (parsed := _match_leg(leg.name)) is not None]
     failures: dict[str, Failure] = {}
     totals: set[int] = set()
+    suites_by_python: dict[str, set[str | None]] = {}
     complete = bool(legs)
-    for python, leg in legs:
+    for python, suite, leg in legs:
+        suites_by_python.setdefault(python, set()).add(suite)
         try:
             outcome = LegOutcome.model_validate_json(_read(leg / 'outcome.json'))
         except (OSError, ValidationError):
@@ -242,10 +262,14 @@ def collect(reports: Path, root: Path) -> Observation:
         failures,
         key=lambda signature: (bool(failures[signature].tests), -len(failures[signature].tests), signature),
     )
+    # Every Python version must report either the full sharded suite set or a single unsharded leg;
+    # mixing shapes or substituting an unexpected directory cannot satisfy completeness.
+    all_sharded = bool(suites_by_python) and all(suites == _SUITES for suites in suites_by_python.values())
+    all_unsharded = bool(suites_by_python) and all(suites == {None} for suites in suites_by_python.values())
     return Observation(
         failures={signature: failures[signature] for signature in ranked},
-        complete=complete and totals == {len(legs)},
-        reported=[leg.name.removeprefix('latest-versions-canary-') for _, leg in legs],
+        complete=complete and totals == {len(legs)} and (all_sharded or all_unsharded),
+        reported=[leg.name.removeprefix('latest-versions-canary-') for _, _, leg in legs],
         expected=max(totals, default=0),
     )
 
@@ -404,18 +428,22 @@ def _fenced(lines: list[str]) -> str:
 
 def read_moved(reports: Path) -> dict[str, list[str]]:
     """Each Python version's report of the dependencies that moved past `uv.lock`."""
-    moved: dict[str, list[str]] = {}
+    seen: dict[str, dict[str, None]] = {}
     for leg in _children(reports):
-        if not (match := _LEG.fullmatch(leg.name)):
+        if (parsed := _match_leg(leg.name)) is None:
             continue
-        python = match.group(1)
-        if python in moved:
-            continue
+        python = parsed[0]
         try:
             lines = _read(leg / 'moved.txt').decode(errors='replace').splitlines()
         except OSError:
             continue
-        kept = [_first_line(line) for line in lines[:_MOVED_LINE_LIMIT]]
+        bucket = seen.setdefault(python, {})
+        for line in lines:
+            bucket.setdefault(_first_line(line), None)
+    moved: dict[str, list[str]] = {}
+    for python, bucket in seen.items():
+        lines = list(bucket)
+        kept = lines[:_MOVED_LINE_LIMIT]
         if len(lines) > _MOVED_LINE_LIMIT:
             kept.append(f'... and {len(lines) - _MOVED_LINE_LIMIT} more')
         moved[python] = kept
