@@ -1,5 +1,0 @@
-{
-  "against": "v2.83.0",
-  "reason": "Harness 0.x: adds `'Freehand'` to `pydantic_ai_harness.conformance.CALLS` so `DurableEngineSuite` measures the new `Freehand` capability alongside existing built-in capabilities. Existing `CALLS` entries are unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18887"
-}

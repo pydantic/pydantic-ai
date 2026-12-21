@@ -383,11 +383,11 @@ it would sit beside the one `SubAgents` added. It's exported so you can recogniz
 ## Peers
 
 Use `Peers` for independently run sessions, not delegated child runs. Pass a shared `PeerNetwork`:
-`InMemoryPeerNetwork` for one process, `SQLitePeerNetwork(path)` for multiple processes on one machine,
+`InMemoryPeerNetwork` for one process, `SqlitePeerNetwork(path)` for multiple processes on one machine,
 or a custom `PeerNetwork` (such as Postgres) for multi-worker servers. `Peers(network)` uses `address`
 or the agent's `name`; for one `Agent` serving many conversations or tenants concurrently, pass a
-per-run resolver `address=lambda ctx: ...` or a per-run endpoint factory `Peers(lambda ctx: ...)`. Set
-`tools=False` for receive-only agents.
+per-run resolver `address=lambda ctx: ...` or a per-run endpoint factory `Peers(lambda ctx: ...)`. Pass
+`tools=()` for receive-only agents (or `tools=['list_peers']` / `tools=['send_message']` for a subset).
 
 ```python
 from pydantic_ai import Agent
@@ -400,16 +400,18 @@ reviewer = Agent('test', name='reviewer', capabilities=[Peers(network)])
 author = Agent('test', name='author', capabilities=[Peers(network)])
 ```
 
-- Tools (when `tools=True`): `list_peers(query='')` lists other sessions, filtering handle, title,
-  workspace, or branch; `send_message(to, text, reply_to=None)` addresses a listed handle or ID.
+- Tools (when `tools=None`, the default): `list_peers(query='')` lists other sessions, filtering
+  handle, title, workspace, or branch; `send_message(to, text, reply_to=None)` addresses a listed
+  handle or ID.
 - `Peers` defaults: `max_messages_per_run=10` (outbound sends), `max_message_bytes=16384` UTF-8 bytes,
-  `max_listed=30`, `max_messages_per_request=None`. Network defaults: `max_pending=50`,
-  `max_message_bytes=16384`, `SQLitePeerNetwork(lease_ttl=300.0)`. `defer_loading=True` is refused.
+  `max_listed=30`, `max_received_per_request=None`. Network defaults: `max_pending=50`,
+  `max_message_bytes=16384`, `SqlitePeerNetwork(claim_ttl_seconds=300.0)`.
 - A peer with no active run holds the message; built-in networks never start a run, and a host
   network decides whether an incoming message wakes an idle recipient. A running peer reads the
   message at its next model request. Sending never waits for a reply.
 - `PeerNetwork.endpoint(address) -> PeerEndpoint` binds sender identity and mailbox together.
-  `PeerEndpoint` implements `peers()`, `send(..., key=...)`, `take(run_id, key=..., limit=...)`,
+  `PeerEndpoint` implements `list_peers()`, `send(..., idempotency_key=...)`,
+  `take(run_id, read_key=..., limit=...) -> PeerMessageBatch`,
   `acknowledge(run_id, message_ids, claim_token=...)`, and `release(run_id, claim_token=...)`.
 - Messages are acknowledged only after the model request completes and all response hooks accept it,
   so a failed or retried request or a `DeferredToolRequests` pause does not drop unread messages.
@@ -421,8 +423,8 @@ author = Agent('test', name='author', capabilities=[Peers(network)])
   not by parsing displayed text. A host delivering peer messages itself sends each as its own part.
   If peers can reach the agent, require approval for tools with side effects: a peer message can
   steer the run into any unapproved tool.
-- Deprecated (removed in V1): `PeerConnection`, `PeerInbox`, `InMemoryPeerNetwork.join()`,
-  `Peers(handle=...)`, and `Peers(network, inbox=...)`.
+- Deprecated (removed in a future major release): `PeerConnection`, `PeerInbox`,
+  `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`.
 
 ## DynamicWorkflow
 

@@ -630,7 +630,7 @@ def _peer_message(
             sender=PeerSender(id='ops', handle='ops'),
             recipient='self',
             text=_PEER_NOTE,
-            key='ops:1',
+            idempotency_key='ops:1',
         )
 
     def delivered_once(result: ConversationResult) -> None:

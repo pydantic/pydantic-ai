@@ -1621,6 +1621,12 @@ def test_run_durability_answers_from_the_engine_spec_and_is_neutral_outside_it()
         durability.keeps_tasks_across_waits,
     ) == (True, False, False, True, True, (Diverged,), 'Unusual journal stub', 'ledger', True, False)
 
+    assert not outside.is_suspension_error(Suspended())
+    assert not inactive.is_suspension_error(Suspended())
+    assert not plain.is_suspension_error(Suspended())
+    assert durability.is_suspension_error(Suspended())
+    assert not durability.is_suspension_error(RuntimeError('ordinary'))
+
 
 async def test_run_durability_patched_asks_the_engine_only_in_its_container() -> None:
     """`RunDurability._patched` is `True` where nothing replays the code, and the engine's answer in its container.

@@ -1,4 +1,4 @@
-"""Deprecation warnings for V0 peer APIs scheduled for removal in V1."""
+"""Deprecation warnings for legacy peer APIs scheduled for removal in a future major release."""
 
 # pyright: reportDeprecated=false
 

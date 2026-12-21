@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 0.x: carries forward the `CALLS` waiver from #18887 (adding `'Freehand'`) and adds `'Peers'` to `pydantic_ai_harness.conformance.CALLS` so `DurableEngineSuite` measures `Peers` alongside existing built-in capabilities. Existing `CALLS` entries are unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19261"
+}

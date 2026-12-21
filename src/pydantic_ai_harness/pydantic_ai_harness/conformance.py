@@ -70,6 +70,7 @@ from .freehand import Freehand
 from .guardrails import ToolGuardrail
 from .macroscope import Macroscope
 from .memory import InMemoryMemoryStore, Memory
+from .peers import Peers, SqlitePeerNetwork
 from .permissions import PermissionRule, Permissions
 from .plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, PlanModeGuard, ask_plan_approval
 from .planning import Planning, SqlitePlanStore
@@ -432,6 +433,12 @@ _FILE_EDITS = (
 """A file written, edited, then read back."""
 
 
+def _peers(directory: Path) -> list[AbstractCapability[None]]:
+    network = SqlitePeerNetwork(directory / 'peers.sqlite')
+    network._queue_static_registration('bob')  # pyright: ignore[reportPrivateUsage]
+    return [Peers[None](network=network, address='alice')]
+
+
 CALLS: Mapping[str, Calls] = {
     'AskUser': Calls(
         (('ask_user_question', {'questions': [_QUESTION]}),), build=lambda _: [AskUser(answerer=_pick_first)]
@@ -502,6 +509,13 @@ CALLS: Mapping[str, Calls] = {
             ('delete_memory', {'file': 'missing.md'}),
         ),
         build=lambda _: [Memory(store=InMemoryMemoryStore())],
+    ),
+    'Peers': Calls(
+        (
+            ('list_peers', {}),
+            ('send_message', {'to': 'bob', 'text': 'hello'}),
+        ),
+        build=_peers,
     ),
     'Permissions': Calls(
         # `'auto'` runs the write and the plain command, and the rule denies the push without running it.

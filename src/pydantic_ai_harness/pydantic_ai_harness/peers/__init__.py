@@ -4,7 +4,7 @@ from pydantic_ai_harness.peers._capability import Peers
 from pydantic_ai_harness.peers._inbox import LocalPeerInbox
 from pydantic_ai_harness.peers._message import PeerMessagePart, read_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
-from pydantic_ai_harness.peers._sqlite import SQLitePeerNetwork
+from pydantic_ai_harness.peers._sqlite import SqlitePeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
@@ -15,10 +15,10 @@ from pydantic_ai_harness.peers._types import (
     PeerInbox,  # pyright: ignore[reportDeprecated]
     PeerInfo,
     PeerMessage,
+    PeerMessageBatch,
     PeerNetwork,
     PeerSender,
     PeerStatus,
-    PeerTakeResult,
 )
 
 __all__ = [
@@ -33,12 +33,12 @@ __all__ = [
     'PeerInbox',
     'PeerInfo',
     'PeerMessage',
+    'PeerMessageBatch',
     'PeerMessagePart',
     'PeerNetwork',
     'PeerSender',
     'PeerStatus',
-    'PeerTakeResult',
     'Peers',
-    'SQLitePeerNetwork',
+    'SqlitePeerNetwork',
     'read_peer_message',
 ]

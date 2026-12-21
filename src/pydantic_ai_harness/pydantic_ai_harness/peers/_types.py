@@ -92,8 +92,8 @@ class PeerDelivery:
 
 
 @dataclass(frozen=True, kw_only=True)
-class PeerTakeResult:
-    """One recorded batch returned by `PeerEndpoint.take`, with an optional fencing token."""
+class PeerMessageBatch:
+    """One recorded batch returned by `PeerEndpoint.take`, with an optional claim fencing token."""
 
     messages: Sequence[PeerMessage] = ()
     """The ordered messages for this read key."""
@@ -110,26 +110,28 @@ class PeerEndpoint(Protocol):
     read its own inbox and send as itself.
     """
 
-    async def peers(self) -> Sequence[PeerInfo]:
+    async def list_peers(self) -> Sequence[PeerInfo]:
         """Other reachable peers, never this one, most relevant first."""
         ...
 
-    async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
+    async def send(
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
         """Build a message from this endpoint's authenticated sender to `recipient` and deliver it.
 
-        `key` identifies this send: a retried send with the same key must not deliver a second message.
-        `Peers` passes `run_id:run_step:tool_call_id` of the tool call that sends it.
+        `idempotency_key` identifies this send: a retried send with the same key must not deliver a
+        second message. `Peers` passes `run_id:run_step:tool_call_id` of the tool call that sends it.
         Return the recipient's result. Raise `LookupError` if the recipient has disappeared.
         """
         ...
 
-    async def take(self, run_id: str, *, key: str, limit: int | None = None) -> PeerTakeResult:
-        """Claim this address's inbox for `run_id` and return the recorded batch for `(run_id, key)`.
+    async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
+        """Claim this address's inbox for `run_id` and return the recorded batch for `(run_id, read_key)`.
 
-        The first call for a given `(run_id, key)` selects up to `limit` untaken, unacknowledged messages
-        (oldest first) and atomically records that batch, including an empty batch. Retrying the same
-        `(run_id, key)` after a crash returns the exact same ordered messages. While another run holds
-        an unexpired claim, return an empty batch.
+        The first call for a given `(run_id, read_key)` selects up to `limit` untaken, unacknowledged
+        messages (oldest first) and atomically records that batch, including an empty batch. Retrying
+        the same `(run_id, read_key)` after a crash returns the exact same ordered messages. While
+        another run holds an unexpired claim, return an empty batch.
         """
         ...
 
@@ -156,7 +158,7 @@ class PeerNetwork(Protocol):
 
 
 @deprecated(
-    '`PeerConnection` is deprecated; implement `PeerNetwork` and `PeerEndpoint` instead. It will be removed in V1.',
+    '`PeerConnection` is deprecated; implement `PeerNetwork` and `PeerEndpoint` instead. It will be removed in a future major release.',
     category=None,
 )
 class PeerConnection(Protocol):
@@ -175,7 +177,7 @@ class PeerConnection(Protocol):
 
 
 @deprecated(
-    '`PeerInbox` is deprecated; implement `PeerNetwork` and `PeerEndpoint` instead. It will be removed in V1.',
+    '`PeerInbox` is deprecated; implement `PeerNetwork` and `PeerEndpoint` instead. It will be removed in a future major release.',
     category=None,
 )
 class PeerInbox(Protocol):

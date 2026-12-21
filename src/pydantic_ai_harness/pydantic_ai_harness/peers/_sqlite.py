@@ -25,9 +25,9 @@ from pydantic_ai_harness.peers._types import (
     PeerEndpoint,
     PeerInfo,
     PeerMessage,
+    PeerMessageBatch,
     PeerSender,
     PeerStatus,
-    PeerTakeResult,
 )
 
 
@@ -98,7 +98,7 @@ def _message_id(sender_id: str, key: str) -> str:
 
 def _check_parent_dir(parent: Path) -> None:
     if parent.is_symlink():
-        raise UserError(f'Refusing symlink path for SQLitePeerNetwork: {parent}')
+        raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {parent}')
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(parent, 0o700)
@@ -108,13 +108,13 @@ def _check_parent_dir(parent: Path) -> None:
         return
     st = parent.lstat()
     if (stat.S_IMODE(st.st_mode) & 0o022) and not (st.st_mode & stat.S_ISVTX):
-        raise UserError(f'Refusing group- or world-writable directory for SQLitePeerNetwork: {parent}')
+        raise UserError(f'Refusing group- or world-writable directory for SqlitePeerNetwork: {parent}')
 
 
 def _ensure_private_file(path: Path) -> None:
     """Create parent directory (`0o700`) and file (`0o600`, refusing symlinks and foreign owners)."""
     if path.is_symlink():
-        raise UserError(f'Refusing symlink path for SQLitePeerNetwork: {path}')
+        raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
     _check_parent_dir(path.parent)
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, 'O_NOFOLLOW'):  # pragma: no branch
@@ -122,11 +122,11 @@ def _ensure_private_file(path: Path) -> None:
     try:
         fd = os.open(path, flags, 0o600)
     except OSError as exc:  # pragma: no cover
-        raise UserError(f'Could not open SQLitePeerNetwork database at {path}: {exc}') from exc
+        raise UserError(f'Could not open SqlitePeerNetwork database at {path}: {exc}') from exc
     try:
         geteuid = getattr(os, 'geteuid', None)
         if geteuid is not None and os.fstat(fd).st_uid != geteuid():
-            raise UserError(f'Refusing SQLitePeerNetwork database not owned by current user: {path}')
+            raise UserError(f'Refusing SqlitePeerNetwork database not owned by current user: {path}')
         if hasattr(os, 'fchmod'):  # pragma: no branch
             os.fchmod(fd, 0o600)
         else:  # pragma: no cover
@@ -138,15 +138,15 @@ def _ensure_private_file(path: Path) -> None:
 def _verify_private_file(path: Path) -> None:
     """Re-verify symlink, ownership, and `0o600` permissions before reopening the database."""
     if path.is_symlink() or path.parent.is_symlink():
-        raise UserError(f'Refusing symlink path for SQLitePeerNetwork: {path}')
+        raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
     geteuid = getattr(os, 'geteuid', None)
     if geteuid is None:  # pragma: no cover
         return
     st = path.lstat()
     if st.st_uid != geteuid():
-        raise UserError(f'Refusing SQLitePeerNetwork database not owned by current user: {path}')
+        raise UserError(f'Refusing SqlitePeerNetwork database not owned by current user: {path}')
     if stat.S_IMODE(st.st_mode) & 0o077:
-        raise UserError(f'Refusing SQLitePeerNetwork database accessible to other users: {path}')
+        raise UserError(f'Refusing SqlitePeerNetwork database accessible to other users: {path}')
 
 
 def _chmod_sidecars(path: Path) -> None:
@@ -190,18 +190,20 @@ def _check_claim(state: sqlite3.Row | None, run_id: str, claim_token: str | None
 
 
 @dataclass(kw_only=True)
-class _SQLiteEndpoint:
-    network: SQLitePeerNetwork
+class _SqliteEndpoint:
+    network: SqlitePeerNetwork
     address: str
 
-    async def peers(self) -> Sequence[PeerInfo]:
+    async def list_peers(self) -> Sequence[PeerInfo]:
         return await run_sync(self.network._list_peers_sync, self.address)  # pyright: ignore[reportPrivateUsage]
 
-    async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
-        return await run_sync(self.network._send_sync, self.address, recipient, text, key, reply_to)  # pyright: ignore[reportPrivateUsage]
+    async def send(
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        return await run_sync(self.network._send_sync, self.address, recipient, text, idempotency_key, reply_to)  # pyright: ignore[reportPrivateUsage]
 
-    async def take(self, run_id: str, *, key: str, limit: int | None = None) -> PeerTakeResult:
-        return await run_sync(self.network._take_sync, self.address, run_id, key, limit)  # pyright: ignore[reportPrivateUsage]
+    async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
+        return await run_sync(self.network._take_sync, self.address, run_id, read_key, limit)  # pyright: ignore[reportPrivateUsage]
 
     async def acknowledge(self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None) -> None:
         await run_sync(self.network._acknowledge_sync, self.address, run_id, list(message_ids), claim_token)  # pyright: ignore[reportPrivateUsage]
@@ -210,14 +212,22 @@ class _SQLiteEndpoint:
         await run_sync(self.network._release_sync, self.address, run_id, claim_token)  # pyright: ignore[reportPrivateUsage]
 
 
-class SQLitePeerNetwork:
+class SqlitePeerNetwork:
     """Multi-process local `PeerNetwork` backed by a SQLite WAL database.
 
     Safe for concurrent processes on one machine (such as separate Pax CLI sessions). Creates a
-    `0700` parent directory and `0600` database file (refusing symlinks), uses atomic
-    `BEGIN IMMEDIATE` transactions, keyed take batches for crash recovery, monotonic epoch fencing
-    on `acknowledge` and `release`, automatic `lease_ttl` claim reaping for crashed workers, and
-    scrubs acknowledged message bodies while preserving idempotency keys.
+    `0700` parent directory and `0600` database file (refusing symlinks and writable shared
+    directories), uses atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash
+    recovery, monotonic epoch fencing on `acknowledge` and `release`, automatic `claim_ttl_seconds`
+    claim reaping for crashed workers, and scrubs acknowledged message bodies while keeping a
+    bounded dedup window (`max_pending * 4` recent IDs per recipient).
+
+    `claim_ttl_seconds` defaults to `300.0` seconds (5 minutes) and is refreshed on `take()`. If a
+    durable run can suspend for longer than `claim_ttl_seconds` (for example waiting hours on an
+    approval or timer), another run can reap the claim and deliver the same unacknowledged messages
+    (at-least-once delivery), fencing out the resumed run's late `acknowledge`/`release`. Pass
+    `claim_ttl_seconds=None` or a value larger than the maximum durable wait when runs suspend
+    longer than 5 minutes.
     """
 
     def __init__(
@@ -226,18 +236,18 @@ class SQLitePeerNetwork:
         *,
         allow_discover: Callable[[str, str], bool] | None = None,
         allow_send: Callable[[str, str], bool] | None = None,
-        lease_ttl: float | None = 300.0,
+        claim_ttl_seconds: float | None = 300.0,
         max_pending: int = MAX_PENDING,
         max_message_bytes: int = MAX_MESSAGE_BYTES,
     ) -> None:
         if max_pending < 1 or max_message_bytes < 1:
             raise UserError('Network limits must be positive.')
-        if lease_ttl is not None and lease_ttl <= 0:
-            raise UserError('`lease_ttl` must be positive.')
+        if claim_ttl_seconds is not None and claim_ttl_seconds <= 0:
+            raise UserError('`claim_ttl_seconds` must be positive.')
         self._path = Path(path)
         self._allow_discover = allow_discover
         self._allow_send = allow_send
-        self._lease_ttl = lease_ttl
+        self._claim_ttl_seconds = claim_ttl_seconds
         self._max_pending = max_pending
         self._max_message_bytes = max_message_bytes
         self._initialized = False
@@ -249,14 +259,16 @@ class SQLitePeerNetwork:
         with self._init_lock:
             self._pending_static[address] = None
 
-    def _flush_pending_static(self, conn: sqlite3.Connection) -> None:
+    def _flush_pending_static(self, conn: sqlite3.Connection, *, target_address: str | None = None) -> None:
         with self._init_lock:
-            if not self._pending_static:
-                return
-            addresses = list(self._pending_static)
-            self._pending_static.clear()
-        for address in addresses:
-            self._register_static_conn(conn, address)
+            for address in list(self._pending_static):
+                try:
+                    self._register_static_conn(conn, address)
+                except UserError:
+                    if address == target_address:
+                        raise
+                    continue
+                del self._pending_static[address]
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -275,15 +287,26 @@ class SQLitePeerNetwork:
             self._initialized = True
 
     @contextmanager
-    def _open_conn(self) -> Generator[sqlite3.Connection]:
+    def _open_conn(self, *, target_address: str | None = None) -> Generator[sqlite3.Connection]:
         self._ensure_initialized()
         _verify_private_file(self._path)
         conn = _connect(self._path, init_wal=False)
         try:
-            self._flush_pending_static(conn)
+            self._flush_pending_static(conn, target_address=target_address)
             yield conn
         finally:
             conn.close()
+
+    @contextmanager
+    def _transaction(self, *, target_address: str | None = None) -> Generator[sqlite3.Connection]:
+        with self._open_conn(target_address=target_address) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                yield conn
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
 
     @property
     def path(self) -> Path:
@@ -291,7 +314,7 @@ class SQLitePeerNetwork:
 
     def endpoint(self, address: str) -> PeerEndpoint:
         """Return a `PeerEndpoint` bound to `address`. Pure and non-blocking."""
-        return _SQLiteEndpoint(network=self, address=address)
+        return _SqliteEndpoint(network=self, address=address)
 
     @staticmethod
     def _register_static_conn(conn: sqlite3.Connection, address: str) -> None:
@@ -337,7 +360,7 @@ class SQLitePeerNetwork:
         status: PeerStatus = 'idle',
         waiting_for: str = '',
         status_since: datetime | None = None,
-        accepting: bool = True,
+        accepts_messages: bool = True,
     ) -> PeerEndpoint:
         """Register a discoverable peer at `address` and return its `PeerEndpoint`."""
         resolved_handle = address if handle is None else handle
@@ -351,9 +374,9 @@ class SQLitePeerNetwork:
             status,
             waiting_for,
             status_since,
-            accepting,
+            accepts_messages,
         )
-        return _SQLiteEndpoint(network=self, address=address)
+        return _SqliteEndpoint(network=self, address=address)
 
     def _register_sync(
         self,
@@ -367,65 +390,62 @@ class SQLitePeerNetwork:
         status_since: datetime | None,
         accepting: bool,
     ) -> None:
+        # Discard any queued static auto-registration for `address` so explicit metadata performs the first write.
+        with self._init_lock:
+            self._pending_static.pop(address, None)
         status_since_iso = None if status_since is None else status_since.isoformat()
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                existing = conn.execute(
-                    'SELECT registered FROM peer_addresses WHERE address = ?',
-                    (address,),
-                ).fetchone()
-                if existing is not None and int(existing['registered']):
-                    raise UserError(f'Peer address {address!r} is already registered.')
-                conflict = conn.execute(
-                    'SELECT address FROM peer_addresses WHERE handle = ? AND registered = 1 AND address != ?',
-                    (handle, address),
-                ).fetchone()
-                if conflict is not None:
-                    raise UserError(f'Peer handle {handle!r} is already in use.')
-                if existing is not None:
-                    conn.execute(
-                        """
-                        UPDATE peer_addresses
-                        SET handle = ?, registered = 1, title = ?, workspace = ?, branch = ?,
-                            status = ?, waiting_for = ?, status_since = ?, accepting = ?
-                        WHERE address = ?
-                        """,
-                        (
-                            handle,
-                            title,
-                            workspace,
-                            branch,
-                            status,
-                            waiting_for,
-                            status_since_iso,
-                            1 if accepting else 0,
-                            address,
-                        ),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        INSERT INTO peer_addresses
-                            (address, handle, registered, title, workspace, branch, status, waiting_for, status_since, accepting)
-                        VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            address,
-                            handle,
-                            title,
-                            workspace,
-                            branch,
-                            status,
-                            waiting_for,
-                            status_since_iso,
-                            1 if accepting else 0,
-                        ),
-                    )
-                conn.execute('COMMIT')
-            except BaseException:
-                conn.execute('ROLLBACK')
-                raise
+        with self._transaction(target_address=address) as conn:
+            existing = conn.execute(
+                'SELECT registered FROM peer_addresses WHERE address = ?',
+                (address,),
+            ).fetchone()
+            if existing is not None and int(existing['registered']):
+                raise UserError(f'Peer address {address!r} is already registered.')
+            conflict = conn.execute(
+                'SELECT address FROM peer_addresses WHERE handle = ? AND registered = 1 AND address != ?',
+                (handle, address),
+            ).fetchone()
+            if conflict is not None:
+                raise UserError(f'Peer handle {handle!r} is already in use.')
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE peer_addresses
+                    SET handle = ?, registered = 1, title = ?, workspace = ?, branch = ?,
+                        status = ?, waiting_for = ?, status_since = ?, accepting = ?
+                    WHERE address = ?
+                    """,
+                    (
+                        handle,
+                        title,
+                        workspace,
+                        branch,
+                        status,
+                        waiting_for,
+                        status_since_iso,
+                        1 if accepting else 0,
+                        address,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO peer_addresses
+                        (address, handle, registered, title, workspace, branch, status, waiting_for, status_since, accepting)
+                    VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        address,
+                        handle,
+                        title,
+                        workspace,
+                        branch,
+                        status,
+                        waiting_for,
+                        status_since_iso,
+                        1 if accepting else 0,
+                    ),
+                )
 
     async def update(
         self,
@@ -438,7 +458,7 @@ class SQLitePeerNetwork:
         status: PeerStatus | _UnsetType = _UNSET,
         waiting_for: str | _UnsetType = _UNSET,
         status_since: datetime | None | _UnsetType = _UNSET,
-        accepting: bool | _UnsetType = _UNSET,
+        accepts_messages: bool | _UnsetType = _UNSET,
     ) -> None:
         """Update metadata or status for a registered peer without overwriting omitted fields."""
         await run_sync(
@@ -451,7 +471,7 @@ class SQLitePeerNetwork:
             status,
             waiting_for,
             status_since,
-            accepting,
+            accepts_messages,
         )
 
     def _update_sync(
@@ -466,114 +486,97 @@ class SQLitePeerNetwork:
         status_since: datetime | None | _UnsetType,
         accepting: bool | _UnsetType,
     ) -> None:
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                row = conn.execute(
-                    'SELECT * FROM peer_addresses WHERE address = ? AND registered = 1',
-                    (address,),
+        with self._transaction(target_address=address) as conn:
+            row = conn.execute(
+                'SELECT * FROM peer_addresses WHERE address = ? AND registered = 1',
+                (address,),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f'No peer {address!r}.')
+            new_handle = _pick(str(row['handle']), handle)
+            if new_handle != str(row['handle']):
+                conflict = conn.execute(
+                    'SELECT address FROM peer_addresses WHERE handle = ? AND registered = 1 AND address != ?',
+                    (new_handle, address),
                 ).fetchone()
-                if row is None:
-                    raise LookupError(f'No peer {address!r}.')
-                new_handle = _pick(str(row['handle']), handle)
-                if new_handle != str(row['handle']):
-                    conflict = conn.execute(
-                        'SELECT address FROM peer_addresses WHERE handle = ? AND registered = 1 AND address != ?',
-                        (new_handle, address),
-                    ).fetchone()
-                    if conflict is not None:
-                        raise UserError(f'Peer handle {new_handle!r} is already in use.')
-                new_status_since = (
-                    row['status_since']
-                    if isinstance(status_since, _UnsetType)
-                    else (None if status_since is None else status_since.isoformat())
-                )
-                new_accepting = int(row['accepting']) if isinstance(accepting, _UnsetType) else int(accepting)
-                conn.execute(
-                    """
-                    UPDATE peer_addresses
-                    SET handle = ?, title = ?, workspace = ?, branch = ?, status = ?,
-                        waiting_for = ?, status_since = ?, accepting = ?
-                    WHERE address = ?
-                    """,
-                    (
-                        new_handle,
-                        _pick(str(row['title']), title),
-                        _pick(str(row['workspace']), workspace),
-                        _pick(str(row['branch']), branch),
-                        _pick(str(row['status']), status),
-                        _pick(str(row['waiting_for']), waiting_for),
-                        new_status_since,
-                        new_accepting,
-                        address,
-                    ),
-                )
-                conn.execute('COMMIT')
-            except BaseException:
-                conn.execute('ROLLBACK')
-                raise
+                if conflict is not None:
+                    raise UserError(f'Peer handle {new_handle!r} is already in use.')
+            new_status_since = (
+                row['status_since']
+                if isinstance(status_since, _UnsetType)
+                else (None if status_since is None else status_since.isoformat())
+            )
+            new_accepting = int(row['accepting']) if isinstance(accepting, _UnsetType) else int(accepting)
+            conn.execute(
+                """
+                UPDATE peer_addresses
+                SET handle = ?, title = ?, workspace = ?, branch = ?, status = ?,
+                    waiting_for = ?, status_since = ?, accepting = ?
+                WHERE address = ?
+                """,
+                (
+                    new_handle,
+                    _pick(str(row['title']), title),
+                    _pick(str(row['workspace']), workspace),
+                    _pick(str(row['branch']), branch),
+                    _pick(str(row['status']), status),
+                    _pick(str(row['waiting_for']), waiting_for),
+                    new_status_since,
+                    new_accepting,
+                    address,
+                ),
+            )
 
     async def unregister(self, address: str) -> None:
         """Remove a peer from discovery and release any active claim on its mailbox."""
         await run_sync(self._unregister_sync, address)
 
     def _unregister_sync(self, address: str) -> None:
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                conn.execute(
-                    """
-                    UPDATE peer_addresses
-                    SET registered = 0, owner_run_id = NULL, claimed_at = NULL
-                    WHERE address = ?
-                    """,
-                    (address,),
-                )
-                conn.execute(
-                    'UPDATE peer_messages SET taken_by = NULL, taken_key = NULL WHERE recipient = ? AND acked_at IS NULL',
-                    (address,),
-                )
-                conn.execute('DELETE FROM peer_take_batches WHERE recipient = ?', (address,))
-                conn.execute('COMMIT')
-            except BaseException:  # pragma: no cover
-                conn.execute('ROLLBACK')
-                raise
+        with self._init_lock:
+            self._pending_static.pop(address, None)
+        with self._transaction(target_address=address) as conn:
+            conn.execute(
+                """
+                UPDATE peer_addresses
+                SET registered = 0, owner_run_id = NULL, claimed_at = NULL
+                WHERE address = ?
+                """,
+                (address,),
+            )
+            conn.execute(
+                'UPDATE peer_messages SET taken_by = NULL, taken_key = NULL WHERE recipient = ? AND acked_at IS NULL',
+                (address,),
+            )
+            conn.execute('DELETE FROM peer_take_batches WHERE recipient = ?', (address,))
 
-    async def pending(self, address: str) -> list[PeerMessage]:
+    async def list_pending(self, address: str) -> list[PeerMessage]:
         """Undelivered messages waiting for `address`, oldest first."""
         return await run_sync(self._pending_sync, address)
 
     def _pending_sync(self, address: str) -> list[PeerMessage]:
-        with self._open_conn() as conn:
+        with self._open_conn(target_address=address) as conn:
             rows = conn.execute(
                 'SELECT * FROM peer_messages WHERE recipient = ? AND acked_at IS NULL ORDER BY seq ASC',
                 (address,),
             ).fetchall()
             return [_row_to_message(r) for r in rows]
 
-    async def clear(self, address: str) -> int:
+    async def clear_pending(self, address: str) -> int:
         """Discard pending unacknowledged messages for `address` and return how many were removed."""
         return await run_sync(self._clear_sync, address)
 
     def _clear_sync(self, address: str) -> int:
         now = datetime.now(UTC).isoformat()
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                cur = conn.execute(
-                    """
-                    UPDATE peer_messages
-                    SET acked_at = ?, text = '', taken_by = NULL, taken_key = NULL
-                    WHERE recipient = ? AND acked_at IS NULL
-                    """,
-                    (now, address),
-                )
-                count = cur.rowcount
-                conn.execute('COMMIT')
-                return count
-            except BaseException:  # pragma: no cover
-                conn.execute('ROLLBACK')
-                raise
+        with self._transaction(target_address=address) as conn:
+            cur = conn.execute(
+                """
+                UPDATE peer_messages
+                SET acked_at = ?, text = '', taken_by = NULL, taken_key = NULL
+                WHERE recipient = ? AND acked_at IS NULL
+                """,
+                (now, address),
+            )
+            return cur.rowcount
 
     async def deliver(
         self,
@@ -581,7 +584,7 @@ class SQLitePeerNetwork:
         sender: PeerSender,
         recipient: str,
         text: str,
-        key: str,
+        idempotency_key: str,
         reply_to: str | None = None,
     ) -> PeerDelivery:
         """Deliver a host-authenticated message (e.g. from Slack, a webhook, or CLI) to `recipient`.
@@ -590,7 +593,7 @@ class SQLitePeerNetwork:
         can queue messages before the recipient's first run without exposing unregistered addresses
         in `list_peers`.
         """
-        return await run_sync(self._deliver_sync, sender, recipient, text, key, reply_to)
+        return await run_sync(self._deliver_sync, sender, recipient, text, idempotency_key, reply_to)
 
     def _deliver_sync(
         self,
@@ -602,27 +605,20 @@ class SQLitePeerNetwork:
     ) -> PeerDelivery:
         msg_id = _message_id(sender.id, key)
         sent_at = datetime.now(UTC).isoformat()
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                conn.execute(
-                    'INSERT OR IGNORE INTO peer_addresses (address, handle, registered) VALUES (?, ?, 0)',
-                    (recipient, recipient),
-                )
-                delivery = self._insert_message_locked(
-                    conn,
-                    recipient=recipient,
-                    msg_id=msg_id,
-                    sender=sender,
-                    text=text,
-                    sent_at=sent_at,
-                    reply_to=reply_to,
-                )
-                conn.execute('COMMIT')
-                return delivery
-            except BaseException:  # pragma: no cover
-                conn.execute('ROLLBACK')
-                raise
+        with self._transaction(target_address=recipient) as conn:
+            conn.execute(
+                'INSERT OR IGNORE INTO peer_addresses (address, handle, registered) VALUES (?, ?, 0)',
+                (recipient, recipient),
+            )
+            return self._insert_message_locked(
+                conn,
+                recipient=recipient,
+                msg_id=msg_id,
+                sender=sender,
+                text=text,
+                sent_at=sent_at,
+                reply_to=reply_to,
+            )
 
     def _insert_message_locked(
         self,
@@ -679,7 +675,7 @@ class SQLitePeerNetwork:
         return PeerDelivery(message_id=msg_id, status=status, pending=pending_count + 1)
 
     def _list_peers_sync(self, address: str) -> list[PeerInfo]:
-        with self._open_conn() as conn:
+        with self._open_conn(target_address=address) as conn:
             rows = conn.execute(
                 """
                 SELECT a.address, a.handle, a.title, a.workspace, a.branch, a.status,
@@ -732,39 +728,32 @@ class SQLitePeerNetwork:
                 reason='not authorized to message this peer',
                 pending=0,
             )
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                target = conn.execute(
-                    'SELECT address FROM peer_addresses WHERE address = ? AND registered = 1',
-                    (recipient,),
-                ).fetchone()
-                if target is None:
-                    raise LookupError(f'No peer {recipient!r}.')
-                me = conn.execute(
-                    'SELECT address, handle, workspace FROM peer_addresses WHERE address = ?',
-                    (sender_address,),
-                ).fetchone()
-                sender = PeerSender(
-                    id=sender_address,
-                    handle=str(me['handle']) if me is not None else sender_address,
-                    workspace=str(me['workspace']) if me is not None else '',
-                )
-                msg_id = _message_id(sender.id, key)
-                delivery = self._insert_message_locked(
-                    conn,
-                    recipient=recipient,
-                    msg_id=msg_id,
-                    sender=sender,
-                    text=text,
-                    sent_at=datetime.now(UTC).isoformat(),
-                    reply_to=reply_to,
-                )
-                conn.execute('COMMIT')
-                return delivery
-            except BaseException:
-                conn.execute('ROLLBACK')
-                raise
+        with self._transaction(target_address=sender_address) as conn:
+            target = conn.execute(
+                'SELECT address FROM peer_addresses WHERE address = ? AND registered = 1',
+                (recipient,),
+            ).fetchone()
+            if target is None:
+                raise LookupError(f'No peer {recipient!r}.')
+            me = conn.execute(
+                'SELECT address, handle, workspace FROM peer_addresses WHERE address = ?',
+                (sender_address,),
+            ).fetchone()
+            sender = PeerSender(
+                id=sender_address,
+                handle=str(me['handle']) if me is not None else sender_address,
+                workspace=str(me['workspace']) if me is not None else '',
+            )
+            msg_id = _message_id(sender.id, key)
+            return self._insert_message_locked(
+                conn,
+                recipient=recipient,
+                msg_id=msg_id,
+                sender=sender,
+                text=text,
+                sent_at=datetime.now(UTC).isoformat(),
+                reply_to=reply_to,
+            )
 
     def _acquire_claim_locked(self, conn: sqlite3.Connection, address: str, run_id: str, now: float) -> str | None:
         conn.execute(
@@ -781,7 +770,9 @@ class SQLitePeerNetwork:
 
         if owner is not None and owner != run_id:
             expired = (
-                self._lease_ttl is not None and claimed_at is not None and (now - float(claimed_at)) >= self._lease_ttl
+                self._claim_ttl_seconds is not None
+                and claimed_at is not None
+                and (now - float(claimed_at)) >= self._claim_ttl_seconds
             )
             if not expired:
                 return None
@@ -803,31 +794,23 @@ class SQLitePeerNetwork:
             conn.execute('UPDATE peer_addresses SET claimed_at = ? WHERE address = ?', (now, address))
         return f'{run_id}:{epoch}'
 
-    def _take_sync(self, address: str, run_id: str, read_key: str, limit: int | None) -> PeerTakeResult:
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                # Sample the lease timestamp AFTER acquiring the write lock so lock contention never pre-ages the TTL.
-                now = _wall_time()
-                token = self._acquire_claim_locked(conn, address, run_id, now)
-                if token is None:
-                    conn.execute('COMMIT')
-                    return PeerTakeResult(messages=(), claim_token=None)
-                existing = conn.execute(
-                    'SELECT message_ids_json FROM peer_take_batches WHERE recipient = ? AND run_id = ? AND read_key = ?',
-                    (address, run_id, read_key),
-                ).fetchone()
-                if existing is not None:
-                    ids: list[str] = json.loads(str(existing['message_ids_json']))
-                    messages = self._load_unacked_batch(conn, address, ids)
-                else:
-                    messages = self._claim_new_batch(conn, address, run_id, read_key, limit)
-                conn.execute('COMMIT')
-                return PeerTakeResult(messages=tuple(messages), claim_token=token)
-            except BaseException:  # pragma: no cover
-                if conn.in_transaction:
-                    conn.execute('ROLLBACK')
-                raise
+    def _take_sync(self, address: str, run_id: str, read_key: str, limit: int | None) -> PeerMessageBatch:
+        with self._transaction(target_address=address) as conn:
+            # Sample the claim timestamp AFTER acquiring the write lock so lock contention never pre-ages the TTL.
+            now = _wall_time()
+            token = self._acquire_claim_locked(conn, address, run_id, now)
+            if token is None:
+                return PeerMessageBatch(messages=(), claim_token=None)
+            existing = conn.execute(
+                'SELECT message_ids_json FROM peer_take_batches WHERE recipient = ? AND run_id = ? AND read_key = ?',
+                (address, run_id, read_key),
+            ).fetchone()
+            if existing is not None:
+                ids: list[str] = json.loads(str(existing['message_ids_json']))
+                messages = self._load_unacked_batch(conn, address, ids)
+            else:
+                messages = self._claim_new_batch(conn, address, run_id, read_key, limit)
+            return PeerMessageBatch(messages=tuple(messages), claim_token=token)
 
     @staticmethod
     def _load_unacked_batch(conn: sqlite3.Connection, address: str, ids: list[str]) -> list[PeerMessage]:
@@ -881,67 +864,53 @@ class SQLitePeerNetwork:
     def _acknowledge_sync(self, address: str, run_id: str, message_ids: list[str], claim_token: str | None) -> None:
         if not message_ids:
             return
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                state = conn.execute(
-                    'SELECT owner_run_id, owner_epoch FROM peer_addresses WHERE address = ?',
-                    (address,),
-                ).fetchone()
-                if not _check_claim(state, run_id, claim_token):
-                    conn.execute('COMMIT')
-                    return
-                placeholders = ','.join('?' for _ in message_ids)
-                # Scrub acknowledged message text while keeping a bounded dedup window of recent IDs.
-                conn.execute(
-                    f"""
-                    UPDATE peer_messages SET acked_at = ?, text = ''
-                    WHERE recipient = ? AND message_id IN ({placeholders}) AND acked_at IS NULL
-                    """,
-                    [datetime.now(UTC).isoformat(), address, *message_ids],
-                )
-                conn.execute(
-                    """
-                    DELETE FROM peer_messages
-                    WHERE recipient = ? AND acked_at IS NOT NULL
-                      AND seq NOT IN (
-                          SELECT seq FROM peer_messages
-                          WHERE recipient = ? AND acked_at IS NOT NULL
-                          ORDER BY seq DESC
-                          LIMIT ?
-                      )
-                    """,
-                    (address, address, self._max_pending * 4),
-                )
-                conn.execute('COMMIT')
-            except BaseException:  # pragma: no cover
-                conn.execute('ROLLBACK')
-                raise
+        with self._transaction(target_address=address) as conn:
+            state = conn.execute(
+                'SELECT owner_run_id, owner_epoch FROM peer_addresses WHERE address = ?',
+                (address,),
+            ).fetchone()
+            if not _check_claim(state, run_id, claim_token):
+                return
+            placeholders = ','.join('?' for _ in message_ids)
+            # Scrub acknowledged message text while keeping a bounded dedup window of recent IDs.
+            conn.execute(
+                f"""
+                UPDATE peer_messages SET acked_at = ?, text = ''
+                WHERE recipient = ? AND message_id IN ({placeholders}) AND acked_at IS NULL
+                """,
+                [datetime.now(UTC).isoformat(), address, *message_ids],
+            )
+            conn.execute(
+                """
+                DELETE FROM peer_messages
+                WHERE recipient = ? AND acked_at IS NOT NULL
+                  AND seq NOT IN (
+                      SELECT seq FROM peer_messages
+                      WHERE recipient = ? AND acked_at IS NOT NULL
+                      ORDER BY seq DESC
+                      LIMIT ?
+                  )
+                """,
+                (address, address, self._max_pending * 4),
+            )
 
     def _release_sync(self, address: str, run_id: str, claim_token: str | None) -> None:
-        with self._open_conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                state = conn.execute(
-                    'SELECT owner_run_id, owner_epoch FROM peer_addresses WHERE address = ?',
-                    (address,),
-                ).fetchone()
-                if not _check_claim(state, run_id, claim_token):
-                    conn.execute('COMMIT')
-                    return
-                conn.execute(
-                    'UPDATE peer_messages SET taken_by = NULL, taken_key = NULL WHERE recipient = ? AND taken_by = ? AND acked_at IS NULL',
-                    (address, run_id),
-                )
-                conn.execute(
-                    'DELETE FROM peer_take_batches WHERE recipient = ? AND run_id = ?',
-                    (address, run_id),
-                )
-                conn.execute(
-                    'UPDATE peer_addresses SET owner_run_id = NULL, claimed_at = NULL WHERE address = ?',
-                    (address,),
-                )
-                conn.execute('COMMIT')
-            except BaseException:  # pragma: no cover
-                conn.execute('ROLLBACK')
-                raise
+        with self._transaction(target_address=address) as conn:
+            state = conn.execute(
+                'SELECT owner_run_id, owner_epoch FROM peer_addresses WHERE address = ?',
+                (address,),
+            ).fetchone()
+            if not _check_claim(state, run_id, claim_token):
+                return
+            conn.execute(
+                'UPDATE peer_messages SET taken_by = NULL, taken_key = NULL WHERE recipient = ? AND taken_by = ? AND acked_at IS NULL',
+                (address, run_id),
+            )
+            conn.execute(
+                'DELETE FROM peer_take_batches WHERE recipient = ? AND run_id = ?',
+                (address, run_id),
+            )
+            conn.execute(
+                'UPDATE peer_addresses SET owner_run_id = NULL, claimed_at = NULL WHERE address = ?',
+                (address,),
+            )

@@ -15,7 +15,7 @@ from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import RunDurability
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers, PeerSender, SQLitePeerNetwork, read_peer_message
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers, PeerSender, SqlitePeerNetwork, read_peer_message
 from tests.harness._recording_durability import RecordingDurability
 
 
@@ -81,10 +81,12 @@ class _HatchetLikeEvictingDurability(RecordingDurability):
 
 
 async def test_peers_records_durable_operations_and_guards_suspension(tmp_path: Path) -> None:
-    net = SQLitePeerNetwork(tmp_path / 'durable.sqlite')
+    net = SqlitePeerNetwork(tmp_path / 'durable.sqlite')
     await net.register('bob')
     await net.register('alice')
-    await net.deliver(sender=PeerSender(id='alice', handle='alice'), recipient='bob', text='hello-durable', key='k1')
+    await net.deliver(
+        sender=PeerSender(id='alice', handle='alice'), recipient='bob', text='hello-durable', idempotency_key='k1'
+    )
 
     calls = {'n': 0}
 
@@ -104,8 +106,8 @@ async def test_peers_records_durable_operations_and_guards_suspension(tmp_path: 
     )
     result = await agent.run('work')
     assert _peer_texts(result.all_messages()) == ['alice:hello-durable']
-    assert [m.text for m in await net.pending('alice')] == ['ack-durable']
-    assert await net.pending('bob') == []
+    assert [m.text for m in await net.list_pending('alice')] == ['ack-durable']
+    assert await net.list_pending('bob') == []
     op_names = [name for name, _ in durability.calls]
     assert any('peers.take' in name for name in op_names)
     assert any('peers.list_peers' in name for name in op_names)
@@ -116,7 +118,7 @@ async def test_peers_records_durable_operations_and_guards_suspension(tmp_path: 
 
 async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_error_releases() -> None:
     net = InMemoryPeerNetwork()
-    await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', key='k1')
+    await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
 
     def suspend_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise _FakeSuspendError('parked waiting for external event')
@@ -125,7 +127,7 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
     agent = Agent(
         FunctionModel(suspend_model, stream_function=_stream_fn(suspend_model)),
         name='bob',
-        capabilities=[Peers(net, address='bob', tools=False), susp_dur],
+        capabilities=[Peers(net, address='bob', tools=()), susp_dur],
     )
     with pytest.raises(_FakeSuspendError):
         await agent.run('go', run_id='run-suspended')
@@ -142,7 +144,7 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
     err_agent = Agent(
         FunctionModel(terminal_model, stream_function=_stream_fn(terminal_model)),
         name='bob2',
-        capabilities=[Peers(net, address=lambda ctx: 'bob', tools=False), _SuspendingDurability()],
+        capabilities=[Peers(net, address=lambda ctx: 'bob', tools=()), _SuspendingDurability()],
     )
     with pytest.raises(ValueError, match='bad request 400'):
         await err_agent.run('go', run_id='run-terminal')
@@ -152,7 +154,7 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
 
 async def test_hatchet_eviction_cancelled_error_preserves_claim() -> None:
     net = InMemoryPeerNetwork()
-    await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', key='k1')
+    await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
 
     def cancel_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise asyncio.CancelledError('evicted while waiting')
@@ -160,7 +162,7 @@ async def test_hatchet_eviction_cancelled_error_preserves_claim() -> None:
     agent = Agent(
         FunctionModel(cancel_model, stream_function=_stream_fn(cancel_model)),
         name='bob',
-        capabilities=[Peers(net, address='bob', tools=False), _HatchetLikeEvictingDurability()],
+        capabilities=[Peers(net, address='bob', tools=()), _HatchetLikeEvictingDurability()],
     )
     with pytest.raises(asyncio.CancelledError):
         await agent.run('go', run_id='run-evicted')
@@ -177,16 +179,18 @@ async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_
         def __init__(self, fail_with: BaseException) -> None:
             self._fail_with = fail_with
 
-        async def peers(self) -> list[object]:  # pragma: no cover
+        async def list_peers(self) -> list[object]:  # pragma: no cover
             return []
 
-        async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None):  # pragma: no cover
+        async def send(
+            self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+        ):  # pragma: no cover
             raise AssertionError
 
-        async def take(self, run_id: str, *, key: str, limit: int | None = None):
-            from pydantic_ai_harness.peers import PeerTakeResult
+        async def take(self, run_id: str, *, read_key: str, limit: int | None = None):
+            from pydantic_ai_harness.peers import PeerMessageBatch
 
-            return PeerTakeResult(messages=(), claim_token=f'{run_id}:1')
+            return PeerMessageBatch(messages=(), claim_token=f'{run_id}:1')
 
         async def acknowledge(
             self, run_id: str, message_ids: list[str], *, claim_token: str | None = None
@@ -206,7 +210,7 @@ async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_
         capabilities=[
             Peers(
                 lambda ctx: _AbandonedReleaseEndpoint(UserError('orchestration was abandoned')),  # type: ignore[arg-type]
-                tools=False,
+                tools=(),
             ),
             RecordingDurability(),
         ],
@@ -225,45 +229,64 @@ async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_
             _SuspendingDurability(),
             Peers(
                 lambda ctx: _AbandonedReleaseEndpoint(_FakeNondeterminismError('diverged')),  # type: ignore[arg-type]
-                tools=False,
+                tools=(),
             ),
         ],
     )
     with pytest.raises(_FakeNondeterminismError, match='diverged'):
         await nd_agent.run('go')
 
-    # If a durable engine refuses to start the durable `release` step on a cancelled workflow (e.g. DBOS cancel),
-    # `wrap_run` falls back to a direct best-effort `endpoint.release()` so the inbox claim is not stranded.
-    fallback_net = InMemoryPeerNetwork()
-    await fallback_net.deliver(sender=PeerSender(id='s', handle='s'), recipient='bob', text='msg', key='k1')
-    fallback_cap = Peers(fallback_net, address='bob', tools=False)
 
-    async def _refuse_durable_release(
-        self: object, ctx: object, address: str, run_id: str, claim_token: str | None
-    ) -> None:
-        raise RuntimeError('workflow already cancelled')
+async def test_suspended_claim_exceeding_claim_ttl_fences_resumed_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a durable suspension outlasts `claim_ttl_seconds`, a second run can reap the claim and fence the resumed run."""
+    clock = {'t': 1_000.0}
+    monkeypatch.setattr('pydantic_ai_harness.peers._sqlite._wall_time', lambda: clock['t'])
 
-    monkeypatch.setattr(Peers, '_release_inbox', _refuse_durable_release)
-    fallback_agent = Agent(
-        FunctionModel(cancel_model, stream_function=_stream_fn(cancel_model)),
+    net = SqlitePeerNetwork(tmp_path / 'lease_suspend.sqlite', claim_ttl_seconds=10.0)
+    await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='bob', text='durable-msg', idempotency_key='k1')
+
+    def suspend_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise _FakeSuspendError('waiting for hours')
+
+    sus_agent = Agent(
+        FunctionModel(suspend_model, stream_function=_stream_fn(suspend_model)),
         name='bob',
-        capabilities=[fallback_cap, RecordingDurability()],
+        capabilities=[_SuspendingDurability(), Peers(net, address='bob', tools=())],
     )
-    with pytest.raises(asyncio.CancelledError):
-        await fallback_agent.run('go', run_id='run-cancelled-wf')
-    # Inbox claim was released by the fallback so the next run takes the message immediately.
-    next_batch = await fallback_net.endpoint('bob').take('run-next', key='1')
-    assert [m.text for m in next_batch.messages] == ['msg']
+    with pytest.raises(_FakeSuspendError):
+        await sus_agent.run('hi', run_id='run-suspended')
+
+    # Immediately after suspension, claim is held: another worker cannot take the message.
+    assert list((await net.endpoint('bob').take('run-early', read_key='1')).messages) == []
+
+    # After `claim_ttl_seconds` elapses while run-suspended is still parked, run-reaper reaps the expired claim.
+    clock['t'] += 15.0
+    reaped = await net.endpoint('bob').take('run-reaper', read_key='1')
+    assert [m.text for m in reaped.messages] == ['durable-msg']
+    assert reaped.claim_token is not None
+
+    # Resumed worker's stale token cannot acknowledge or release run-reaper's claim.
+    await net.endpoint('bob').acknowledge('run-suspended', [reaped.messages[0].id], claim_token='run-suspended:1')
+    await net.endpoint('bob').release('run-suspended', claim_token='run-suspended:1')
+    assert [m.text for m in await net.list_pending('bob')] == ['durable-msg']
+
+    # Reaper finishes and acknowledges cleanly.
+    await net.endpoint('bob').acknowledge('run-reaper', [reaped.messages[0].id], claim_token=reaped.claim_token)
+    await net.endpoint('bob').release('run-reaper', claim_token=reaped.claim_token)
+    assert await net.list_pending('bob') == []
 
 
-def test_run_durability_control_flow_error_types(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_durability_is_suspension_error(monkeypatch: pytest.MonkeyPatch) -> None:
     neutral = RunDurability(None)
-    assert neutral.control_flow_error_types == ()
+    assert not neutral.is_suspension_error(_FakeSuspendError())
 
     dur = _SuspendingDurability()
-    assert RunDurability(dur).control_flow_error_types == (_FakeSuspendError,)
+    assert RunDurability(dur).is_suspension_error(_FakeSuspendError())
+    assert not RunDurability(dur).is_suspension_error(RuntimeError('ordinary'))
     monkeypatch.setattr(type(dur), 'in_durable_context', property(lambda self: False))
-    assert RunDurability(dur).control_flow_error_types == ()
+    assert not RunDurability(dur).is_suspension_error(_FakeSuspendError())
 
 
 async def test_inline_function_durability_marks_tools_sequential() -> None:
@@ -304,11 +327,11 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
 
     dbos_db = tmp_path / 'dbos.sqlite'
     peers_db = tmp_path / 'peers.sqlite'
-    net = SQLitePeerNetwork(peers_db)
+    net = SqlitePeerNetwork(peers_db)
     await net.register('acme:c1')
     await net.register('beta:c1')
-    await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='acme:c1', text='ACME', key='k1')
-    await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='beta:c1', text='BETA', key='k2')
+    await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='acme:c1', text='ACME', idempotency_key='k1')
+    await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='beta:c1', text='BETA', idempotency_key='k2')
 
     def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('ok')])
@@ -318,7 +341,7 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
         name='dbos_peers_agent',
         deps_type=str,
         capabilities=[
-            Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}', tools=False),
+            Peers(net, address=lambda ctx: f'{ctx.deps}:{ctx.conversation_id}', tools=()),
             DBOSDurability(),
         ],
     )
@@ -341,5 +364,5 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
 
     assert r1 == ['s:ACME']
     assert r2 == ['s:BETA']
-    assert await net.pending('acme:c1') == []
-    assert await net.pending('beta:c1') == []
+    assert await net.list_pending('acme:c1') == []
+    assert await net.list_pending('beta:c1') == []

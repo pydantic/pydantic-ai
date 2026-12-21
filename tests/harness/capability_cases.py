@@ -112,7 +112,7 @@ from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
+from pydantic_ai_harness.peers import InMemoryPeerNetwork
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
@@ -1875,7 +1875,66 @@ CASES: dict[str, CapabilityCase] = {
                 cls(network=InMemoryPeerNetwork(), address='b'),
             ),
         ),
-        build=lambda _: Peers(network=InMemoryPeerNetwork(), address='a'),
+        build=_capabilities_of(CALLS['Peers'].build),
+        calls=CALLS['Peers'],
+        durable_steps=DurableSteps(
+            streams=True,
+            dbos=(
+                'capability__peers.take',
+                'capability__peers.list_peers',
+                'capability__peers.take',
+                'capability__peers.list_peers',
+                'capability__peers.send',
+                'capability__peers.take',
+                'capability__peers.take',
+                'capability__peers.release',
+            ),
+            temporal=(
+                'capability__peers__take',
+                'toolset__peers__call_tool',
+                'capability__peers__take',
+                'toolset__peers__call_tool',
+                'capability__peers__take',
+                'capability__peers__take',
+                'capability__peers__release',
+            ),
+            prefect=(
+                'Capability: peers.take',
+                'Call Tool: list_peers',
+                'Capability: peers.take',
+                'Call Tool: send_message',
+                'Capability: peers.take',
+                'Capability: peers.take',
+                'Capability: peers.release',
+            ),
+            aws_lambda=(
+                'capability__peers.take',
+                'function_toolset__peers.call_tool:list_peers',
+                'capability__peers.take',
+                'function_toolset__peers.call_tool:send_message',
+                'capability__peers.take',
+                'capability__peers.take',
+                'capability__peers.release',
+            ),
+            absurd=(
+                'capability__peers.take',
+                'function_toolset__peers.call_tool:list_peers',
+                'capability__peers.take',
+                'function_toolset__peers.call_tool:send_message',
+                'capability__peers.take',
+                'capability__peers.take',
+                'capability__peers.release',
+            ),
+            pgtask=(
+                'capability__peers.take',
+                'function_toolset__peers.call_tool:list_peers',
+                'capability__peers.take',
+                'function_toolset__peers.call_tool:send_message',
+                'capability__peers.take',
+                'capability__peers.take',
+                'capability__peers.release',
+            ),
+        ),
     ),
     'Timers': CapabilityCase(
         Narrows(
