@@ -183,19 +183,17 @@ def _history_with_empty_thinking(
     provider_name: str = 'openai',
     provider_url: str | None = 'https://api.openai.com/v1',
     usage: RequestUsage | None = None,
-    provider_details: dict[str, Any] | None = None,
 ) -> list[ModelMessage]:
     """A history whose response is marked `background`, completed just now unless told otherwise.
 
     `completed_at` may be a datetime, an ISO string, `None` (omitted), or `'recent'` (the default).
     """
-    if provider_details is None:
-        provider_details = {'background': True} if background else {'finish_reason': 'completed'}
-        if background:
-            if completed_at == 'recent':
-                provider_details['completed_at'] = datetime.now(UTC)
-            elif completed_at is not None:
-                provider_details['completed_at'] = completed_at
+    provider_details: dict[str, Any] = {'background': True} if background else {'finish_reason': 'completed'}
+    if background:
+        if completed_at == 'recent':
+            provider_details['completed_at'] = datetime.now(UTC)
+        elif completed_at is not None:
+            provider_details['completed_at'] = completed_at
     return [
         ModelRequest(parts=[UserPromptPart(content='q')]),
         ModelResponse(
