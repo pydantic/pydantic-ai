@@ -6,11 +6,18 @@ harness, that gate a change to the durable units a run records.
 
 from __future__ import annotations
 
-from typing import Any
+import sys
+from typing import TYPE_CHECKING, Any
 
-from .._run_context import RunContext
+if TYPE_CHECKING:
+    from .._run_context import RunContext
 
-__all__ = ('LABELLED_UNION_SECRETS_PATCH', 'WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH', 'replay_patched')
+__all__ = (
+    'LABELLED_UNION_SECRETS_PATCH',
+    'WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH',
+    'default_sleep_records_timer',
+    'replay_patched',
+)
 
 LABELLED_UNION_SECRETS_PATCH = 'pydantic_ai:labelled_union_secrets'
 """Patch ID marking durable histories in which a secret in a labelled union's choice is sent to a tool call unmasked.
@@ -30,6 +37,16 @@ wrapper over a deferred container, stated none of them, even once loaded. Resolv
 their toolsets' `get_instructions`, such as an MCP server's, in durable units a history recorded before doesn't have,
 so a run recorded before replays without them: see `replay_patched`. Asked only when a wrapper would relay them.
 """
+
+
+def default_sleep_records_timer() -> bool:
+    """Whether a default AnyIO sleep records a timer on the current event loop."""
+    # The Temporal sandbox can expose workflow on the package without listing the submodule in sys.modules.
+    if not hasattr(sys.modules.get('temporalio'), 'workflow'):
+        return False
+    from temporalio import workflow
+
+    return workflow.in_workflow()
 
 
 async def replay_patched(ctx: RunContext[Any], patch_id: str) -> bool:

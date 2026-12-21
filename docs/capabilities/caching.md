@@ -29,6 +29,7 @@ What it does depends on how the provider caches:
 |---|---|---|
 | Nothing is cached | Anthropic (including on Bedrock, Vertex AI and Microsoft Foundry), Bedrock's Claude and Nova models, OpenRouter's Anthropic models | Tool definitions, instructions and the conversation are cached |
 | Cached implicitly | OpenAI GPT-5.6 and later, Gemini 2.5 and later on OpenRouter | Explicit breakpoints are added on top, such as one after the instructions so separate conversations share them |
+| Cached implicitly | Amazon Bedrock Ergo models | An explicit breakpoint is added after the instructions |
 | Cached implicitly | OpenAI models before GPT-5.6, Gemini, DeepSeek, xAI | No effect |
 
 To confirm that requests read from the cache, see [Monitoring cache efficiency](#monitoring-cache-efficiency).
@@ -88,6 +89,7 @@ Pydantic AI places cache breakpoints, markers that end the content eligible for 
 | Anthropic API, Vertex AI, Microsoft Foundry, the Bedrock Messages API, and the legacy `AsyncAnthropicBedrock` client on the models documented to support it | `anthropic_cache`, `anthropic_cache_instructions` and `anthropic_cache_tool_definitions` set to `'5m'` | The same, set to `'1h'` | Without `anthropic_cache` | |
 | Anthropic on the legacy `AsyncAnthropicBedrock` client on other models | `anthropic_cache_instructions`, `anthropic_cache_tool_definitions` and `anthropic_cache_messages` set to `'5m'` | The same, set to `'1h'` | Without `anthropic_cache_messages` | `'1h'` snaps to `'5m'` on the models AWS doesn't grant the 1-hour TTL |
 | Bedrock (Claude and Nova) | `bedrock_cache_instructions`, `bedrock_cache_tool_definitions` and `bedrock_cache_messages` set to `True` | The same, set to `'1h'` | Without `bedrock_cache_messages` | `'1h'` snaps to `'5m'` on the models AWS doesn't grant the 1-hour TTL |
+| Bedrock (Ergo) | `bedrock_cache_instructions` set to `True` | The same, without a `ttl` | The same | Tool-definition, message and `CachePoint` caching stay off; requested retentions snap to the provider default |
 | OpenRouter (Anthropic and Gemini) | `openrouter_cache_instructions`, `openrouter_cache_tool_definitions` and `openrouter_cache_messages` set to `'5m'` | The same, set to `'1h'` | Without `openrouter_cache_messages` | Gemini routes take no tool definition breakpoint and no TTL, and the message breakpoint goes on the message before the final one |
 | OpenAI (GPT-5.6 and later, on the OpenAI API and the Azure OpenAI v1 API) | `openai_prompt_cache_options={'mode': 'implicit', 'ttl': '30m'}` and `openai_cache_instructions=True` | The same | `mode='explicit'`, so only the instructions are written | `Caching('12h')` sends `'ttl': '12h'` on the OpenAI Responses API. Chat Completions rejects it, and `AzureProvider` follows Microsoft's documentation, which lists only `'30m'`, so both snap every value to `'30m'`. Requests that can't carry an instruction breakpoint, such as those continuing server-side state (`openai_previous_response_id` or `openai_conversation_id`), keep the implicit breakpoint with `messages=False`, so they cache like `Caching()` |
 | Providers that only cache implicitly | No effect | No effect | No effect | Such as Google and OpenAI models before GPT-5.6 |
@@ -113,7 +115,7 @@ See [Anthropic prompt caching](../models/anthropic.md#prompt-caching) for detail
 
 ### Bedrock
 
-The Bedrock Converse API caches explicitly on Claude and Nova models, at a 5-minute default TTL, with a 1-hour TTL on the Claude models AWS grants it to. Nova doesn't cache tool definitions. Content below the model's minimum token threshold isn't cached, and a request carries at most four cache points.
+The Bedrock Converse API caches explicitly on Claude and Nova models, at a 5-minute default TTL, with a 1-hour TTL on the Claude models AWS grants it to. Nova doesn't cache tool definitions. On Ergo, Pydantic AI enables only the explicit instruction cache point, at its 30-minute provider default and without an explicit `ttl` from the unified `cache` setting; Ergo may also cache implicitly, as listed above. Content below the model's minimum token threshold isn't cached, and a request carries at most four cache points.
 
 [`bedrock_cache_instructions`][pydantic_ai.models.bedrock.BedrockModelSettings.bedrock_cache_instructions], [`bedrock_cache_tool_definitions`][pydantic_ai.models.bedrock.BedrockModelSettings.bedrock_cache_tool_definitions] and [`bedrock_cache_messages`][pydantic_ai.models.bedrock.BedrockModelSettings.bedrock_cache_messages] place cache points, and a [`CachePoint`][pydantic_ai.messages.CachePoint] marks one explicitly. A cache point only finds the previous request's cache entry within about 20 content blocks, so after a turn that adds more than that, `bedrock_cache_messages` also marks the end of the previous request.
 

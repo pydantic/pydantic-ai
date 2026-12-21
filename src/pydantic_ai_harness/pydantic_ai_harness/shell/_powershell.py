@@ -10,6 +10,8 @@ tree with `taskkill`.
 
 from __future__ import annotations
 
+import re
+
 from pydantic_ai.workspaces.windows import powershell_script
 
 MISSING_PROCESS = 128
@@ -19,9 +21,17 @@ KILLED = 1
 """The exit code a stop publishes for a job `taskkill` ended, which `taskkill /F` gives it."""
 
 
+_SINGLE_QUOTES = re.compile("['\u2018\u2019\u201a\u201b]")
+"""The characters that end a PowerShell single-quoted string: `'` and the typographic single quotes."""
+
+
 def literal(value: str) -> str:
-    """`value` as a PowerShell string literal."""
-    return "'" + value.replace("'", "''") + "'"
+    """`value` as a PowerShell string literal.
+
+    PowerShell also ends a single-quoted string at a typographic single quote (U+2018 to U+201B), so those are
+    doubled along with `'`.
+    """
+    return "'" + _SINGLE_QUOTES.sub(r'\g<0>\g<0>', value) + "'"
 
 
 _PUBLISH = """function Publish($code, $owner = $PID) {
@@ -71,7 +81,7 @@ function Clear-Logs {
 }
 $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
 $start.Arguments = '-NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText(''{0}'')))"' -f `
-  (Join-Path $dir 'command.ps1').Replace("'", "''")
+  ((Join-Path $dir 'command.ps1') -replace '[''\\u2018-\\u201b]', '$0$0')
 $start.WorkingDirectory = $cwd
 $start.UseShellExecute = $false
 $start.RedirectStandardInput = $true
@@ -158,7 +168,7 @@ foreach ($file in @(@('command.ps1', $script), @('supervisor.ps1', $supervisor))
 [IO.File]::WriteAllText((Join-Path $dir 'launcher'), "$PID")
 $wrapper = Start-Process -FilePath (Get-Process -Id $PID).Path -WindowStyle Hidden -PassThru -ArgumentList (
   '-NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText(''{0}'')))"' -f `
-  (Join-Path $dir 'supervisor.ps1').Replace("'", "''"))
+  ((Join-Path $dir 'supervisor.ps1') -replace '[''\\u2018-\\u201b]', '$0$0'))
 # Read before the wrapper can exit: `ExitCode` of a `Start-Process -PassThru` process is empty without an open handle.
 $null = $wrapper.Handle
 while (-not (Test-Path -LiteralPath (Join-Path $dir 'status.json'))) { Start-Sleep -Milliseconds 100 }

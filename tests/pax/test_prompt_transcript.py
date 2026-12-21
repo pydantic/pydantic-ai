@@ -172,6 +172,13 @@ def test_zwj_emoji_sequence_is_one_cluster_in_rows_and_cells() -> None:
     assert frame.chars == [family, WIDE_TAIL, 'c']
 
 
+def test_replay_keeps_joiners_and_direction_marks_but_not_overrides() -> None:
+    """Not a VCR test: transcript row folding is local rendering with no model request."""
+    buffer = TranscriptBuffer()
+    buffer.write('می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا \u202eevil')
+    assert plain(buffer, width=80) == ['می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا ?evil']
+
+
 def test_rows_fit_by_termflow_width_even_where_rich_measures_wider() -> None:
     """Not a VCR test: transcript row folding is local rendering with no model request."""
     buffer = TranscriptBuffer()

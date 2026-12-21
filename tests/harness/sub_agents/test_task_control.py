@@ -7,8 +7,10 @@ history.
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
@@ -25,7 +27,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
 
-from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput
+from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, Toolset, on_event
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -38,6 +40,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import (
+    CAPABILITY_EVENT_TYPES,
     CapabilityEvent,
     FinalResultEvent,
     ModelMessage,
@@ -55,6 +58,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -73,6 +77,7 @@ from pydantic_ai_harness.sub_agents import (
     DynamicAgents,
     DynamicAgentSpec,
     InMemoryTransport,
+    ParentMessageEvent,
     RemoteSubAgent,
     SubAgent,
     SubAgentMessageEvent,
@@ -315,6 +320,68 @@ class TestSubAgentsTaskControl:
         assert 'slow result' in report
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
+
+    async def test_a_report_a_failed_run_saved_in_its_request_is_not_delivered_again(self) -> None:
+        """A report a failed run took into its request reaches a run continuing from it once (#19163).
+
+        The run takes the settled task's report into its first request, then fails in `before_model_request`, before
+        acknowledging it, so the owner still holds the report undelivered. Continuing from the failed run's messages
+        would otherwise deliver it again next to the copy the history holds.
+        """
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        owner = DelegationTasks()
+
+        class FailRequest(AbstractCapability[object]):
+            async def before_model_request(
+                self, ctx: RunContext[object], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                raise RuntimeError('request preparation failed')
+
+        def reports(messages: Sequence[ModelMessage]) -> list[str]:
+            return [report for report in task_texts(messages) if 'slow result' in report]
+
+        def agent(*capabilities: AbstractCapability[object]) -> Agent[None, str]:
+            return Agent(
+                scripted(call('delegate_task', agent_name='researcher', task='Slow.', background=True), text('Ok.')),
+                capabilities=[
+                    controlled(researcher(slow)),
+                    DelegationReports(owner, conversation_id='session', priority='asap'),
+                    *capabilities,
+                ],
+            )
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    await agent().run('Go.', conversation_id='session')
+                    (record,) = owner.records.values()
+                    gate.opened.set()
+                    while record.status != 'finished':
+                        await anyio.lowlevel.checkpoint()
+
+                    with capture_run_messages() as messages:
+                        with pytest.raises(RuntimeError, match='request preparation failed'):
+                            await agent(FailRequest()).run('Next.', conversation_id='session')
+                    assert len(reports(messages)) == 1
+                    assert not record.delivered
+
+                    # A report of the task's earlier generation, as a resumed task's history holds, or of a task this
+                    # owner doesn't know, isn't the report the owner holds.
+                    held = next(
+                        part
+                        for message in messages
+                        if isinstance(message, ModelRequest)
+                        for part in message.parts
+                        if isinstance(part, TaskOutputPart)
+                    )
+                    stale = replace(held, generation=held.generation - 1)
+                    await owner.held_in_history([ModelRequest(parts=[stale, replace(held, task_id='unknown')])])
+                    assert not record.delivered
+
+                    result = await agent().run(None, message_history=list(messages), conversation_id='session')
+        assert len(reports(result.all_messages())) == 1
+        assert record.delivered
 
     async def test_background_reports_from_one_step_arrive_in_call_order(self) -> None:
         """A task that finishes first still reports after one the model called before it in the same response."""
@@ -3228,6 +3295,44 @@ class TestSubAgentMessages:
         assert both.mailbox == 'agent:a'
         assert deserialize_message(serialize_message(both)) == both
         assert messages[6].mailbox == 'task:t:parent'
+
+    def test_a_message_kind_registered_later_round_trips_and_drops_the_old_adapter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not a VCR test: it checks adapter lifetime in local JSON serialization, with no provider request."""
+        built: list[weakref.ref[TypeAdapter[CapabilityEvent]]] = []
+
+        def build(type_hint: type[CapabilityEvent]) -> TypeAdapter[CapabilityEvent]:
+            adapter = TypeAdapter[CapabilityEvent](type_hint)
+            built.append(weakref.ref(adapter))
+            return adapter
+
+        monkeypatch.setattr('pydantic_ai_harness.sub_agents._transport.TypeAdapter', build)
+
+        @dataclass(kw_only=True)
+        class EarlyMessage(ParentMessageEvent, name='early_message_test'):
+            note: str
+
+        early = EarlyMessage(task_id='t', agent_name='a', note='e')
+        kinds = [early.kind]
+        try:
+            assert deserialize_message(serialize_message(early)) == early
+
+            @dataclass(kw_only=True)
+            class LateMessage(ParentMessageEvent, name='late_message_test'):
+                note: str
+
+            late = LateMessage(task_id='t', agent_name='a', note='n')
+            kinds.append(late.kind)
+            # An adapter built before the class registered would decode it as an unknown event and refuse it.
+            assert deserialize_message(serialize_message(late)) == late
+            assert deserialize_message(serialize_message(early)) == early
+            gc.collect()
+            # One adapter per registry version, and only the newest is kept.
+            assert [ref() is None for ref in built] == [True, False]
+        finally:
+            for kind in kinds:
+                CAPABILITY_EVENT_TYPES.pop(kind, None)
 
     def test_deserialize_message_rejects_other_events(self) -> None:
         event = TaskBackgroundedEvent(task_id='t', agent_name='a', reason='auto')
