@@ -643,6 +643,7 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
                     await anyio.lowlevel.checkpoint()
                 assert calls == 2
                 assert shell.send_message('peer hello', sender='bob') == 'queued'
+                assert not shell.idle, 'a held peer message keeps the session from closing as idle'
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     while 'peer message' not in live.notice:
                         await anyio.lowlevel.checkpoint()
@@ -667,7 +668,7 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
 
 
 async def test_held_wake_stays_with_its_conversation_after_new(tmp_path: Path) -> None:
-    """A wake-up held after Esc belongs to its conversation: after `/new`, empty Enter starts no turn.
+    """The hold after Esc belongs to its conversation: after `/new`, empty Enter starts no turn and peers start one.
 
     Not a VCR test: drives local `FunctionModel` turns and shell/editor events with no provider request.
     """
@@ -730,6 +731,20 @@ async def test_held_wake_stays_with_its_conversation_after_new(tmp_path: Path) -
                     await anyio.lowlevel.checkpoint()
                 unsubscribe()
                 assert not any(turns) and calls == 1
+                # The hold was the interrupted conversation's: this one, once it has history, takes a peer at once.
+                live.buffer.replace('!true')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while not shell.session.messages:  # pragma: lax no cover
+                        await anyio.lowlevel.checkpoint()
+                    await _wait_until_idle(shell)
+                assert shell.send_message('hello', sender='bob') == 'started'
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while calls < 2:  # pragma: lax no cover
+                        await anyio.lowlevel.checkpoint()
+                assert shell.interrupts.cancel(exit_on_repeat=False)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
                 live.submit(EOFError())
         finally:
             shell.bind(None)

@@ -1240,10 +1240,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     A wake-up a failed run leaves, like a timer's it did not deliver, wakes the session again straight away.
     """
-    _wakes_held_by_interrupt: bool = field(default=False, init=False, repr=False)
-    """Whether automated wake-ups wait for the user after an interrupted turn."""
+    _interrupted_conversation: str | None = field(default=None, init=False, repr=False)
+    """The conversation whose automated wake-ups wait for the user after its turn was interrupted."""
     _held_wake: str | None = field(default=None, init=False, repr=False)
-    """The conversation a plugin wake-up was held for while `_wakes_held_by_interrupt` was active."""
+    """The conversation a plugin wake-up was held for while its interrupt hold was on."""
     _held_notice: str = field(default='', init=False, repr=False)
     """The held-wake line last printed without an editor, so a later wake does not repeat it."""
     turning: bool = field(default=False, init=False)
@@ -1326,9 +1326,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return self._handling
 
     @property
+    def _wakes_held_by_interrupt(self) -> bool:
+        """Whether the conversation shown now is the one held after its turn was interrupted."""
+        return self._interrupted_conversation == self.session.summary.id
+
+    @property
     def idle(self) -> bool:
         """Whether nothing runs or waits: no turn, command, queued input, background fork, or delegated task."""
-        return not (self._handling or self.session.running or self.queued or self.background_running())
+        return not (
+            self._handling
+            or self.session.running
+            or self.queued
+            or self.background_running()
+            # A peer message held after Esc was promised to the session: closing it would drop it.
+            or (self._wakes_held_by_interrupt and bool(self.session.peer_input.pending))
+        )
 
     async def serve(self, *, resume: str | None, ready: Callable[[], None]) -> SessionEndReason:
         """Run as a session with no terminal of its own, as one the browser opened, until it ends or is cancelled.
@@ -2320,7 +2332,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _continue_held_wakes(self) -> bool:
         if not (self._wakes_held_by_interrupt and self._waiting_wake_summary() and self._enter_continues()):
             return False
-        self._wakes_held_by_interrupt = False
+        self._interrupted_conversation = None
         if self._held_wake == self.session.summary.id or self.session.peer_input.pending:
             self._held_wake = None
             self._wake_requested = True
@@ -2353,7 +2365,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             _report_muted(message, self.console)
 
     def _hold_wakes_after_interrupt(self) -> None:
-        self._wakes_held_by_interrupt = True
+        self._interrupted_conversation = self.session.summary.id
         self._held_notice = ''
         cid = self.session.summary.id
         running: list[str] = []
@@ -2562,7 +2574,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         except ValueError as exc:
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             return False
-        self._wakes_held_by_interrupt = False
+        self._interrupted_conversation = None
         self._held_wake = None
         try:
             async with self.forks.busy():
