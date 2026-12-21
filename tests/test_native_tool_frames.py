@@ -51,6 +51,7 @@ with try_import() as google_imports_successful:
     from google.genai import Client
 
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
 with try_import() as xai_imports_successful:
     from pydantic_ai.models.xai import XaiModel
@@ -825,6 +826,108 @@ def test_a_models_own_part_its_adapter_leaves_out_stays_left_out():
     ]
     prepared = model.prepare_messages(history, ModelRequestParameters())
     assert prepared[1] is history[1]
+
+
+@needs_openai
+def test_responses_history_on_chat_completions_is_framed():
+    """An `openai` part is OpenAI's, but from the Responses API, which Chat Completions has no native tool calls for."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'openai',
+                    'web_search',
+                    {'type': 'search', 'query': 'pydantic'},
+                    {'status': 'completed', 'results': [{'type': 'text_result', 'url': 'https://e.org', 'title': 'E'}]},
+                    tool_call_id='ws_1',
+                ),
+                TextPart('Found it.'),
+            ],
+            provider_name='openai',
+            canonical_system='openai',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = chat_model().prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="openai" tool="web_search">',
+            '<pyai:native_tool_result provider="openai" tool="web_search">',
+            'TextPart',
+        ]
+    )
+
+
+@needs_google
+def test_generate_content_history_on_interactions_is_framed():
+    """A `google` part from the GenerateContent API is another API's on `GoogleInteractionsModel`."""
+    model = GoogleInteractionsModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'google',
+                    'code_execution',
+                    {'code': 'print(2)', 'language': 'PYTHON'},
+                    {'outcome': 'OUTCOME_OK', 'output': '2\n'},
+                    tool_call_id='code_1',
+                ),
+                TextPart('Ran it.'),
+            ],
+            provider_name='google',
+            canonical_system='google',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="google" tool="code_execution">',
+            '<pyai:native_tool_result provider="google" tool="code_execution">',
+            'TextPart',
+        ]
+    )
+
+
+@needs_google
+def test_interactions_history_on_generate_content_is_framed():
+    """A `google` part `GoogleInteractionsModel` marked with its step is another API's on `GoogleModel`."""
+    model = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test-key'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Run it.')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    'code_execution',
+                    {'code': 'print(2)', 'language': 'python'},
+                    tool_call_id='code_1',
+                    provider_name='google',
+                    provider_details={'type': 'code_execution_call', 'google_interactions_step_index': 0},
+                ),
+                NativeToolReturnPart(
+                    'code_execution',
+                    {'result': '2\n'},
+                    tool_call_id='code_1',
+                    provider_name='google',
+                    provider_details={'type': 'code_execution_result', 'google_interactions_step_index': 1},
+                ),
+                TextPart('Ran it.', provider_details={'google_interactions_step_index': 2}),
+            ],
+            provider_name='google',
+            canonical_system='google',
+        ),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = model.prepare_messages(history, ModelRequestParameters())
+    assert part_kinds(prepared[1]) == snapshot(
+        [
+            '<pyai:native_tool_call provider="google" tool="code_execution">',
+            '<pyai:native_tool_result provider="google" tool="code_execution">',
+            'TextPart',
+        ]
+    )
 
 
 # Each adapter sends the frames as assistant text in the turn they're in, or, for Claude, as user text ahead of it.

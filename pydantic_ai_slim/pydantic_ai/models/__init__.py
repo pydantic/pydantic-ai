@@ -1718,7 +1718,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         unstored response, so it's never framed. By default, a part with this model's `system` as its `provider_name`
         whose stateless data this model [`accepts`][pydantic_ai.models.Model.accepts_stateless_artifacts]: one name
         can cover two canonical systems, like `google` for the Gemini API and Google Cloud, and a part from the other
-        one is another provider's here. An adapter that also judges its own parts by endpoint overrides this.
+        one is another provider's here. An adapter that also judges its own parts by endpoint, or that shares its
+        `system` with another of the provider's APIs, like `GoogleInteractionsModel` with `GoogleModel`, overrides this.
         """
         return part.provider_name == self.system and self.accepts_stateless_artifacts(response, part)
 

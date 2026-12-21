@@ -713,6 +713,11 @@ class GoogleInteractionsModel(Model[Client]):
             image_format['mime_type'] = _IMAGE_MIME_TYPE.validate_python(f'image/{tool.output_format}')
         return image_format
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A part from `GoogleModel` shares the canonical system but comes from another API: only a part this API
+        # returned carries its step's index.
+        return super()._owns_native_tool_part(response, part) and step_index(part) is not None
+
     def _replays_native_tool_part(
         self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
@@ -982,7 +987,8 @@ class GoogleInteractionsModel(Model[Client]):
     def _map_native_part(
         self, message: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> list[dict[str, JsonValue]]:
-        # GenerateContent history shares the canonical system but carries no Interactions step to replay.
+        # GenerateContent history shares the canonical system but carries no Interactions step to replay: it goes as a
+        # frame (`Model._frame_native_tool_parts`).
         if not self._replays_native_tool_part(message, part):
             return []
         raw = JSON_OBJECT.validate_python(part.provider_details or {})

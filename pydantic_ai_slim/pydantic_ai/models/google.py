@@ -1496,6 +1496,10 @@ class GoogleModel(Model[Client]):
         """
         return self.profile.get('google_supports_tool_combination', False) and not self._is_google_cloud
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A step from `GoogleInteractionsModel` shares the canonical system but comes from another API.
+        return super()._owns_native_tool_part(response, part) and not _is_interactions_step(part)
+
     def _replays_native_tool_part(
         self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
@@ -2374,7 +2378,8 @@ def _is_interactions_step(item: NativeToolCallPart | NativeToolReturnPart) -> bo
     """Whether `item` came from `GoogleInteractionsModel`, which shares the `google` canonical system.
 
     Interactions native steps include tools and result shapes GenerateContent can't replay, such as remote MCP calls
-    or a string code execution result, so they're omitted, as Interactions omits GenerateContent's native parts.
+    or a string code execution result, so they go as frames (`Model._frame_native_tool_parts`), as GenerateContent's
+    native parts do on Interactions.
     """
     return 'google_interactions_step_index' in (item.provider_details or {})
 

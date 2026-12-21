@@ -696,15 +696,12 @@ async def test_history_steps(
         pytest.param(_search_parts('a', step=0, content='edited'), id='invalid-content'),
         pytest.param(_search_parts('a', step=0, content={'status': 'edited'}), id='invalid-status'),
         pytest.param(_search_parts('a', step=0)[:1], id='no-result'),
-        pytest.param(
-            [replace(part, provider_name='other') for part in _search_parts('a', step=0)], id='other-provider'
-        ),
     ],
 )
 async def test_history_calls_left_out(
     parts: list[ModelResponsePart], request_capture: RequestCapture, allow_model_requests: None
 ) -> None:
-    """A call with edited data, no result, or from another provider isn't sent back.
+    """A call with edited data or no result isn't sent back.
 
     No recording holds an edited history, so a mock transport answers.
     """
@@ -717,6 +714,36 @@ async def test_history_calls_left_out(
     )
     await Agent(model).run('What did you find?', message_history=history)
     assert _assistant_message(request_capture.body(CHAT_PATH)) == {'role': 'assistant', 'content': 'Found it.'}
+
+
+async def test_history_calls_from_other_provider_framed(
+    request_capture: RequestCapture, allow_model_requests: None
+) -> None:
+    """A web tool call another provider ran is sent back as a text frame, not as a DeepSeek call.
+
+    No recording holds a mixed-provider history, so a mock transport answers.
+    """
+    parts = [replace(part, provider_name='other') for part in _search_parts('a', step=0)]
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Search.'),
+        ModelResponse(parts=[*parts, TextPart('Found it.')], provider_name='deepseek'),
+    ]
+    model = DeepSeekChatModel(
+        'deepseek-flash', provider=_mock_provider(request_capture, _completion({'content': 'ok'}))
+    )
+    await Agent(model).run('What did you find?', message_history=history)
+    assert _assistant_message(request_capture.body(CHAT_PATH)) == snapshot(
+        {
+            'role': 'assistant',
+            'content': """\
+<pyai:native_tool_call provider="other" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
+
+<pyai:native_tool_result provider="other" tool="web_search" id="a">[]</pyai:native_tool_result>
+
+Found it.\
+""",
+        }
+    )
 
 
 @pytest.mark.parametrize('stream', [False, True], ids=['non_streamed', 'streamed'])
@@ -734,7 +761,8 @@ async def test_without_web_tools(
 ) -> None:
     """`OpenAIChatModel`, and `DeepSeekChatModel` without the profile flag, don't send, map or replay the web tools.
 
-    DeepSeek returns no web tool call for a request without the tools, so a mock transport does.
+    `DeepSeekChatModel` leaves out a call it can't replay; `OpenAIChatModel` never returns one, so it sends the call
+    as a text frame. DeepSeek returns no web tool call for a request without the tools, so a mock transport does.
     """
     steps: list[JsonValue] = [{'index': 0, 'calls': [READ_DONE]}]
     annotation: dict[str, JsonValue] = {
@@ -763,7 +791,21 @@ async def test_without_web_tools(
     assert isinstance(text.citations[0].anchor, MarkerCitationAnchor)
     body = request_capture.body(CHAT_PATH)
     assert 'tools' not in body
-    assert _assistant_message(body) == {'role': 'assistant', 'content': 'Found it.'}
+    if model_cls is DeepSeekChatModel:
+        assert _assistant_message(body) == {'role': 'assistant', 'content': 'Found it.'}
+    else:
+        assert _assistant_message(body) == snapshot(
+            {
+                'role': 'assistant',
+                'content': """\
+<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
+
+<pyai:native_tool_result provider="deepseek" tool="web_search" id="a">[]</pyai:native_tool_result>
+
+Found it.\
+""",
+            }
+        )
 
 
 async def test_web_search_options_without_web_tools(

@@ -281,6 +281,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     _names_every_tool_file = True
     # Chat Completions has no item for a server-side tool, so another provider's native tool parts go as frames.
     _replays_foreign_native_tool_parts = False
+    # Whether this API returns native tool calls (`_process_native_tool_calls`), which it then owns.
+    _returns_native_tool_parts = False
 
     unsupported_settings = frozenset({'top_k'})
 
@@ -464,6 +466,12 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         This method may be overridden by subclasses of `OpenAIChatModel` whose API declares web search another way.
         """
         return profile.get('openai_chat_supports_web_search', False)
+
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # Chat Completions returns no native tool calls, so a part with this model's `system`, like OpenAI's, came from
+        # another of the provider's APIs, such as the Responses API: it goes as a frame. A subclass whose API returns
+        # them (`_returns_native_tool_parts`) owns its parts as usual.
+        return self._returns_native_tool_parts and super()._owns_native_tool_part(response, part)
 
     def prepare_request(
         self,

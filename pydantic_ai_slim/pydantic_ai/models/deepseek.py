@@ -548,6 +548,9 @@ class DeepSeekChatModel(OpenAIChatModel):
             )
         return DeepSeekModelProfile(**merge_profile(profile, update))
 
+    # DeepSeek's web tool calls, which this API returns and reads in either DeepSeek API's shape.
+    _returns_native_tool_parts = True
+
     @override
     def _supports_web_search(self, profile: ModelProfile) -> bool:
         return profile.get('deepseek_supports_web_tools', False) or super()._supports_web_search(profile)
