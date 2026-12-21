@@ -408,6 +408,31 @@ async def test_a_line_waits_for_an_idle_command_holding_the_terminal(tmp_path: P
         assert entered == [True]
 
 
+async def test_a_command_that_steps_the_editor_aside_while_a_line_waits_goes_first(tmp_path: Path) -> None:
+    """A line that got the screen owner after an idle command suspended the editor lets the command finish first."""
+    entered: list[bool] = []
+    done = anyio.Event()
+
+    async def line() -> None:
+        async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
+            entered.append(granted)
+        done.set()
+
+    async with live_shell(tmp_path) as (runtime, live), anyio.create_task_group() as group:
+        owner = runtime.screen._owner  # pyright: ignore[reportPrivateUsage]
+        await owner.acquire()
+        group.start_soon(line)
+        await anyio.wait_all_tasks_blocked()
+        # The line waits for the owner; meanwhile a command steps the editor aside without it.
+        async with runtime._released():  # pyright: ignore[reportPrivateUsage]
+            owner.release()
+            await anyio.wait_all_tasks_blocked()
+            assert entered == [] and live.stepped_aside == 1
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await done.wait()
+        assert entered == [True]
+
+
 async def test_a_failed_save_keeps_finished_lines_for_the_next(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async with live_shell(tmp_path) as (runtime, _):
         await runtime._dispatch_input('!echo kept')  # pyright: ignore[reportPrivateUsage]
