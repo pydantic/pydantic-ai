@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from rich.console import Console
+from rich.markup import escape
 
 from pydantic_ai import Agent
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
@@ -44,7 +45,7 @@ def run_web_command(
     if agent_path:
         agent = load_agent(agent_path)
         if agent is None:
-            console.print(f'[red]Error: Could not load agent from {agent_path}[/red]')
+            console.print(f'[red]Error: Could not load agent from {escape(agent_path)}[/red]')
             return 1
     else:
         agent = Agent()
@@ -57,7 +58,7 @@ def run_web_command(
     for tool_id in tools:
         tool_cls = NATIVE_TOOL_TYPES.get(tool_id)
         if tool_cls is None:
-            console.print(f'[yellow]Warning: Unknown tool "{tool_id}", skipping[/yellow]')
+            console.print(f'[yellow]Warning: Unknown tool "{escape(tool_id)}", skipping[/yellow]')
             continue
         if tool_id not in SUPPORTED_CLI_TOOL_IDS:
             console.print(
@@ -95,6 +96,6 @@ def run_web_command(
         console.print('[red]Error: uvicorn is required to run the chat UI[/red]')
         console.print('[dim]Install it with: pip install uvicorn[/dim]')
         return 1
-    except Exception as e:  # pragma: no cover
-        console.print(f'[red]Error starting server: {e}[/red]')
+    except Exception as e:
+        console.print(f'[red]Error starting server: {escape(str(e))}[/red]')
         return 1

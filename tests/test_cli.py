@@ -1515,6 +1515,30 @@ def test_run_web_command_unknown_tool(mocker: MockerFixture, capfd: CaptureFixtu
     assert 'Unknown tool "unknown_tool_xyz"' in output
 
 
+def test_clai_web_markup_shaped_agent_path_prints_literally(capfd: CaptureFixture[str]):
+    assert cli(['web', '--agent', 'bad[/foo]'], prog_name='clai') == 1
+    output = capfd.readouterr().out
+    assert 'Error: Could not load agent from bad[/foo]' in output
+
+
+def test_run_web_command_markup_shaped_unknown_tool_prints_literally(mocker: MockerFixture, capfd: CaptureFixture[str]):
+    mocker.patch('uvicorn.run')
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+
+    assert run_web_command(models=['test'], tools=['bad[/yellow]']) == 0
+    output = capfd.readouterr().out
+    assert 'Warning: Unknown tool "bad[/yellow]", skipping' in output
+
+
+def test_clai_web_markup_shaped_server_error_prints_literally(mocker: MockerFixture, capfd: CaptureFixture[str]):
+    mocker.patch('pydantic_ai._cli.web.create_web_app')
+    mocker.patch('uvicorn.run', side_effect=RuntimeError('boom [/red]markup[/red]'))
+
+    assert cli(['web', '-m', 'test'], prog_name='clai') == 1
+    output = capfd.readouterr().out
+    assert 'Error starting server: boom [/red]markup[/red]' in output
+
+
 def test_run_web_command_memory_tool(mocker: MockerFixture, capfd: CaptureFixture[str]):
     """Test run_web_command warns about memory tool requiring agent configuration."""
 
