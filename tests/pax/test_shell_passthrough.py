@@ -34,6 +34,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import CommandResult, LocalWorkspaceBackend, WorkspaceCommand
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import chat
+from pydantic_ai_pax.cli.bang_lines import BangLine
 from pydantic_ai_pax.cli.shell_passthrough import (
     _ctrl_c_ignored,  # pyright: ignore[reportPrivateUsage]
     _ShellOutput,  # pyright: ignore[reportPrivateUsage]
@@ -613,6 +614,29 @@ def test_output_limit_counts_characters_and_marks_truncation_once(monkeypatch: p
     assert output.stderr.getvalue() == 'err'
     # All of it shows, with one line where the model's copy of stdout ends.
     assert console_output.getvalue() == 'été\n[stdout past 3 characters is shown, not sent to the model]\n!moreerr'
+
+
+def test_a_cut_right_after_a_newline_adds_no_blank_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai_pax.cli.shell_passthrough._MAX_OUTPUT_CHARS', 3)
+    console_output = io.StringIO()
+    output = _ShellOutput(console=Console(file=console_output))
+    output.pipe_data_received(1, b'ab\n')
+    output.pipe_data_received(1, b'cd\n')
+    assert console_output.getvalue() == 'ab\n[stdout past 3 characters is shown, not sent to the model]\ncd\n'
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+async def test_a_line_that_ran_out_of_the_transcript_with_no_output_names_only_its_command() -> None:
+    console_output = io.StringIO()
+    line = BangLine(':', time.monotonic(), echo=False)
+    parts = await run_shell_command(
+        ':', console=Console(file=console_output), interrupts=Interrupts(), cwd=Path.cwd(), line=line
+    )
+    assert _split_parts(parts).content == 'Exit code 0\n\nstdout:\n\n\nstderr:\n'
+    assert console_output.getvalue().startswith(
+        '$ :\nRan during the turn; command and output saved for the next prompt\n'
+        'Exit status included; stdout and stderr cut at 100,000 characters each\nDone ('
+    )
 
 
 def test_decodes_split_and_invalid_utf8() -> None:
