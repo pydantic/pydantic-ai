@@ -1327,8 +1327,10 @@ async def test_duplicate_field_markers():
         datetime(2026, 10, 19, 12),
         datetime(2026, 10, 19, 12, tzinfo=UTC),
         '2026-10-19',
+        '20261019',
         '2026-10-19T12:00:00',
         '2026-10-19T12:00:00Z',
+        '2026-10-19T23:00:00-05:00',
     ],
 )
 async def test_request_settings_override_model_defaults(reference_date: date | str):
@@ -1387,7 +1389,7 @@ async def test_reference_date_survives_temporal_converter(reference_date: dateti
     assert body['reference_date'] == '2026-10-19'
 
 
-@pytest.mark.parametrize('reference_date', ['not-a-date', '2026-10-19T25:00:00'])
+@pytest.mark.parametrize('reference_date', ['not-a-date', '1760832000', '2026-10-19T25:00:00'])
 async def test_invalid_reference_date_string_is_refused_before_http(reference_date: str):
     captured = mock_model({})
     with pytest.raises(UserError, match='must be an ISO date'):

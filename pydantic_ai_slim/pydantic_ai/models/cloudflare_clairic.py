@@ -456,14 +456,11 @@ def _reference_date_text(reference_date: date | str) -> str:
     if isinstance(reference_date, date):
         return reference_date.isoformat()
     try:
-        return _date_adapter.validate_python(reference_date).isoformat()
-    except ValidationError:
-        try:
-            return _datetime_adapter.validate_python(reference_date).date().isoformat()
-        except ValidationError as e:
-            raise UserError(
-                f'`cloudflare_clairic_reference_date` must be an ISO date or datetime: {reference_date!r}.'
-            ) from e
+        return datetime.fromisoformat(reference_date).date().isoformat()
+    except ValueError as e:
+        raise UserError(
+            f'`cloudflare_clairic_reference_date` must be an ISO date or datetime: {reference_date!r}.'
+        ) from e
 
 
 def _request_body(
@@ -978,4 +975,3 @@ def _clairic_field(schema: dict[str, JsonValue], name: str) -> dict[str, JsonVal
 
 _schema_adapter = TypeAdapter(dict[str, JsonValue])
 _date_adapter = TypeAdapter(date)
-_datetime_adapter = TypeAdapter(datetime)
