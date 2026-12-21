@@ -143,8 +143,9 @@ catalog from a provider, a model ID and an optional display label, and its endpo
 settings are then edited in the new model's settings row, as the web flow does not open settings for
 it automatically. GitHub Copilot, OpenRouter, and compatible servers, which sign in or ask for an
 address first, are added from the terminal. **Remove a model** deletes one after asking, keeping the
-current model, the saved default, and the naming and decision models. Creating, editing, and renaming fallback chains stays in the
-terminal's `/model chains`, and duplicating a model is terminal-only for now. `/effort` typed in the composer opens a dialog with the active model's
+current model, the saved default, and the naming and decision models. Creating, editing, and
+renaming fallback chains stays in the terminal's `/model chains`, and duplicating a model is
+terminal-only for now. `/effort` typed in the composer opens a dialog with the active model's
 settings, effort among them, and `/fast` still sets the Codex speed.
 
 <!-- From #10457 -->

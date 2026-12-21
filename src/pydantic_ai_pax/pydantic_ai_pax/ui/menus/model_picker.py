@@ -14,6 +14,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES, request_overrides
 from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.profiles import is_pooled
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
@@ -190,7 +191,7 @@ def _delete_key(menu: Menu, item: MenuItem) -> MenuResult | None:
 
 
 def _duplicate_key(menu: Menu, item: MenuItem) -> MenuResult | None:
-    if item.disabled or not isinstance(item.value, str) or chain_name(item.value) is not None:
+    if item.disabled or not isinstance(item.value, str) or chain_name(item.value) is not None or is_pooled(item.value):
         return None
     return MenuResult(item=MenuItem(item.label, value=DuplicateModel(name=item.value)))
 
@@ -226,7 +227,8 @@ def _picker_details(item: MenuItem, *, chains: dict[str, list[str]], protected: 
             lines = [item.value, '', *chain_details(chains.get(chain)), '', 'Enter selects this chain.']
             lines += ['Ctrl+E changes its models, Ctrl+R renames it.', '', deletion]
             return '\n'.join(lines)
-        return f'{item.label}\n\nEnter selects this model\nfor the next prompt.\n\nCtrl+E opens /model settings.\nCtrl+R changes its display label.\nCtrl+Y copies its settings to a new model.\n\n{deletion}'
+        copy_hint = '' if is_pooled(item.value) else '\nCtrl+Y copies its settings to a new model.'
+        return f'{item.label}\n\nEnter selects this model\nfor the next prompt.\n\nCtrl+E opens /model settings.\nCtrl+R changes its display label.{copy_hint}\n\n{deletion}'
     if item.value is ModelPickerAction.NEW_CHAIN:
         return 'Create a fallback chain: models tried in order, each taking over when the one before it fails.'
     if item.value is ModelPickerAction.DECISION:
@@ -375,11 +377,21 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
     Cancelling the name prompt, or a name another session took first, creates nothing and
     leaves the source selected. Deletion protection never blocks copying a model.
     """
-    from pydantic_ai_pax.models.key_profiles import refuses_saved_key
     from pydantic_ai_pax.ui.menus.model_menu import edit_model_settings
 
     def problem(text: str) -> str | None:
-        return new_model_id_problem(context.store, text, validate=partial(context.validate, _MODEL))
+        if issue := new_model_id_problem(context.store, text, validate=partial(context.validate, _MODEL)):
+            return issue
+        if is_pooled(request.name) or is_pooled(text):
+            return (
+                f'Cannot duplicate {request.name!r} as {text!r}: duplicating cannot copy or create a pooled (@*) model.'
+            )
+        if text.partition(':')[0] != (prefix := request.name.partition(':')[0]):
+            return (
+                f"A copy keeps the source provider and account, so name it with the '{prefix}:' prefix. "
+                'To use another provider or account, add the model by hand.'
+            )
+        return None
 
     name = await TerminalDialogs(runners).text(
         title=f'Duplicate model - {request.name}',
@@ -398,7 +410,6 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
                 source=request.name,
                 name=name,
                 live_models=context.live_model_references(),
-                refuses_key=refuses_saved_key,
             )
         )
     except ValueError as exc:

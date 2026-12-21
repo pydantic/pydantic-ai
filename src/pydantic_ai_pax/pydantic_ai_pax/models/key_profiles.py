@@ -24,7 +24,7 @@ from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.config.credential_store import storage_summary
 from pydantic_ai_pax.models import COMPATIBLE, CONNECTIONS, DEPRECATED_CONNECTIONS, SignInCancelled, hosted
 from pydantic_ai_pax.models.connections import TokenConnection, load_connection, save_token_connection
-from pydantic_ai_pax.models.profiles import account, is_pooled, key_name, parse_model
+from pydantic_ai_pax.models.profiles import account, key_name, parse_model
 from pydantic_ai_pax.models.resolver import no_endpoint
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
@@ -224,20 +224,6 @@ def saved_key(name: str) -> str:
     if name not in keys:
         raise UserError(f'Saved API key {name} is missing. Restore it in /keys or reset api_key in /model settings.')
     return keys[name].get_secret_value()
-
-
-def refuses_saved_key(name: str) -> bool:
-    """Whether an `api_key` saved for `name` is refused when it resolves: pooled names keep per-account keys, and some providers take no key from settings."""
-    if is_pooled(name):
-        return True
-    try:
-        provider = parse_model(name).provider
-    except ValueError:
-        return False
-    try:
-        return not takes_key(provider)
-    except (ImportError, ValueError):
-        return True
 
 
 def takes_key(provider: str) -> bool:

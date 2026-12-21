@@ -4,7 +4,7 @@ import hashlib
 import os
 import re
 import sqlite3
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -379,13 +379,24 @@ class SettingsStore:
         source: str,
         name: str,
         live_models: Iterable[str],
-        refuses_key: Callable[[str], bool],
     ) -> None:
         """Copy `source`'s saved settings to `name`, carrying inherited connection bindings.
 
-        The copy inherits the source's saved settings verbatim, display label included,
-        so it opens as a renamed twin the user can relabel in its settings.
+        The copy keeps the source's provider and account exactly as written; only the model ID changes,
+        and a pooled (`@*`) model can neither be copied nor created by duplicating. The copy inherits the
+        source's saved settings verbatim, display label included, so it opens as a renamed twin the
+        user can relabel in its settings.
         """
+        if is_pooled(source) or is_pooled(name):
+            raise ValueError(
+                f'Cannot duplicate {source!r} as {name!r}: duplicating cannot copy or create a pooled '
+                '(@*) model. Nothing was changed.'
+            )
+        if name.partition(':')[0] != source.partition(':')[0]:
+            raise ValueError(
+                f'Cannot duplicate {source!r} as {name!r}: a copy keeps the source provider and account '
+                f'({source.partition(":")[0]!r}); add another provider or account by hand. Nothing was changed.'
+            )
         with self._connect() as connection:
             connection.execute('BEGIN IMMEDIATE')
             if _name_taken(connection, name):
@@ -402,10 +413,6 @@ class SettingsStore:
                         'Set explicit connection settings first. Nothing was changed.'
                     )
                 settings[key] = before[key]
-            if isinstance(settings.get('api_key'), str) and refuses_key(name):
-                raise ValueError(
-                    f'Cannot duplicate {source!r}: {name!r} takes no API key from /model settings. Nothing was changed.'
-                )
             dependents = _model_connections(connection, source=source, name=name, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             if settings:

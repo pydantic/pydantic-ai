@@ -32,9 +32,9 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import model_catalog
-from pydantic_ai_pax.models.key_profiles import refuses_saved_key
 from pydantic_ai_pax.models.model_catalog import catalog, genai_prices_models, runnable_providers
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm, model_settings_from_json
+from pydantic_ai_pax.models.resolver import _saved_base_url  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import model_menu
 from pydantic_ai_pax.ui.menus.field_menu import FieldMenu, Runners
@@ -53,6 +53,7 @@ from pydantic_ai_pax.ui.menus.model_picker import (
     EditDisplayLabel,
     EditModelSettings,
     ModelPickerAction,
+    _picker_details,  # pyright: ignore[reportPrivateUsage]
     build_model_picker,
     model_command,
     model_completions,
@@ -738,43 +739,78 @@ async def test_picker_settings_action_opens_the_editor(tmp_path: Path) -> None:
     assert context.store.model_settings('openai:source') == {'max_tokens': 128}
 
 
-def test_duplicate_refuses_to_pin_a_key_on_a_pooled_copy(tmp_path: Path) -> None:
+def test_duplicate_refuses_a_pooled_copy_and_keeps_the_plain_models_endpoint(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
-    context.store.add_model(name='openai:src', settings={'api_key': 'WORK'})
-    with pytest.raises(ValueError, match='takes no API key'):
-        context.store.duplicate_model(
-            source='openai:src', name='openai@*:copy', live_models=(), refuses_key=refuses_saved_key
-        )
-    assert 'openai@*:copy' not in context.store.models()
-    assert context.store.model_settings('openai@*:copy') == {}
+    store = context.store
+    store.add_model(name='openai:x', settings={'base_url': 'https://endpoint-a.example/v1'})
+    store.add_model(name='openai:other', settings={'base_url': 'https://endpoint-b.example/v1'})
+    with pytest.raises(ValueError, match='pooled'):
+        store.duplicate_model(source='openai:other', name='openai@*:x', live_models=())
+    store.add_model(name='openai@*:y', settings={'base_url': 'https://endpoint-b.example/v1'})
+    with pytest.raises(ValueError, match='pooled'):
+        store.duplicate_model(source='openai@*:y', name='openai@*:x', live_models=())
+    assert 'openai@*:x' not in store.models()
+    assert store.model_settings('openai@*:x') == {}
+    # Every pooled account still resolves the plain model's own endpoint.
+    assert _saved_base_url(store, 'openai@work:x') == 'https://endpoint-a.example/v1'
+    assert _saved_base_url(store, 'openai@side:x') == 'https://endpoint-a.example/v1'
 
 
-def test_duplicate_refuses_to_pin_a_key_on_a_provider_that_takes_none(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ('source_settings', 'name'),
+    [
+        ({'base_url': 'https://proxy.example/v1'}, 'claude-agent:sonnet'),
+        ({'api_key': 'WORK_KEY'}, 'openai-codex:gpt-6'),
+    ],
+)
+def test_duplicate_refuses_another_provider_and_saves_nothing(
+    tmp_path: Path, source_settings: dict[str, JsonValue], name: str
+) -> None:
     context, _ = make_context(tmp_path)
-    context.store.add_model(name='openai:src', settings={'api_key': 'WORK'})
-    with pytest.raises(ValueError, match='takes no API key'):
-        context.store.duplicate_model(
-            source='openai:src', name='github-copilot:copy', live_models=(), refuses_key=refuses_saved_key
-        )
-    assert 'github-copilot:copy' not in context.store.models()
-    assert context.store.model_settings('github-copilot:copy') == {}
+    context.store.add_model(name='openai:src', settings=source_settings)
+    with pytest.raises(ValueError, match='provider and account'):
+        context.store.duplicate_model(source='openai:src', name=name, live_models=())
+    assert name not in context.store.models()
+    assert context.store.model_settings(name) == {}
 
 
-def test_refuses_saved_key_fails_closed_when_the_provider_check_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken(provider: str) -> bool:
-        raise ImportError(provider)
-
-    monkeypatch.setattr('pydantic_ai_pax.models.key_profiles.takes_key', broken)
-    assert refuses_saved_key('openai:gpt')
-
-
-def test_duplicate_to_a_pooled_name_without_a_key_succeeds(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ('source', 'name'),
+    [
+        ('openai:src', 'openai@work:copy'),
+        ('openai:src', 'openai@default:copy'),
+        ('openai@work:src', 'openai:copy'),
+    ],
+)
+def test_duplicate_refuses_a_different_account(tmp_path: Path, source: str, name: str) -> None:
     context, _ = make_context(tmp_path)
-    context.store.add_model(name='openai:src', settings={'max_tokens': 64})
-    context.store.duplicate_model(
-        source='openai:src', name='openai@*:copy', live_models=(), refuses_key=refuses_saved_key
+    context.store.add_model(name=source, settings={'api_key': 'WORK_KEY'})
+    with pytest.raises(ValueError, match='provider and account'):
+        context.store.duplicate_model(source=source, name=name, live_models=())
+    assert name not in context.store.models()
+    assert context.store.model_settings(name) == {}
+
+
+async def test_duplicate_model_prompt_refuses_another_provider_prefix(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
+        choices=[],
+        texts=[typed('anthropic:copy')],
     )
-    assert context.store.model_settings('openai@*:copy') == {'max_tokens': 64}
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert "'openai:' prefix" in result
+    assert 'anthropic:copy' not in context.store.models()
+    assert context.store.model_settings('anthropic:copy') == {}
+
+
+def test_picker_preview_does_not_advertise_duplicate_on_a_pooled_row() -> None:
+    pooled = _picker_details(MenuItem('openai@*:deployment', value='openai@*:deployment'), chains={}, protected={})
+    assert 'Ctrl+Y' not in pooled
+    ordinary = _picker_details(MenuItem('openai:deployment', value='openai:deployment'), chains={}, protected={})
+    assert 'Ctrl+Y' in ordinary
 
 
 async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_path: Path) -> None:
@@ -843,14 +879,10 @@ async def test_duplicate_model_carries_inherited_connection_settings(tmp_path: P
     assert 'Duplicated openai@work:my-vllm as openai@work:my-vllm-2.' in result
     # base_url inherits from the plain row; api_key does not cross profiles.
     assert context.store.model_settings('openai@work:my-vllm-2') == {'base_url': 'https://vllm.internal/v1'}
-    # The default profile does inherit the plain row's api_key.
-    context.store.duplicate_model(
-        source='openai:my-vllm', name='openai@default:my-vllm-2', live_models=[], refuses_key=refuses_saved_key
-    )
-    assert context.store.model_settings('openai@default:my-vllm-2') == {
-        'base_url': 'https://vllm.internal/v1',
-        'api_key': 'WORK_KEY',
-    }
+    # The default profile is another account, so duplicating to it is refused.
+    with pytest.raises(ValueError, match='provider and account'):
+        context.store.duplicate_model(source='openai:my-vllm', name='openai@default:my-vllm-2', live_models=[])
+    assert context.store.model_settings('openai@default:my-vllm-2') == {}
 
 
 async def test_duplicate_model_refuses_a_destination_inheriting_a_different_endpoint(tmp_path: Path) -> None:
@@ -894,7 +926,6 @@ async def test_duplicate_model_name_taken_at_save_creates_nothing(
         source: str,
         name: str,
         live_models: Iterable[str] = (),
-        refuses_key: Callable[[str], bool] = lambda name: False,
     ) -> None:
         raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
 
@@ -930,7 +961,14 @@ def test_picker_duplicate_key_only_acts_on_ordinary_models(tmp_path: Path, monke
     context, _ = make_context(tmp_path)
     context.set_setting(['model', 'openai:deployment'])
     context.store.save_chain(name='best', models=['openai:deployment'])
-    for focus in ('openai:deployment', 'chain:best', ModelPickerAction.ADD, ModelPickerAction.NEW_CHAIN):
+    context.store.add_model(name='openai@*:deployment')
+    for focus in (
+        'openai:deployment',
+        'openai@*:deployment',
+        'chain:best',
+        ModelPickerAction.ADD,
+        ModelPickerAction.NEW_CHAIN,
+    ):
         pressed = iter(['ctrl-y', 'escape'])
         monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
         result = build_model_picker(context, focus=focus).run()
@@ -970,8 +1008,8 @@ def test_duplicate_model_store_refuses_a_taken_name_and_copies_settingless_model
     store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
     store.add_model(name='openai:taken')
     with pytest.raises(ValueError, match='already has a saved entry or settings'):
-        store.duplicate_model(source='openai:src', name='openai:taken', live_models=[], refuses_key=refuses_saved_key)
-    store.duplicate_model(source='openai:taken', name='openai:copy', live_models=[], refuses_key=refuses_saved_key)
+        store.duplicate_model(source='openai:src', name='openai:taken', live_models=[])
+    store.duplicate_model(source='openai:taken', name='openai:copy', live_models=[])
     assert 'openai:copy' in store.models()
     assert store.model_settings('openai:copy') == {}
 
@@ -997,9 +1035,7 @@ def test_duplicate_skips_unreadable_saved_chains_and_unparseable_live_models(tmp
     store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("INSERT INTO model_chains VALUES ('broken', 'not json')")
-    store.duplicate_model(
-        source='openai:src', name='openai:copy', live_models=['openai@Invalid:copy'], refuses_key=refuses_saved_key
-    )
+    store.duplicate_model(source='openai:src', name='openai:copy', live_models=['openai@Invalid:copy'])
     assert 'openai:copy' in store.models()
 
 
