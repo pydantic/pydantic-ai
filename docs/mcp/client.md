@@ -25,12 +25,20 @@ pip/uv-add "pydantic-ai-slim[mcp]"
     [sampling](#mcp-sampling) and [elicitation](#elicitation); see
     [how the server asks](#how-the-server-asks).
 
-    `MCPToolset` refreshes its cached tools, resources and prompts when the server sends a
-    `list_changed` notification. On that protocol a server can only send one while it handles a
-    request: a FastMCP server does it with `ctx.send_notification(ToolListChangedNotification())`
-    (`ctx.session.send_tool_list_changed()` sends nothing). A change the server makes between
-    requests doesn't reach the toolset, so for such servers set
-    [`cache_tools=False`][pydantic_ai.mcp.MCPToolset.cache_tools].
+    `MCPToolset` drops a cached list of tools, resources or prompts when its handler receives the
+    matching `list_changed` notification, but it never subscribes itself. On the 2026-07-28 protocol, a
+    server sends a [list change between requests](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#list-changed-notification)
+    only to a client that subscribed, so such a change can leave a cached list stale until the session
+    ends. To keep a list fresh, turn its caching off —
+    [`cache_tools=False`][pydantic_ai.mcp.MCPToolset.cache_tools],
+    [`cache_resources=False`][pydantic_ai.mcp.MCPToolset.cache_resources] or
+    [`cache_prompts=False`][pydantic_ai.mcp.MCPToolset.cache_prompts] — so the next listing asks the
+    server again. Each listing then costs a request, even when the server's catalog never changes. An
+    explicit `tools=` list skips tool discovery, so `cache_tools=False` doesn't make that fixed toolset
+    dynamic.
+
+    Concurrent `Agent.run_sync` threads must each get their own toolset, client and transport: a shared
+    toolset belongs to the event loop that opened it.
 
     FastMCP 4 is also built on [`httpx2`](https://httpx2.pydantic.dev/) rather than legacy HTTPX.
     `MCPToolset` hands the [`auth`](#http-authentication) and
