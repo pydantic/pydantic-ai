@@ -118,6 +118,9 @@ def test_display_label_ignores_a_non_string_saved_label(tmp_path: Path) -> None:
     context.store.add_model(name='openai:odd')
     context.store.save_model_settings('openai:odd', {'display_name': 42})
     assert display_label(context.store, 'openai:odd') == 'openai:odd'
+    source = ModelSettingsSource(context.store, 'openai:odd')
+    label_row = next(row for row in source.rows() if row.key == 'display_name')
+    assert source.current(label_row) == ''
     context.store.save_model_settings('openai:odd', {'display_name': ''})
     assert display_label(context.store, 'openai:odd') == 'openai:odd'
 
