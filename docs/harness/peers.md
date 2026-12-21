@@ -52,7 +52,7 @@ print(result.output)
 
 Static addresses are unique within an [InMemoryPeerNetwork][pydantic_ai_harness.peers.InMemoryPeerNetwork], and an agent with neither `address` nor `name` raises `UserError` when it is built. Pass `Peers(network, address='alice')` to pick a static address different from the agent's `name`.
 
-The model gets `list_peers(query='')` and `send_message(to, text, reply_to=None)`. The list shows other reachable sessions, including their handle, ID, status, `waiting_for`, `status_since`, `accepts_messages`, pending-message count, title, workspace, and branch. The optional query filters by handle, title, workspace, or branch; the list is capped at `max_listed` (default `30`). Send to a listed handle or ID. The send result says whether the message was delivered to a running peer, queued for a peer with no active run, or refused, and includes the message ID for accepted messages. `reply_to` can reference an earlier message ID; it does not wait for a reply.
+The model gets `list_peers(query='')` and `send_message(to, text, reply_to=None)` (exported as [PEER_TOOL_NAMES][pydantic_ai_harness.peers.PEER_TOOL_NAMES]). The list shows other reachable sessions, including their handle, ID, status, `waiting_for`, `status_since`, `accepts_messages`, pending-message count, title, workspace, and branch. The optional query filters by handle, title, workspace, or branch; the list is capped at `max_listed` (default `30`). Send to a listed handle or ID. The send result says whether the message was delivered to a running peer, queued for a peer with no active run, or refused, and includes the message ID for accepted messages. `reply_to` can reference an earlier message ID; it does not wait for a reply. `send_message` runs sequentially (`sequential=True`) so per-run send limits and duplicate checks remain deterministic if the model emits multiple tool calls in one response.
 
 `Peers` reads new messages before each model request and after a turn that would otherwise end the run:
 
@@ -67,7 +67,7 @@ With a sequential `InputGuardrail`, the guard checks the user prompt before queu
 
 ## One agent serving many conversations
 
-In a server where one `Agent` serves many users or conversations concurrently, do not bind a single static address at agent construction time. Pass a per-run `address` resolver (or a per-run endpoint factory `Callable[[RunContext[Deps]], PeerEndpoint]`) so each run gets its own scoped [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] on the shared [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork]:
+In a server where one `Agent` serves many users or conversations concurrently, do not bind a single static address at agent construction time. Pass a per-run `address` resolver so each run gets its own scoped [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] from the shared [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork]:
 
 ```python
 from pydantic_ai import Agent
@@ -84,11 +84,11 @@ assistant = Agent(
 
 Because dynamic addresses are only known per run, `Peers` does not pre-register them when the agent is built. Call `await network.register(addr, ...)` to make a conversation discoverable in `list_peers` and reachable via `send_message`, or call `await network.deliver(...)` to queue host-delivered messages directly to an unregistered address.
 
-For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart] items without adding peer tools or extra instructions. You can also expose a subset, such as `tools=['list_peers']` or `tools=['send_message']`.
+For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart] items without adding peer tools or extra instructions. You can also expose a subset of [PEER_TOOL_NAMES][pydantic_ai_harness.peers.PEER_TOOL_NAMES], such as `tools=['list_peers']` or `tools=['send_message']`.
 
 ## Multi-process and custom networks
 
-[SqlitePeerNetwork][pydantic_ai_harness.peers.SqlitePeerNetwork] connects multiple processes on one machine using SQLite WAL mode. Passing a static `Peers(network)` queues registration for the agent's address and flushes it on first network access (without overwriting metadata already set by `register()`); unlike `InMemoryPeerNetwork` (where duplicate static addresses raise at build time), multiple agents or restarted processes pointing at the same `SqlitePeerNetwork` static address share that address and inbox, and separate processes that want to be discoverable before their first run should call `await network.register(...)` on startup. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks and writable shared directories), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
+[SqlitePeerNetwork][pydantic_ai_harness.peers.SqlitePeerNetwork] connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks and writable shared directories), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
 
 ```python {test="skip - creates a file path chosen by the host"}
 from pydantic_ai import Agent
@@ -98,11 +98,13 @@ from pydantic_ai_harness.peers import SqlitePeerNetwork
 network = SqlitePeerNetwork('/path/to/private/peers.sqlite')
 alice = Agent('{{ anthropic:large }}', name='alice', capabilities=[Peers(network)])
 bob = Agent('{{ anthropic:large }}', name='bob', capabilities=[Peers(network)])
+# Call `await network.register('alice')` / `await network.register('bob')` on session startup,
+# and `await network.unregister(...)` on session shutdown.
 ```
 
 Both [InMemoryPeerNetwork][pydantic_ai_harness.peers.InMemoryPeerNetwork] and [SqlitePeerNetwork][pydantic_ai_harness.peers.SqlitePeerNetwork] share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata, status, and `accepts_messages` updates), `unregister(...)`, `deliver(...)`, `list_pending(...)`, and `clear_pending(...)`. Both also accept `allow_discover` and `allow_send` callbacks and `claim_ttl_seconds`.
 
-For multi-worker servers across machines (such as a Postgres-backed service) or other local transports (such as Unix sockets), implement [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork] and [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint]. You can pass a `PeerNetwork` with `address=`, a single bound `PeerEndpoint` directly (`Peers(endpoint)`), or a per-run factory `Callable[[RunContext[Deps]], PeerEndpoint]`. Custom `PeerNetwork` implementations manage their own peer registration (only the built-in `InMemoryPeerNetwork` and `SqlitePeerNetwork` auto-register static `Peers(network)` addresses):
+For multi-worker servers across machines (such as a Postgres-backed service) or other local transports (such as Unix sockets), implement [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork] and [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] and pass the network to `Peers(network, address=...)`. Custom `PeerNetwork` implementations manage their own peer registration (only `InMemoryPeerNetwork` auto-registers static `Peers(network)` addresses):
 
 - [`PeerNetwork.endpoint(address)`][pydantic_ai_harness.peers.PeerNetwork.endpoint] returns the [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] bound to `address`. One endpoint handles both sending and receiving for that address, so sender identity and inbox cannot be mismatched.
 - [`list_peers()`][pydantic_ai_harness.peers.PeerEndpoint.list_peers] returns other peers visible to this address as [PeerInfo][pydantic_ai_harness.peers.PeerInfo] objects.
@@ -115,7 +117,7 @@ Pass `max_received_per_request` on `Peers` to bound how many peer messages enter
 
 ### Deprecations and compatibility impact
 
-The older split types [PeerConnection][pydantic_ai_harness.peers.PeerConnection] and [PeerInbox][pydantic_ai_harness.peers.PeerInbox], along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in a future major release. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SqlitePeerNetwork` instead.
+The older split types [PeerConnection][pydantic_ai_harness.peers.PeerConnection], [PeerInbox][pydantic_ai_harness.peers.PeerInbox], and [LocalPeerInbox][pydantic_ai_harness.peers.LocalPeerInbox], along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in a future major release. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SqlitePeerNetwork` instead.
 
 **Compatibility impact (0.x):** `PeerNetwork` previously acted as a deprecated alias for `PeerConnection`. It now names the new `endpoint(address) -> PeerEndpoint` protocol. Code that still imported `PeerNetwork` expecting `PeerConnection` (`peers()` / `send()`) should import `PeerConnection` temporarily (deprecated) or migrate to the new `PeerNetwork` / `PeerEndpoint` protocols.
 
@@ -167,6 +169,8 @@ Unlike [Sub-agents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does
 ## API reference
 
 ::: pydantic_ai_harness.peers.Peers
+
+::: pydantic_ai_harness.peers.PEER_TOOL_NAMES
 
 ::: pydantic_ai_harness.peers.PeerNetwork
 

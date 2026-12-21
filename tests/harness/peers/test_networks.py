@@ -32,8 +32,9 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.peers import (
+    PEER_TOOL_NAMES,
     InMemoryPeerNetwork,
-    LocalPeerInbox,
+    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -311,7 +312,7 @@ class TestPeerNetworkConformance:
         assert d1.message_id != d2.message_id
         assert [m.text for m in await net.list_pending('acme:t1')] == ['first', 'second']
 
-    async def test_concurrent_multi_tenant_single_agent_and_endpoint_factory(self, kind: str, tmp_path: Path) -> None:
+    async def test_concurrent_multi_tenant_single_agent(self, kind: str, tmp_path: Path) -> None:
         @dataclass
         class TenantDeps:
             org_id: str
@@ -327,7 +328,6 @@ class TestPeerNetworkConformance:
         def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart('ok')])
 
-        # Both address= resolver AND direct endpoint factory work cleanly with concurrent tenants
         agent = Agent(
             FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
             name='shared_worker',
@@ -341,18 +341,6 @@ class TestPeerNetworkConformance:
         )
         assert _peer_texts(r_acme.all_messages()) == ['u1:ACME_SECRET']
         assert _peer_texts(r_beta.all_messages()) == ['u2:BETA_SECRET']
-
-        # Endpoint factory form: Peers(lambda ctx: net.endpoint(...))
-        await net.deliver(
-            sender=PeerSender(id='u3', handle='u3'), recipient='gamma:c9', text='FACTORY_MSG', idempotency_key='k3'
-        )
-        factory_agent = Agent(
-            FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
-            deps_type=TenantDeps,
-            capabilities=[Peers(lambda ctx: net.endpoint(f'{ctx.deps.org_id}:{ctx.conversation_id}'), tools=())],
-        )
-        r_gamma = await factory_agent.run('hi', deps=TenantDeps('gamma'), conversation_id='c9')
-        assert _peer_texts(r_gamma.all_messages()) == ['u3:FACTORY_MSG']
 
     async def test_receive_only_and_tool_subset_selection(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
@@ -761,32 +749,48 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     assert 'TOP_SECRET_BODY' not in str(batch_row[0])
     await ep.release('R1', claim_token=batch.claim_token)
 
-    # Resuming a suspended background response skips taking peer messages
-    from pydantic_ai.models import ModelRequestParameters
-    from pydantic_ai.models.test import TestModel
-    from pydantic_ai.usage import RunUsage
-
-    skip_net = InMemoryPeerNetwork()
-    await skip_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='wait', idempotency_key='k1')
-    skip_cap = Peers(skip_net, address='bob', tools=())
-    fake_ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='r-skip')
-    suspended_rc = ModelRequestContext(
-        model=TestModel(),
-        messages=[],
-        model_settings=None,
-        model_request_parameters=ModelRequestParameters(),
+    # Resuming a real suspended response does not inject peer messages into the continuation request;
+    # the message stays pending across an immediate end and is delivered once on the next non-suspended request.
+    bg_net = InMemoryPeerNetwork()
+    await bg_net.deliver(
+        sender=PeerSender(id='a', handle='a'), recipient='bob', text='while-paused', idempotency_key='k1'
     )
+    seen_texts_per_request: list[str] = []
 
-    def _always_true(_rc: ModelRequestContext) -> bool:
-        return True
+    def bg_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_texts_per_request.append(
+            '\n'.join(
+                str(p.content)
+                for m in messages
+                if isinstance(m, ModelRequest)
+                for p in m.parts
+                if isinstance(p, UserPromptPart)
+            )
+        )
+        return ModelResponse(parts=[TextPart(f'turn-{len(seen_texts_per_request)}')])
 
-    monkeypatch.setattr('pydantic_ai_harness.peers._capability.resumes_suspended_response', _always_true)
-    await skip_cap.before_model_request(fake_ctx, suspended_rc)
-    assert [m.text for m in await skip_net.list_pending('bob')] == ['wait']
+    bg_agent = Agent(
+        FunctionModel(bg_model, stream_function=_stream_fn(bg_model)),
+        name='bob',
+        capabilities=[Peers(bg_net, tools=())],
+    )
+    suspended_history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start')]),
+        ModelResponse(parts=[TextPart('partial')], provider_response_id='bg-job-1', state='suspended'),
+    ]
+    resumed = await bg_agent.run(message_history=suspended_history)
+    assert 'while-paused' not in seen_texts_per_request[0]
+    assert _peer_texts(resumed.all_messages()) == []
+    assert [m.text for m in await bg_net.list_pending('bob')] == ['while-paused']
+
+    next_run = await bg_agent.run('follow-up')
+    assert _peer_texts(next_run.all_messages()) == ['a:while-paused']
+    assert await bg_net.list_pending('bob') == []
 
 
 async def test_peers_validation_errors(tmp_path: Path) -> None:
     sqlite_net = SqlitePeerNetwork(tmp_path / 'p.sqlite')
+    assert Peers(sqlite_net).tools == PEER_TOOL_NAMES
     with pytest.raises(UserError, match='`max_received_per_request` must be positive'):
         Peers(sqlite_net, max_received_per_request=0)
     with pytest.raises(UserError, match='`tools` must be a sequence of tool names'):
@@ -795,11 +799,11 @@ async def test_peers_validation_errors(tmp_path: Path) -> None:
         Peers(sqlite_net, tools='list_peers')
     with pytest.raises(UserError, match='Unknown peer tool'):
         Peers(sqlite_net, tools=['unknown_tool'])
+    with pytest.warns(HarnessDeprecationWarning, match='LocalPeerInbox'):
+        legacy_inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
     with pytest.raises(UserError, match='`inbox=` cannot be passed with a `PeerNetwork`'):
-        Peers(sqlite_net, inbox=LocalPeerInbox())  # type: ignore[call-overload]
+        Peers(sqlite_net, inbox=legacy_inbox)  # type: ignore[call-overload]
     assert Peers(sqlite_net, defer_loading=True).defer_loading is True
-    with pytest.raises(UserError, match='endpoint factory already resolves'):
-        Peers(lambda ctx: sqlite_net.endpoint('a'), address='a')  # type: ignore[call-overload]
     with pytest.raises(UserError, match='resolver returned an empty address'):
         agent = Agent(
             FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
@@ -884,6 +888,10 @@ async def test_ambiguous_handle_triggers_model_retry() -> None:
         async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
             pass
 
+    class _AmbiguousNet:
+        def endpoint(self, address: str) -> PeerEndpoint:
+            return _AmbiguousEndpoint()
+
     calls = {'n': 0}
 
     def ambig_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -892,13 +900,10 @@ async def test_ambiguous_handle_triggers_model_retry() -> None:
             return ModelResponse(parts=[ToolCallPart('send_message', {'to': 'dup', 'text': 'hi'}, tool_call_id='tc1')])
         return ModelResponse(parts=[TextPart('handled')])
 
-    def _ambig_ep(ctx: RunContext[None]) -> PeerEndpoint:
-        return _AmbiguousEndpoint()
-
     ambig_agent = Agent(
         FunctionModel(ambig_model, stream_function=_stream_fn(ambig_model)),
-        deps_type=type(None),
-        capabilities=[Peers(_ambig_ep)],
+        name='sender',
+        capabilities=[Peers(_AmbiguousNet())],
     )
     res = await ambig_agent.run('send')
     assert any(
@@ -910,7 +915,7 @@ async def test_ambiguous_handle_triggers_model_retry() -> None:
     )
 
 
-async def test_tokenless_endpoint_direct_endpoint_and_unregister_reuse() -> None:
+async def test_tokenless_endpoint_and_unregister_reuse() -> None:
     # Tokenless custom PeerEndpoint (claim_token=None) still tracks read lifecycle and releases on run end
     released: list[tuple[str, str | None]] = []
     take_keys: list[str] = []
@@ -938,39 +943,21 @@ async def test_tokenless_endpoint_direct_endpoint_and_unregister_reuse() -> None
         async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
             released.append((run_id, claim_token))
 
-    def _tokenless_ep(ctx: RunContext[None]) -> PeerEndpoint:
-        return _TokenlessEndpoint()
+    class _TokenlessNet:
+        def endpoint(self, address: str) -> PeerEndpoint:
+            return _TokenlessEndpoint()
 
     tokenless_agent = Agent(
         FunctionModel(
             lambda m, i: ModelResponse(parts=[TextPart('ok')]),
             stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
         ),
-        deps_type=type(None),
-        capabilities=[Peers(_tokenless_ep, tools=())],
+        name='worker',
+        capabilities=[Peers(_TokenlessNet(), tools=())],
     )
     await tokenless_agent.run('hi', run_id='run-tokenless')
     assert len(take_keys) == 2  # both before_model_request and after_node_run executed
     assert released == [('run-tokenless', None)]
-
-    # Passing a PeerEndpoint directly to Peers(endpoint) receives messages and rejects extra address/inbox args
-    direct_net = InMemoryPeerNetwork()
-    bob_ep = await direct_net.register('bob')
-    with pytest.raises(UserError, match='already bound to an address'):
-        Peers(bob_ep, address='bob')  # type: ignore[call-overload]
-    await direct_net.deliver(
-        sender=PeerSender(id='a', handle='a'), recipient='bob', text='direct-ep', idempotency_key='k1'
-    )
-    direct_agent = Agent(
-        FunctionModel(
-            lambda m, i: ModelResponse(parts=[TextPart('ok')]),
-            stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        ),
-        capabilities=[Peers(bob_ep, tools=())],
-    )
-    direct_res = await direct_agent.run('hi')
-    assert _peer_texts(direct_res.all_messages()) == ['a:direct-ep']
-    assert await direct_net.list_pending('bob') == []
 
     # Unregistering an address on InMemoryPeerNetwork allows a new Agent instance to reuse it
     reuse_net = InMemoryPeerNetwork()
@@ -995,12 +982,14 @@ async def test_tokenless_endpoint_direct_endpoint_and_unregister_reuse() -> None
     assert _peer_texts(reuse_res.all_messages()) == ['a:after-unreg']
 
 
-async def test_sqlite_static_auto_registration_custom_network_dispatch_and_bounded_dedup(tmp_path: Path) -> None:
-    # Two agents built with Peers(SqlitePeerNetwork(...)) without manual register() discover and message each other
-    db = tmp_path / 'auto.sqlite'
+async def test_sqlite_explicit_registration_custom_network_dispatch_and_bounded_dedup(tmp_path: Path) -> None:
+    # SqlitePeerNetwork uses explicit register()/unregister() so departed processes do not stay discoverable
+    db = tmp_path / 'explicit.sqlite'
     net = SqlitePeerNetwork(db)
-    # Pre-deliver to bob before Agent('bob') is built to cover upgrading an unregistered mailbox row
+    # Pre-deliver to bob before register() to cover upgrading an unregistered mailbox row
     await net.deliver(sender=PeerSender(id='host', handle='host'), recipient='bob', text='early', idempotency_key='k0')
+    await net.register('alice')
+    await net.register('bob')
 
     alice_calls = {'n': 0}
 
@@ -1027,40 +1016,6 @@ async def test_sqlite_static_auto_registration_custom_network_dispatch_and_bound
         name='bob',
         capabilities=[Peers(net)],
     )
-    # Re-building an agent for an already-registered static address preserves host metadata
-    await net.update('alice', title='Keep title')
-    Agent(FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])), name='alice', capabilities=[Peers(net)])
-    assert (await net.endpoint('bob').list_peers())[0].title == 'Keep title'
-
-    # Static registration queued before explicit register() lets explicit register() apply its metadata
-    explicit_net = SqlitePeerNetwork(tmp_path / 'explicit.sqlite')
-    Agent(
-        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        name='quiet-peer',
-        capabilities=[Peers(explicit_net)],
-    )
-    await explicit_net.register('quiet-peer', title='Explicit', accepts_messages=False)
-    await explicit_net.register('observer')
-    seen = await explicit_net.endpoint('observer').list_peers()
-    assert [(p.id, p.title, p.accepts_messages) for p in seen] == [('quiet-peer', 'Explicit', False)]
-
-    # Static registration failure is isolated per address: a conflicting queued address does not block later addresses
-    await net.register('other-id', handle='taken-handle')
-    Agent(
-        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        name='taken-handle',
-        capabilities=[Peers(net)],
-    )
-    Agent(
-        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        name='after-conflict',
-        capabilities=[Peers(net)],
-    )
-    # Unrelated peer's call succeeds and registers `after-conflict` while keeping `taken-handle` queued for itself
-    assert any(p.id == 'after-conflict' for p in await net.endpoint('alice').list_peers())
-    with pytest.raises(UserError, match='already in use'):
-        await net.list_pending('taken-handle')
-
     await alice.run('find and message bob')
     bob_res = await bob.run('check')
     assert _peer_texts(bob_res.all_messages()) == ['host:early', 'alice:hello-sqlite']
@@ -1149,10 +1104,20 @@ async def test_sqlite_static_auto_registration_custom_network_dispatch_and_bound
         assert pruned_old.status == 'queued'
         assert await bounded.clear_pending('reg-tenant') == 1
 
-        # Reclaiming an idle unregistered mailbox advances the fencing epoch so an old token cannot release a new claim
+        # Reclaiming an idle unregistered mailbox preserves dedup history and advances the fencing epoch
+        await bounded.deliver(
+            sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text='once', idempotency_key='eph-1'
+        )
         ep_eph = bounded.endpoint('ephemeral')
         b_old = await ep_eph.take('same-run', read_key='1')
+        assert [m.text for m in b_old.messages] == ['once']
+        await ep_eph.acknowledge('same-run', [m.id for m in b_old.messages], claim_token=b_old.claim_token)
         await ep_eph.release('same-run', claim_token=b_old.claim_token)
+        dup_after_prune = await bounded.deliver(
+            sender=PeerSender(id='s', handle='s'), recipient='ephemeral', text='once', idempotency_key='eph-1'
+        )
+        assert dup_after_prune.status == 'delivered'
+        assert await bounded.list_pending('ephemeral') == []
         b_new = await ep_eph.take('same-run', read_key='1')
         assert b_new.claim_token != b_old.claim_token
         await ep_eph.release('same-run', claim_token=b_old.claim_token)

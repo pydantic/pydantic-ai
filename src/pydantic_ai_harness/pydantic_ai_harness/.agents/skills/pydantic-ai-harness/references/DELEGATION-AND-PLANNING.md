@@ -383,11 +383,12 @@ it would sit beside the one `SubAgents` added. It's exported so you can recogniz
 ## Peers
 
 Use `Peers` for independently run sessions, not delegated child runs. Pass a shared `PeerNetwork`:
-`InMemoryPeerNetwork` for one process, `SqlitePeerNetwork(path)` for multiple processes on one machine,
-or a custom `PeerNetwork` (such as Postgres) for multi-worker servers. `Peers(network)` uses `address`
-or the agent's `name`; for one `Agent` serving many conversations or tenants concurrently, pass a
-per-run resolver `address=lambda ctx: ...` or a per-run endpoint factory `Peers(lambda ctx: ...)`. Pass
-`tools=()` for receive-only agents (or `tools=['list_peers']` / `tools=['send_message']` for a subset).
+`InMemoryPeerNetwork` for one process, `SqlitePeerNetwork(path)` for multiple processes on one machine
+(call `register()`/`unregister()` on session startup/shutdown), or a custom `PeerNetwork` (such as
+Postgres) for multi-worker servers. `Peers(network)` uses `address` or the agent's `name`; for one
+`Agent` serving many conversations or tenants concurrently, pass a per-run resolver
+`address=lambda ctx: ...`. Pass `tools=()` for receive-only agents (or a subset of `PEER_TOOL_NAMES`:
+`'list_peers'`, `'send_message'`).
 
 ```python
 from pydantic_ai import Agent
@@ -400,9 +401,9 @@ reviewer = Agent('test', name='reviewer', capabilities=[Peers(network)])
 author = Agent('test', name='author', capabilities=[Peers(network)])
 ```
 
-- Tools (when `tools=None`, the default): `list_peers(query='')` lists other sessions, filtering
+- Tools (default `tools=PEER_TOOL_NAMES`): `list_peers(query='')` lists other sessions, filtering
   handle, title, workspace, or branch; `send_message(to, text, reply_to=None)` addresses a listed
-  handle or ID.
+  handle or ID and runs sequentially (`sequential=True`) to keep per-run send limits deterministic.
 - `Peers` defaults: `max_messages_per_run=10` (outbound sends), `max_message_bytes=16384` UTF-8 bytes,
   `max_listed=30`, `max_received_per_request=None`. Network defaults: `max_pending=50`,
   `max_message_bytes=16384`, `SqlitePeerNetwork(claim_ttl_seconds=300.0)`.
@@ -423,7 +424,7 @@ author = Agent('test', name='author', capabilities=[Peers(network)])
   not by parsing displayed text. A host delivering peer messages itself sends each as its own part.
   If peers can reach the agent, require approval for tools with side effects: a peer message can
   steer the run into any unapproved tool.
-- Deprecated (removed in a future major release): `PeerConnection`, `PeerInbox`,
+- Deprecated (removed in a future major release): `PeerConnection`, `PeerInbox`, `LocalPeerInbox`,
   `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`.
 
 ## DynamicWorkflow

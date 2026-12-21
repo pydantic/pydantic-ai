@@ -12,14 +12,22 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
-    LocalPeerInbox,
+    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
     Peers,
 )
 
 
 async def test_legacy_join_and_connection_inbox_emit_deprecation_warnings() -> None:
     network = InMemoryPeerNetwork()
-    inbox = LocalPeerInbox()
+
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            '`LocalPeerInbox` is deprecated; use `InMemoryPeerNetwork` or `SqlitePeerNetwork` instead. '
+            'It will be removed in a future major release.'
+        ),
+    ):
+        inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
 
     with pytest.warns(
         HarnessDeprecationWarning,
@@ -34,7 +42,7 @@ async def test_legacy_join_and_connection_inbox_emit_deprecation_warnings() -> N
         HarnessDeprecationWarning,
         match=re.escape(
             'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; pass a `PeerNetwork` '
-            'implementing `endpoint(address) -> PeerEndpoint` (or an endpoint factory) instead. '
+            'implementing `endpoint(address) -> PeerEndpoint` instead. '
             'It will be removed in a future major release.'
         ),
     ):
@@ -58,6 +66,9 @@ async def test_deprecated_handle_and_inbox_kwargs_on_network_warn() -> None:
         cap = Peers(network, handle='alice')  # pyright: ignore[reportDeprecated]
     assert cap.address == 'alice'
 
+    with pytest.warns(HarnessDeprecationWarning, match='LocalPeerInbox'):
+        inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
+
     with pytest.warns(
         HarnessDeprecationWarning,
         match=re.escape(
@@ -65,7 +76,7 @@ async def test_deprecated_handle_and_inbox_kwargs_on_network_warn() -> None:
             '(such as `SqlitePeerNetwork`) directly. It will be removed in a future major release.'
         ),
     ):
-        Peers(network, inbox=LocalPeerInbox())  # pyright: ignore[reportDeprecated]
+        Peers(network, inbox=inbox)  # pyright: ignore[reportDeprecated]
 
     with pytest.raises(UserError, match='not both'):
         Peers(network, address='a', handle='b')  # pyright: ignore[reportDeprecated]

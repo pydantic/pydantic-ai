@@ -252,23 +252,6 @@ class SqlitePeerNetwork:
         self._max_message_bytes = max_message_bytes
         self._initialized = False
         self._init_lock = threading.Lock()
-        self._pending_static: dict[str, None] = {}
-
-    def _queue_static_registration(self, address: str) -> None:
-        """Record a static agent address without doing blocking I/O; flushed on first worker-thread DB open."""
-        with self._init_lock:
-            self._pending_static[address] = None
-
-    def _flush_pending_static(self, conn: sqlite3.Connection, *, target_address: str | None = None) -> None:
-        with self._init_lock:
-            for address in list(self._pending_static):
-                try:
-                    self._register_static_conn(conn, address)
-                except UserError:
-                    if address == target_address:
-                        raise
-                    continue
-                del self._pending_static[address]
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -287,19 +270,18 @@ class SqlitePeerNetwork:
             self._initialized = True
 
     @contextmanager
-    def _open_conn(self, *, target_address: str | None = None) -> Generator[sqlite3.Connection]:
+    def _open_conn(self) -> Generator[sqlite3.Connection]:
         self._ensure_initialized()
         _verify_private_file(self._path)
         conn = _connect(self._path, init_wal=False)
         try:
-            self._flush_pending_static(conn, target_address=target_address)
             yield conn
         finally:
             conn.close()
 
     @contextmanager
-    def _transaction(self, *, target_address: str | None = None) -> Generator[sqlite3.Connection]:
-        with self._open_conn(target_address=target_address) as conn:
+    def _transaction(self) -> Generator[sqlite3.Connection]:
+        with self._open_conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
                 yield conn
@@ -315,39 +297,6 @@ class SqlitePeerNetwork:
     def endpoint(self, address: str) -> PeerEndpoint:
         """Return a `PeerEndpoint` bound to `address`. Pure and non-blocking."""
         return _SqliteEndpoint(network=self, address=address)
-
-    @staticmethod
-    def _register_static_conn(conn: sqlite3.Connection, address: str) -> None:
-        """Idempotently register a static `Peers(sqlite_network)` agent address without clobbering host metadata."""
-        conn.execute('BEGIN IMMEDIATE')
-        try:
-            existing = conn.execute(
-                'SELECT registered FROM peer_addresses WHERE address = ?',
-                (address,),
-            ).fetchone()
-            if existing is not None and int(existing['registered']):
-                conn.execute('COMMIT')
-                return
-            conflict = conn.execute(
-                'SELECT address FROM peer_addresses WHERE handle = ? AND registered = 1 AND address != ?',
-                (address, address),
-            ).fetchone()
-            if conflict is not None:
-                raise UserError(f'Peer handle {address!r} is already in use.')
-            if existing is not None:
-                conn.execute(
-                    'UPDATE peer_addresses SET handle = ?, registered = 1, accepting = 1 WHERE address = ?',
-                    (address, address),
-                )
-            else:
-                conn.execute(
-                    'INSERT INTO peer_addresses (address, handle, registered, accepting) VALUES (?, ?, 1, 1)',
-                    (address, address),
-                )
-            conn.execute('COMMIT')
-        except BaseException:
-            conn.execute('ROLLBACK')
-            raise
 
     async def register(
         self,
@@ -390,11 +339,8 @@ class SqlitePeerNetwork:
         status_since: datetime | None,
         accepting: bool,
     ) -> None:
-        # Discard any queued static auto-registration for `address` so explicit metadata performs the first write.
-        with self._init_lock:
-            self._pending_static.pop(address, None)
         status_since_iso = None if status_since is None else status_since.isoformat()
-        with self._transaction(target_address=address) as conn:
+        with self._transaction() as conn:
             existing = conn.execute(
                 'SELECT registered FROM peer_addresses WHERE address = ?',
                 (address,),
@@ -486,7 +432,7 @@ class SqlitePeerNetwork:
         status_since: datetime | None | _UnsetType,
         accepting: bool | _UnsetType,
     ) -> None:
-        with self._transaction(target_address=address) as conn:
+        with self._transaction() as conn:
             row = conn.execute(
                 'SELECT * FROM peer_addresses WHERE address = ? AND registered = 1',
                 (address,),
@@ -532,9 +478,7 @@ class SqlitePeerNetwork:
         await run_sync(self._unregister_sync, address)
 
     def _unregister_sync(self, address: str) -> None:
-        with self._init_lock:
-            self._pending_static.pop(address, None)
-        with self._transaction(target_address=address) as conn:
+        with self._transaction() as conn:
             conn.execute(
                 """
                 UPDATE peer_addresses
@@ -554,7 +498,7 @@ class SqlitePeerNetwork:
         return await run_sync(self._pending_sync, address)
 
     def _pending_sync(self, address: str) -> list[PeerMessage]:
-        with self._open_conn(target_address=address) as conn:
+        with self._open_conn() as conn:
             rows = conn.execute(
                 'SELECT * FROM peer_messages WHERE recipient = ? AND acked_at IS NULL ORDER BY seq ASC',
                 (address,),
@@ -582,7 +526,7 @@ class SqlitePeerNetwork:
 
     def _clear_sync(self, address: str) -> int:
         now = datetime.now(UTC).isoformat()
-        with self._transaction(target_address=address) as conn:
+        with self._transaction() as conn:
             cur = conn.execute(
                 """
                 UPDATE peer_messages
@@ -621,7 +565,7 @@ class SqlitePeerNetwork:
     ) -> PeerDelivery:
         msg_id = _message_id(sender.id, key)
         sent_at = datetime.now(UTC).isoformat()
-        with self._transaction(target_address=recipient) as conn:
+        with self._transaction() as conn:
             conn.execute(
                 'INSERT OR IGNORE INTO peer_addresses (address, handle, registered) VALUES (?, ?, 0)',
                 (recipient, recipient),
@@ -691,7 +635,7 @@ class SqlitePeerNetwork:
         return PeerDelivery(message_id=msg_id, status=status, pending=pending_count + 1)
 
     def _list_peers_sync(self, address: str) -> list[PeerInfo]:
-        with self._open_conn(target_address=address) as conn:
+        with self._open_conn() as conn:
             rows = conn.execute(
                 """
                 SELECT a.address, a.handle, a.title, a.workspace, a.branch, a.status,
@@ -744,7 +688,7 @@ class SqlitePeerNetwork:
                 reason='not authorized to message this peer',
                 pending=0,
             )
-        with self._transaction(target_address=sender_address) as conn:
+        with self._transaction() as conn:
             target = conn.execute(
                 'SELECT address FROM peer_addresses WHERE address = ? AND registered = 1',
                 (recipient,),
@@ -811,7 +755,7 @@ class SqlitePeerNetwork:
         return f'{run_id}:{epoch}'
 
     def _take_sync(self, address: str, run_id: str, read_key: str, limit: int | None) -> PeerMessageBatch:
-        with self._transaction(target_address=address) as conn:
+        with self._transaction() as conn:
             # Sample the claim timestamp AFTER acquiring the write lock so lock contention never pre-ages the TTL.
             now = _wall_time()
             token = self._acquire_claim_locked(conn, address, run_id, now)
@@ -880,7 +824,7 @@ class SqlitePeerNetwork:
     def _acknowledge_sync(self, address: str, run_id: str, message_ids: list[str], claim_token: str | None) -> None:
         if not message_ids:
             return
-        with self._transaction(target_address=address) as conn:
+        with self._transaction() as conn:
             state = conn.execute(
                 'SELECT owner_run_id, owner_epoch FROM peer_addresses WHERE address = ?',
                 (address,),
@@ -899,7 +843,7 @@ class SqlitePeerNetwork:
             self._prune_acked_locked(conn, address)
 
     def _release_sync(self, address: str, run_id: str, claim_token: str | None) -> None:
-        with self._transaction(target_address=address) as conn:
+        with self._transaction() as conn:
             state = conn.execute(
                 'SELECT owner_run_id, owner_epoch FROM peer_addresses WHERE address = ?',
                 (address,),

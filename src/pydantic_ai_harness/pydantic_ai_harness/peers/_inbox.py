@@ -10,8 +10,10 @@ from pathlib import Path
 from anyio import Lock
 from anyio.to_thread import run_sync
 from pydantic import TypeAdapter
+from typing_extensions import deprecated
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
@@ -32,16 +34,8 @@ class _SavedInbox:
 _SAVED = TypeAdapter(_SavedInbox)
 
 
-class LocalPeerInbox(PeerInbox):  # pyright: ignore[reportDeprecated]
-    """Incoming peer messages, in memory or in an atomically replaced JSON file.
-
-    Bind one inbox to one recipient. The application supplies a path scoped to that recipient;
-    its directory is private to the user. An idle inbox never starts an agent run. It remembers the
-    IDs of its last `max_pending` acknowledged messages, so a retried send of one of them is not
-    delivered again. Once the inbox
-    is bound to `Peers`, leave `take`, `acknowledge` and `release` to it: a run ID the host claims
-    with `take` holds the inbox until it is released.
-    """
+class _LocalPeerInbox(PeerInbox):  # pyright: ignore[reportDeprecated]
+    """Internal mailbox store backing `InMemoryPeerNetwork` and the deprecated `LocalPeerInbox`."""
 
     accepting: bool
     """Whether new messages are accepted. Changing this flag does not discard pending messages."""
@@ -168,3 +162,27 @@ class LocalPeerInbox(PeerInbox):  # pyright: ignore[reportDeprecated]
             if self._reader == run_id:
                 self._reader = None
                 self._taken.clear()
+
+
+@deprecated(
+    '`LocalPeerInbox` is deprecated; use `InMemoryPeerNetwork` or `SqlitePeerNetwork` instead. '
+    'It will be removed in a future major release.',
+    category=HarnessDeprecationWarning,
+)
+class LocalPeerInbox(_LocalPeerInbox):
+    """Deprecated standalone peer inbox; use `InMemoryPeerNetwork` or `SqlitePeerNetwork` instead."""
+
+    def __init__(
+        self,
+        *,
+        path: Path | None = None,
+        max_pending: int = MAX_PENDING,
+        max_message_bytes: int = MAX_MESSAGE_BYTES,
+        accepting: bool = True,
+    ) -> None:
+        super().__init__(
+            path=path,
+            max_pending=max_pending,
+            max_message_bytes=max_message_bytes,
+            accepting=accepting,
+        )

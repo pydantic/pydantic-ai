@@ -208,6 +208,13 @@ async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_
         async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
             raise self._fail_with
 
+    class _AbandonedReleaseNetwork:
+        def __init__(self, fail_with: BaseException) -> None:
+            self._ep = _AbandonedReleaseEndpoint(fail_with)
+
+        def endpoint(self, address: str) -> _AbandonedReleaseEndpoint:
+            return self._ep
+
     def cancel_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise asyncio.CancelledError('orchestration yield')
 
@@ -217,7 +224,7 @@ async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_
         name='abandoned_agent',
         capabilities=[
             Peers(
-                lambda ctx: _AbandonedReleaseEndpoint(UserError('orchestration was abandoned')),  # type: ignore[arg-type]
+                _AbandonedReleaseNetwork(UserError('orchestration was abandoned')),  # type: ignore[arg-type]
                 tools=(),
             ),
             RecordingDurability(),
@@ -236,7 +243,7 @@ async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_
         capabilities=[
             _SuspendingDurability(),
             Peers(
-                lambda ctx: _AbandonedReleaseEndpoint(_FakeNondeterminismError('diverged')),  # type: ignore[arg-type]
+                _AbandonedReleaseNetwork(_FakeNondeterminismError('diverged')),  # type: ignore[arg-type]
                 tools=(),
             ),
         ],

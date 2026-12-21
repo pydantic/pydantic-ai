@@ -15,7 +15,10 @@ from typing_extensions import deprecated
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness._warn import HarnessDeprecationWarning
-from pydantic_ai_harness.peers._inbox import LocalPeerInbox
+from pydantic_ai_harness.peers._inbox import (
+    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
+    _LocalPeerInbox,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
@@ -47,7 +50,7 @@ def _message_id(sender_id: str, key: str) -> str:
 @dataclass
 class _Mailbox:
     info: PeerInfo
-    inbox: LocalPeerInbox
+    inbox: _LocalPeerInbox
     registered: bool = True
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     owner_run_id: str | None = None
@@ -55,7 +58,6 @@ class _Mailbox:
     claimed_at: float | None = None
     taken_by: dict[str, str] = field(default_factory=dict[str, str])
     batches: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict[tuple[str, str], tuple[str, ...]])
-    acked_ids: dict[str, None] = field(default_factory=dict[str, None])
 
     def expected_token(self) -> str | None:
         if self.owner_run_id is None:
@@ -127,6 +129,7 @@ class InMemoryPeerNetwork:
             raise UserError('`claim_ttl_seconds` must be positive.')
         self._members: dict[str, _Mailbox] = {}
         self._by_handle: dict[str, str] = {}
+        self._acked_ids: dict[str, dict[str, None]] = {}
         self._next_epoch: int = 0
         self._allow_discover = allow_discover
         self._allow_send = allow_send
@@ -134,11 +137,12 @@ class InMemoryPeerNetwork:
         self._max_pending = max_pending
         self._max_message_bytes = max_message_bytes
 
-    def _record_acked(self, member: _Mailbox, message_id: str) -> None:
-        member.acked_ids[message_id] = None
+    def _record_acked(self, address: str, message_id: str) -> None:
+        bucket = self._acked_ids.setdefault(address, {})
+        bucket[message_id] = None
         limit = self._max_pending * 4
-        while len(member.acked_ids) > limit:
-            member.acked_ids.pop(next(iter(member.acked_ids)))
+        while len(bucket) > limit:
+            bucket.pop(next(iter(bucket)))
 
     @asynccontextmanager
     async def _lock_mailbox(self, address: str, *, create: bool) -> AsyncGenerator[_Mailbox | None]:
@@ -158,8 +162,8 @@ class InMemoryPeerNetwork:
         if not member.registered and member.owner_run_id is None and not pending:
             del self._members[address]
 
-    def _new_inbox(self, *, accepting: bool = True) -> LocalPeerInbox:
-        return LocalPeerInbox(
+    def _new_inbox(self, *, accepting: bool = True) -> _LocalPeerInbox:
+        return _LocalPeerInbox(
             max_pending=self._max_pending,
             max_message_bytes=self._max_message_bytes,
             accepting=accepting,
@@ -177,7 +181,7 @@ class InMemoryPeerNetwork:
         waiting_for: str = '',
         status_since: datetime | None = None,
         accepting: bool = True,
-        inbox: LocalPeerInbox | None = None,
+        inbox: _LocalPeerInbox | None = None,
     ) -> PeerEndpoint:
         resolved_handle = address if handle is None else handle
         existing = self._members.get(address)
@@ -310,7 +314,7 @@ class InMemoryPeerNetwork:
         self,
         *,
         handle: str,
-        inbox: LocalPeerInbox | None = None,
+        inbox: LocalPeerInbox | None = None,  # pyright: ignore[reportDeprecated]
         workspace: str = '',
         title: str = '',
     ) -> PeerConnection:  # pyright: ignore[reportDeprecated]
@@ -320,7 +324,7 @@ class InMemoryPeerNetwork:
         )
 
     def _join_internal(
-        self, *, handle: str, inbox: LocalPeerInbox | None = None, workspace: str = '', title: str = ''
+        self, *, handle: str, inbox: _LocalPeerInbox | None = None, workspace: str = '', title: str = ''
     ) -> PeerEndpoint:
         accepting = inbox is not None
         box_inbox = inbox if inbox is not None else self._new_inbox(accepting=accepting)
@@ -349,7 +353,7 @@ class InMemoryPeerNetwork:
             for msg in waiting:
                 await member.inbox.acknowledge(msg.id)
                 member.taken_by.pop(msg.id, None)
-                self._record_acked(member, msg.id)
+                self._record_acked(address, msg.id)
             await self._prune_mailbox_if_idle(address, member)
             return len(waiting)
 
@@ -382,11 +386,13 @@ class InMemoryPeerNetwork:
         async with self._lock_mailbox(recipient, create=create) as member:
             if member is None or (not create and not member.registered):
                 raise LookupError(f'No peer {recipient!r}.')
-            if message.id in member.acked_ids:
+            if message.id in self._acked_ids.get(recipient, ()):
+                pending_count = len(await member.inbox.pending())
+                await self._prune_mailbox_if_idle(recipient, member)
                 return PeerDelivery(
                     message_id=message.id,
                     status='delivered',
-                    pending=len(await member.inbox.pending()),
+                    pending=pending_count,
                 )
             delivery = await member.inbox.receive(message)
             if delivery.status != 'refused':
@@ -511,7 +517,7 @@ class InMemoryPeerNetwork:
             for mid in message_ids:
                 await member.inbox.acknowledge(mid)
                 member.taken_by.pop(mid, None)
-                self._record_acked(member, mid)
+                self._record_acked(address, mid)
 
     async def _release(self, address: str, run_id: str, *, claim_token: str | None = None) -> None:
         async with self._lock_mailbox(address, create=False) as member:

@@ -1879,8 +1879,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Peers'],
         durable_steps=DurableSteps(
             streams=True,
+            requests=(*('peers.take',) * 4, 'peers.send'),
             dbos=(
                 'capability__peers.take',
+                'capability__peers.acknowledge',
                 'capability__peers.list_peers',
                 'capability__peers.take',
                 'capability__peers.list_peers',
@@ -1891,6 +1893,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             temporal=(
                 'capability__peers__take',
+                'capability__peers__acknowledge',
                 'toolset__peers__call_tool',
                 'capability__peers__take',
                 'toolset__peers__call_tool',
@@ -1900,6 +1903,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             prefect=(
                 'Capability: peers.take',
+                'Capability: peers.acknowledge',
                 'Call Tool: list_peers',
                 'Capability: peers.take',
                 'Call Tool: send_message',
@@ -1909,6 +1913,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             aws_lambda=(
                 'capability__peers.take',
+                'capability__peers.acknowledge',
                 'function_toolset__peers.call_tool:list_peers',
                 'capability__peers.take',
                 'function_toolset__peers.call_tool:send_message',
@@ -1918,6 +1923,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             absurd=(
                 'capability__peers.take',
+                'capability__peers.acknowledge',
                 'function_toolset__peers.call_tool:list_peers',
                 'capability__peers.take',
                 'function_toolset__peers.call_tool:send_message',
@@ -1927,6 +1933,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
             pgtask=(
                 'capability__peers.take',
+                'capability__peers.acknowledge',
                 'function_toolset__peers.call_tool:list_peers',
                 'capability__peers.take',
                 'function_toolset__peers.call_tool:send_message',
