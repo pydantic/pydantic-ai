@@ -2060,18 +2060,14 @@ class TestFreehandEditableTranscript:
         assert res_quoted.output == 'accepted'
         assert 'Loaded edited transcript' in _note_texts(res_quoted.all_messages())[0]
 
-        # Message count cap rejects edits with too many messages.
+        # Message count cap rejects edits (including tiny empty-object arrays) before decoding JSON.
         step4 = 0
 
         def respond_too_many_msgs(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal step4
             step4 += 1
             if step4 == 1:
-                path = tmp_path / 'many_msgs.json'
-                payload = [
-                    {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': f'm{i}'}]} for i in range(6)
-                ]
-                path.write_text(json.dumps(payload), encoding='utf-8')
+                (tmp_path / 'many_msgs.json').write_text('[' + ','.join('{}' for _ in range(6)) + ']', encoding='utf-8')
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo many_msgs'})])
             return ModelResponse(parts=[TextPart('kept_msgs')])
 
@@ -2087,7 +2083,7 @@ class TestFreehandEditableTranscript:
         assert len(notes_msgs) == 1
         assert 'maximum message count' in notes_msgs[0]
 
-        # Part count cap rejects edits with too many total parts across messages.
+        # Part count cap rejects edits with too many total parts across messages (even with 1 part per message).
         step5 = 0
 
         def respond_too_many_parts(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -2117,14 +2113,14 @@ class TestFreehandEditableTranscript:
         assert len(notes_parts) == 1
         assert 'maximum part count' in notes_parts[0]
 
-        # Valid JSON that is not a message array fails Pydantic validation cleanly.
+        # Valid JSON that is not a message array, and stray closing brackets, fail Pydantic validation cleanly.
         step6 = 0
 
         def respond_non_list(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal step6
             step6 += 1
             if step6 == 1:
-                (tmp_path / 'non_list.json').write_text('{"not": "a list"}', encoding='utf-8')
+                (tmp_path / 'non_list.json').write_text(']', encoding='utf-8')
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo non_list'})])
             return ModelResponse(parts=[TextPart('kept_non_list')])
 

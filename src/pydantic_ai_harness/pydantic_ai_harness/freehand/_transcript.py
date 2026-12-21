@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import re
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -81,7 +80,9 @@ _KEY_EPOCH: Final = datetime(2000, 1, 1, tzinfo=UTC)
 _MESSAGE_ADAPTER: Final[TypeAdapter[ModelMessage]] = TypeAdapter(ModelMessage)
 _REQUEST_PART_ADAPTER: Final[TypeAdapter[ModelRequestPart]] = TypeAdapter(ModelRequestPart)
 _RESPONSE_PART_ADAPTER: Final[TypeAdapter[ModelResponsePart]] = TypeAdapter(ModelResponsePart)
-_JSON_TOKEN_RE: Final = re.compile(r'\\.|"|[\[\]{}]')
+_JSON_TOKEN_RE: Final = re.compile(r'\\.|"|[\[\]{},]')
+_CLOSE_ARRAY_RE: Final = re.compile(r'[ \t\r\n]*\]')
+_PARTS_STACK: Final = ['[', '{', '[']
 _MAX_EDITED_TRANSCRIPT_BYTES: Final = 16 * 1024 * 1024
 _MAX_EDITED_JSON_DEPTH: Final = 64
 _MAX_EDITED_MESSAGES: Final = 2_000
@@ -543,23 +544,50 @@ def _strip_response_part_metadata(part: ModelResponsePart) -> ModelResponsePart:
     return part
 
 
-def _exceeds_json_depth(raw: bytes, max_depth: int) -> bool:
-    """Return `True` if JSON array/object nesting in `raw` exceeds `max_depth`."""
+def _bounds_error(
+    depth: int,
+    message_commas: int,
+    part_count: int,
+    max_depth: int,
+    max_messages: int,
+    max_parts: int,
+) -> str | None:
+    if depth > max_depth:
+        return f'edited transcript JSON nesting exceeds maximum depth ({max_depth})'
+    if message_commas >= max_messages:
+        return f'edited transcript exceeds maximum message count (> {max_messages})'
+    if part_count > max_parts:
+        return f'edited transcript exceeds maximum part count (> {max_parts})'
+    return None
+
+
+def _check_json_bounds(raw: bytes, max_depth: int, max_messages: int, max_parts: int) -> str | None:
+    """Reject JSON exceeding nesting depth, message count, or part count before decoding."""
+    text = raw.decode('utf-8', errors='replace')
     in_string = False
-    depth = 0
-    for match in _JSON_TOKEN_RE.finditer(raw.decode('utf-8', errors='replace')):
+    stack: list[str] = []
+    message_commas = 0
+    part_count = 0
+    for match in _JSON_TOKEN_RE.finditer(text):
         token = match.group()
         if token == '"':
             in_string = not in_string
-        elif in_string:
             continue
-        elif token in ('[', '{'):
-            depth += 1
-            if depth > max_depth:
-                return True
-        else:
-            depth -= 1
-    return False
+        if in_string:
+            continue
+        if token in ('[', '{'):
+            stack.append(token)
+            part_count += stack == _PARTS_STACK and _CLOSE_ARRAY_RE.match(text, match.end()) is None
+        elif token == ',':
+            message_commas += stack == ['[']
+            part_count += stack == _PARTS_STACK
+        elif stack:
+            stack.pop()
+        if (
+            error := _bounds_error(len(stack), message_commas, part_count, max_depth, max_messages, max_parts)
+        ) is not None:
+            return error
+    return None
 
 
 def _project_message(message: ModelMessage) -> ModelMessage:
@@ -786,46 +814,14 @@ def _with_revert_note(messages: Sequence[ModelMessage], display_path: str, error
     return reverted
 
 
-def _raw_item_parts_len(item: Mapping[object, object]) -> int:
-    parts = item.get('parts')
-    return len(parts) if isinstance(parts, list) else 0  # pyright: ignore[reportUnknownArgumentType]
-
-
-def _check_raw_json_bounds(parsed: object, trusted_prefix: Sequence[ModelMessage]) -> str | None:
-    """Reject JSON message arrays exceeding message or part count caps before Pydantic model construction."""
-    if not isinstance(parsed, list):
-        return None
-    items: list[object] = parsed  # pyright: ignore[reportUnknownVariableType]
-    max_messages = max(_MAX_EDITED_MESSAGES, len(trusted_prefix))
-    if len(items) > max_messages:
-        return f'edited transcript exceeds maximum message count ({len(items)} > {max_messages})'
-    max_parts = max(_MAX_EDITED_PARTS, sum(len(message.parts) for message in trusted_prefix))
-    part_count = sum(
-        _raw_item_parts_len(item)  # pyright: ignore[reportUnknownArgumentType]
-        for item in items
-        if isinstance(item, Mapping)
-    )
-    if part_count > max_parts:
-        return f'edited transcript exceeds maximum part count ({part_count} > {max_parts})'
-    return None
-
-
 def _parse_edited_messages(
     raw: bytes,
     trusted_prefix: Sequence[ModelMessage],
 ) -> tuple[list[ModelMessage] | None, str | None, str | None]:
-    """Check JSON depth and message/part bounds before constructing `ModelMessage` objects."""
-    if _exceeds_json_depth(raw, _MAX_EDITED_JSON_DEPTH):
-        return (
-            None,
-            'invalid_structure',
-            f'edited transcript JSON nesting exceeds maximum depth ({_MAX_EDITED_JSON_DEPTH})',
-        )
-    try:
-        raw_parsed: object = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError) as error:
-        return None, 'validation_error', str(error)
-    if (bound_error := _check_raw_json_bounds(raw_parsed, trusted_prefix)) is not None:
+    """Check JSON depth and message/part bounds via a streaming scan before decoding `ModelMessage` objects."""
+    max_messages = max(_MAX_EDITED_MESSAGES, len(trusted_prefix))
+    max_parts = max(_MAX_EDITED_PARTS, sum(len(message.parts) for message in trusted_prefix))
+    if (bound_error := _check_json_bounds(raw, _MAX_EDITED_JSON_DEPTH, max_messages, max_parts)) is not None:
         return None, 'invalid_structure', bound_error
     try:
         return ModelMessagesTypeAdapter.validate_json(raw), None, None
