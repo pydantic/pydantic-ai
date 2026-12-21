@@ -805,8 +805,19 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert recorder.compactions == []
 
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
-    async def test_records_a_record_request_over_a_counted_token_limit_on_a_span(self, capfire: CaptureLogfire):
-        agent = Agent(_RecordCounted(Recorder()), capabilities=[InContextCompaction(), Summarize()])
+    @pytest.mark.parametrize(
+        ('count_fails', 'skipped', 'error_type'),
+        [
+            pytest.param(False, 'usage_limit', 'pydantic_ai.exceptions.UsageLimitExceeded', id='over-limit'),
+            pytest.param(True, 'summary_failed', 'pydantic_ai.exceptions.ModelAPIError', id='count-failed'),
+        ],
+    )
+    async def test_records_a_declined_counted_record_request_on_a_span(
+        self, capfire: CaptureLogfire, count_fails: bool, skipped: str, error_type: str
+    ):
+        agent = Agent(
+            _RecordCounted(Recorder(), count_fails=count_fails), capabilities=[InContextCompaction(), Summarize()]
+        )
         agent.instrument = InstrumentationSettings()
 
         await agent.run(
@@ -817,8 +828,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         )
 
         [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-        assert span['attributes']['compaction.skipped'] == 'usage_limit'
-        assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.UsageLimitExceeded'
+        assert span['attributes']['compaction.skipped'] == skipped
+        assert span['attributes']['error.type'] == error_type
 
     async def test_keeps_pinned_parts_after_the_summary(self):
         recorder = Recorder(record='<summary>s</summary>')
