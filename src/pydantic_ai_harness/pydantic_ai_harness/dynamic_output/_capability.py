@@ -390,13 +390,15 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
                 )
 
     async def _check_workspace(self, workspace: Workspace) -> None:
-        """Raise unless the workspace is local, writable, and grants `'operator'` authority to `directory`."""
-        if workspace.ref is None or workspace.ref.provider != 'local' or workspace.read_only:
+        """Raise unless the workspace is local, runs commands, and grants `'operator'` authority to `directory`."""
+        # Imported code can do anything a command can, so a workspace that refuses commands refuses it too.
+        if workspace.ref is None or workspace.ref.provider != 'local' or workspace.refuses_commands:
             raise UserError(
                 '`DynamicOutput` imports generated and hand-edited Python modules into the agent process, '
-                'so it only runs when the workspace is this machine and writable. Use a writable '
+                'so it only runs when the workspace is this machine and runs commands. Use a writable '
                 "`LocalWorkspaceBackend('.')` as the run's `workspace=` and in `active_output_type`, "
-                "or a `LocalWorkspace('.')` capability, not a sandbox or a read-only workspace."
+                "or a `LocalWorkspace('.')` capability, not a sandbox, a read-only workspace, or a "
+                '`PathPolicyWorkspace` with patterns.'
             )
         written = await self._absolute_directory()
         await self._check_operator_path(workspace, written, label='`directory`')

@@ -3,6 +3,7 @@
 from ._host import host_realpath
 from .authority import AuthorityWorkspace
 from .local import LocalWorkspaceBackend
+from .path_policy import PathPolicyWorkspace
 from .protocol import (
     CommandResult,
     FileEntry,
@@ -33,6 +34,7 @@ __all__ = (
     'CommandResult',
     'FileEntry',
     'LocalWorkspaceBackend',
+    'PathPolicyWorkspace',
     'ReadOnlyWorkspace',
     'WindowsWorkspaceBackend',
     'Workspace',

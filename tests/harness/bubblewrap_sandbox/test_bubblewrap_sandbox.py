@@ -29,6 +29,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
+    PathPolicyWorkspace,
     ReadOnlyWorkspace,
     Workspace,
     WorkspaceError,
@@ -700,6 +701,24 @@ async def test_read_only_inside_the_sandbox_still_refuses_commands(tmp_path: Pat
     assert await workspace.read_text('notes.txt') == 'hello'
     with pytest.raises(WorkspaceReadOnlyError):
         await workspace.write_text('notes.txt', 'changed')
+
+
+async def test_a_path_policy_goes_outside_the_sandbox(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    inner = Workspace(LocalWorkspaceBackend(tmp_path))
+    with pytest.raises(UserError, match='Put that wrapper outside the sandbox'):
+        BubblewrapWorkspace(PathPolicyWorkspace(inner, denied_patterns=('.env',)))
+
+    workspace = PathPolicyWorkspace(BubblewrapWorkspace(inner), denied_patterns=('.env',))
+    (tmp_path / '.env').write_text('TOKEN=1')
+    await workspace.write_text('notes.txt', 'hello')
+    assert await workspace.read_text('notes.txt') == 'hello'
+    assert [entry.name for entry in await workspace.list_dir('.')] == ['notes.txt']
+    with pytest.raises(PermissionError, match='denied by pattern'):
+        await workspace.read_text('.env')
+    with pytest.raises(PermissionError, match='runs no commands'):
+        await workspace.run(['true'])
+    # The file methods ran as sandboxed commands, under the policy.
+    assert tools.bwrap_calls
 
 
 async def test_bubblewrap_around_ssh_sandboxes_commands_on_the_remote_host(

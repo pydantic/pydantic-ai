@@ -58,6 +58,9 @@ from pydantic_ai.native_tools import AbstractNativeTool, ComputerTool
 from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import (
+    PathPolicyWorkspace,
+    Workspace,
+    WorkspaceBackend,
     WorkspaceError,
     WorkspaceRef,
     WorkspaceUnavailableError,
@@ -75,7 +78,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 
-from ...workspace_fakes import InMemoryProvider, ProviderBackend, WorkspaceCapability
+from ...workspace_fakes import InMemoryProvider, ProviderBackend, ProviderWorkspaces, WorkspaceCapability
 from .display_fakes import (
     FAKE_DISPLAY_SIZE,
     FAKE_SCREENSHOT,
@@ -962,6 +965,24 @@ The `computer` tool shows and controls this computer's screen.
         await Agent(FunctionModel(respond), capabilities=[provider.capability(read_only=True), ComputerUse()]).run(
             'Go.'
         )
+        assert sent == [([], [])]
+        assert provider.actions == []
+
+    async def test_a_workspace_that_refuses_commands_gets_no_computer_tool(self) -> None:
+        """A path policy refuses commands while it allows file changes, and the screen could open a terminal."""
+        sent: list[tuple[list[str], list[AbstractNativeTool]]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            params = info.model_request_parameters
+            sent.append(([tool.name for tool in params.function_tools], list(params.native_tools)))
+            return ModelResponse(parts=[TextPart('done')])
+
+        class PathPolicyWorkspaces(ProviderWorkspaces):
+            def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+                return PathPolicyWorkspace(Workspace(self.provider.backend(ref)), denied_patterns=('secrets',))
+
+        provider = ScreenProvider()
+        await Agent(FunctionModel(respond), capabilities=[PathPolicyWorkspaces(provider), ComputerUse()]).run('Go.')
         assert sent == [([], [])]
         assert provider.actions == []
 

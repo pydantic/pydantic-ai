@@ -8,6 +8,7 @@ from functools import cached_property
 
 import anyio
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
@@ -274,7 +275,8 @@ class BubblewrapWorkspace(WrapperWorkspace):
 
     File methods run in the sandbox too, as shell commands, so they see what commands see and can't be
     tricked into writing outside it through a symlink. Only when the wrapped workspace is read-only (and so
-    runs no commands) do its file methods read the host directly.
+    runs no commands) do its file methods read the host directly. Any other wrapped workspace that refuses
+    commands, such as a `PathPolicyWorkspace` with patterns, raises `UserError`: put it outside the sandbox.
 
     Args:
         wrapped: The workspace whose host runs the sandbox.
@@ -288,6 +290,12 @@ class BubblewrapWorkspace(WrapperWorkspace):
     def __init__(self, wrapped: Workspace, *, network: bool = False, bwrap_args: Sequence[str] = ()):
         if isinstance(bwrap_args, str):
             raise TypeError('bwrap_args must be a sequence of arguments, not a string')
+        if wrapped.refuses_commands and not wrapped.read_only:
+            raise UserError(
+                'The sandbox runs file methods as commands, and the workspace it wraps refuses commands, such as a '
+                '`PathPolicyWorkspace` with patterns. Put that wrapper outside the sandbox instead, so its checks '
+                'apply to the sandboxed file methods.'
+            )
         super().__init__(wrapped)
         self._network = network
         self._bwrap_args = tuple(bwrap_args)

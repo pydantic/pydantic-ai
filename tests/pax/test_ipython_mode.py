@@ -28,7 +28,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import LocalWorkspaceBackend, PathPolicyWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.guardrails import ToolGuardrail
@@ -135,6 +135,16 @@ class _BubblewrapWorkspacePlugin(AbstractCapability[object]):
 
     def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> Workspace:
         return BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(self.root)))
+
+
+class _PathPolicyWorkspacePlugin(AbstractCapability[object]):
+    """A capability that wraps a local workspace in a `PathPolicyWorkspace` hiding `.env`."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> Workspace:
+        return PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(self.root)), denied_patterns=['.env'])
 
 
 def _guidance(messages: list[ModelMessage], info: AgentInfo) -> str:
@@ -694,21 +704,30 @@ class TestIPythonCodeModeBehavior:
         finally:
             await shell.close('exit')
 
-    async def test_read_only_workspace_refuses_ipython_backend(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize('workspace', ['read-only', 'path-policy'])
+    async def test_a_workspace_that_refuses_commands_refuses_ipython_backend(
+        self, tmp_path: Path, workspace: str
+    ) -> None:
         script = _ScriptedRunner({'go': ['1 + 1']})
+        # The kernel could read the files a path policy hides.
+        plugin = (
+            LocalWorkspace(tmp_path, read_only=True)
+            if workspace == 'read-only'
+            else _PathPolicyWorkspacePlugin(tmp_path)
+        )
         shell = _make_shell(
             tmp_path,
             Agent(script.model()),
             code_mode=True,
             backend='ipython',
             permissions='full',
-            plugins=(LocalWorkspace(tmp_path, read_only=True),),
+            plugins=(plugin,),
         )
         try:
             ended = await shell.run_turn(TurnStart(text='go'), headless=True)
             assert ended.outcome == 'failed'
             assert isinstance(ended.error, UserError)
-            assert 'read-only workspace' in str(ended.error)
+            assert 'read-only workspace or a `PathPolicyWorkspace`' in str(ended.error)
             assert 'run.code_mode_backend monty' in str(ended.error)
         finally:
             await shell.close('exit')

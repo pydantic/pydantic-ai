@@ -122,7 +122,7 @@ Under [durable execution](https://pydantic.dev/docs/ai/durable_execution/overvie
 
 `DynamicOutput` imports generated and hand-edited `.py` modules from `directory` into the agent's own process on this machine. A run therefore refuses to start unless its [workspace](https://pydantic.dev/docs/ai/workspace/) is a writable `LocalWorkspace` that grants `directory` (and its resolved symlink target) `'operator'` authority, and each selected `.py` module file (and its symlink target) is also checked for `'operator'` authority before import:
 
-- A sandbox workspace, a read-only workspace, or no workspace is refused.
+- A sandbox workspace, a read-only workspace, a `PathPolicyWorkspace` with patterns, or no workspace is refused.
 - A workspace with `authority='user'` or `authority='none'` is refused unless its `authority` mapping gives `directory` (and the module file) `'operator'`.
 - A directory outside the workspace's working directory has `'none'` authority and must be named explicitly in its `authority` mapping.
 

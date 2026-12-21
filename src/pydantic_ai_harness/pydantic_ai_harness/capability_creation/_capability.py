@@ -147,13 +147,14 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         return args
 
     async def _check_workspace(self, workspace: Workspace) -> None:
-        """Raise unless the workspace is this machine and writable, and holds `directory` at `'operator'`."""
-        if workspace.ref is None or workspace.ref.provider != 'local' or workspace.read_only:
+        """Raise unless the workspace is this machine and runs commands, and holds `directory` at `'operator'`."""
+        # Imported code can do anything a command can, so a workspace that refuses commands refuses it too.
+        if workspace.ref is None or workspace.ref.provider != 'local' or workspace.refuses_commands:
             raise UserError(
                 '`CapabilityCreation` imports model-written Python into the agent process, so it only runs when '
-                "the workspace is this machine and writable. Use a writable `LocalWorkspaceBackend('.')` as the run's "
-                "`workspace=` and in `load_active`, or a `LocalWorkspace('.')` capability, not a sandbox or a "
-                'read-only workspace.'
+                "the workspace is this machine and runs commands. Use a writable `LocalWorkspaceBackend('.')` as the "
+                "run's `workspace=` and in `load_active`, or a `LocalWorkspace('.')` capability, not a sandbox, a "
+                'read-only workspace, or a `PathPolicyWorkspace` with patterns.'
             )
         await self._check_operator_path(
             workspace, await self._absolute_directory(), label='`directory`', fix=_DIRECTORY_FIX

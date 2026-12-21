@@ -95,9 +95,12 @@ def _shell_instructions(ctx: RunContext[Any]) -> str | None:
 _ACTIONS_DESCRIPTION = 'The actions to run, in order.'
 
 
-async def _omit_on_read_only_workspace(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition | None:
-    """Offer no `computer` tool on a read-only workspace, as `Shell` offers none there: the screen can change anything."""
-    return None if ctx.workspace.read_only else tool_def
+async def _omit_where_commands_are_refused(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition | None:
+    """Offer no `computer` tool where the workspace refuses commands, as `Shell` offers none there.
+
+    The screen can open a terminal, so it can read and change anything a command can.
+    """
+    return None if ctx.workspace.refuses_commands else tool_def
 
 
 _SCREEN_LOCKS: weakref.WeakValueDictionary[object, anyio.Lock] = weakref.WeakValueDictionary()
@@ -513,7 +516,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             name='computer',
             description='Run actions on the screen in order, then return a screenshot of the result.',
             sequential=True,
-            prepare=_omit_on_read_only_workspace,
+            prepare=_omit_where_commands_are_refused,
             tool_kind=COMPUTER_KIND,
             # The model has to look at the screenshot itself, so code that calls tools leaves this one to the model.
             annotations=ToolAnnotations(model_facing=True),
@@ -716,9 +719,9 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         """The provider's own computer tool, sized to the screenshot the model gives positions on.
 
         That's the latest screenshot, or the display's size before the first screenshot. It's worked out again for
-        each model a step tries. A read-only workspace gets none, as it gets no `computer` tool.
+        each model a step tries. A workspace that refuses commands gets none, as it gets no `computer` tool.
         """
-        if ctx.workspace.read_only:
+        if ctx.workspace.refuses_commands:
             return None
         if (latest_size := latest_screenshot_size(ctx.messages)) is not None:
             # Once there's a screenshot, the display isn't read, so a reply that doesn't use the screen doesn't start

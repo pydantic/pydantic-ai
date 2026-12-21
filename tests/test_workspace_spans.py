@@ -21,6 +21,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
+    PathPolicyWorkspace,
     ReadOnlyWorkspace,
     SupportsCommands,
     UnavailableWorkspace,
@@ -235,6 +236,36 @@ async def test_wrappers_and_shell_commands_add_no_spans(tmp_path: Path, instrume
         [{'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/large.txt', 'file.size': 70000}]
     )
     assert all(data[:100] not in str(span.attributes) for span in exporter.get_finished_spans())
+
+
+async def test_a_path_policy_adds_no_spans(tmp_path: Path, instrumented: Instrumented) -> None:
+    """The lookups a `PathPolicyWorkspace` makes to check a path add no spans, and a refusal is an error on the call's
+    one span."""
+    instrumentation, exporter = instrumented(True)
+    agent = Agent(TestModel(call_tools=['read_files']), capabilities=[instrumentation])
+    (tmp_path / 'notes.txt').write_text('notes')
+    (tmp_path / '.env').write_text('KEY=1')
+
+    @agent.tool
+    async def read_files(ctx: RunContext[object]) -> str:
+        with pytest.raises(PermissionError):
+            await ctx.workspace.read_text('.env')
+        return await ctx.workspace.read_text('notes.txt')
+
+    await agent.run(
+        'go', workspace=PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=['.env'])
+    )
+
+    assert workspace_spans(exporter, tmp_path) == snapshot(
+        [
+            {
+                'name': 'workspace read_bytes',
+                'status': 'ERROR',
+                'error.type': 'PermissionError',
+            },
+            {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/notes.txt', 'file.size': 5},
+        ]
+    )
 
 
 async def test_a_failed_call_is_an_error_without_its_message(tmp_path: Path, instrumented: Instrumented) -> None:

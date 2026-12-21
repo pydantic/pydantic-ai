@@ -643,6 +643,16 @@ class Workspace(WorkspaceBackend):
         return isinstance(self._backend, Workspace) and self._backend.read_only
 
     @property
+    def refuses_commands(self) -> bool:
+        """Whether [`run`][pydantic_ai.workspaces.Workspace.run] is refused, so tools can leave commands out.
+
+        `True` when this workspace is [`read_only`][pydantic_ai.workspaces.Workspace.read_only], or when a wrapper
+        such as [`PathPolicyWorkspace`][pydantic_ai.workspaces.PathPolicyWorkspace] refuses commands but allows
+        file changes.
+        """
+        return self.read_only or (isinstance(self._backend, Workspace) and self._backend.refuses_commands)
+
+    @property
     def authority(self) -> Authority:
         """The [authority][pydantic_ai.messages.Authority] of this workspace's files, so capabilities know how to send their text.
 

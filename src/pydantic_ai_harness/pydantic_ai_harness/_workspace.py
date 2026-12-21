@@ -85,7 +85,7 @@ async def stat_or_none(workspace: Workspace, path: str) -> FileEntry | None:
 
 def supports_commands(workspace: Workspace) -> bool:
     """Whether `workspace.run` can succeed: a workspace is attached, its innermost backend executes commands, and no policy refuses them."""
-    if not workspace.attached or workspace.read_only:
+    if not workspace.attached or workspace.refuses_commands:
         return False
     return isinstance(innermost_backend(workspace), SupportsCommands)
 

@@ -44,6 +44,7 @@ from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
     LocalWorkspaceBackend,
+    PathPolicyWorkspace,
     ReadOnlyWorkspace,
     Workspace,
     WorkspaceCommand,
@@ -2786,6 +2787,27 @@ class TestReadOnlyWorkspace:
         with pytest.raises(ToolFailed) as failed:
             await ts.stop_command(_run_context(Workspace(_RefusesRemove(shell_dir))), command_id)
         assert failed.value.message == READ_ONLY_FAILURE
+
+
+class TestPathPolicyWorkspace:
+    """A `PathPolicyWorkspace` with patterns refuses commands, so the shell offers no tools.
+
+    Not VCR tests: choosing the tools makes no model request, so a cassette would record nothing.
+    """
+
+    async def test_a_path_policy_offers_no_shell_tools(self, tmp_path: Path) -> None:
+        """While a `PathPolicyWorkspace` has patterns it refuses commands, so the shell offers none, through outer wrappers too."""
+        ts = _shell_toolset(tmp_path)
+        policy = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), denied_patterns=('.env',))
+        assert await ts.get_tools(_run_context(Workspace(policy))) == {}
+        assert await ts.get_tools(_run_context(PathPolicyWorkspace(policy))) == {}
+        unrestricted = PathPolicyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        assert set(await ts.get_tools(_run_context(unrestricted))) == {
+            'run_command',
+            'start_command',
+            'check_command',
+            'stop_command',
+        }
 
 
 class TestDetachedJobRoundTrip:
