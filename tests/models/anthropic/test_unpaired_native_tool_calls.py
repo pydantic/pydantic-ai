@@ -56,7 +56,6 @@ with try_import() as imports_successful:
     from anthropic.types.beta import BetaMessageParam, BetaTextBlock, BetaUsage
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
-    from pydantic_ai.models.anthropic._message_passes import drop_unpaired_native_tool_calls
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 pytestmark = [
@@ -707,21 +706,29 @@ async def test_unpaired_native_tool_call_is_dropped_behind_a_system_group_with_t
     assert _call_ids(messages) == [_TOOL_CALL_ID]
 
 
-def test_drop_unpaired_native_tool_calls_on_a_run_with_no_preceding_turn():
+async def test_drop_unpaired_native_tool_calls_on_a_run_with_no_preceding_turn():
     """A payload that is only the trailing run itself is left alone.
 
     The scan exhausts the list without meeting a preceding message; there is no call ahead of the
-    run to drop. Asserted directly on the pass, since no `_map_message` history maps to a payload
-    with no turn before its tool results.
+    run to drop. Asserted on the mapper's own output, like the kept case above.
     """
-    messages: list[BetaMessageParam] = [
-        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': _TOOL_CALL_ID, 'content': 'ok'}]},
-        {
-            'role': 'system',
-            'content': [{'type': 'tool_addition', 'tool': {'type': 'tool_reference', 'name': 'pay_rent'}}],
-        },
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key='x'))
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='add', content='ok', tool_call_id=_TOOL_CALL_ID),
+                ToolAvailabilityDeltaPart(tools_added=['pay_rent']),
+            ]
+        )
     ]
-    drop_unpaired_native_tool_calls(messages)
+    _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
+        history,
+        ModelRequestParameters(
+            function_tools=[ToolDefinition(name='add'), ToolDefinition(name='pay_rent', defer_loading=True)],
+            tool_visibility={'pay_rent': 'deferred'},
+        ),
+        AnthropicModelSettings(),
+    )
     assert _shape(messages) == snapshot([('user', ['tool_result']), ('system', ['tool_addition'])])
 
 
