@@ -4058,112 +4058,60 @@ async def test_a_restart_saves_a_deleted_sandbox_s_recorded_trust_again(
     assert await store.lower(ref, 'operator') == saved
 
 
-class _FakeBackend:
-    def __init__(self, provider: str, id: str) -> None:
-        self.ref = WorkspaceRef(provider=provider, id=id)
+def _key_reads(monkeypatch: pytest.MonkeyPatch, module: object) -> list[bool]:
+    """Whether each `saved_key` read in provider `module` ran on the event loop."""
+    reads: list[bool] = []
+    real = saved_key
 
-    async def get_sandbox(self) -> SimpleNamespace:
-        return SimpleNamespace(sandbox_id=self.ref.id, id=self.ref.id)
+    def recording(name: str) -> str | None:
+        reads.append(_on_event_loop())
+        return real(name)
 
-    async def aclose(self) -> None:
-        pass
-
-
-class _FakeSandbox:
-    def __class_getitem__(cls, item: object) -> type['_FakeSandbox']:
-        return cls
-
-    def __init__(self, **kwargs: object) -> None:
-        pass
-
-    async def destroy(self, ref: WorkspaceRef) -> None:
-        pass
+    monkeypatch.setattr(module, 'saved_key', recording)
+    return reads
 
 
-def _fake_module(monkeypatch: pytest.MonkeyPatch, name: str, **attrs: object) -> None:
-    from types import ModuleType
-
-    module = ModuleType(name)
-    for attr, value in attrs.items():
-        setattr(module, attr, value)
-    monkeypatch.setitem(sys.modules, name, module)
-
-
-def _fake_sandbox_sdks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stand-in E2B, OpenSandbox and Kubernetes SDKs and harness backends, so no extra or network is needed."""
-    record = lambda **kwargs: SimpleNamespace(**kwargs)  # noqa: E731
-    _fake_module(monkeypatch, 'e2b', E2B=record)
-    _fake_module(
-        monkeypatch,
-        'pydantic_ai_harness.e2b_sandbox',
-        E2BSandboxBackend=lambda **kwargs: _FakeBackend('e2b', 'e2b-1'),
-        E2BSandbox=_FakeSandbox,
-    )
-    _fake_module(monkeypatch, 'opensandbox')
-    _fake_module(monkeypatch, 'opensandbox.config', ConnectionConfig=record)
-    _fake_module(monkeypatch, 'opensandbox.models')
-    _fake_module(
-        monkeypatch,
-        'opensandbox.models.sandboxes',
-        **dict.fromkeys(
-            (
-                'Credential',
-                'CredentialAuth',
-                'CredentialBinding',
-                'CredentialMatch',
-                'CredentialProxyConfig',
-                'CustomHeaderEntry',
-                'InlineCredentialSource',
-                'NetworkPolicy',
-                'NetworkRule',
-            ),
-            record,
-        ),
-    )
-    _fake_module(
-        monkeypatch,
-        'pydantic_ai_harness.opensandbox_sandbox',
-        OpenSandboxBackend=lambda **kwargs: _FakeBackend('opensandbox', 'os-1'),
-        OpenSandbox=_FakeSandbox,
-    )
-    _fake_module(
-        monkeypatch,
-        'pydantic_ai_harness.kubernetes_sandbox',
-        KubernetesSandboxBackend=lambda **kwargs: _FakeBackend('kubernetes', 'ns/claim-1'),
-    )
+@pytest.mark.skipif(find_spec('e2b') is None, reason='e2b not installed')
+async def test_e2b_create_and_delete_read_keys_off_the_event_loop(
+    fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2B, through the harness's SDK fake."""
+    save_key(name='E2B_API_KEY', value='from-keys')
+    reads = _key_reads(monkeypatch, e2b_provider)
+    e2b = E2BProvider()
+    ref, _ = await e2b.create(github=None)
+    assert reads == [False]
+    await e2b.delete(ref)
+    assert reads == [False, False]
 
 
-async def test_provider_create_and_delete_read_keys_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Async provider `create` and `delete` paths read `/keys` in a worker thread, never on the event loop.
+@pytest.mark.skipif(find_spec('opensandbox') is None, reason='opensandbox not installed')
+async def test_opensandbox_create_and_delete_read_keys_off_the_event_loop(
+    fake_opensandbox: 'FakeOpenSandbox', monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """OpenSandbox, through the harness's fake server."""
+    reads = _key_reads(monkeypatch, opensandbox_provider)
+    provider = opensandbox_provider.OpenSandboxProvider(working_dir=str(tmp_path.resolve()))
+    ref, backend = await provider.create(github=None)
+    await provider.close(backend)
+    assert reads == [False, False]
+    await provider.delete(ref)
+    assert reads == [False] * 4
 
-    Not a VCR test: fake SDK modules record where `saved_key` runs, with no network or provider extras.
-    """
-    from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
-        e2b as e2b_mod,
-        kubernetes as kubernetes_mod,
-        opensandbox as opensandbox_mod,
-    )
 
-    reads: list[tuple[str, bool]] = []
-
-    def record_saved_key(name: str) -> str | None:
-        reads.append((name, _on_event_loop()))
-        return 'https://sandbox.example.com' if name == opensandbox_mod.DOMAIN_NAME else 'test-value'
-
-    for module in (e2b_mod, opensandbox_mod, kubernetes_mod):
-        monkeypatch.setattr(module, 'saved_key', record_saved_key)
-    _fake_sandbox_sdks(monkeypatch)
-
-    for provider in (E2BProvider(), opensandbox_mod.OpenSandboxProvider()):
-        ref, _ = await provider.create(github=None)
-        await provider.delete(ref)
-    await kubernetes_mod.KubernetesProvider().create(github=None)
-
-    assert {name for name, _ in reads} == {
-        e2b_mod.KEY_NAME,
-        opensandbox_mod.DOMAIN_NAME,
-        opensandbox_mod.KEY_NAME,
-        kubernetes_mod.WARM_POOL_NAME,
-        kubernetes_mod.NAMESPACE_NAME,
-    }
-    assert [name for name, on_loop in reads if on_loop] == []
+@pytest.mark.skipif(
+    find_spec('k8s_agent_sandbox') is None or find_spec('grpc') is None, reason='k8s-agent-sandbox not installed'
+)
+async def test_kubernetes_create_reads_keys_off_the_event_loop(
+    fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kubernetes, through the harness's fake cluster."""
+    fake_cluster.pools.add('pax-pool')
+    save_key(name='PAX_KUBERNETES_WARM_POOL', value='pax-pool')
+    save_key(name='PAX_KUBERNETES_NAMESPACE', value='pax-sandboxes')
+    reads = _key_reads(monkeypatch, kubernetes_provider)
+    provider = kubernetes_provider.KubernetesProvider(working_dir=str(fake_cluster.base / 'checkout'))
+    ref, backend = await provider.create(github=None)
+    assert reads == [False, False]
+    await provider.close(backend)
+    await provider.delete(ref)
