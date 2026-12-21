@@ -980,12 +980,12 @@ def test_a_session_another_page_shows_is_never_archived_or_deleted(make_fleet: M
         assert kept()[b] and fleet.client.delete(f'/api/sessions/{b}', headers={HEADER: TOKEN}).status_code == 400
         assert fleet.post(f'/api/sessions/{b}/archive').status_code == 400
         fleet.post(f'/api/sessions/{b}/input', {'text': '/new'})
-        switched = at(
-            messages(other, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') not in (a, b))[-1],
-            'session',
-            'id',
-        )
+        received = messages(other, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') not in (a, b))
+        switched = at(received[-1], 'session', 'id')
         assert isinstance(switched, str) and kept()[switched]
+        # Until the snapshot replaces it, the conversation the page shows stays kept under the ID the page knows.
+        lives = [live_kept(frame) for frame in received if frame['type'] == 'live']
+        assert all(live.get(b) is True for live in lives), lives
         watch(other, a, switched)
         messages(other, until=lambda m: m['type'] == 'live' and not live_kept(m)[switched])
         assert not kept()[switched], 'kept in the background only'
