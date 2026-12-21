@@ -1446,33 +1446,6 @@ def _all_int_keys(selection: dict[int | str, pydantic_core.core_schema.IncExCall
     return all(_is_int_key(key) for key in selection)
 
 
-def _contains_bytes(value: Any) -> bool:
-    """Whether `value` holds bytes or bytearrays anywhere inside it.
-
-    One frame however deep the value is, so the walk stays off the per-node path the JSON
-    serializer pins.
-    """
-    seen: set[int] = set()
-    stack = [value]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, bytes | bytearray):
-            return True
-        if id(item) in seen:
-            continue
-        if isinstance(item, dict):
-            seen.add(id(item))
-            stack.extend(item.keys())
-            stack.extend(item.values())
-        elif isinstance(item, list | tuple | set | frozenset):
-            seen.add(id(item))
-            stack.extend(item)
-        elif hasattr(item, '__dict__'):
-            seen.add(id(item))
-            stack.extend(vars(item).values())
-    return False
-
-
 class _RecordsContentFiles:
     """Keep the file items in a tool result's content, and only those, file items across serialization.
 
@@ -1515,7 +1488,6 @@ class _RecordsContentFiles:
         try:
             if (
                 info.mode_is_json()
-                and not _contains_bytes(value)
                 and not _has_callable_selection(info.include)
                 and not _has_callable_selection(info.exclude)
             ):
@@ -1527,8 +1499,7 @@ class _RecordsContentFiles:
                 # the keys it was asked to omit, and without `context` a context-aware serializer
                 # in the content couldn't redact itself. A callable selection at any level can't
                 # be forwarded (`dump_python` takes only a set or dict), so those dumps keep the
-                # handler's form, as does content holding bytes: `tool_return_ta` always writes
-                # bytes base64, where the handler follows the outer adapter's own bytes config.
+                # handler's form.
                 return tool_return_ta.dump_python(
                     value,
                     mode='json',
