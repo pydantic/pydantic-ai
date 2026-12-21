@@ -207,6 +207,7 @@ from ._usage_reservations import RequestReservation
 from .conversation import Conversation
 from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
+    _AFTER_MODEL_REQUEST_SKIPPED_KEY,  # pyright: ignore[reportPrivateUsage]
     _DEFERRED_PAUSE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     _clean_message_history,  # pyright: ignore[reportPrivateUsage]
@@ -443,6 +444,23 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
         var.set(value)
 
 
+def _mark_after_model_request_skipped(response: _messages.ModelResponse) -> None:
+    """Record that `response` was kept without `after_model_request` seeing it. See `_AFTER_MODEL_REQUEST_SKIPPED_KEY`."""
+    metadata = dict(response.metadata or {})
+    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    metadata[_PYDANTIC_AI_METADATA_KEY] = {
+        **(namespace if is_str_dict(namespace) else {}),
+        _AFTER_MODEL_REQUEST_SKIPPED_KEY: True,
+    }
+    response.metadata = metadata
+
+
+def _after_model_request_skipped(response: _messages.ModelResponse) -> bool:
+    """Whether `response` was kept without `after_model_request` seeing it. See `_AFTER_MODEL_REQUEST_SKIPPED_KEY`."""
+    namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return is_str_dict(namespace) and namespace.get(_AFTER_MODEL_REQUEST_SKIPPED_KEY) is True
+
+
 _CANCEL_DELIVERY_PASSES = 8
 """How many passes of the event loop a stopped stream's cancel gets to reach a handler that runs in another task.
 
@@ -515,6 +533,9 @@ def _interrupted_stream_response(
     """
     detached = isinstance(stream_error, GeneratorExit) and partial.state == 'suspended'
     response = replace(partial, state='suspended' if detached else 'interrupted')
+    if not detached:
+        # The run stopped before `after_model_request` saw it, so a run resumed from it must not act on it.
+        _mark_after_model_request_skipped(response)
     fill_response_cost(response)
     return response
 
@@ -2218,6 +2239,12 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         if response.tool_calls:
             await _record_unloads_before_resumed_calls(ctx)
         response, run_context = await self._adopt_resumed_response(ctx, messages, index)
+        if _after_model_request_skipped(response):
+            # The run stopped before the response reached `after_model_request` (see
+            # `_AFTER_MODEL_REQUEST_SKIPPED_KEY`), so the hooks never passed a verdict on it. `_repair_interrupted_tail`
+            # already closed out the tool calls of one that made any, so this one is text: keep it for its history and
+            # billing only, and send a request after it instead of taking it as output unchecked.
+            return await self._new_request_node(ctx, messages, run_context)
         if response.tool_calls:
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
@@ -2312,6 +2339,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 'Tool call results were provided, but the message history does not contain any unprocessed tool calls.'
             )
 
+        _check_results_can_answer(last_model_response)
+
         last_model_response = replace(last_model_response)
         messages[response_index] = last_model_response
 
@@ -2354,6 +2383,20 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         )
 
     __repr__ = dataclasses_no_defaults_repr
+
+
+def _check_results_can_answer(response: _messages.ModelResponse) -> None:
+    """Raise if `deferred_tool_results` are given to resume from a response `after_model_request` never saw.
+
+    The run stopped before it returned `DeferredToolRequests` for that response, so there is nothing to answer. Any
+    results raise, even empty ones or ones for other calls: resuming with them would act on the response unchecked.
+    """
+    if _after_model_request_skipped(response):
+        raise exceptions.UserError(
+            'Tool call results were provided for a response that was cut off before its checks ran, so its '
+            'tool calls cannot be approved or answered. Resume without `deferred_tool_results`, or with a '
+            'new prompt, instead.'
+        )
 
 
 def _with_system_prompt_statements(
@@ -2435,18 +2478,18 @@ def _repair_interrupted_tail(
     A trailing request interrupted during tool execution means the last response's still-unanswered
     calls will never be executed. A response that was itself cut off (e.g. a cancelled stream), or that
     the run stopped before acting on (e.g. one that crossed a token or cost usage limit), and is followed
-    by a new prompt won't have its calls executed either. Both get synthesized returns. A
-    'complete' trailing request (e.g. from a run that ended in `DeferredToolRequests`) is left alone:
-    its response's open calls may still receive `deferred_tool_results`.
+    by a new prompt won't have its calls executed either. Nor will a response the run stopped before
+    `after_model_request` saw, new prompt or not: the hooks never passed a verdict on it. All of these get
+    synthesized returns. A 'complete' trailing request (e.g. from a run that ended in `DeferredToolRequests`)
+    is left alone: its response's open calls may still receive `deferred_tool_results`.
     """
     if not messages:
         return messages
     last_message = messages[-1]
     if (isinstance(last_message, _messages.ModelRequest) and last_message.state == 'interrupted') or (
-        has_new_prompt
-        and isinstance(last_message, _messages.ModelResponse)
-        and last_message.state == 'interrupted'
+        isinstance(last_message, _messages.ModelResponse)
         and last_message.tool_calls
+        and ((has_new_prompt and last_message.state == 'interrupted') or _after_model_request_skipped(last_message))
     ):
         return _repair_dangling_tool_calls(messages, repair_last_response=True)
     return messages
@@ -5022,7 +5065,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """
         response = state.over_limit_response
         if response is not None and response is state.response:
-            self._append_response(ctx, replace(response, state='interrupted'), record_usage=False)
+            interrupted = replace(response, state='interrupted')
+            # The limit stopped the request before `after_model_request` saw the response.
+            _mark_after_model_request_skipped(interrupted)
+            self._append_response(ctx, interrupted, record_usage=False)
 
     async def _request_attempts(
         self,
@@ -8494,7 +8540,7 @@ def _record_tool_population_changes(
 
     announced = [name for name in introduced if name not in discovered or name in removed] + returned
     if (announced or departed) and requests:
-        _record_tool_availability_delta(ctx, announced, departed, messages, requests)
+        _record_tool_availability_delta(ctx, announced, departed, messages, requests, tools=parameters.function_tools)
     return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
 
 
@@ -8591,9 +8637,16 @@ def _record_tool_availability_delta(
     departed: list[str],
     messages: list[_messages.ModelMessage],
     requests: Sequence[_messages.ModelRequest],
+    *,
+    tools: Sequence[ToolDefinition],
 ) -> None:
-    """Append a `ToolAvailabilityDeltaPart` adding `announced` and removing `departed` to `requests`, emit its event and reveal the added tools."""
-    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced, tools_removed=departed)
+    """Append a `ToolAvailabilityDeltaPart` adding `announced` and removing `departed` to `requests`, emit its event and reveal the added tools.
+
+    The part records which announced `tools` are `'private'`, so no client is sent them, even where a UI adapter has
+    only the history to go by.
+    """
+    private = [tool.name for tool in tools if tool.name in announced and tool.ui_visibility == 'private']
+    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced, tools_removed=departed, _private_tools=private)
     targets = list(requests)
     window = _messages.post_compaction_window(messages)
     if not any(message is target for message in window for target in targets):
