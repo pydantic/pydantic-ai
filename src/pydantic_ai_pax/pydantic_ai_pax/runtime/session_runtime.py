@@ -7,7 +7,6 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Generator, Sequence
 from contextlib import (
-    AbstractAsyncContextManager,
     AbstractContextManager,
     asynccontextmanager,
     contextmanager,
@@ -1250,6 +1249,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _mid_turn_commands: MemoryObjectSendStream['_MidTurnAction'] | None = field(default=None, init=False, repr=False)
     _picker_pending: bool = field(default=False, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
+    _line_holding: Event | None = field(default=None, init=False, repr=False)
+    """Set when the `!` line that `_line_terminal` granted the terminal gives it back; `None` while none holds it."""
     _run_ended: bool = field(default=False, init=False, repr=False)
     """Whether the running turn's run has ended while the turn still finishes."""
     _closing: bool = field(default=False, init=False, repr=False)
@@ -2164,9 +2165,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 print_prompt(self.console, text)
         return True
 
-    def _released(self) -> AbstractAsyncContextManager[None]:
-        """Hand the terminal to a command or shell, restoring the editor afterwards."""
-        return (self.editor.suspended if self.editor is not None else bare_screen)()
+    @asynccontextmanager
+    async def _released(self) -> AsyncGenerator[None]:
+        """Hand the terminal to a command or shell, restoring the editor afterwards.
+
+        Waits while a `!` line holds the terminal, as for a password it relays keys for: a menu or command entering
+        beside it would read the same keys.
+        """
+        while (holding := self._line_holding) is not None:
+            await holding.wait()
+        async with (self.editor.suspended if self.editor is not None else bare_screen)():
+            yield
 
     @asynccontextmanager
     async def _line_terminal(self) -> AsyncGenerator[bool]:
@@ -2179,7 +2188,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 async with self.screen.overlay():
                     # Taken whole: nothing else stepped the editor aside while the line waited for its turn.
                     if editor.stepped_aside == 1 and self.editor is editor:
-                        yield True
+                        self._line_holding = holding = Event()
+                        try:
+                            yield True
+                        finally:
+                            self._line_holding = None
+                            holding.set()
                         return
             await sleep(_LINE_TERMINAL_POLL)
         yield False
