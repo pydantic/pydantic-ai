@@ -464,6 +464,46 @@ async def test_file_in_capability_data_is_noted_only_when_nobody_chose_to_send_i
     assert (CHART in items) != noted
 
 
+@dataclass(kw_only=True, repr=False)
+class CaptionedFilesPart(
+    DataCapabilityPart[Sequence[UserContent]], namespace='test_unreadable_tool_files', tag='captioned_files'
+):
+    """A data kind that derives what the model reads from its content rather than sending the content itself."""
+
+    def model_content(self) -> Sequence[UserContent]:
+        return ['Attached:', *self.content]
+
+
+async def test_file_in_a_data_kind_that_derives_its_model_content_is_left_alone():
+    """Writing the note back into `content` of a kind that derives what the model reads could duplicate or re-wrap
+    items, so such a kind is left for the model adapter, even from a source with no authority.
+    """
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return ModelResponse(parts=[TextPart('done')])
+
+    captioned = CaptionedFilesPart(content=[CHART], source=ToolResultSource(tool_name='get_chart'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Get the chart.'), captioned]),
+        ModelResponse(parts=[TextPart('Got it.')]),
+    ]
+    await Agent(FunctionModel(respond, profile=NO_IMAGES)).run('Describe it.', message_history=history)
+
+    [request] = sent
+    items = [
+        item
+        for message in request
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        for item in part.content
+    ]
+    assert TextContent(CHART_NOTE) not in items
+    assert items.count(CHART) == 1
+
+
 @pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
 async def test_unreadable_file_in_a_user_prompt_still_raises(allow_model_requests: None):
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
