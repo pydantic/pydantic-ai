@@ -477,6 +477,7 @@ def create_shell(
         conversations=conversations,
         summary=summary,
         workspace=workspace,
+        search_index=process.search_index,
     )
     session.agent_folder = agent_folder
     session.model = settings.model
@@ -1675,6 +1676,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             usage_limits=self.session.usage_limits,
             conversations=self.session.conversations,
             workspace=Path(self.session.workspace),
+            search_index=self.process.search_index,
         )
         child.model = model or self.session.model
         child.model_chosen = model is not None or self.session.model_chosen

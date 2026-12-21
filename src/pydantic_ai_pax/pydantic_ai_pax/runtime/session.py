@@ -138,6 +138,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.runtime.search_index import SearchIndex
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -299,6 +300,12 @@ class SessionStepStore(SqliteStepStore):
     Step records are a recovery aid beside the saved conversation, which stays the record of the turn,
     so a run, event, checkpoint or tool effect still locked out after the store's busy timeout is logged
     and dropped rather than failing the tool call or the turn. Resume then uses an earlier checkpoint.
+    """
+
+    search_index: SearchIndex | None = None
+    """The process's search index over this `sessions.db` (`PaxProcess.search_index`), which conversation search uses.
+
+    `Session` sets it from its `search_index` argument.
     """
 
     async def register_run(self, record: RunRecord) -> None:
@@ -1788,6 +1795,7 @@ class Session(Generic[DepsT, OutputT]):
         workspace: Path | None = None,
         on_stream_event: Callable[[AgentStreamEvent], Awaitable[None]] | None = None,
         summary: ConversationSummary | None = None,
+        search_index: SearchIndex | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
@@ -1827,6 +1835,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told what shielded cleanup step a cancelled turn is waiting on."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
+        if isinstance(self.step_store, SessionStepStore):
+            self.step_store.search_index = search_index
         self.auxiliary_store: AuxiliaryUsageStore | None = (
             AuxiliaryUsageStore(database=conversations.database) if conversations else None
         )
