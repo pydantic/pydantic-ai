@@ -365,6 +365,11 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         _AGENT_GRAPH_SLEEP.reset(token)
 
 
+def has_registered_agent_graph_sleep() -> bool:
+    """Whether a sleeper is registered for this context, for example with `Agent.using_sleep`."""
+    return _AGENT_GRAPH_SLEEP.get() is not None
+
+
 async def _agent_graph_sleep(delay: float, *, skip_unrecorded_default: bool = False) -> None:
     """Use the registered sleeper, or use AnyIO unless an unrecorded default wait can be skipped."""
     sleep_func = _AGENT_GRAPH_SLEEP.get()
