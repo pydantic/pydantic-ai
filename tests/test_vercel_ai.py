@@ -13,7 +13,7 @@ from typing import Any, Literal, cast
 
 import pytest
 from opentelemetry.trace import get_current_span
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from pydantic_ai import Agent, CancellationToken, RunCancelled, RunTimedOut, ToolKind, ToolOutput, capture_run_messages
 from pydantic_ai._deferred_capabilities import code_unloaded_capability_ids, parse_loaded_capabilities
@@ -7036,6 +7036,37 @@ async def test_adapter_dump_load_roundtrip_tool_return_multimodal(
     assert tool_returns == snapshot(
         [ToolReturnPart(tool_name='get_files', tool_call_id='tc-1', content=content, timestamp=IsDatetime())]
     )
+
+
+def test_tool_return_output_alias_keys_survive_history_round_trip():
+    """`tool_return_output` dumps by alias live, so a part reloaded from persisted history
+    carries the same `output` keys it carried in the live event.
+    """
+
+    class Order(BaseModel):
+        order_id: int = Field(serialization_alias='orderId')
+        customer_name: str = Field(serialization_alias='customerName')
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Get order')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='get_order', tool_call_id='c1', args={})]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='get_order', tool_call_id='c1', content=Order(order_id=1, customer_name='Ann'))
+            ]
+        ),
+        ModelResponse(parts=[TextPart(content='Done')]),
+    ]
+    ui_messages = VercelAIAdapter.dump_messages(messages)
+    assistant = next(m for m in ui_messages if m.role == 'assistant')
+    live_part = next(p for p in assistant.parts if isinstance(p, ToolOutputAvailablePart))
+    assert live_part.output == {'orderId': 1, 'customerName': 'Ann'}
+
+    reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    ui_messages = VercelAIAdapter.dump_messages(reloaded)
+    assistant = next(m for m in ui_messages if m.role == 'assistant')
+    reloaded_part = next(p for p in assistant.parts if isinstance(p, ToolOutputAvailablePart))
+    assert reloaded_part.output == live_part.output
 
 
 async def test_stream_tool_return_files_roundtrip_to_history():

@@ -552,6 +552,99 @@ def test_seronly_content_with_defaults_reloads_untyped() -> None:
     assert part.typed_content == {'orderId': 1, 'customerName': 'Ann'}
 
 
+def test_nested_seronly_content_with_defaults_reloads_untyped() -> None:
+    """A `serialization_alias`-only model nested inside the declared content shape reloads
+    untyped from alias-keyed stored content, not typed-with-defaults for the inner model.
+    """
+
+    class SerOnlyInner(BaseModel):
+        inner_id: int = Field(default=0, serialization_alias='innerId')
+
+    class Outer(BaseModel):
+        inner: SerOnlyInner
+
+    kind = ToolKind('test', 'nested-seronly', content=Outer)
+
+    class OuterPart(ToolReturnPart[Outer], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart('get_outer', {'inner': {'innerId': 2}}, tool_call_id='c1', tool_kind='test.nested-seronly')
+    )
+    assert not isinstance(part, OuterPart)
+    assert part.typed_content == {'inner': {'innerId': 2}}
+
+
+def test_nested_aliased_content_with_defaults_reloads_stored_values() -> None:
+    """Alias-keyed content nested inside the declared shape reloads with the stored values:
+    the alias dump writes aliases at every level, so detection and the consumption guard
+    reach nested models, not only a direct model shape.
+    """
+
+    class AliasedInner(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False)
+        inner_id: int = Field(default=0, serialization_alias='innerId', validation_alias='innerId')
+
+    class Outer(BaseModel):
+        inner: AliasedInner
+
+    kind = ToolKind('test', 'nested-aliased-defaults', content=Outer)
+
+    class OuterPart(ToolReturnPart[Outer], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer', {'inner': {'innerId': 2}}, tool_call_id='c1', tool_kind='test.nested-aliased-defaults'
+        )
+    )
+    assert isinstance(part, OuterPart)
+    assert part.typed_content == Outer(inner=AliasedInner(inner_id=2))
+
+
+def test_wrapped_aliased_content_with_defaults_reloads_stored_values() -> None:
+    """Alias-keyed content wrapped in a `list` or `dict` reloads with the stored values, as a
+    direct model shape does: container items are models too.
+    """
+
+    class DefaultedOrder(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
+        order_id: int = 0
+        customer_name: str = '?'
+
+    list_kind = ToolKind('test', 'wrapped-list-defaults', content=list[DefaultedOrder])
+    dict_kind = ToolKind('test', 'wrapped-dict-defaults', content=dict[str, DefaultedOrder])
+
+    class ListPart(ToolReturnPart[list[DefaultedOrder]], kind=list_kind):
+        pass
+
+    class DictPart(ToolReturnPart[dict[str, DefaultedOrder]], kind=dict_kind):
+        pass
+
+    expected = DefaultedOrder(order_id=1, customer_name='Ann')
+    list_part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_orders',
+            [{'orderId': 1, 'customerName': 'Ann'}],
+            tool_call_id='c1',
+            tool_kind='test.wrapped-list-defaults',
+        )
+    )
+    assert isinstance(list_part, ListPart)
+    assert list_part.typed_content == [expected]
+
+    dict_part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_orders',
+            {'k': {'orderId': 1, 'customerName': 'Ann'}},
+            tool_call_id='c1',
+            tool_kind='test.wrapped-dict-defaults',
+        )
+    )
+    assert isinstance(dict_part, DictPart)
+    assert dict_part.typed_content == {'k': expected}
+
+
 def test_dual_spelled_json_string_content_keeps_field_name_precedence() -> None:
     """JSON-string content carrying both spellings resolves by field name, as the plain
     `validate_json` did before the alias retry existed (dual-spelled mapping content likewise
