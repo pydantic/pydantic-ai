@@ -538,15 +538,11 @@ async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[st
     return tuple(args), frozenset(clean_drivers)
 
 
-def _nul_split(raw: bytes) -> list[bytes]:
-    return raw.rstrip(b'\0').split(b'\0') if raw else []
-
-
 async def _dirty_tracked_statuses(
     root: Path, filter_args: Sequence[str], *, index: Path | None = None
 ) -> dict[bytes, FileStatus]:
     """Return tracked paths whose working-tree state differs from `index`, without running filters."""
-    parts = _nul_split(
+    parts = git_diff.nul_split(
         await git_diff.run_git(
             root,
             *filter_args,
@@ -602,7 +598,7 @@ async def _filtered_paths(
             if source:
                 return frozenset(candidates)
             raise
-        parts = _nul_split(raw)
+        parts = git_diff.nul_split(raw)
         for idx in range(0, len(parts) - 2, 3):
             if parts[idx + 2] in drivers:
                 matched.add(parts[idx])
@@ -742,7 +738,7 @@ async def _snapshot_working_tree(
     root: Path, *, has_head: bool
 ) -> tuple[str, tuple[ReviewedFile, ...], frozenset[bytes]]:
     """Write the working tree as a tree object, staging only byte-exact paths within filter, conversion, and size guards."""
-    raw_untracked = _nul_split(
+    raw_untracked = git_diff.nul_split(
         await git_diff.run_git(root, 'ls-files', '-z', '--others', '--exclude-standard', isolated=True)
     )
     nested = frozenset(p.rstrip(b'/') for p in raw_untracked if p.endswith(b'/'))
@@ -904,7 +900,7 @@ _STAGED_DIVERGENT_NOTE = 'Staged changes differ from the working tree.'
 
 async def _diff_index_statuses(root: Path, tree: str) -> dict[bytes, FileStatus]:
     """Paths where the real index differs from `tree`, excluding unmerged conflict entries."""
-    parts = _nul_split(
+    parts = git_diff.nul_split(
         await git_diff.run_git(
             root, 'diff-index', '--cached', '--name-status', '--no-renames', '-z', tree, isolated=True
         )

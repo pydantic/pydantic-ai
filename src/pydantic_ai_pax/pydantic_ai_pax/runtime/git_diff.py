@@ -279,13 +279,14 @@ def _existing_paths(root: Path, paths: Sequence[bytes]) -> list[bytes]:
     for rel in paths:
         try:
             (root / os.fsdecode(rel)).lstat()
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
         present.append(rel)
     return present
 
 
-def _nul_split(raw: bytes) -> list[bytes]:
+def nul_split(raw: bytes) -> list[bytes]:
+    """Split Git's `-z` output into its NUL-terminated fields."""
     return raw.rstrip(b'\0').split(b'\0') if raw else []
 
 
@@ -298,7 +299,7 @@ async def inspect_index(
     isolated: bool = False,
 ) -> tuple[dict[bytes, str], list[bytes], list[bytes], list[bytes]]:
     """Read stage-0 blob OIDs plus `assume-unchanged`, `skip-worktree`, and dual-flagged paths from `index`."""
-    entries = _nul_split(
+    entries = nul_split(
         await run_git(root, 'ls-files', '-v', '--stage', '-z', index=index, timeout=timeout, isolated=isolated)
     )
     blob_oids: dict[bytes, str] = {}

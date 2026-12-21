@@ -611,17 +611,12 @@ def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
     ids=['assume-unchanged', 'skip-worktree', 'both'],
 )
 async def test_git_update_index_flags_do_not_hide_edits_from_any_scope(repo: Path, flags: tuple[str, ...]) -> None:
-    """`--assume-unchanged` and `--skip-worktree` cannot hide a working-tree edit from any Changes panel scope.
-
-    Absent sparse-checkout paths keep their `skip-worktree` bit so they are not reported as deleted, and the
-    repository's real index stays untouched. Not a VCR test: exercises local Git diff scopes with no provider call.
-    """
+    """An absent sparse-checkout path keeps its `skip-worktree` bit, and the real index stays untouched."""
     (repo / 'sub').mkdir()
     (repo / 'sub' / 'nested.py').write_text('x = 1\n')
     git(repo, 'add', 'sub/nested.py')
     git(repo, 'commit', '-q', '-m', 'add nested')
     git(repo, 'switch', '-q', '-c', 'feature')
-    # Mark `b.py` absent + skip-worktree, as sparse-checkout does, so clearing flags must leave it alone.
     git(repo, 'update-index', '--skip-worktree', 'b.py')
     (repo / 'b.py').unlink()
 
@@ -637,7 +632,6 @@ async def test_git_update_index_flags_do_not_hide_edits_from_any_scope(repo: Pat
         assert found.note is None
         assert [change.path for change in found.files] == ['a.py'], f'{scope} missed flagged edit'
 
-    # Also from a subdirectory workspace inside the repository.
     sub_uncommitted = await session_changes(history.messages, repo / 'sub', scope='uncommitted')
     assert sub_uncommitted.note is None
     assert [change.path for change in sub_uncommitted.files] == ['a.py']
