@@ -4077,8 +4077,8 @@ async def test_a_streamed_wrappers_cleanup_after_cancelling_survives_a_slow_cons
                 cleanup_started.set()
                 try:
                     await cleanup_gate.wait()
-                except asyncio.CancelledError:
-                    log.append('cleanup cut')  # pragma: no cover
+                except asyncio.CancelledError:  # pragma: no cover
+                    log.append('cleanup cut')
                     raise
                 log.append('cleanup done')
             return handler_task.result()  # pragma: no cover
