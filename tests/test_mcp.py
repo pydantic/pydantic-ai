@@ -3870,8 +3870,11 @@ class TestSamplingSystemPromptAuthority:
             deps_type=type(None),
             capabilities=[Toolset(dynamic, id='docs').with_authority('none')],
         )
-        # Outside any run, before the factory has run, nothing has told the server's toolset the authority yet.
-        assert toolset._lowest_owner_authority is None  # pyright: ignore[reportPrivateUsage]
+        # Before the factory has run, nothing has told the server's toolset the authority, so it's sampled as before.
+        before, sampled_before = await sampled_outside_a_run(toolset)
+        assert before == 'summarized'
+        (sampled,) = sampled_before
+        assert system_texts(sampled) == [SERVER_SYSTEM_PROMPT]
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await agent.run('Hello.')
         result, received = await sampled_outside_a_run(toolset)
@@ -3885,16 +3888,22 @@ class TestSamplingSystemPromptAuthority:
         built: list[MCPToolset[None]] = []
 
         def build(_ctx: RunContext[None]) -> MCPToolset[None]:
-            built.append(MCPToolset(make_legacy_client(system_prompt_sampling_server())))
+            built.append(MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error'))
             return built[-1]
 
         dynamic = DynamicToolset[None](build, per_run_step=False, id='docs')
-        dynamic._note_lowered_owner('none')  # pyright: ignore[reportPrivateUsage]
+        # Building the agent collects the lowered capability's toolset, which tells the `DynamicToolset` the authority.
+        Agent(TestModel(), deps_type=type(None), capabilities=[Toolset(dynamic, id='docs').with_authority('none')])
         resolved = await dynamic.for_run(run_context)
         copied = resolved.visit_and_replace(lambda toolset: toolset)
         assert isinstance(copied, DynamicToolset)
         await copied.for_run(run_context)
-        assert [toolset._lowest_owner_authority for toolset in built] == ['none', 'none']  # pyright: ignore[reportPrivateUsage]
+        assert len(built) == 2
+        for toolset in built:
+            result, received = await sampled_outside_a_run(toolset)
+            assert received == []
+            assert isinstance(result, str)
+            assert "a capability with 'none' authority connects to the server" in result
 
     async def test_a_toolset_an_operator_capability_builds_in_the_run_is_sampled_outside_a_run(self):
         """At `'operator'`, the toolset a `DynamicToolset` builds is told nothing, so its server is sampled as before."""
