@@ -1284,7 +1284,13 @@ def _task_report_item(part: TaskOutputPart, *, id: str) -> Item:
     """A delivered or saved `TaskOutputPart` as a collapsible transcript item."""
     outcome = task_report_outcome(part)
     state: ToolState = 'done' if outcome == 'done' else 'interrupted' if outcome == 'cancelled' else 'error'
-    return Item(id=id, kind='task_report', name=task_report_label(part), text=task_report_body(part), state=state)
+    return Item(
+        id=id,
+        kind='task_report',
+        name=task_report_label(part),
+        text=_display_text(task_report_body(part)),
+        state=state,
+    )
 
 
 def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest, *, run_id: str | None) -> None:
