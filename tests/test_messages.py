@@ -20,7 +20,6 @@ from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
 import pytest
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
-from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from pydantic_ai import (
@@ -2235,14 +2234,20 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
 
     Pins the recipe documented in [message history](../docs/message-history.md): the model-facing text is
     the same before and after a round trip through `ModelMessagesTypeAdapter` and `ConversationTypeAdapter`,
-    and `typed_content` and `typed_metadata` read the stored values back — including `line_id`, a field with
-    only a `serialization_alias`, made to validate by its alias as the recipe says.
+    and `typed_content` and `typed_metadata` read the stored values back. The model has no alias generator,
+    so each validation step is load-bearing: `order_id` and `line_id` have only a `serialization_alias` and
+    validate by their alias through `AliasChoices`, and `customer_name` validates by its name through
+    `validate_by_name=True`.
     """
 
     class AliasedResult(BaseModel):
-        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True)
+        model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
 
-        order_id: int
+        order_id: int = Field(
+            serialization_alias='orderId',
+            validation_alias=AliasChoices('order_id', 'orderId'),
+        )
+        customer_name: str = Field(alias='customerName')
         line_id: int = Field(
             default=0,
             validation_alias=AliasChoices('line_id', 'lineId'),
@@ -2254,13 +2259,15 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
     class AliasedReturnPart(ToolReturnPart[AliasedResult, AliasedResult], kind=kind):
         pass
 
-    content = AliasedResult(order_id=7, line_id=3)
+    content = AliasedResult(order_id=7, customerName='Ann', line_id=3)
+    # Validating by field name as well as by alias is what `validate_by_name=True` adds.
+    assert AliasedResult.model_validate({'order_id': 7, 'customer_name': 'Ann', 'line_id': 3}) == content
     part = AliasedReturnPart(tool_name='t', content=content, tool_call_id='c', metadata=content)
     messages: list[ModelMessage] = [ModelRequest(parts=[part])]
 
     loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
     reloaded = message_part(loaded, ToolReturnPart)
-    assert reloaded.model_response_str() == part.model_response_str() == '{"orderId":7,"lineId":3}'
+    assert reloaded.model_response_str() == part.model_response_str() == '{"orderId":7,"customerName":"Ann","lineId":3}'
     assert reloaded.typed_content == content
     assert reloaded.typed_metadata == content
 
@@ -2268,7 +2275,7 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
         ConversationTypeAdapter.dump_json(Conversation(messages=messages))
     )
     carried = message_part(conversation.messages, ToolReturnPart)
-    assert carried.model_response_str() == '{"orderId":7,"lineId":3}'
+    assert carried.model_response_str() == '{"orderId":7,"customerName":"Ann","lineId":3}'
     assert carried.typed_content == content
     assert carried.typed_metadata == content
 
@@ -2294,6 +2301,27 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
     assert fallback_reloaded.model_response_str() == fallback.model_response_str() == '{"orderId":7}'
     assert fallback_reloaded.typed_content == FallbackResult()
     assert fallback_reloaded.typed_metadata == FallbackResult()
+
+    # With no default, the fallback part does not reload as the model at all: it stays a base part
+    # whose `typed_content` is the stored mapping.
+    class RequiredFallbackResult(BaseModel):
+        order_id: int = Field(serialization_alias='orderId')
+
+    required_kind = ToolKind('probe', 'required-fallback', content=RequiredFallbackResult)
+
+    class RequiredFallbackReturnPart(ToolReturnPart[RequiredFallbackResult], kind=required_kind):
+        pass
+
+    required = RequiredFallbackReturnPart(tool_name='t', content=RequiredFallbackResult(order_id=7), tool_call_id='c')
+    required_messages: list[ModelMessage] = [ModelRequest(parts=[required])]
+
+    required_loaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(required_messages, by_alias=True)
+    )
+    required_reloaded = message_part(required_loaded, ToolReturnPart)
+    assert required_reloaded.model_response_str() == required.model_response_str() == '{"orderId":7}'
+    assert not isinstance(required_reloaded, RequiredFallbackReturnPart)
+    assert required_reloaded.typed_content == {'orderId': 7}
 
 
 def _dumped_file(item: FileUrl | UploadedFile) -> dict[str, Any]:
