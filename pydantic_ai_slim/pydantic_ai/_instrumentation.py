@@ -829,6 +829,13 @@ def recorded_capability_ids(
     ]
 
 
+def _is_deferred(capability: AbstractCapability[Any]) -> bool:
+    """`is_deferred`, imported here since `_deferred_capabilities` imports `messages`, which imports this module."""
+    from pydantic_ai._deferred_capabilities import is_deferred
+
+    return is_deferred(capability)
+
+
 def _may_record_id(
     capability: AbstractCapability[Any], capability_id: str, url_ids: Set[str], *, include_content: bool
 ) -> bool:
@@ -950,7 +957,7 @@ class _CapabilityRecorder:
         record = _component_record(cls, capability_id if recorded else None, include_content=self.include_content)
         return {
             **record,
-            'defer_loading': capability.defer_loading is True,
+            'defer_loading': _is_deferred(capability),
             'active': capability_id in self.active_ids,
         }
 
@@ -964,7 +971,7 @@ class _CapabilityRecorder:
         owner_id = owner.id if recorded else None
         return {
             **_component_record(type(owner), owner_id, include_content=self.include_content),
-            'defer_loading': owner.defer_loading is True,
+            'defer_loading': _is_deferred(owner),
             'active': False,
         }
 
