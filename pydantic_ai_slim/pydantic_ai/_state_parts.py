@@ -440,8 +440,9 @@ def record_state(
 
     `statements` are the keys the capabilities state this request and `producers` every capability that states state,
     or that defers loading and isn't loaded, by id, and `owners` the ids of every capability the agent has, loaded or
-    not, or `None` to take every capability a statement names as still there. Besides those, a `StatePart` enqueued during the step and already in `targets` is a
-    statement too, unless its capability states the key itself: the capability's value is current.
+    not, or `None` to take every capability a statement names as still there. Besides those, a `StatePart` enqueued
+    during the step and already in `targets` is a statement too, unless its capability states the key itself: the
+    capability's value is current.
 
     Per key, a statement whose text and authority are what the model last received, in `messages`' post-compaction
     window, records nothing. Otherwise a statement is recorded with the change from the earlier one when that's
