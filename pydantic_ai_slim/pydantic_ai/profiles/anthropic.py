@@ -109,8 +109,9 @@ class AnthropicModelProfile(ModelProfile, total=False):
     5.6 rejects `speed: 'fast'` on the Claude API itself (verified live, with and without the
     `fast-mode-2026-02-01` beta), where Anthropic documents fast mode for it on Claude Models on Google Cloud
     first; `AnthropicModel._instance_profile_defaults` turns the flag off for the plain `AsyncAnthropic`
-    client only, so the Google Cloud, Bedrock, Gateway, and OpenRouter surfaces keep it as they have it for
-    Opus 5.5. See the Anthropic docs for the latest list.
+    client only, not through the Gateway. The Bedrock, Vertex AI, and Foundry clients never send `speed` for
+    any model, Opus 5.5 included, whatever this flag says; the Gateway and OpenRouter surfaces keep the
+    flag's value as they have it for Opus 5.5. See the Anthropic docs for the latest list.
     """
 
     anthropic_supports_adaptive_thinking: bool

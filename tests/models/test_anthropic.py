@@ -4147,6 +4147,98 @@ async def test_anthropic_speed_omitted_on_non_direct_clients(allow_model_request
     assert 'fast-mode-2026-02-01' not in call_kwargs['betas']
 
 
+def _speed_transport(captured: list[tuple[dict[str, Any], dict[str, str]]]) -> httpx2.MockTransport:
+    """A transport that records each request's JSON body and headers and answers with one text reply."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append((json.loads(request.content), dict(request.headers)))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'msg_1',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'claude-opus-5-6',
+                'content': [{'type': 'text', 'text': 'hi'}],
+                'stop_reason': 'end_turn',
+                'stop_sequence': None,
+                'usage': {
+                    'input_tokens': 5,
+                    'output_tokens': 10,
+                    'cache_creation_input_tokens': 0,
+                    'cache_read_input_tokens': 0,
+                },
+            },
+        )
+
+    return httpx2.MockTransport(handler)
+
+
+async def test_anthropic_opus_5_6_speed_fast_omitted_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.6 rejects `speed: 'fast'` on the Claude API itself, so a plain `AsyncAnthropic` client omits it and warns."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    # An explicit `max_tokens` keeps this a plain request rather than one streamed behind the scenes.
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+
+    with pytest.warns(UserWarning, match='anthropic_speed=.fast. is not supported'):
+        await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body.get('speed') is None
+    assert 'fast-mode-2026-02-01' not in headers.get('anthropic-beta', '')
+
+
+async def test_anthropic_opus_5_6_speed_fast_sent_on_google_cloud_client(allow_model_requests: None) -> None:
+    """Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so that client still sends it.
+
+    The Google Cloud client builds its own transport, so the request is captured at `messages.create`
+    instead of on the wire.
+    """
+    from anthropic import AsyncAnthropicGoogleCloud
+
+    c = completion_message([BetaTextBlock(text='hi', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
+    client = AsyncAnthropicGoogleCloud(
+        project='test-project', location='us-east5', workspace_id='ws-test', skip_auth=True
+    )
+    client.beta.messages.create = AsyncMock(return_value=c)
+
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    call_kwargs = client.beta.messages.create.call_args.kwargs
+    assert call_kwargs['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in call_kwargs['betas']
+
+
+async def test_anthropic_opus_5_5_speed_fast_sent_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.5 still accepts `speed: 'fast'` on the plain `AsyncAnthropic` client."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in headers.get('anthropic-beta', '')
+
+
 async def test_stream_structured(allow_model_requests: None):
     """Test streaming structured responses with Anthropic's API.
 
