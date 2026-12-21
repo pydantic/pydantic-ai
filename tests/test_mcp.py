@@ -43,7 +43,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
 from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup
-from pydantic_ai.capabilities import MCP, Capability, Instrumentation
+from pydantic_ai.capabilities import MCP, Capability, Instrumentation, Toolset
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     Authority,
@@ -3856,6 +3856,38 @@ class TestSamplingSystemPromptAuthority:
         assert received == []
         assert isinstance(result, str)
         assert "a capability with 'none' authority connects to the server" in result
+
+    @pytest.mark.parametrize('per_run_step', [True, False])
+    async def test_a_toolset_a_lowered_capability_builds_in_the_run_is_refused_sampling_outside_a_run(
+        self, per_run_step: bool
+    ):
+        """A `DynamicToolset` has nothing to record its authority on while the agent is built, so the toolset its
+        factory builds in the run is told it then, and refuses sampling served outside a run afterwards."""
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        dynamic = DynamicToolset[None](lambda _ctx: toolset, per_run_step=per_run_step, id='docs')
+        agent = Agent(TestModel(call_tools=[]), capabilities=[Toolset(dynamic, id='docs').with_authority('none')])
+        # Outside any run, before the factory has run, nothing has told the server's toolset the authority yet.
+        assert toolset._lowest_owner_authority is None  # pyright: ignore[reportPrivateUsage]
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await agent.run('Hello.')
+        result, received = await sampled_outside_a_run(toolset)
+        assert received == []
+        assert isinstance(result, str)
+        assert "a capability with 'none' authority connects to the server" in result
+
+    async def test_a_toolset_an_operator_capability_builds_in_the_run_is_sampled_outside_a_run(self):
+        """At `'operator'`, the toolset a `DynamicToolset` builds is told nothing, so its server is sampled as before."""
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        agent = Agent(
+            TestModel(call_tools=[]),
+            capabilities=[Toolset(DynamicToolset[None](lambda _ctx: toolset, id='docs'), id='docs')],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await agent.run('Hello.')
+        result, received = await sampled_outside_a_run(toolset)
+        assert result == 'summarized'
+        (sampled,) = received
+        assert system_texts(sampled) == [SERVER_SYSTEM_PROMPT]
 
     @pytest.mark.parametrize('bare', [False, True], ids=['operator-capability', 'bare-toolset'])
     async def test_an_operator_server_is_sampled_outside_a_run(self, bare: bool):
