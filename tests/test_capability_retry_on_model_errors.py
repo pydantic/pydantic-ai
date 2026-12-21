@@ -2,8 +2,8 @@
 
 These are offline tests with `FunctionModel` rather than recorded requests to providers: which errors are retried,
 how long the agent waits between attempts and what each attempt records doesn't depend on the provider, and a
-scripted model can fail on cue with the normalized errors every model raises. The waits are recorded through
-`Agent.using_sleep` rather than slept.
+scripted model can fail on cue with the normalized errors every model raises. Custom waits are recorded through
+`Agent.using_sleep` rather than slept; the tests that exercise the default sleep intercept `anyio.sleep` instead.
 """
 
 from __future__ import annotations
