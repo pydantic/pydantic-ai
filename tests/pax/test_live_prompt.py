@@ -393,7 +393,7 @@ async def test_paste_is_atomic_and_alt_word_editing_works() -> None:
         assert live.buffer.text == ''
 
 
-async def _pasted(live: LivePrompt) -> None:
+async def pasted(live: LivePrompt) -> None:
     """Wait for a key fed now: keys typed while a pasted image is read wait for it."""
     fed = anyio.Event()
 
@@ -412,7 +412,7 @@ async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -
         image = BinaryContent(data=b'png', media_type='image/png')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
         live.feed('alt-v')
-        await _pasted(live)
+        await pasted(live)
         assert live.images.resolve(live.buffer.text) == ('', [image])
 
         def fail() -> list[BinaryContent]:
@@ -420,7 +420,7 @@ async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('ctrl-v')
-        await _pasted(live)
+        await pasted(live)
         assert 'clipboard unavailable' in live.images.notice
         live.feed('paste', 'plain\r\ntext')
         assert live.buffer.text.endswith('plain\ntext')
@@ -502,7 +502,7 @@ async def test_interrupt_and_transcript_keys_pass_a_pending_image_paste(
                 assert live.buffer.text == ''
         finally:
             release.set()
-        await _pasted(live)
+        await pasted(live)
         assert live.images.resolve(live.buffer.text) == ('a', [image])
 
 
@@ -532,7 +532,7 @@ async def test_escape_on_an_edited_queued_prompt_waits_for_a_pending_image_paste
                 live.feed('ctrl-v')
                 live.feed('escape')
                 release.set()
-                await _pasted(live)
+                await pasted(live)
                 assert live.queued_messages == ('queued',)
                 assert live.buffer.text == 'draft'
                 assert live.interrupts.active
@@ -562,7 +562,7 @@ async def test_escape_stays_behind_a_held_key_that_may_take_it(monkeypatch: pyte
                 for key in ('ctrl-v', 'up', 'escape'):
                     live.feed(key)
                 release.set()
-                await _pasted(live)
+                await pasted(live)
                 assert live.interrupts.active, 'Esc cancelled the turn'
                 tasks.cancel_scope.cancel()
         finally:
@@ -628,7 +628,7 @@ async def test_idle_interrupt_keys_wait_for_a_pending_image_paste(monkeypatch: p
         live.feed('escape')
         assert live.notice == '', 'Esc acted before the paste'
         release.set()
-        await _pasted(live)
+        await pasted(live)
         assert live.images.resolve(live.buffer.text) == ('', [image])
 
         # Ctrl+C after the paste clears the draft, image included; before it, the image would survive.
@@ -636,7 +636,7 @@ async def test_idle_interrupt_keys_wait_for_a_pending_image_paste(monkeypatch: p
         live.feed('ctrl-v')
         live.feed('ctrl-c')
         release.set()
-        await _pasted(live)
+        await pasted(live)
         assert live.buffer.text == ''
         with pytest.raises(KeyboardInterrupt):
             await live.read()
@@ -648,7 +648,7 @@ async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyP
         image = BinaryContent(data=b'png', media_type='image/png')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
         live.feed('paste', '')
-        await _pasted(live)
+        await pasted(live)
         assert live.images.resolve(live.buffer.text) == ('', [image])
 
         def fail() -> list[BinaryContent]:
@@ -657,7 +657,7 @@ async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyP
         live.buffer.replace('')
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('paste', '')
-        await _pasted(live)
+        await pasted(live)
         assert live.buffer.text == ''
         assert 'No image in the clipboard' in live.images.notice
 
@@ -680,7 +680,7 @@ async def test_paste_error_expires_without_input_or_state_loss(
 
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
         live.feed('ctrl-v')
-        await _pasted(live)
+        await pasted(live)
         assert 'No image in the clipboard' in terminal.lines()[-1]
         assert 'Linux' not in live.images.notice
         clock.now = 29.999
@@ -689,11 +689,11 @@ async def test_paste_error_expires_without_input_or_state_loss(
         assert live.tick() == pytest.approx(0.001), 'the next wake cannot pass the deadline'
         if replacement == 'error':
             live.feed('ctrl-v')
-            await _pasted(live)
+            await pasted(live)
         elif replacement == 'success':
             monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
             live.feed('alt-v')
-            await _pasted(live)
+            await pasted(live)
         elif replacement == 'unrelated':
             live.images.notice = 'An unrelated image notice'
         clock.now = 30
@@ -963,7 +963,7 @@ async def test_literal_paths_attach_images_and_queue_is_bounded(tmp_path: Path) 
     Image.new('RGB', (2, 2)).save(path)
     async with editor() as (live, _, _):
         live.feed('paste', str(path))
-        await _pasted(live)
+        await pasted(live)
         caption, images = live.images.resolve(live.buffer.text)
         assert caption == '' and len(images) == 1
         for i in range(10):
@@ -1948,3 +1948,87 @@ async def test_send_describes_answering_a_question_and_a_checkpoint_delivery() -
             live.buffer.replace('steer me')
             assert live.send_route() == 'next-checkpoint'
             release.set()
+
+
+async def test_escape_switches_working_rule_to_interrupting_and_second_escape_reports_notice() -> None:
+    """Not a VCR test: the Interrupting rule, its stage timing and the Esc notice are local editor state."""
+    now = [100.0]
+    async with editor() as (live, _, _):
+        live.interrupts = Interrupts(clock=lambda: now[0])
+        started, release_cleanup, done = anyio.Event(), anyio.Event(), anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await release_cleanup.wait()
+
+        async def run() -> None:
+            assert not await live.interrupts.run(operation())
+            done.set()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(run)
+            await started.wait()
+            now[0] = 105.0
+            assert any('─ Working ' in Text.from_ansi(row).plain for row in live.frame())
+
+            live.feed('escape')
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert '─ Interrupting ' in rule
+            assert 'Esc to interrupt' not in rule
+            assert live.notice == ''
+
+            live.feed('escape')
+            assert live.notice == 'Still interrupting...'
+
+            live.interrupts.set_stage('saving turn')
+            now[0] = 105.5
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'saving turn' not in rule
+            now[0] = 106.5
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'saving turn' in rule
+            live.feed('escape')
+            assert live.notice == 'Still interrupting (saving turn)...'
+
+            # Draft and edit states keep their keys in the Interrupting rule as well.
+            live.buffer.replace('next')
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'Interrupting' in rule and 'to queue' in rule
+            live.submit('queued')
+            live.edit_queue_entry(live.queued_prompts()[0])
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'Interrupting' in rule and 'to save' in rule
+            live.stop_editing()
+            live.buffer.reset()
+
+            release_cleanup.set()
+            await done.wait()
+
+        # Hidden runs (such as TurnEnd hooks) draw no Working rule; Esc still cancels them, without a notice.
+        hidden_started = anyio.Event()
+        user_cancelled: list[bool] = []
+
+        async def hidden() -> None:
+            hidden_started.set()
+            await anyio.sleep_forever()
+
+        async def run_hidden() -> None:
+            user_cancelled.append(not await live.interrupts.run(hidden(), visible=False))
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(run_hidden)
+                await hidden_started.wait()
+                assert not any('Working' in Text.from_ansi(row).plain for row in live.frame())
+                live.notice = ''
+                live.feed('escape')
+                assert live.interrupts.interrupting
+                live.feed('escape')
+                assert live.notice == ''
+        # The group ended by itself: only Esc could have stopped the run, and `run` says it was the user.
+        assert user_cancelled == [True]
+        assert not live.interrupts.active
