@@ -110,9 +110,13 @@ _OPAQUE_KEYS: Final = frozenset(
         'chunk_id',
         # OpenAI's ref to a web search result, which only the response that ran the search resolves.
         'ref_id',
+        # Gemini's search suggestions: the HTML and CSS of a widget the application shows its user, not a result.
+        'search_suggestions',
     }
 )
-"""Keys left out at any depth of a body: data only the provider that produced the part can read or resolve."""
+"""Keys left out at any depth of a body: data only the provider that produced the part can read or resolve, or
+markup only meant to be shown to the user.
+"""
 
 _KIND_ALIASES: Final[Mapping[str, str]] = {
     # The kind older Anthropic histories recorded web search results under.

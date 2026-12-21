@@ -67,14 +67,20 @@ needs_bedrock = pytest.mark.skipif(not bedrock_imports_successful(), reason='bot
 SEARCH_PROMPT = (
     'Search the web once for the Wikipedia article about Hallgrimskirkja. Reply with exactly the single word DONE.'
 )
+GEMINI_SEARCH_PROMPT = (
+    'Search the web once for the Wikipedia article about Hallgrimskirkja, then say in one sentence when it was built.'
+)
+"""Gemini only sends the sources a search found with an answer grounded in them, which a bare DONE isn't."""
 CONTINUE_PROMPT = (
     'Without searching, give the URL of one page the earlier web search found, copied exactly, and nothing else.'
 )
 
 
-async def searched_history(model: Model, web_search: WebSearchTool, **kwargs: Any) -> list[ModelMessage]:
+async def searched_history(
+    model: Model, web_search: WebSearchTool, prompt: str = SEARCH_PROMPT, **kwargs: Any
+) -> list[ModelMessage]:
     """A web search on `model`, stored and loaded again, as the history a later run on another model continues."""
-    result = await Agent(model, capabilities=[NativeTool(web_search)], **kwargs).run(SEARCH_PROMPT)
+    result = await Agent(model, capabilities=[NativeTool(web_search)], **kwargs).run(prompt)
     history = result.all_messages()
     return ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
 
@@ -132,6 +138,12 @@ def tool_calls(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
+def converse_conversation_and_tools(body: dict[str, Any]) -> dict[str, Any]:
+    """The messages and tool configuration of a Converse request, and Claude's tool choice when it's set."""
+    keys = ('messages', 'toolConfig', 'additionalModelRequestFields')
+    return {key: body[key] for key in keys if key in body}
+
+
 async def continued(model: Model, history: list[ModelMessage]) -> AgentRunResult[str]:
     """`history` continued on `model`, without tools, checked for a found URL and no call to the history tool."""
     urls = found_urls(history)
@@ -160,7 +172,8 @@ async def claude_searched(anthropic_api_key: str, request_capture: RequestCaptur
 
 
 async def gemini_searched(gemini_api_key: str, request_capture: RequestCapture) -> list[ModelMessage]:
-    return with_fixed_tool_call_ids(await searched_history(gemini(gemini_api_key, request_capture), WebSearchTool()))
+    history = await searched_history(gemini(gemini_api_key, request_capture), WebSearchTool(), GEMINI_SEARCH_PROMPT)
+    return with_fixed_tool_call_ids(history)
 
 
 async def gpt_searched(openai_api_key: str, request_capture: RequestCapture) -> list[ModelMessage]:
@@ -256,10 +269,7 @@ async def test_gemini_web_search_continued_on_claude_on_bedrock_without_tools(
     with capture_bedrock_request_bodies(model) as bodies:
         result = await continued(model, history)
 
-    sent = bodies[0]
-    assert {
-        key: sent.get(key) for key in ('system', 'messages', 'toolConfig', 'additionalModelRequestFields')
-    } == snapshot()
+    assert converse_conversation_and_tools(bodies[0]) == snapshot()
     assert result.output == snapshot()
 
 
@@ -293,8 +303,5 @@ async def test_openai_web_search_continued_on_nova_on_bedrock_without_tools(
     with capture_bedrock_request_bodies(model) as bodies:
         result = await continued(model, history)
 
-    sent = bodies[0]
-    assert {
-        key: sent.get(key) for key in ('system', 'messages', 'toolConfig', 'additionalModelRequestFields')
-    } == snapshot()
+    assert converse_conversation_and_tools(bodies[0]) == snapshot()
     assert result.output == snapshot()

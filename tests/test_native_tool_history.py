@@ -408,6 +408,30 @@ def test_a_result_that_is_not_the_shape_its_kind_stores_is_sent_as_it_is():
     )
 
 
+def test_geminis_search_suggestions_are_left_out_of_a_result():
+    """Gemini's search suggestions are markup for the user, so a search that found no sources is sent as empty."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(
+            parts=[
+                *native_exchange(
+                    'google-gla',
+                    'web_search',
+                    {'queries': ['q']},
+                    {'search_suggestions': '<style>.chip {}</style><div class="carousel"></div>'},
+                    tool_call_id='g',
+                )
+            ],
+            provider_name='google-gla',
+        ),
+    ]
+    returns = received_by_function_model(history)[2]
+    assert isinstance(returns, ModelRequest)
+    assert [(part.tool_name, part.content) for part in returns.parts if isinstance(part, ToolReturnPart)] == snapshot(
+        [('web_search', '{}')]
+    )
+
+
 def test_own_unattributed_and_tool_search_parts_are_not_converted():
     """The model's own parts and parts without a provider stay as they are, and tool search is translated."""
     history: list[ModelMessage] = [
