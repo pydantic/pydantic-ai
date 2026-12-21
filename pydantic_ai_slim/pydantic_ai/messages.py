@@ -42,6 +42,7 @@ from typing import (
 from urllib.parse import unquote_to_bytes, urlparse
 
 import pydantic
+import pydantic.main
 import pydantic_core
 from genai_prices import types as genai_types
 from pydantic.alias_generators import to_snake
@@ -1446,8 +1447,10 @@ def _is_int_key(key: int | str) -> TypeGuard[int]:
 def _contains_bytes(value: Any) -> bool:
     """Whether `value` holds bytes or bytearrays anywhere inside it.
 
-    One frame however deep the value is, so the walk stays off the per-node path the JSON
-    serializer pins.
+    One frame however deep the value is. This walks every node in Python, so it costs one walk
+    per JSON dump of tool-return content; the per-node pin test covers the file-digest recording
+    path, not this walk. A node whose children can't be read counts as holding bytes, so the
+    dump keeps the handler form it had before the alias dump existed.
     """
     seen: set[int] = set()
     stack: list[Any] = [value]
@@ -1459,21 +1462,32 @@ def _contains_bytes(value: Any) -> bool:
         if item_id in seen:
             continue
         seen.add(item_id)
-        if isinstance(item, dict):
-            mapping = cast(Mapping[Any, Any], item)
-            stack.extend(mapping.keys())
-            stack.extend(mapping.values())
-        elif isinstance(item, list | tuple | set | frozenset):
-            stack.extend(cast(Iterable[Any], item))
-        elif hasattr(item, '__dict__'):
-            stack.extend(item.__dict__.values())
-        elif hasattr(item, '__slots__'):
-            stack.extend(_slot_children(item))
+        try:
+            if isinstance(item, dict):
+                mapping = cast(Mapping[Any, Any], item)
+                stack.extend(mapping.keys())
+                stack.extend(mapping.values())
+            elif isinstance(item, (list, tuple, set, frozenset)):
+                stack.extend(cast(Iterable[Any], item))
+            elif hasattr(item, '__dict__') or hasattr(item, '__slots__'):
+                stack.extend(_object_children(item))
+        except Exception:
+            return True
     return False
 
 
-def _slot_children(item: Any) -> list[Any]:
-    return [getattr(item, slot) for slot in cast(Iterable[Any], item.__slots__) if hasattr(item, slot)]
+def _object_children(item: Any) -> Iterable[Any]:
+    """The `__dict__`/`__slots__` values of `item` for `_contains_bytes`.
+
+    Extracted to keep `_contains_bytes` under the cognitive complexity limit; the walker's
+    mapping and container arms stay inline so scalars and containers cost no Python call.
+    """
+    if hasattr(item, '__dict__'):
+        return item.__dict__.values()
+    slots = item.__slots__
+    if isinstance(slots, str):
+        slots = (slots,)
+    return [getattr(item, slot) for slot in slots if hasattr(item, slot)]
 
 
 class _RecordsContentFiles:
@@ -1497,8 +1511,9 @@ class _RecordsContentFiles:
     inside one, even in a nested result's `metadata`, is recorded with the content.
 
     Serializing costs a few Python calls per tool result and one per file item, and validating one per tool
-    result and one per mapping claiming a file `kind`: never one per node, which
-    `test_tool_return_content_json_paths_make_no_per_node_python_calls` pins.
+    result and one per mapping claiming a file `kind`: the digest recording is never one per node, which
+    `test_tool_return_content_json_paths_make_no_per_node_python_calls` pins. The JSON-mode content dump
+    additionally walks the content once looking for bytes (`_contains_bytes`).
     """
 
     _content_field: ClassVar[str]
@@ -1516,42 +1531,53 @@ class _RecordsContentFiles:
         outer_digests = _dumped_file_digests.get()
         token = _dumped_file_digests.set(record.digests)
         try:
-            if (
-                info.mode_is_json()
-                and not _contains_bytes(value)
-                and not _has_callable_selection(info.include)
-                and not _has_callable_selection(info.exclude)
-            ):
-                # The model-facing text of a tool return is always dumped with aliases (see
-                # `_tool_return_text`); dump the stored form the same way so a history round trip
-                # reloads content whose keys match the text resumed runs send. Every other dump
-                # setting the caller gave this field is forwarded, as a plain serializer's return
-                # isn't shaped by them: without `include`/`exclude` a filtered export would dump
-                # the keys it was asked to omit, and without `context` a context-aware serializer
-                # in the content couldn't redact itself. A callable selection at any level can't
-                # be forwarded (`dump_python` takes only a set or dict), so those dumps keep the
-                # handler's form, as does content holding bytes: `tool_return_ta` always writes
-                # bytes base64, where the handler follows the outer adapter's own bytes config.
-                return tool_return_ta.dump_python(
-                    value,
-                    mode='json',
-                    by_alias=True,
-                    include=_forward_selection(info.include),
-                    exclude=_forward_selection(info.exclude),
-                    exclude_unset=info.exclude_unset,
-                    exclude_defaults=info.exclude_defaults,
-                    exclude_none=info.exclude_none,
-                    exclude_computed_fields=info.exclude_computed_fields,
-                    round_trip=info.round_trip,
-                    serialize_as_any=info.serialize_as_any,
-                    context=info.context,
-                )
-            return handler(value)
+            return self._dump_content_for_history(value, handler, info)
         finally:
             _dumped_file_digests.reset(token)
             # A result nested in another one's content is part of that content, and so are its files.
             if outer_digests is not None:
                 outer_digests.extend(record.digests)
+
+    def _dump_content_for_history(
+        self, value: Any, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.FieldSerializationInfo
+    ) -> Any:
+        if (
+            info.mode_is_json()
+            and not _contains_bytes(value)
+            and not _has_callable_selection(info.include)
+            and not _has_callable_selection(info.exclude)
+        ):
+            # The model-facing text of a tool return is always dumped with aliases (see
+            # `_tool_return_text`); dump the stored form the same way so a history round trip
+            # reloads content whose keys match the text resumed runs send. Every other dump
+            # setting the caller gave this field is forwarded, as a plain serializer's return
+            # isn't shaped by them: without `include`/`exclude` a filtered export would dump
+            # the keys it was asked to omit, and without `context` a context-aware serializer
+            # in the content couldn't redact itself. A callable selection at any level can't
+            # be forwarded (`dump_python` takes only a set or dict), so those dumps keep the
+            # handler's form, as does content holding bytes: `tool_return_ta` always writes
+            # bytes base64, where the handler follows the outer adapter's own bytes config.
+            # `polymorphic_serialization` only exists on newer pydantic, in both the info and
+            # the `dump_python` keyword, so it forwards only where the info carries it.
+            polymorphic: dict[str, Any] = (
+                {'polymorphic_serialization': True} if getattr(info, 'polymorphic_serialization', False) else {}
+            )
+            return tool_return_ta.dump_python(
+                value,
+                mode='json',
+                by_alias=True,
+                include=_forward_selection(info.include),
+                exclude=_forward_selection(info.exclude),
+                exclude_unset=info.exclude_unset,
+                exclude_defaults=info.exclude_defaults,
+                exclude_none=info.exclude_none,
+                exclude_computed_fields=info.exclude_computed_fields,
+                round_trip=info.round_trip,
+                serialize_as_any=info.serialize_as_any,
+                context=info.context,
+                **polymorphic,
+            )
+        return handler(value)
 
     @pydantic.model_serializer(mode='wrap')
     def _serialize_recording_files(self, handler: pydantic.SerializerFunctionWrapHandler):
