@@ -110,9 +110,10 @@ def review_result(path: Path) -> ReviewResult:
 
 
 def main() -> None:
-    """Write one compact validated result to the file the workflow uploads as an artifact.
+    """Write one compact validated result to the file named by the second argument, or as the `result` job output.
 
-    Not a job output: GitHub drops a job output whose value contains any secret's value, and a review can match one by
+    The file is the artifact hand-off; the job output remains for PRs whose `bots.yml` predates it. A job output is
+    fragile: GitHub drops a job output whose value contains any secret's value, and a review can match one by
     coincidence, which left the publisher with an empty result.
     """
     try:

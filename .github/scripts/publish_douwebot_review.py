@@ -125,7 +125,10 @@ def main() -> None:
                 # A PR whose `bots.yml` predates the artifact still passes the result as a job output.
                 result = ReviewResult.model_validate_json(env['REVIEW_RESULT'])
             else:
-                sys.exit('The douwebot review result is empty: GitHub drops a job output that matches a secret.')
+                sys.exit(
+                    'The douwebot review result is empty: the reviewer returned none, '
+                    'or GitHub dropped the job output because it matched a secret.'
+                )
         posted = subprocess.run(
             ['gh', 'api', '--method', 'POST', '--input', '-', f'{endpoint}/reviews'],
             input=publication(result, head, int(env['GITHUB_RUN_ID']), inline=inline, engine=engine),

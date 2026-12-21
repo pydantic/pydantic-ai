@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -97,3 +98,22 @@ def test_wrong_arguments_fail_closed(monkeypatch: pytest.MonkeyPatch, argv: list
     with pytest.raises(SystemExit) as raised:
         main()
     assert raised.value.code == '::error::Usage: douwebot_secret_guard.py <result-file>'
+
+
+def test_finds_a_value_the_json_escapes() -> None:
+    secret = 'pa"ss\\word-12345'
+    escaped = json.dumps({'discussion': f'leaked {secret} here'})
+    assert secret not in escaped
+    assert leaked_secrets(escaped, {'GUARD_TOKEN': secret}) == ['TOKEN']
+
+
+def test_finds_a_value_spelled_with_unicode_escapes() -> None:
+    spelled = ''.join(f'\\u{ord(c):04x}' for c in _SECRET)
+    text = '{"verdict":"APPROVE","comments":[],"discussion":"' + spelled + '"}'
+    assert _SECRET not in text
+    assert leaked_secrets(text, {'GUARD_TOKEN': _SECRET}) == ['TOKEN']
+
+
+def test_checks_text_that_is_not_json_raw() -> None:
+    assert leaked_secrets(f'not json {_SECRET}', {'GUARD_TOKEN': _SECRET}) == ['TOKEN']
+    assert leaked_secrets('not json', {'GUARD_TOKEN': _SECRET}) == []
