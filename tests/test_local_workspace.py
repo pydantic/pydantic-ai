@@ -772,29 +772,8 @@ async def test_a_file_stays_locked_until_an_abandoned_write_thread_returns(
     target = tmp_path / 'file.txt'
     target.write_bytes(b'old')
     backend = LocalWorkspaceBackend(tmp_path)
-    entered: list[bytes] = []
-    first_entered = threading.Event()
-    release = threading.Event()
-    real_write_bytes = Path.write_bytes
-
-    def blocking_write_bytes(self: Path, data: bytes) -> int:
-        entered.append(data)
-        if len(entered) == 1:
-            first_entered.set()
-            release.wait(READINESS_WAIT_TIMEOUT)
-            if first_outcome == 'fails':
-                raise OSError('disk full')
-        return real_write_bytes(self, data)
-
-    monkeypatch.setattr(Path, 'write_bytes', blocking_write_bytes)
-    waiting = anyio.Event()
-    real_wait_for = host_module._wait_for  # pyright: ignore[reportPrivateUsage]
-
-    async def observed_wait_for(event: threading.Event) -> None:
-        waiting.set()
-        await real_wait_for(event)
-
-    monkeypatch.setattr(host_module, '_wait_for', observed_wait_for)
+    entered, first_entered, release = _block_first_write(monkeypatch, fails=first_outcome == 'fails')
+    [waiting] = _observe_waits_for_abandoned_threads(monkeypatch, 1)
     read: list[bytes] = []
 
     async def second_access() -> None:
@@ -837,8 +816,84 @@ async def test_a_file_stays_locked_until_an_abandoned_write_thread_returns(
     assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
 
 
+async def test_a_call_waiting_for_an_abandoned_thread_can_be_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call queued behind an abandoned write gives up at once when cancelled, and the file stays locked."""
+    target = tmp_path / 'file.txt'
+    target.write_bytes(b'old')
+    backend = LocalWorkspaceBackend(tmp_path)
+    entered, first_entered, release = _block_first_write(monkeypatch)
+    second_waiting, third_waiting = _observe_waits_for_abandoned_threads(monkeypatch, 2)
+
+    with ExitStack() as stack:
+        stack.callback(release.set)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with abandon_threads_on_cancel():
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(backend.write_bytes, str(target), b'first')
+                    assert await anyio.to_thread.run_sync(first_entered.wait, READINESS_WAIT_TIMEOUT)
+                    tg.cancel_scope.cancel()
+            # Not under `abandon_threads_on_cancel()`: the wait for the first thread must still give up when cancelled.
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(backend.write_bytes, str(target), b'second')
+                await second_waiting.wait()
+                tg.cancel_scope.cancel()
+            assert not release.is_set()
+            [lock] = backend._file_locks.values()  # pyright: ignore[reportPrivateUsage]
+            assert lock.unfinished is not None and not lock.unfinished.is_set()
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(backend.write_bytes, str(target), b'third')
+                await third_waiting.wait()
+                assert entered == [b'first']
+                release.set()
+
+    assert entered == [b'first', b'third']
+    assert target.read_bytes() == b'third'
+    assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
+
+
+def _block_first_write(
+    monkeypatch: pytest.MonkeyPatch, *, fails: bool = False
+) -> tuple[list[bytes], threading.Event, threading.Event]:
+    """Hold the first `Path.write_bytes` in its thread until released; return the data written, entered and release."""
+    entered: list[bytes] = []
+    first_entered = threading.Event()
+    release = threading.Event()
+    real_write_bytes = Path.write_bytes
+
+    def blocking_write_bytes(self: Path, data: bytes) -> int:
+        entered.append(data)
+        if len(entered) == 1:
+            first_entered.set()
+            release.wait(READINESS_WAIT_TIMEOUT)
+            if fails:
+                raise OSError('disk full')
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, 'write_bytes', blocking_write_bytes)
+    return entered, first_entered, release
+
+
+def _observe_waits_for_abandoned_threads(monkeypatch: pytest.MonkeyPatch, count: int) -> list[anyio.Event]:
+    """Events set, in turn, as each of the next `count` calls starts waiting for an abandoned operation's thread."""
+    waiting = [anyio.Event() for _ in range(count)]
+    real_wait_for = host_module._wait_for  # pyright: ignore[reportPrivateUsage]
+
+    async def observed_wait_for(event: threading.Event) -> None:
+        waiting.pop(0).set()
+        await real_wait_for(event)
+
+    monkeypatch.setattr(host_module, '_wait_for', observed_wait_for)
+    return list(waiting)
+
+
 def test_a_file_operation_abandoned_before_its_thread_starts_never_runs() -> None:
-    """A caller can give up between the thread picking the operation up and running it; the operation is then skipped."""
+    """A caller can give up between the thread picking the operation up and running it; the operation is then skipped.
+
+    Tested directly because no call through the backend can stop in that window on purpose: a queued operation that is
+    cancelled before a thread takes it is dropped by the executor, so the operation itself never sees the abandonment.
+    """
     ran: list[bool] = []
     operation = host_module._FileOperation(lambda: ran.append(True))  # pyright: ignore[reportPrivateUsage]
     assert not operation.abandon()
