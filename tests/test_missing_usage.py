@@ -164,6 +164,9 @@ def test_legacy_token_aliases_restore_run_usage_and_enforce_limits() -> None:
 
     A `RunUsage` read from such a payload reported zero total tokens, so a `UsageLimits` check let a run
     spend past a budget the stored totals had already crossed.
+
+    Not a VCR test: this exercises stored-payload validation and the `UsageLimits` check entirely
+    in-process, with no provider request, so no cassette applies.
     """
     adapter = TypeAdapter(RunUsage)
     legacy = adapter.validate_json(b'{"requests":1,"request_tokens":15,"response_tokens":6}')
@@ -187,7 +190,11 @@ def test_legacy_token_aliases_restore_run_usage_and_enforce_limits() -> None:
 
 
 def test_legacy_token_aliases_survive_persisted_conversation_round_trip() -> None:
-    """A conversation stored before the rename restores its token totals, and is re-saved under current names."""
+    """A conversation stored before the rename restores its token totals, and is re-saved under current names.
+
+    Not a VCR test: this exercises stored-payload validation entirely in-process, with no provider
+    request, so no cassette applies.
+    """
     stored = b'{"messages":[],"usage":{"requests":1,"request_tokens":15,"response_tokens":6}}'
 
     conversation = ConversationTypeAdapter.validate_json(stored)
