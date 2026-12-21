@@ -451,12 +451,22 @@ def _steps(a: Sequence[_Char], b: Sequence[_Char], i: int, j: int, leading: bool
     return steps
 
 
+_LOCAL_DRIVE = re.compile(r'([\\/]{2}[?.][\\/])?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
+"""A Windows drive on the machine itself: a letter or volume, maybe with the extended-length prefix, or none."""
+
+
 async def write_locations(workspace: Workspace, path: str) -> list[str]:
-    """Where a file write to `path` lands: as written, resolved against the working directory, and where it leads."""
+    """Where a file write to `path` lands: as written, resolved against the working directory, and where it leads.
+
+    A path on a Windows network share is not followed: looking it up connects to the share, which can send the
+    user's credentials to its host, before the write is refused or approved.
+    """
     try:
         written = await workspace.resolve(path)
     except WorkspaceError:
         return [workspace.paths.normpath(path)]
+    if workspace.platform == 'windows' and not _LOCAL_DRIVE.fullmatch(workspace.paths.splitdrive(written)[0]):
+        return [written]
     try:
         return [written, await workspace.realpath(written)]
     # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.

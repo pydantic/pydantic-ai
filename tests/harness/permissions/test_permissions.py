@@ -899,6 +899,17 @@ class _WindowsBackend:
         raise NotImplementedError
 
 
+class _WindowsRealpathBackend(_WindowsBackend):
+    """A `'windows'` workspace that records each path it follows symlinks in, and follows none."""
+
+    def __init__(self) -> None:
+        self.looked_up: list[str] = []
+
+    async def realpath(self, path: str) -> str:
+        self.looked_up.append(path)
+        return path
+
+
 class TestPermissionRules:
     @pytest.mark.parametrize(
         ('command', 'verdict'),
@@ -1859,6 +1870,36 @@ class TestProtectedPaths:
     ) -> None:
         person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}), protected_paths=globs)
         assert bool(person.asked) is held
+
+    @pytest.mark.parametrize(
+        ('path', 'looked_up'),
+        [
+            ('\\\\attacker.example\\share\\x', False),
+            ('//attacker.example/share/x', False),
+            ('\\\\?\\UNC\\attacker.example\\share\\x', False),
+            ('C:\\project\\notes.md', True),
+            ('\\\\?\\C:\\project\\notes.md', True),
+        ],
+    )
+    async def test_a_write_to_a_windows_network_share_is_not_looked_up(self, path: str, looked_up: bool) -> None:
+        """Looking up a share connects to it, which can send the user's credentials to its host."""
+
+        def save(path: str) -> str:
+            return 'saved'
+
+        backend = _WindowsRealpathBackend()
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('save', {'path': path})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(save, tool_kind=WRITE_FILE_KIND)],
+            capabilities=[Permissions('auto', protected_paths=PROTECTED)],
+        )
+
+        result = await agent.run('go', workspace=Workspace(backend))
+
+        assert result.output == 'saved'
+        assert bool(backend.looked_up) is looked_up
 
     @pytest.mark.parametrize(('path', 'held'), [('notes\x00.md', False), ('.pax/settings\x00.json', True)])
     async def test_a_write_path_holding_a_nul_is_checked_as_written(
