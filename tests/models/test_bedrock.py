@@ -6764,10 +6764,12 @@ async def test_bedrock_cache_messages_keeps_existing_previous_request_cache_poin
     ]
 
 
-async def test_bedrock_ergo_cache_points_instructions_and_tools(
-    allow_model_requests: None, bedrock_provider: BedrockProvider
-):
-    """Ergo places instruction and tool-definition cache points from the legacy `bedrock_cache_*` settings."""
+async def test_bedrock_ergo_cache_instructions_only(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """Ergo places an instruction cache point from the legacy setting; the tool-definition setting stays inert.
+
+    A live probe confirmed the system checkpoint; a combined system+tools request was rejected by Bedrock, so
+    tool caching stays off pending a tools-only probe.
+    """
     model = BedrockConverseModel('global.amazon.ergo-1.0', provider=bedrock_provider)
     params = ModelRequestParameters(function_tools=[ToolDefinition(name='tool_one')])
 
@@ -6782,11 +6784,11 @@ async def test_bedrock_ergo_cache_points_instructions_and_tools(
     tool_config = model._map_tool_config(  # pyright: ignore[reportPrivateUsage]
         params, BedrockModelSettings(bedrock_cache_tool_definitions=True), []
     )
-    assert tool_config and tool_config['tools'][-1] == {'cachePoint': {'type': 'default'}}
+    assert tool_config and all('cachePoint' not in tool for tool in tool_config['tools'])
 
 
 async def test_bedrock_ergo_cache_unified_setting(allow_model_requests: None, bedrock_provider: BedrockProvider):
-    """The unified `cache=True` reaches Ergo's instruction and tool-definition checkpoints without a `ttl`."""
+    """The unified `cache=True` reaches only Ergo's instruction checkpoint, without a `ttl`."""
     model = BedrockConverseModel('us.amazon.ergo-1.0', provider=bedrock_provider)
     params = ModelRequestParameters(function_tools=[ToolDefinition(name='tool_one')])
     settings, params = model.prepare_request(ModelSettings(cache=True), params)
@@ -6799,7 +6801,7 @@ async def test_bedrock_ergo_cache_unified_setting(allow_model_requests: None, be
     assert system_prompt == [{'text': 'System instructions.'}, {'cachePoint': {'type': 'default'}}]
 
     tool_config = model._map_tool_config(params, bedrock_settings, [])  # pyright: ignore[reportPrivateUsage]
-    assert tool_config and tool_config['tools'][-1] == {'cachePoint': {'type': 'default'}}
+    assert tool_config and all('cachePoint' not in tool for tool in tool_config['tools'])
 
 
 async def test_bedrock_ergo_cache_messages_and_markers_stay_inert(

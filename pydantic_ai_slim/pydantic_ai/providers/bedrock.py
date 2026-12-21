@@ -445,13 +445,15 @@ def bedrock_amazon_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Amazon model used via Bedrock."""
     profile = _strip_builtin_tools(amazon_model_profile(model_name))
     if model_name == 'ergo-1.0':
-        # Ergo accepts numeric and array bounds in native output schemas on Converse, and documented
-        # prompt caching of system prompts (instructions) and tool definitions. Message checkpoints,
-        # user-placed `CachePoint` markers, and explicit TTLs stay disabled pending live AWS probes.
+        # Ergo accepts numeric and array bounds in native output schemas on Converse, and prompt caching of
+        # system prompts (instructions): a live Converse probe with a system `cachePoint` succeeded. AWS documents
+        # tool-definition checkpoints too, but a live probe combining system and tool cache points was rejected, so
+        # tool caching stays off until a tools-only probe confirms it. Message checkpoints, user-placed
+        # `CachePoint` markers, and explicit TTLs also stay disabled pending live AWS probes.
         return merge_profile(
             profile,
             ModelProfile(supports_json_schema_output=True, supports_cache=True),
-            BedrockModelProfile(bedrock_supports_tool_caching=True, bedrock_supports_instruction_caching=True),
+            BedrockModelProfile(bedrock_supports_instruction_caching=True),
         )
 
     if 'nova' in model_name:
