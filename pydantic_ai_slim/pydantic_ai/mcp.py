@@ -2205,8 +2205,18 @@ async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -
         await asyncio.wait((holder, opened), return_when=asyncio.FIRST_COMPLETED)
     except asyncio.CancelledError as e:
         cancellation = e
-        await _utils.cancel_and_drain(holder)
     if cancellation is not None:
+        # Drain the holder here rather than through `_utils.cancel_and_drain`: that helper awaits a gather, and a
+        # later cancellation of this task would cancel the gather and cut the holder's exit short. `asyncio.wait`
+        # never cancels the holder, so absorbing further cancellations until it is done leaves it with the one
+        # cancel above. The shield stops a cancelled anyio scope from re-raising at every wait instead.
+        holder.cancel()
+        with anyio.CancelScope(shield=True):
+            while True:
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait((holder,))
+                if holder.done():
+                    break
         # Read the holder's outcome outside the except block: until it's read, a cancelled task keeps its
         # CancelledError, whose traceback holds hold()'s frame and, through it, the client.
         with suppress(asyncio.CancelledError):

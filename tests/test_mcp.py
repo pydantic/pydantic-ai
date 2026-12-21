@@ -998,6 +998,45 @@ class TestMCPToolsetIntegration:
                 assert not toolset.client.is_connected()
                 del entry, toolset
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 has no holder task')
+    async def test_entry_cancelled_again_during_holder_exit_leaves_no_task_behind(self):
+        started = asyncio.Event()
+        shutting_down = asyncio.Event()
+        finish_shutdown = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            started.set()
+            yield {}
+            shutting_down.set()
+            await finish_shutdown.wait()
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                entry = asyncio.create_task(toolset.__aenter__())
+                await started.wait()
+                entry.cancel()
+                await shutting_down.wait()
+                holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
+                assert len(holders) == 1
+                entry.cancel()
+                # The drain absorbs this cancellation instead of abandoning the holder mid-exit: the entry
+                # stays pending while the holder is still inside the client's shutdown.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert not entry.done()
+                assert not holders[0].done()
+                finish_shutdown.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await entry
+                assert holders[0].done()
+                assert holders[0].cancelled()
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                del entry, holders, toolset
+
     async def test_closed_session_releases_the_run_that_opened_it(self):
         class Deps:
             pass
