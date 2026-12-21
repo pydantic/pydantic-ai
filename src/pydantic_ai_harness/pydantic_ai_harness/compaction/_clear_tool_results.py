@@ -213,20 +213,24 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         clear_return_positions, clear_input_positions = self._positions(clearable, start)
         cleared = [*rebuild_with_cleared(older, clear_return_positions, clear_input_positions, self.placeholder), *kept]
         count = cleared_count(messages, cleared)
-        if not count or self._reclaims_too_little(request, cleared):
+        if not count or self._reclaims_too_little(request, cleared, start):
             return None
         compacted, part = with_cleared_note(cleared, count)
         return handler_result(self.strategy_id, request, compacted, part)
 
-    def _reclaims_too_little(self, request: CompactionRequest, cleared: list[ModelMessage]) -> bool:
-        """Whether *cleared* reclaims less than `min_clear_tokens`, or than `min_clear_fraction` where it applies."""
+    def _reclaims_too_little(self, request: CompactionRequest, cleared: list[ModelMessage], start: int) -> bool:
+        """Whether *cleared* reclaims less than `min_clear_tokens`, or than `min_clear_fraction` where it applies.
+
+        Both are measured on what's sent: from the latest compaction at *start* on, as the messages before it aren't.
+        """
         min_fraction = self.min_clear_fraction if request.reason == 'threshold' else None
         if min_fraction is not None and self._near_window(request):
             min_fraction = None
         if self.min_clear_tokens is None and min_fraction is None:
             return False
-        before = estimate_token_count(request.messages, self.tokenizer)
-        reclaimed = before - estimate_token_count(cleared, self.tokenizer)
+        sent_from = max(0, start)
+        before = estimate_token_count(request.messages[sent_from:], self.tokenizer)
+        reclaimed = before - estimate_token_count(cleared[sent_from:], self.tokenizer)
         if self.min_clear_tokens is not None and reclaimed < self.min_clear_tokens:
             return True
         return min_fraction is not None and reclaimed < before * min_fraction

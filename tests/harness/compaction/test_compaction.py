@@ -3361,6 +3361,20 @@ class TestClearToolResults:
         result = await compacted(cap, messages, reason='threshold')
         assert _return_contents(result) == ['[tool result cleared]']
 
+    async def test_min_clear_fraction_measures_only_what_follows_the_latest_compaction(self):
+        """The history before an earlier compaction isn't sent, so it doesn't count towards `min_clear_fraction`.
+
+        Counted, the long prompt before the compaction would make this clear look too small to make.
+        """
+        cap = ClearToolResults(keep_pairs=0, min_clear_fraction=0.25)
+        messages: list[ModelMessage] = [
+            _user('x' * 40_000),
+            ModelRequest(parts=[CompactionPart(content='Earlier summary.')]),
+            *_pair('fn', 'tc1', 'y ' * 2_000),
+        ]
+        result = await compacted(cap, messages, reason='threshold')
+        assert _return_contents(result) == ['[tool result cleared]']
+
     async def test_no_tool_pairs_is_noop(self):
         cap = ClearToolResults(keep_pairs=0)
         messages: list[ModelMessage] = [_user('a'), _assistant('b')]
