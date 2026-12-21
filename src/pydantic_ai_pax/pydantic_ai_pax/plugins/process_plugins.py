@@ -715,6 +715,11 @@ class ProcessPlugins(Generic[DepsT]):
         """Note the `module` that `loaded` was built from, which `release` forgets once it ends if a drop-in."""
         self._modules[id(loaded)] = (loaded, module)
 
+    def rebuilt(self, old: LoadedPlugin[DepsT], new: LoadedPlugin[DepsT]) -> None:
+        """Move the module `built_from` noted for `old` to `new`, which replaces it with fresh capabilities."""
+        if (noted := self._modules.pop(id(old), None)) is not None:
+            self._modules[id(new)] = (new, noted[1])
+
     def release(self, loaded: LoadedPlugin[DepsT]) -> None:
         """Take the drop-in module an ended plugin was built from out of `sys.modules`."""
         forget_file(self._modules.pop(id(loaded), (loaded, None))[1])

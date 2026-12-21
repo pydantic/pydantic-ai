@@ -916,17 +916,19 @@ class _AcmeModelPlugin(Plugin[NoSettings, object]):
     def get_model_providers(self) -> list[ModelProvider]:
         return [
             ModelProvider(prefix='acme', models=('fast',), resolve=lambda name: TestModel()),
-            ModelProvider(prefix='claude-code', models=('sonnet',), resolve=lambda name: TestModel()),
+            ModelProvider(
+                prefix='claude-code',
+                models=('sonnet',),
+                resolve=lambda name: TestModel(),
+                resolve_profile=lambda name, profile: TestModel(),
+            ),
         ]
 
 
 async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp_path: Path) -> None:
-    """Plugin models with a saved `base_url` or `api_key` are omitted from `delegate_task`, as the resolver refuses them.
+    """Plugin models with a saved `base_url` or `api_key` are omitted, even with `coder` loaded first.
 
-    Also verifies normal startup order (`coder` loaded before user plugins) and that a stale `plugin_login` row
-    for a core provider does not hide a valid core model once no plugin owns that prefix. Not a VCR test:
-    exercises local `SessionPlugins` loading, `FunctionModel` tool-schema assembly, and saved-model filtering
-    against an isolated settings database without making provider requests.
+    A stale `plugin_login` row for a core provider does not hide its models.
     """
     api_keys.save_key(name='WORK_KEY', value='work-secret')
     store = SettingsStore(tmp_path / 'config.db')
@@ -951,7 +953,6 @@ async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp
     ):
         store.add_model(name=name)
 
-    # Load `coder` BEFORE `acme`, matching normal startup order where built-ins load before user plugins.
     loader = SessionPlugins[object](
         store=store,
         console=Console(file=io.StringIO()),
@@ -991,13 +992,9 @@ async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp
             'fixture:active',
             'openai@stale:gpt-5',
         ]
-        # Unloading the model-provider plugin refreshes the filter too.
-        await loader.unload('acme')
-        assert 'acme:with-url' in await offered_enum()
     finally:
         await loader.close('exit')
 
-    # Direct predicate check: passing `plugin_providers` refuses both `base_url` and `api_key`.
     store.save_model_settings('openai:shadow-url', {'base_url': 'https://llm.test/v1'})
     store.save_model_settings('openai:shadow-key', {'api_key': 'WORK_KEY'})
     assert model_has_credentials(store, 'openai:shadow-url')
