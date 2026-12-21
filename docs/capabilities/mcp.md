@@ -149,7 +149,7 @@ These checks confirm a file is the one the server listed, not that following it 
 
 ### Dynamic skills
 
-A server that generates a skill's files when they're read lists the skill with `"resources": "dynamic"` instead of its files, sizes and digests. Pydantic AI leaves these skills out unless you pass `include_dynamic_skills=True`:
+A server that generates a skill's files when they're read lists the skill with `"resources": "dynamic"` instead of its files, sizes and digests. Pydantic AI leaves these skills out unless you ask for them. `include_skills` takes a dict of [`MCPSkillsOptions`][pydantic_ai.capabilities.MCPSkillsOptions] for this, where `True` means every option at its default:
 
 ```python {title="mcp_capability_dynamic_skills.py" test="skip - the docs tests replace the MCP toolset with a fake one, which has no Skills extension"}
 from pydantic_ai import Agent
@@ -157,7 +157,7 @@ from pydantic_ai.capabilities import MCP
 
 agent = Agent(
     '{{ openai:medium }}',
-    capabilities=[MCP(url='http://localhost:8000/mcp', id='docs', include_skills=True, include_dynamic_skills=True)],
+    capabilities=[MCP(url='http://localhost:8000/mcp', id='docs', include_skills={'dynamic': True})],
 )
 ```
 

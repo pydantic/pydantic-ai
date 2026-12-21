@@ -2152,6 +2152,12 @@ def test_model_json_schema_with_capabilities():
                     'title': 'MCPServerTool',
                     'type': 'object',
                 },
+                'MCPSkillsOptions': {
+                    'additionalProperties': False,
+                    'properties': {'dynamic': {'title': 'Dynamic', 'type': 'boolean'}},
+                    'title': 'MCPSkillsOptions',
+                    'type': 'object',
+                },
                 'MemoryTool': {
                     'properties': {
                         'kind': {'default': 'memory', 'title': 'Kind', 'type': 'string'},
@@ -3478,7 +3484,10 @@ def test_model_json_schema_with_capabilities():
                         },
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'include_instructions': {'title': 'Include Instructions', 'type': 'boolean'},
-                        'include_skills': {'title': 'Include Skills', 'type': 'boolean'},
+                        'include_skills': {
+                            'anyOf': [{'type': 'boolean'}, {'$ref': '#/$defs/MCPSkillsOptions'}],
+                            'title': 'Include Skills',
+                        },
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                     },
                     'required': ['url'],

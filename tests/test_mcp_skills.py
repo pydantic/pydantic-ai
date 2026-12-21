@@ -465,7 +465,7 @@ async def test_skill_ids_follow_the_uri_and_dynamic_skills_wait_for_opt_in(
     """Every skill the spec allows gets an id from its URI, a `:` written `%3A` since an id can't have one.
 
     The spec constrains only a skill path's last part, its name, so the parts before it can be anything a URI allows.
-    A "dynamic" skill isn't offered without `include_dynamic_skills`.
+    A "dynamic" skill isn't offered unless `include_skills` asks for it.
     """
 
     def extra(entries: list[Skill]) -> list[Skill]:
@@ -490,7 +490,7 @@ async def test_skill_ids_follow_the_uri_and_dynamic_skills_wait_for_opt_in(
 
 
 async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
-    """With `include_dynamic_skills`, a skill that lists no files is offered, and its files are read by path.
+    """With `include_skills={'dynamic': True}`, a skill that lists no files is offered, and its files are read by path.
 
     The listing has no sizes or digests to check them against, so only the frontmatter of `SKILL.md` is checked, and
     a file the server doesn't have is the server's error.
@@ -499,7 +499,7 @@ async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, mon
     def dynamic(entries: list[Skill]) -> list[Skill]:
         return [entry.model_copy(update={'resources': 'dynamic'}) for entry in entries]
 
-    capability = MCP(local=server, id='docs', include_skills=True, include_dynamic_skills=True)
+    capability = MCP(local=server, id='docs', include_skills={'dynamic': True})
     with_listing(capability, dynamic, monkeypatch)
     toolset = capability.local
     assert isinstance(toolset, MCPToolset)
@@ -539,7 +539,10 @@ async def test_prefixed_tool_and_no_tool_without_skills(server: FastMCP):
     for capability in (MCP(local=server, id='docs'), MCP(local=FastMCP('plain'), id='plain', include_skills=True)):
         await Agent(FunctionModel(record), capabilities=[capability]).run('Hi')
     assert seen == [[], []]
-    assert MCP.from_spec('https://example.com/mcp', include_skills=True).include_skills
+    assert MCP.from_spec('https://example.com/mcp', include_skills=True).include_skills is True
+    assert MCP.from_spec('https://example.com/mcp', include_skills={'dynamic': True}).include_skills == {
+        'dynamic': True
+    }
 
 
 def test_include_skills_refusals(server: FastMCP):
@@ -556,7 +559,6 @@ def test_include_skills_refusals(server: FastMCP):
             MCP(local=MCPToolset(server), id='docs', include_skills=True),
             'reads skills through the local toolset it builds',
         ),
-        (MCP(local=server, id='docs', include_dynamic_skills=True), 'needs `include_skills=True` too'),
     ]
     for capability, message in refused:
         with pytest.raises(UserError, match=message):
