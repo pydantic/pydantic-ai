@@ -48,6 +48,7 @@ from pydantic_ai_harness._report_delivery import enqueue_while_open, position_in
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
+from pydantic_ai_harness.sub_agents._errors import format_classified_error
 from pydantic_ai_harness.sub_agents._events import DelegationOutcome, bounded_text
 from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 
@@ -152,6 +153,8 @@ class DelegationTask:
     status: TaskStatus = 'running'
     outcome: DelegationOutcome | None = None
     output: str = ''
+    error_summary: str | None = None
+    """Framework-authored one-line summary for a classified model/provider error, or `None`."""
     pending_question: str | None = None
     """The question a running task is waiting on an answer to, saved so a process exit doesn't lose it."""
     messages: Annotated[list[ModelMessage], WrapSerializer(_dump_messages, when_used='json')] = field(
@@ -564,6 +567,15 @@ def _log_failures(workers: Mapping[str, asyncio.Task[str]]) -> None:
     for task_id, worker in workers.items():
         if not worker.cancelled() and (exc := worker.exception()) is not None:
             logging.getLogger(__name__).error('Delegation task %s failed while closing', task_id, exc_info=exc)
+
+
+def _record_task_failure(record: DelegationTask, exc: Exception) -> None:
+    """Settle a failed generation, keeping a classified failure the delegate tool already recorded on it."""
+    record.outcome = record.outcome or 'failed'
+    if record.error_summary is None:
+        record.output, record.error_summary = format_classified_error(exc, model_name=record.model)
+    elif isinstance(exc, ModelRetry):
+        record.output = exc.message
 
 
 class DelegationTasks:
@@ -1214,7 +1226,7 @@ class DelegationTasks:
             self._queue_held_report(record)
             record.prompt, record.model = prompt, model
             record.background, record.status = background, 'running'
-            record.outcome, record.output, record.finished_at = None, '', None
+            record.outcome, record.output, record.error_summary, record.finished_at = None, '', None, None
             record.started_at, record.delivered = time.time(), False
             self._stopping.discard(record.id)
             self._stops.discard(record.id)
@@ -1275,8 +1287,7 @@ class DelegationTasks:
         except (asyncio.CancelledError, RunCancelled):
             record.outcome, record.output = 'cancelled', STOPPED_OUTPUT
         except Exception as exc:
-            record.outcome = record.outcome or 'failed'
-            record.output = f'{type(exc).__name__}: {exc}'
+            _record_task_failure(record, exc)
             if (tracked := self._tracked.get(record.id)) is not None:
                 tracked.error = exc
         finally:

@@ -808,6 +808,7 @@ def _relaunch(
         new_session_id=relaunch.new_session_id,
         launch_plugins=relaunch.launch_plugins,
         relaunch_only=args.agent is not None and relaunch.only_plugins is not None,
+        model=relaunch.model,
     )
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if launch_folder not in (None, str(Path.cwd().resolve())):
@@ -1091,6 +1092,7 @@ def relaunch_argv(
     new_session_id: str | None = None,
     launch_plugins: 'Sequence[str]' = (),
     relaunch_only: bool = False,
+    model: str | None = None,
 ) -> list[str]:
     """The launch options to restart with after `/update`, resuming `session_id` instead of any `--resume`.
 
@@ -1099,6 +1101,8 @@ def relaunch_argv(
     read from the process rather than `args.plugin`, so one disabled or removed meanwhile stays off.
     `relaunch_only` adds `--relaunch-only` to an `--agent -x` launch, the one way it takes the handed-over
     `PAX_RELAUNCH_ONLY`, so an ambient one from `.env` never widens a fresh `--agent` launch.
+    `model` replaces the launch's `--model` flag with the model the session switched to, and only when the
+    launch passed `--model`.
     """
     argv = [executable]
     if args.web:
@@ -1112,7 +1116,7 @@ def relaunch_argv(
     if args.agent is not None:
         argv += ['--agent', args.agent]
     if args.model is not None:
-        argv += ['--model', args.model]
+        argv += ['--model', model or args.model]
     if args.request_limit is not None:
         argv += ['--request-limit', str(args.request_limit)]
     for name in launch_plugins:
