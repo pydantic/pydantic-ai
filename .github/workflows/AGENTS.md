@@ -18,6 +18,8 @@ Text after the object or the closing fence still fails.
 The review jobs hand the result to the publisher as an artifact, never a job output: GitHub drops a job output
 whose value contains any secret's value, even by coincidence, and the publisher then got an empty result.
 The publisher fails with a message naming the cause when the artifact is missing or empty.
+Before uploading, both review jobs run the default branch's `douwebot_secret_guard.py` on the result, with each
+secret the job can see passed as a `GUARD_*` variable, because an artifact and a PR review are not scrubbed.
 
 If GitHub rejects inline publication with HTTP 422, retry once with the findings in the review body.
 Recheck the live head before that retry. Preserve the verdict; body findings still prevent a clean approval.
