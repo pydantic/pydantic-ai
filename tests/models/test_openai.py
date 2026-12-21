@@ -820,6 +820,23 @@ async def test_openai_service_tier_ultrafast_rejected_on_chat(allow_model_reques
         await Agent(model).run('Say hi.', model_settings=OpenAIChatModelSettings(openai_service_tier='ultrafast'))
 
 
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_openai_chat_tool_name_outside_charset_hint(allow_model_requests: None, openai_api_key: str) -> None:
+    """OpenAI Chat rejects a dotted tool name with a 400; the error hints at the tool and how to rename it."""
+    model = OpenAIChatModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
+    agent = Agent(model, tools=[Tool(lambda: 'ok', name='admin.tools.list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
+
+
 def test_service_tier_comes_from_response(allow_model_requests: None) -> None:
     c = completion_message(ChatCompletionMessage(content='hello', role='assistant'))
     mock_client = MockOpenAI.create_mock(c.model_copy(update={'service_tier': 'default'}))

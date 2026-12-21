@@ -40,6 +40,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelOverloadedError,
     ModelRequest,
+    ModelRequestRejectedError,
     ModelResponse,
     ModelRetry,
     NativeToolCallPart,
@@ -1181,6 +1182,35 @@ async def test_cache_point_after_replayed_mcp_tool_result(
         ]
     )
     assert [(usage.cache_write_tokens, usage.cache_read_tokens) for usage in usages] == snapshot([(3578, 0), (0, 3578)])
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_anthropic_tool_name_outside_charset_hint(allow_model_requests: None, gateway_api_key: str | None):
+    """The Claude API rejects a dotted tool name with a 400; the error hints at the tool and how to rename it.
+
+    Recorded through the Pydantic AI Gateway, which forwards the API's own error.
+    """
+    from pydantic_ai.providers.gateway import gateway_provider
+
+    provider = gateway_provider(
+        'anthropic',
+        api_key=gateway_api_key or 'test-api-key',
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+    )
+    agent = Agent(
+        AnthropicModel('claude-haiku-4-5-20251001', provider=provider),
+        tools=[Tool(lambda: 'ok', name='admin.tools.list')],
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
 
 
 @pytest.mark.vcr()

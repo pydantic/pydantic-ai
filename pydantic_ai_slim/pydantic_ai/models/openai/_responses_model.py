@@ -2073,7 +2073,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         if model_settings.get('openai_transport') == 'websocket' and (span := current_model_request_span()) is not None:
             span.set_attribute(_RESPONSES_TRANSPORT_ATTRIBUTE, 'http')
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        with (
+            map_api_errors(
+                self.model_name, self._provider.model_id_namespace, tool_defs=model_request_parameters.tool_defs
+            ),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 return await with_max_retries(self.client, model_settings).responses.create(
                     **create_params,

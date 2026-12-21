@@ -219,17 +219,24 @@ _DATA_RETENTION_HINT = (
 
 @contextmanager
 def _map_api_errors(
-    model_name: str, model_id_namespace: str = 'bedrock', *, strict_schema_limits: bool = False
+    model_name: str,
+    model_id_namespace: str = 'bedrock',
+    *,
+    strict_schema_limits: bool = False,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
 ) -> Generator[None]:
     """Map Bedrock errors to Pydantic AI exceptions.
 
     `strict_schema_limits` says whether the model compiles strict schemas with Anthropic's limits, so that a 400 for
-    schemas too complex to compile gets a hint.
+    schemas too complex to compile gets a hint. `tool_defs` is the request's tool definitions, so that a 400 for a
+    tool name outside the allowed characters gets a hint naming the tool.
     """
     try:
         yield
     except ClientError as e:
-        raise _map_client_error(e, model_name, model_id_namespace, strict_schema_limits=strict_schema_limits) from e
+        raise _map_client_error(
+            e, model_name, model_id_namespace, strict_schema_limits=strict_schema_limits, tool_defs=tool_defs
+        ) from e
     except (HTTPClientError, BotocoreConnectionError) as e:
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
@@ -259,7 +266,12 @@ def _model_error_category(e: ClientError, message: str | None) -> _model_errors.
 
 
 def _map_client_error(
-    e: ClientError, model_name: str, model_id_namespace: str, *, strict_schema_limits: bool
+    e: ClientError,
+    model_name: str,
+    model_id_namespace: str,
+    *,
+    strict_schema_limits: bool,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
 ) -> ModelAPIError:
     metadata = e.response.get('ResponseMetadata', {})
     status_code = metadata.get('HTTPStatusCode')
@@ -280,9 +292,11 @@ def _map_client_error(
             # Bedrock sends an unknown model ID as a 400 `ValidationException`, identifiable only by its message.
             category = ModelNotFoundError
             suggested_model_id = _suggest_known_model_id_from_provider_error(model_id_namespace, model_name)
-        hint = _DATA_RETENTION_HINT if isinstance(message, str) and 'data retention mode' in message.lower() else None
-        if strict_schema_limits and status_code == 400 and is_schema_too_complex_error(message):
-            category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
+        hint_category, hint = _bedrock_error_hint(
+            status_code, message, strict_schema_limits=strict_schema_limits, tool_defs=tool_defs
+        )
+        if hint_category is not None:
+            category = hint_category
         return ModelHTTPError.for_category(
             category or _model_errors.http_status_category(status_code, message),
             status_code=status_code,
@@ -302,6 +316,25 @@ def _map_client_error(
         provider_error_code=provider_error_code,
         in_stream=in_stream,
     )
+
+
+def _bedrock_error_hint(
+    status_code: int,
+    message: object,
+    *,
+    strict_schema_limits: bool,
+    tool_defs: Mapping[str, ToolDefinition] | None,
+) -> tuple[_model_errors.HTTPErrorCategory | None, str | None]:
+    """The category override and hint a Bedrock error message earns, if any.
+
+    A schema too complex to compile (on a model that compiles strict schemas with Anthropic's limits) earns its
+    category and hint; a data retention refusal or a rejected tool name earns only a hint.
+    """
+    if strict_schema_limits and status_code == 400 and is_schema_too_complex_error(message):
+        return ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
+    if isinstance(message, str) and 'data retention mode' in message.lower():
+        return None, _DATA_RETENTION_HINT
+    return None, _model_errors.invalid_tool_name_hint(status_code, message, tool_defs or {})
 
 
 _STREAM_EXCEPTION_STATUS_CODES: dict[str, int] = {
@@ -1711,6 +1744,7 @@ class BedrockConverseModel(Model[BaseClient]):
             self.model_name,
             self._provider.model_id_namespace,
             strict_schema_limits=self._classifies_schema_too_complex(),
+            tool_defs=model_request_parameters.tool_defs,
         ):
             if stream:
                 model_response = await _call_bedrock(

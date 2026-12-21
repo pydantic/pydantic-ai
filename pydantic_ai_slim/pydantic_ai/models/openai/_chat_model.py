@@ -631,7 +631,12 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
         drop_unsupported_params(profile, model_settings)
 
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        with (
+            map_api_errors(
+                self.model_name, self._provider.model_id_namespace, tool_defs=model_request_parameters.tool_defs
+            ),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 extra_headers = _with_default_user_agent(model_settings.get('extra_headers', {}))
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 
 import httpx2
@@ -18,6 +18,7 @@ from ...exceptions import (
     ModelRateLimitError,
     ModelSchemaTooComplexError,
 )
+from ...tools import ToolDefinition
 from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
 )
@@ -116,7 +117,9 @@ def thread_error_code(body: object | None) -> object:
 
 
 @contextmanager
-def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Generator[None]:
+def map_api_errors(
+    model_name: str, model_id_namespace: str = 'anthropic', *, tool_defs: Mapping[str, ToolDefinition] | None = None
+) -> Generator[None]:
     try:
         yield
     except APIStatusError as e:
@@ -129,6 +132,7 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Ge
             headers=dict(e.response.headers),
             # An `error` event inside a stream comes with the stream's own 200 status.
             in_stream=e.status_code < 400,
+            tool_defs=tool_defs,
         ) from e
     except APIConnectionError as e:
         if isinstance(cause := e.__cause__, httpx2.HTTPStatusError):
@@ -147,6 +151,7 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'anthropic') -> Ge
                 message=text,
                 headers=dict(response.headers),
                 in_stream=False,
+                tool_defs=tool_defs,
             ) from e
         raise _model_errors.connection_error(model_name, e.message, e, timeout=isinstance(e, APITimeoutError)) from e
     except httpx2.TransportError as e:
@@ -170,6 +175,7 @@ def api_error(
     message: str,
     headers: dict[str, str] | None,
     in_stream: bool,
+    tool_defs: Mapping[str, ToolDefinition] | None = None,
 ) -> ModelAPIError:
     """The error for an error response, stream `error` event, or errored Message Batches result with `body`."""
     error = nested if _utils.is_str_dict(body) and _utils.is_str_dict(nested := body.get('error')) else {}
@@ -197,6 +203,8 @@ def api_error(
     hint = None
     if status_code == 400 and is_schema_too_complex_error(reported_message):
         category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
+    if hint is None:
+        hint = _model_errors.invalid_tool_name_hint(status_code, reported_message, tool_defs or {})
     return ModelHTTPError.for_category(
         category or _model_errors.http_status_category(status_code, reported_message),
         status_code=status_code,
