@@ -2687,7 +2687,8 @@ class TestShellSecretEnv:
             await both_resolved.wait()
             return {'USER_TOKEN': ctx.deps}
 
-        command = 'printf "token=%s" "$USER_TOKEN"'
+        # The length tells the runs' tokens apart once masking has replaced both with the same text.
+        command = 'printf "token=%s length=%s" "$USER_TOKEN" "${#USER_TOKEN}"'
         agent = Agent(
             scripted_model([('run_command', {'command': command})]),
             deps_type=str,
@@ -2702,8 +2703,8 @@ class TestShellSecretEnv:
             tg.start_soon(run, 'tok-alice-1')
             tg.start_soon(run, 'tok-bob-22')
         assert outputs == {
-            'tok-alice-1': '[stdout]\ntoken=[REDACTED:USER_TOKEN]',
-            'tok-bob-22': '[stdout]\ntoken=[REDACTED:USER_TOKEN]',
+            'tok-alice-1': '[stdout]\ntoken=[REDACTED:USER_TOKEN] length=11',
+            'tok-bob-22': '[stdout]\ntoken=[REDACTED:USER_TOKEN] length=10',
         }
 
     def test_repr_hides_secret_env(self) -> None:

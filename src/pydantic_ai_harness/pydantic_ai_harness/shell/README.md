@@ -226,10 +226,11 @@ Shell(secret_env={'DEPLOY_TOKEN': 'tok-...'})
 When each run needs its own secrets, such as each user's token, pass a function that takes the
 run context and returns them. It can be sync or async:
 
-```python {names="defined"}
+```python {names="defined" run_agent="agent"}
 from dataclasses import dataclass
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import Shell
 
 
@@ -242,7 +243,11 @@ def secret_env(ctx: RunContext[Deps]) -> dict[str, str]:
     return {'DEPLOY_TOKEN': ctx.deps.deploy_token}
 
 
-agent = Agent('anthropic:claude-opus-5-5', deps_type=Deps, capabilities=[Shell(secret_env=secret_env)])
+agent = Agent(
+    'anthropic:claude-opus-5-5',
+    deps_type=Deps,
+    capabilities=[LocalWorkspace('.'), Shell(secret_env=secret_env)],
+)
 ```
 
 The function is called on each tool call, so keep it cheap, and return the same values for the

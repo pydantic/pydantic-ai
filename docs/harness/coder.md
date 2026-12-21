@@ -119,7 +119,7 @@ For credentials that differ per run, such as each user's token, pass `secret_env
 bundled `Shell`, so the values reach `shell` commands and are masked in what the tool returns. It takes a mapping
 or a function of the run context; see [Shell](shell.md#environment-control):
 
-```python {names="defined"}
+```python {names="defined" run_agent="agent"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness.coder import Coder
