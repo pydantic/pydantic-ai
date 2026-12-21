@@ -494,23 +494,6 @@ def _unchanged_files(
     return unchanged, unchecked
 
 
-def _stat_times(path: Path) -> tuple[int, int]:
-    st = path.stat()
-    return st.st_atime_ns, st.st_mtime_ns
-
-
-def _existing_paths(root: Path, paths: Sequence[bytes]) -> list[bytes]:
-    """Return paths in `paths` that currently exist on disk (without following symlinks)."""
-    present: list[bytes] = []
-    for rel in paths:
-        try:
-            (root / os.fsdecode(rel)).lstat()
-        except FileNotFoundError:
-            continue
-        present.append(rel)
-    return present
-
-
 def _blob_oid(data: bytes, *, sha256: bool) -> str:
     digest = hashlib.sha256() if sha256 else hashlib.sha1()
     digest.update(f'blob {len(data)}\0'.encode())
@@ -557,74 +540,6 @@ async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[st
 
 def _nul_split(raw: bytes) -> list[bytes]:
     return raw.rstrip(b'\0').split(b'\0') if raw else []
-
-
-async def _inspect_index(
-    root: Path, index: Path, *, modes: dict[bytes, bytes] | None = None
-) -> tuple[dict[bytes, str], list[bytes], list[bytes], list[bytes]]:
-    """Read stage-0 blob OIDs plus `assume-unchanged`, `skip-worktree`, and dual-flagged paths from `index`."""
-    entries = _nul_split(await git_diff.run_git(root, 'ls-files', '-v', '--stage', '-z', index=index, isolated=True))
-    blob_oids: dict[bytes, str] = {}
-    assume_only: list[bytes] = []
-    skip_only: list[bytes] = []
-    both_flagged: list[bytes] = []
-    for entry in entries:
-        meta, _, path = entry.partition(b'\t')
-        parts = meta.split(b' ')
-        tag = parts[0]
-        if len(parts) >= 4 and parts[3] == b'0':
-            blob_oids[path] = parts[2].decode()
-            if modes is not None:
-                modes[path] = parts[1]
-        if tag == b'S':
-            skip_only.append(path)
-        elif tag == b's':
-            both_flagged.append(path)
-        elif len(tag) == 1 and b'a' <= tag <= b'z':
-            assume_only.append(path)
-    return blob_oids, assume_only, skip_only, both_flagged
-
-
-async def _clear_index_flags(
-    root: Path,
-    index: Path,
-    *,
-    assume_only: Sequence[bytes],
-    skip_only: Sequence[bytes],
-    both_flagged: Sequence[bytes],
-) -> None:
-    """Clear `assume-unchanged` and present `skip-worktree` bits on `index`, keeping absent sparse paths intact."""
-    if not (assume_only or skip_only or both_flagged):
-        return
-    times = await to_thread.run_sync(_stat_times, index)
-    present_skip = await to_thread.run_sync(_existing_paths, root, skip_only) if skip_only else []
-    present_both = await to_thread.run_sync(_existing_paths, root, both_flagged) if both_flagged else []
-    clear_assume = [*assume_only, *present_both]
-    clear_skip = [*present_skip, *present_both]
-    if clear_assume:
-        await git_diff.run_git(
-            root,
-            'update-index',
-            '--no-assume-unchanged',
-            '-z',
-            '--stdin',
-            input=b''.join(p + b'\0' for p in clear_assume),
-            index=index,
-            isolated=True,
-        )
-    if clear_skip:
-        await git_diff.run_git(
-            root,
-            'update-index',
-            '--no-skip-worktree',
-            '-z',
-            '--stdin',
-            input=b''.join(p + b'\0' for p in clear_skip),
-            index=index,
-            isolated=True,
-        )
-    if clear_assume or clear_skip:
-        await to_thread.run_sync(partial(os.utime, index, ns=times))
 
 
 async def _dirty_tracked_statuses(
@@ -705,7 +620,7 @@ async def _converted_placeholders(
     """Detect paths whose disk bytes differ from built-in checkout output while the staged blob stayed unchanged."""
     if not staged:
         return {}
-    staged_oids, *_ = await _inspect_index(root, index)
+    staged_oids, *_ = await git_diff.inspect_index(root, index, isolated=True)
     unchanged = [rel for rel in staged if rel in staged_oids and prev_oids.get(rel) == staged_oids[rel]]
     if not unchanged:
         return {}
@@ -835,8 +750,12 @@ async def _snapshot_working_tree(
     filter_args, clean_drivers = await _configured_filters(root)
     async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
         modes: dict[bytes, bytes] = {}
-        prev_oids, assume_only, skip_only, both_flagged = await _inspect_index(root, index, modes=modes)
-        await _clear_index_flags(root, index, assume_only=assume_only, skip_only=skip_only, both_flagged=both_flagged)
+        prev_oids, assume_only, skip_only, both_flagged = await git_diff.inspect_index(
+            root, index, modes=modes, isolated=True
+        )
+        await git_diff.clear_index_flags(
+            root, index, assume_only=assume_only, skip_only=skip_only, both_flagged=both_flagged, isolated=True
+        )
         # Refreshing first can mark same-size edits clean after built-in Git conversions.
         candidates: dict[bytes, FileStatus] = {
             **(await _dirty_tracked_statuses(root, filter_args, index=index)),

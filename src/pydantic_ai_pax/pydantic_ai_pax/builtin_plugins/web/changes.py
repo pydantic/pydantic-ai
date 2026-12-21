@@ -218,9 +218,18 @@ async def _other_changes(workspace: Path, since: datetime, called: set[str]) -> 
     except (GitError, OSError):
         return []
     try:
-        listing = await git(
-            workspace, 'diff', '--name-status', '-z', '--no-renames', '--relative', 'HEAD', timeout=GIT_TIMEOUT
-        )
+        async with temp_index(workspace, clear_flags=True, timeout=GIT_TIMEOUT) as index:
+            listing = await git(
+                workspace,
+                'diff',
+                '--name-status',
+                '-z',
+                '--no-renames',
+                '--relative',
+                'HEAD',
+                index=index,
+                timeout=GIT_TIMEOUT,
+            )
     except GitError:
         # No commits yet.
         listing = ''
@@ -444,9 +453,12 @@ async def _git_changes(workspace: Path, *, scope: Literal['uncommitted', 'branch
                 return Changes(scope=scope, note='No base branch found: neither origin/HEAD nor main or master.')
             base, base_commit = resolved
             against = (await git(workspace, 'merge-base', 'HEAD', base_commit, timeout=GIT_TIMEOUT)).strip()
-            result = await diff_against(workspace, against, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT)
+            async with temp_index(workspace, clear_flags=True, timeout=GIT_TIMEOUT) as index:
+                result = await diff_against(
+                    workspace, against, index=index, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
+                )
         else:
-            async with temp_index(workspace, intent_to_add=True, timeout=GIT_TIMEOUT) as index:
+            async with temp_index(workspace, intent_to_add=True, clear_flags=True, timeout=GIT_TIMEOUT) as index:
                 result = await diff_against(
                     workspace, 'HEAD', index=index, diffs=diffs, max_files=MAX_FILES, timeout=GIT_TIMEOUT
                 )
