@@ -507,6 +507,8 @@ def test_curve_statistics_preserve_integer_ranking(score_from: Literal['scores',
         if isinstance(chart, PrecisionRecall):
             # Chart thresholds stay floats even though ranking kept the integers exact.
             assert all(isinstance(point.threshold, float) for point in chart.curves[0].points)
+            # The no-predictions anchor threshold sits above every score, as for float scores.
+            assert all(score < chart.curves[0].points[0].threshold for score in (2**53, 2**53 + 1))
 
 
 def test_curve_threshold_counting_with_nan() -> None:

@@ -412,12 +412,12 @@ class KolmogorovSmirnovEvaluator(ReportEvaluator):
 
         pos_curve = LinePlotCurve(
             name='Positive',
-            points=[LinePlotPoint(x=s, y=v) for s, v in display_pos],
+            points=[LinePlotPoint(x=float(s), y=v) for s, v in display_pos],
             step='end',
         )
         neg_curve = LinePlotCurve(
             name='Negative',
-            points=[LinePlotPoint(x=s, y=v) for s, v in display_neg],
+            points=[LinePlotPoint(x=float(s), y=v) for s, v in display_neg],
             step='end',
         )
 
