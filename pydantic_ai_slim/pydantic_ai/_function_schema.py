@@ -389,11 +389,15 @@ class FunctionSchema:
         if unrevealed_secret or moves_secrets or holds_non_finite:
             masked.append(name)
             return dumped
+        sent_dumped = dumped
         if serializer is None:
             try:
                 dumped = _dump_value_outside_file_fields(value, by_alias)
             except Exception:
                 return value
+        if _has_ambiguous_dump_writer(value, dumped, by_alias):
+            masked.append(name)
+            return sent_dumped
         return _reveal_secrets_in_dump(
             value, dumped, name, masked, by_alias=by_alias, masks_secret_bytes=masks_secret_bytes
         )
@@ -947,32 +951,132 @@ def _sequence_dump_children(value: list[Any], dumped: Any) -> list[tuple[Any, An
     return list(enumerate(value))
 
 
+def _declared_fields(value: Any) -> dict[str, Any]:
+    """The declared field infos of a model or dataclass, by field name."""
+    return cast(
+        'dict[str, Any]',
+        type(value).model_fields if isinstance(value, BaseModel) else getattr(value, '__pydantic_fields__', {}),
+    )
+
+
+def _field_is_dump_excluded(field_info: Any) -> bool:
+    """Whether a field's serializer may leave it out of a JSON dump: `exclude=True`, in JSON, or any `exclude_if`."""
+    exclude = getattr(field_info, 'exclude', None)
+    if exclude is True:
+        return True
+    if isinstance(exclude, set | frozenset | list | tuple) and 'json' in exclude:
+        return True
+    return getattr(field_info, 'exclude_if', None) is not None
+
+
+def _accepted_validation_keys(field_name: str, field_info: Any, populate_by_name: bool) -> set[str]:
+    """The keys validation reads into a field: its validation alias names, and its name where accepted."""
+    if field_info is None:
+        return {field_name}
+    validation_alias = getattr(field_info, 'validation_alias', None)
+    accepted = _alias_names(validation_alias)
+    if validation_alias is None or populate_by_name:
+        accepted.add(field_name)
+    return accepted
+
+
 def _field_dump_children(value: Any, dumped: Any, by_alias: bool | None) -> list[tuple[Any, Any]] | None:
     field_values = _declared_field_values(value)
     if field_values is None or not isinstance(dumped, dict):
         return None
-    fields: dict[str, Any] = cast(
-        'dict[str, Any]',
-        type(value).model_fields if isinstance(value, BaseModel) else getattr(value, '__pydantic_fields__', {}),
-    )
+    fields = _declared_fields(value)
     config: dict[str, Any] = cast(
         'dict[str, Any]',
         getattr(cast(Any, type(value)), 'model_config', None) or getattr(value, '__pydantic_config__', None) or {},
     )
     use_alias: bool | None = by_alias if by_alias is not None else cast('bool | None', config.get('serialize_by_alias'))
-    reads_as = {
-        alias: field_name
-        for field_name, field_info in fields.items()
-        for alias in _alias_names(field_info.validation_alias)
-    }
+    populate_by_name = bool(config.get('populate_by_name'))
     children: list[tuple[Any, Any]] = []
     for field_name, field_value in field_values.items():
+        if field_name in fields and _field_is_dump_excluded(fields[field_name]):
+            # The dump may leave this field out, so a mask at its alias key is some other field's place.
+            children.append((None, field_value))
+            continue
         dump_key = (
             (fields[field_name].serialization_alias or field_name) if use_alias and field_name in fields else field_name
         )
-        children.append((dump_key if reads_as.get(dump_key, field_name) == field_name else None, field_value))
+        # Only a key the validator reads back into this field may take its secret: its name where the name is
+        # accepted, its alias, or a string validation alias, never another field's accepted key.
+        accepted = _accepted_validation_keys(field_name, fields.get(field_name), populate_by_name)
+        children.append((dump_key if dump_key in accepted else None, field_value))
     children += list(cast('dict[Any, Any]', getattr(value, '__pydantic_extra__', None) or {}).items())
     return children
+
+
+def _serialization_key(field_name: str, alias: Any, by_alias: bool | None) -> str:
+    """The key a field writes in the engine's dump: its serialization alias unless dumps are by name."""
+    return str(alias or field_name) if by_alias is not False else field_name
+
+
+def _computed_field_infos(value: Any) -> dict[str, Any]:
+    """The computed field infos of a model or dataclass, by field name."""
+    if isinstance(value, BaseModel):
+        return cast('dict[str, Any]', type(value).model_computed_fields)
+    return cast('dict[str, Any]', getattr(cast(Any, type(value)), '__pydantic_computed_fields__', {}))
+
+
+def _dump_writer_counts(value: Any, by_alias: bool | None) -> dict[str, int]:
+    """How many writers map to each key of `value`'s dump: its fields, computed fields and extras."""
+    counts: dict[str, int] = {}
+    for field_name, field_info in _declared_fields(value).items():
+        if _field_is_dump_excluded(field_info):
+            continue
+        key = _serialization_key(field_name, getattr(field_info, 'serialization_alias', None), by_alias)
+        counts[key] = counts.get(key, 0) + 1
+    for field_name, field_info in _computed_field_infos(value).items():
+        if _field_is_dump_excluded(field_info):
+            continue
+        key = _serialization_key(field_name, getattr(field_info, 'alias', None), by_alias)
+        counts[key] = counts.get(key, 0) + 1
+    for extra_key in cast('dict[Any, Any]', getattr(value, '__pydantic_extra__', None) or {}):
+        counts[str(extra_key)] = counts.get(str(extra_key), 0) + 1
+    return counts
+
+
+def _ambiguous_secret_keys(value: Any, by_alias: bool | None) -> set[str]:
+    """Keys of `value` written by more than one writer where a secret-holding field writes the key."""
+    field_values = _declared_field_values(value)
+    if field_values is None:
+        return set()
+    counts = _dump_writer_counts(value, by_alias)
+    fields = _declared_fields(value)
+    return {
+        _serialization_key(field_name, getattr(fields[field_name], 'serialization_alias', None), by_alias)
+        for field_name, field_value in field_values.items()
+        if field_name in fields
+        and not _field_is_dump_excluded(fields[field_name])
+        and counts.get(_serialization_key(field_name, fields[field_name].serialization_alias, by_alias), 0) > 1
+        and _scan_value(field_value)[0]
+    }
+
+
+def _has_ambiguous_dump_writer(root_value: Any, root_dumped: Any, by_alias: bool | None) -> bool:
+    """Whether any model or dataclass in the dump maps a secret field's key from more than one writer."""
+    pending: list[tuple[Any, Any]] = [(root_value, root_dumped)]
+    seen_ids: set[int] = set()
+    while pending:
+        current, node = pending.pop()
+        while isinstance(current, RootModel):
+            current = cast(Any, current).root
+        if id(current) in seen_ids:
+            continue
+        seen_ids.add(id(current))
+        if isinstance(node, dict) and _ambiguous_secret_keys(current, by_alias):
+            return True
+        children = _dump_children(current, node, by_alias)
+        if children is None:
+            continue
+        pending.extend(
+            cast('tuple[Any, Any]', (child, node[child_key]))
+            for child_key, child in children
+            if _is_placeable_in_dump(node, child_key)
+        )
+    return False
 
 
 def _is_placeable_in_dump(dumped: Any, child_key: Any) -> bool:
