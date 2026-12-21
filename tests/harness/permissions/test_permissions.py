@@ -902,8 +902,12 @@ class _WindowsBackend:
 class _WindowsRealpathBackend(_WindowsBackend):
     """A `'windows'` workspace that records each path it follows symlinks in, and follows none."""
 
-    def __init__(self) -> None:
+    def __init__(self, root: str) -> None:
+        self.root = root
         self.looked_up: list[str] = []
+
+    async def working_dir(self) -> str:
+        return self.root
 
     async def realpath(self, path: str) -> str:
         self.looked_up.append(path)
@@ -1872,24 +1876,32 @@ class TestProtectedPaths:
         assert bool(person.asked) is held
 
     @pytest.mark.parametrize(
-        ('path', 'looked_up'),
+        ('root', 'path', 'looked_up'),
         [
-            ('\\\\attacker.example\\share\\x', False),
-            ('//attacker.example/share/x', False),
-            ('\\\\?\\UNC\\attacker.example\\share\\x', False),
-            ('C:\\project\\notes.md', True),
-            ('\\\\?\\C:\\project\\notes.md', True),
+            ('C:\\project', '\\\\attacker.example\\share\\x', False),
+            ('C:\\project', '//attacker.example/share/x', False),
+            ('C:\\project', '\\\\?\\UNC\\attacker.example\\share\\x', False),
+            ('C:\\project', 'C:\\project\\notes.md', True),
+            ('C:\\project', '\\\\?\\C:\\project\\notes.md', True),
+            ('\\\\fileserver\\share\\project', '\\\\attacker.example\\share\\x', False),
+            ('\\\\fileserver\\share\\project', '\\\\FileServer\\Share\\project\\alias\\x', True),
         ],
     )
-    async def test_a_write_to_a_windows_network_share_is_not_looked_up(self, path: str, looked_up: bool) -> None:
-        """Looking up a share connects to it, which can send the user's credentials to its host."""
+    async def test_a_write_to_another_windows_network_share_is_not_looked_up(
+        self, root: str, path: str, looked_up: bool
+    ) -> None:
+        """Looking up a share connects to it, which can send the user's credentials to its host.
 
-        def save(path: str) -> str:
+        The share the working directory is on is already connected, so a write there is still looked up, and a link
+        into a protected path on it is still held.
+        """
+
+        def save(path: str, content: str) -> str:
             return 'saved'
 
-        backend = _WindowsRealpathBackend()
+        backend = _WindowsRealpathBackend(root)
         agent = Agent[None, 'str | DeferredToolRequests'](
-            _calls(('save', {'path': path})),
+            _calls(('save', {'path': path, 'content': 'x'})),
             deps_type=type(None),
             output_type=[str, DeferredToolRequests],
             tools=[Tool(save, tool_kind=WRITE_FILE_KIND)],

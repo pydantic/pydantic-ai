@@ -458,20 +458,31 @@ _LOCAL_DRIVE = re.compile(r'([\\/]{2}[?.][\\/])?([a-z]:|volume\{[0-9a-f-]+\})?',
 async def write_locations(workspace: Workspace, path: str) -> list[str]:
     """Where a file write to `path` lands: as written, resolved against the working directory, and where it leads.
 
-    A path on a Windows network share is not followed: looking it up connects to the share, which can send the
-    user's credentials to its host, before the write is refused or approved.
+    A path on a Windows network share other than the one the working directory is on is not followed: looking it up
+    connects to the share, which can send the user's credentials to its host, before the write is refused or
+    approved.
     """
     try:
         written = await workspace.resolve(path)
     except WorkspaceError:
         return [workspace.paths.normpath(path)]
-    if workspace.platform == 'windows' and not _LOCAL_DRIVE.fullmatch(workspace.paths.splitdrive(written)[0]):
+    if workspace.platform == 'windows' and await _on_another_share(workspace, written):
         return [written]
     try:
         return [written, await workspace.realpath(written)]
     # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.
     except (WorkspaceError, OSError, ValueError):
         return [written]
+
+
+async def _on_another_share(workspace: Workspace, path: str) -> bool:
+    """Whether the Windows `path` is on a network share the working directory isn't on, which is already connected."""
+    paths = workspace.paths
+    share = paths.splitdrive(path)[0]
+    if _LOCAL_DRIVE.fullmatch(share):
+        return False
+    root = await working_dir(workspace)
+    return root is None or paths.normcase(paths.splitdrive(root)[0]) != paths.normcase(share)
 
 
 async def working_dir(workspace: Workspace) -> str | None:
