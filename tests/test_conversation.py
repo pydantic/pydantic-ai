@@ -91,7 +91,7 @@ def test_round_trips_through_pydantic() -> None:
 
 
 def test_legacy_token_aliases_survive_persisted_conversation_round_trip() -> None:
-    """A conversation stored before the rename restores its token totals, and is re-saved under current names.
+    """A conversation whose stored usage carries the pre-rename token names restores its token totals, and is re-saved under current names.
 
     Not a VCR test: this exercises stored-payload validation entirely in-process, with no provider
     request, so no cassette applies.
