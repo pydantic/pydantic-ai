@@ -1330,7 +1330,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         yielded = False
         # The request `_complete_streamed_run` builds from the processed tool calls, appended to the live
         # history below once the streamed response has been committed to it.
-        final_requests: list[_messages.ModelMessage] = []
+        final_requests: list[_messages.ModelRequest] = []
         async with (
             self.iter(
                 user_prompt,
@@ -2382,7 +2382,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         messages: list[_messages.ModelMessage],
         final_result: FinalResult[Any],
         event_stream_handler: EventStreamHandler[Any] | None,
-        final_requests: list[_messages.ModelMessage],
+        final_requests: list[_messages.ModelRequest],
     ) -> None:
         """Called when the stream `run_stream()` yielded has completed.
 
@@ -2454,7 +2454,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
 
     @staticmethod
     def _append_final_requests(
-        state: _agent_graph.GraphAgentState, final_requests: list[_messages.ModelMessage]
+        state: _agent_graph.GraphAgentState, final_requests: list[_messages.ModelRequest]
     ) -> None:
         """Append the requests built from a streamed run's processed tool calls to the run's live history."""
         if final_requests:

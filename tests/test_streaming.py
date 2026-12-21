@@ -6386,6 +6386,41 @@ async def test_run_stream_captured_and_after_run_histories_include_output_tool_r
     assert isinstance(streamed_messages[-1].parts[0], ToolReturnPart)
     assert captured == streamed_messages
     assert seen == streamed_messages
+    assert captured[-2:] == snapshot(
+        [
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args={'x': 0},
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=51, output_tokens=4),
+                model_name='test',
+                model_id='test:test',
+                timestamp=IsDatetime(),
+                provider_name='test',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
 
     continued = await agent.run('again', message_history=list(captured))
     assert continued.output == output
@@ -6394,7 +6429,6 @@ async def test_run_stream_captured_and_after_run_histories_include_output_tool_r
 async def test_run_stream_captured_and_after_run_histories_include_function_tool_return():
     """Text plus a function tool call under the default `end_strategy`: the tool's return request reaches every view."""
     seen: list[ModelMessage] = []
-    calls = 0
 
     hooks = Hooks()
 
@@ -6404,13 +6438,8 @@ async def test_run_stream_captured_and_after_run_histories_include_function_tool
         return result
 
     async def stream_function(_messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            yield 'some text'
-            yield {0: DeltaToolCall('get_weather', '{"city": "London"}')}
-        else:
-            yield 'second answer'
+        yield 'some text'
+        yield {0: DeltaToolCall('get_weather', '{"city": "London"}')}
 
     def function(_messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart(content='second answer')])
@@ -6431,6 +6460,39 @@ async def test_run_stream_captured_and_after_run_histories_include_function_tool
     assert len(last.parts) == 1 and isinstance(last.parts[0], ToolReturnPart)
     assert captured == streamed_messages
     assert seen == streamed_messages
+    assert captured[-2:] == snapshot(
+        [
+            ModelResponse(
+                parts=[
+                    TextPart(content='some text'),
+                    ToolCallPart(
+                        tool_name='get_weather',
+                        args='{"city": "London"}',
+                        tool_call_id=IsStr(),
+                    ),
+                ],
+                usage=RequestUsage(input_tokens=50, output_tokens=6),
+                model_name='function:function:stream_function',
+                model_id='function:function:function:stream_function',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='get_weather',
+                        content='sunny in London',
+                        tool_call_id=IsStr(),
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
 
     continued = await agent.run('again', message_history=list(captured))
     assert continued.output == 'second answer'
