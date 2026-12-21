@@ -1802,6 +1802,9 @@ class TestMCPToolsetIntegration:
                 object.__setattr__(capabilities.tools, 'list_changed', True)
             return info, capabilities, instructions
 
+        stream_end = anyio.Event()
+        stream_ending = anyio.Event()
+
         class FakeSubscription:
             honored = mcp_types.SubscriptionFilter(tools_list_changed=True)
 
@@ -1809,10 +1812,9 @@ class TestMCPToolsetIntegration:
                 return self
 
             async def __anext__(self) -> str:
-                if getattr(self, '_yielded', False):
-                    raise StopAsyncIteration
-                self._yielded = True
-                return 'tools_list_changed'
+                await stream_end.wait()
+                stream_ending.set()
+                raise StopAsyncIteration
 
         @asynccontextmanager
         async def successful_listen(*args: object, **kwargs: object):
@@ -1820,12 +1822,21 @@ class TestMCPToolsetIntegration:
 
         monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
         monkeypatch.setattr(subscriptions, 'listen', successful_listen)
-        with pytest.warns(UserWarning, match='listener .* ended'):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
             async with toolset:
                 tools = await toolset.list_tools()
+                assert toolset._cached_tools is not None  # pyright: ignore[reportPrivateUsage]
+                stream_end.set()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await stream_ending.wait()
+                # The watcher invalidates and stops caching in the same step that ends the stream.
+                assert toolset._subscription_cache_tools is False  # pyright: ignore[reportPrivateUsage]
+                assert toolset._cached_tools is None  # pyright: ignore[reportPrivateUsage]
+                await toolset.list_tools()
+                assert toolset._cached_tools is None  # pyright: ignore[reportPrivateUsage]
         assert [tool.name for tool in tools] == ['ping']
-        assert toolset._subscription_cache_tools is False  # pyright: ignore[reportPrivateUsage]
-        assert toolset._cached_tools is None  # pyright: ignore[reportPrivateUsage]
+        assert any('listener' in str(w.message) and 'ended' in str(w.message) for w in caught)
 
     async def test_listen_honoring_no_requested_lists_disables_caching(self, monkeypatch: pytest.MonkeyPatch):
         """A listen ack that declines the requested tools notification leaves tools uncached for the session."""
