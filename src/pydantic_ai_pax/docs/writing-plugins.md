@@ -690,9 +690,12 @@ The editor remains active during agent turns. By default
 active run through the same native enqueue path described below, whatever is already
 queued; the steer key (Alt+Enter by default) queues it as a separate turn with its own
 `on_turn_start` and `on_turn_end` hooks instead. `input.busy_delivery=after-turn` swaps the two.
-After an interrupted turn, consecutive plain queued prompts go into one turn as separate
-user parts (stopping at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or
-`on_turn_start` cancellation).
+After an interrupted turn, Pax announces `Interrupted. Sending N queued message(s)...`
+and sends consecutive plain queued prompts in one turn as separate user parts (stopping
+at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or `on_turn_start`
+cancellation); a stray Esc within 1.5 seconds of starting that queued turn warns instead
+of cancelling it, and prompts cancelled before `Session.prompt` finishes are still
+persisted as interrupted history.
 The configured queue key (F4 by default) shows the saved delivery
 mode; `m` changes it, including when no input is queued. Current tool work finishes
 before the next feasible model request receives that input. It never answers
