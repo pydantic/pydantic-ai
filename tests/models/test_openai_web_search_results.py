@@ -136,9 +136,13 @@ async def test_anthropic_web_search_on_openai_responses(
         [
             'ThinkingPart',
             'NativeToolCallPart',
+            'NativeToolReturnPart',
+            'ThinkingPart',
+            'NativeToolCallPart',
             'NativeToolCallPart',
             'NativeToolReturnPart',
             'NativeToolReturnPart',
+            'ThinkingPart',
             'TextPart',
         ]
     )
@@ -166,25 +170,36 @@ async def test_anthropic_web_search_on_openai_responses(
             },
             {
                 'name': 'code_execution',
-                'arguments': '{"code":"import json\\nresult = await web_search({\\"query\\": \\"Hallgrimskirkja Wikipedia\\"})\\nprint(result[:500] if isinstance(result, str) else json.dumps(result)[:500])"}',
-                'call_id': 'srvtoolu_012THWsPCGu7Je5E5JCpHfkJ',
+                'arguments': '{"code":"print(\\"searching\\")"}',
+                'call_id': 'srvtoolu_012ZhquL9GucxkLhAfHc5VW3',
+                'type': 'function_call',
+            },
+            {
+                'type': 'function_call_output',
+                'call_id': 'srvtoolu_012ZhquL9GucxkLhAfHc5VW3',
+                'output': '{"stdout":"searching\\n","stderr":"","return_code":0}',
+            },
+            {
+                'name': 'code_execution',
+                'arguments': '{"code":"import json\\nr = await web_search({\\"query\\": \\"Hallgrimskirkja Wikipedia\\"})\\nprint(json.dumps([{\\"t\\": x.get(\\"type\\"), \\"title\\": x.get(\\"title\\"), \\"url\\": x.get(\\"url\\")} for x in r][:5]))"}',
+                'call_id': 'srvtoolu_01KWykKea5d7gZKWh8q1kQov',
                 'type': 'function_call',
             },
             {
                 'name': 'web_search',
                 'arguments': '{"query":"Hallgrimskirkja Wikipedia"}',
-                'call_id': 'srvtoolu_012QMPSAWUKHg3q2VRJijVGv',
+                'call_id': 'srvtoolu_017WGmLPLZoHTVuTJ2eKtXsg',
                 'type': 'function_call',
             },
             {
                 'type': 'function_call_output',
-                'call_id': 'srvtoolu_012THWsPCGu7Je5E5JCpHfkJ',
-                'output': '{"stderr":"","return_code":0}',
+                'call_id': 'srvtoolu_01KWykKea5d7gZKWh8q1kQov',
+                'output': '{"stderr":"Traceback (most recent call last):\\n  File \\"/usr/local/lib/python3.11/asyncio/runners.py\\", line 190, in run\\n    return runner.run(main)\\n           ^^^^^^^^^^^^^^^^\\n  File \\"/usr/local/lib/python3.11/asyncio/runners.py\\", line 118, in run\\n    return self._loop.run_until_complete(task)\\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\\n  File \\"/usr/local/lib/python3.11/asyncio/base_events.py\\", line 654, in run_until_complete\\n    return future.result()\\n           ^^^^^^^^^^^^^^^\\n  File \\"/tmp/srvtoolu_01KWykKea5d7gZKWh8q1kQov/cell.py\\", line 10, in \\u003cmodule\\u003e\\n    print(json.dumps([{\\"t\\": x.get(\\"type\\"), \\"title\\": x.get(\\"title\\"), \\"url\\": x.get(\\"url\\")} for x in r][:5]))\\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\\n  File \\"/tmp/srvtoolu_01KWykKea5d7gZKWh8q1kQov/cell.py\\", line 10, in \\u003clistcomp\\u003e\\n    print(json.dumps([{\\"t\\": x.get(\\"type\\"), \\"title\\": x.get(\\"title\\"), \\"url\\": x.get(\\"url\\")} for x in r][:5]))\\n                            ^^^^^\\nAttributeError: \'str\' object has no attribute \'get\'\\n","return_code":1}',
             },
             {
                 'type': 'function_call_output',
-                'call_id': 'srvtoolu_012QMPSAWUKHg3q2VRJijVGv',
-                'output': '[{"title":"Talk:Hallgrímskirkja","url":"https://en.wikipedia.org/wiki/Talk:Hallgr%C3%ADmskirkja"},{"title":"Hallgr%C3%ADmskirkja","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja"},{"title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q5642953"},{"title":"Hallgr%C3%ADmskirkja (Hvalfj%C3%B6r%C3%B0ur)","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja_(Hvalfj%C3%B6r%C3%B0ur)"},{"title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q271466"},{"title":"Hallgrímskirkja - Wikimapia","url":"http://wikimapia.org/55020/Hallgr%C3%ADmskirkja"},{"title":"Hallgrímskirkja - Wikiwand","url":"https://www.wikiwand.com/en/Hallgr%C3%ADmskirkja","page_age":"158 days ago"},{"title":"Hallgrímskirkja Church","url":"https://www.greaticeland.com/place/hallgrimskirkja"},{"title":"hallgrimskirkja VA2048","url":"https://www.aaa.com/tripcanvas/attraction/hallgrimskirkja-VA2048"}]',
+                'call_id': 'srvtoolu_017WGmLPLZoHTVuTJ2eKtXsg',
+                'output': '[{"title":"Hallgr%C3%ADmskirkja","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja"},{"title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q5642953"},{"title":"Hallgrímskirkja (Reykjavik, 1986)","url":"https://structurae.net/en/structures/hallgrimskirkja"},{"title":"Hallgr%C3%ADmskirkja (Hvalfj%C3%B6r%C3%B0ur)","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja_(Hvalfj%C3%B6r%C3%B0ur)"},{"title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q271466"},{"title":"Hallgrímskirkja - Wikimapia","url":"http://wikimapia.org/55020/Hallgr%C3%ADmskirkja"},{"title":"Hallgrímskirkja - Wikiwand","url":"https://www.wikiwand.com/en/Hallgr%C3%ADmskirkja","page_age":"162 days ago"},{"title":"Hallgrímskirkja Church","url":"https://www.greaticeland.com/place/hallgrimskirkja"},{"title":"ahrefs.com","url":"https://ahrefs.com/websites/hallgrimskirkja.is"}]',
             },
             {'role': 'assistant', 'content': 'DONE'},
             {
