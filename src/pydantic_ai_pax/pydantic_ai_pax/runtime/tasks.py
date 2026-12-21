@@ -744,13 +744,16 @@ class Tasks:
         """Settle any saved `running` tasks of the active conversation whose owning process has exited."""
         return await self.owner.reconcile(conversation_id=self.conversation_id())
 
+    def _tasks_waiting(self, conversation_id: str) -> bool:
+        """Whether the main run of `conversation_id` has a delegated task report or question awaiting delivery."""
+        return bool(
+            self.owner.reports(conversation_id=conversation_id) or self.owner.questions(conversation_id=conversation_id)
+        )
+
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when detached tool results or task reports await delivery."""
         self._tool_queue.wake_if_waiting()
-        cid = self.conversation_id()
-        if self.wake is not None and (
-            self.owner.reports(conversation_id=cid) or self.owner.questions(conversation_id=cid)
-        ):
+        if self.wake is not None and self._tasks_waiting(self.conversation_id()):
             self.wake()
 
     def tools_busy(self, conversation_id: str) -> bool:
@@ -879,11 +882,7 @@ class Tasks:
 
     def waiting(self, conversation_id: str) -> bool:
         """Whether the main run of `conversation_id` has a task report, task question, or tool result to read."""
-        return bool(
-            self.owner.reports(conversation_id=conversation_id)
-            or self.owner.questions(conversation_id=conversation_id)
-            or self._tool_queue.waiting(conversation_id)
-        )
+        return self._tasks_waiting(conversation_id) or self._tool_queue.waiting(conversation_id)
 
     def _for_main_run(self, record: DelegationTask) -> bool:
         """Whether `record`, a task of a main run, has a report or a question that run has not received."""

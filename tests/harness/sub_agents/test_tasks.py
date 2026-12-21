@@ -1022,6 +1022,12 @@ async def test_reconcile_settles_orphaned_running_tasks_after_open(tmp_path: Pat
         observed.append((event.task.id, len(event.task.messages)))
 
     async with DelegationTasks(directory=tmp_path, observer=observe).opened() as owner:
+        # Index `finished_id` via another owner so `reconcile` exercises the unchanged-index skip path too.
+        (tmp_path / f'{finished_id}.json').write_text(
+            json.dumps(json.loads(saved_task(finished_id, status='finished')) | {'conversation_id': 'target'})
+        )
+        async with DelegationTasks(directory=tmp_path).opened():
+            pass
         # Written after `opened()`, simulating another Pax process starting tasks and dying later.
         orphan_data = json.loads(TASK.dump_json(replace(settled_task(orphan_id), status='running', outcome=None))) | {
             'background': True,
@@ -1029,9 +1035,7 @@ async def test_reconcile_settles_orphaned_running_tasks_after_open(tmp_path: Pat
             'conversation_id': 'target',
         }
         (tmp_path / f'{orphan_id}.json').write_text(json.dumps(orphan_data))
-        (tmp_path / f'{finished_id}.json').write_text(
-            json.dumps(json.loads(saved_task(finished_id, status='finished')) | {'conversation_id': 'target'})
-        )
+        (tmp_path / f'{"1" * 32}.json').write_text('{corrupt')
         (tmp_path / f'{live_id}.json').write_text(
             json.dumps(
                 json.loads(saved_task(live_id, status='running'))
@@ -1062,6 +1066,12 @@ async def test_reconcile_settles_orphaned_running_tasks_after_open(tmp_path: Pat
         )
         assert 'Execution interrupted by process exit' in on_disk.output
         assert await owner.reconcile(conversation_id='target') == []
+        # Omitting `conversation_id` reconciles dead-owner tasks across all conversations while skipping live/finished.
+        all_settled = await owner.reconcile()
+        assert [record.id for record in all_settled] == [other_id]
+        assert other_id in owner.records
+        assert live_id not in owner.records
+        assert finished_id not in owner.records
 
 
 TASK = TypeAdapter(DelegationTask)

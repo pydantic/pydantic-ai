@@ -457,7 +457,21 @@ def _ancestry_loops(record: DelegationTask, tasks: Mapping[str, DelegationTask])
     return False
 
 
-async def _running_elsewhere(record: DelegationTask) -> bool:
+@dataclass(kw_only=True)
+class _ReconcileProbe:
+    """Minimal task header read during `reconcile` so histories are parsed only for dead-owner orphans."""
+
+    id: str
+    status: Literal['running', 'finished']
+    conversation_id: str
+    owner_pid: int | None = None
+    started_at: float = 0.0
+
+
+_PROBE_ADAPTER = TypeAdapter(_ReconcileProbe)
+
+
+async def _running_elsewhere(record: DelegationTask | _ReconcileProbe) -> bool:
     """Whether a saved `running` task's process may still be running and saving it."""
     return (
         record.status == 'running'
@@ -558,6 +572,7 @@ class DelegationTasks:
         self._queued: dict[str, tuple[str, int]] = {}
         self._save_locks: dict[str, anyio.Lock] = {}
         self._index_lock = anyio.Lock()
+        self._reconcile_lock = anyio.Lock()
         self._holding: set[str] = set()
         """Settling tasks whose history `save` keeps in memory until their observers have been told."""
         self._deleted: set[str] = set()
@@ -679,17 +694,17 @@ class DelegationTasks:
                 if await _running_elsewhere(record):
                     # Its process still runs it and saves it, so this owner neither shows nor writes it.
                     continue
-                await self._settle_and_save_interrupted(record)
+                await self._adopt_interrupted(record)
+                await self.save(record)
             else:
                 self._history_on_disk[record.id] = _digest(record)
                 self.records[record.id] = record
 
-    async def _settle_and_save_interrupted(self, record: DelegationTask) -> None:
-        """Settle, register, and persist a saved `running` task whose owning process exited."""
+    async def _adopt_interrupted(self, record: DelegationTask) -> None:
+        """Settle and register a saved `running` task whose owning process exited."""
         await self._settle_interrupted(record)
         self._withhold_cancelled_report(record)
         self.records[record.id] = record
-        await self.save(record)
 
     async def _settle_interrupted(self, record: DelegationTask) -> None:
         """Settle a saved child that was still running when its process exited."""
@@ -708,6 +723,30 @@ class DelegationTasks:
         record.finished_at = time.time()
         record.usage = _history_usage(record.messages)
 
+    async def _reconcile_candidate(
+        self, path: anyio.Path, *, index: Mapping[str, _IndexEntry], conversation_id: str | None
+    ) -> DelegationTask | None:
+        """Read `path` in full only if it is a dead-owner `running` task matching `conversation_id`."""
+        task_id = path.stem
+        if (
+            task_id in self._deleted
+            or ((worker := self._workers.get(task_id)) is not None and not worker.done())
+            or ((existing := self.records.get(task_id)) is not None and existing.status == 'finished')
+        ):
+            return None
+        try:
+            stat = await path.stat()
+            if (entry := index.get(task_id)) is not None and entry.describes(stat, path.name):
+                return None
+            probe = _PROBE_ADAPTER.validate_json(await path.read_bytes())
+            if probe.status != 'running' or (conversation_id is not None and probe.conversation_id != conversation_id):
+                return None
+            if await _running_elsewhere(probe):
+                return None
+            return await _read(path)
+        except (OSError, ValidationError, ValueError):
+            return None
+
     async def reconcile(self, *, conversation_id: str | None = None) -> list[DelegationTask]:
         """Settle saved `running` tasks whose owning process has exited, persisting and returning them.
 
@@ -719,32 +758,25 @@ class DelegationTasks:
         """
         if self.directory is None or not self._open:
             return []
-        reader = _IndexedReader(index=await to_thread.run_sync(_read_index, self.directory))
-        saved = await _discover(self.directory, read=reader)
-        if reader.entries != reader.index:
-            async with self._index_lock:
-                await to_thread.run_sync(_write_index, self.directory, reader.entries)
-        settled: list[DelegationTask] = []
-        for record in saved.tasks.values():
-            if (
-                record.status != 'running'
-                or (conversation_id is not None and record.conversation_id != conversation_id)
-                or record.id in self._deleted
-                or ((worker := self._workers.get(record.id)) is not None and not worker.done())
-                or await _running_elsewhere(record)
-            ):
-                continue
-            await self._settle_interrupted(record)
-            self._withhold_cancelled_report(record)
-            self.records[record.id] = record
-            # Observers are told with its history, which it then keeps in the file only.
-            with self._holding_history(record):
-                await self.save(record)
-                await self.notify(record)
-            self._release(record)
-            self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
-            settled.append(record)
-        return settled
+        async with self._reconcile_lock:
+            index = await to_thread.run_sync(_read_index, self.directory)
+            paths = sorted(
+                [path async for path in anyio.Path(self.directory).glob('*.json')], key=lambda path: path.name
+            )
+            settled: list[DelegationTask] = []
+            for path in paths:
+                record = await self._reconcile_candidate(path, index=index, conversation_id=conversation_id)
+                if record is None:
+                    continue
+                await self._adopt_interrupted(record)
+                # Observers are told with its history, which it then keeps in the file only.
+                with self._holding_history(record):
+                    await self.save(record)
+                    await self.notify(record)
+                self._release(record)
+                self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
+                settled.append(record)
+            return settled
 
     def persistence_capabilities(self) -> list[AbstractCapability[object]]:
         """Capture child steps using the application's existing persistence store."""
