@@ -16,8 +16,10 @@ from pydantic_ai import FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._operation import ParameterTransports
+from ._patches import LABELLED_UNION_SECRETS_PATCH, replay_patched
 
 if TYPE_CHECKING:
+    from pydantic_ai import RunContext
     from pydantic_ai._function_schema import FunctionSchema
 
 
@@ -26,6 +28,8 @@ def dump_function_call_args(
     toolset: FunctionToolset[Any],
     tool: ToolsetTool[Any],
     tool_args: dict[str, Any],
+    *,
+    reveals_labelled_secrets: bool = False,
 ) -> dict[str, Any]:
     """The arguments the shared dispatch hands a function tool call's parameter transport.
 
@@ -34,16 +38,42 @@ def dump_function_call_args(
     first, with the `by_alias` the engine's transport dumps them with, and the `round_trip` the engine
     chose: whether computed fields are left out, which needn't match how its transport dumps them.
     Every other engine gets them as they are.
+
+    `reveals_labelled_secrets` is whether a secret inside a labelled-union choice may be revealed in the
+    dump. It defaults to `False`, so a call that forgets to ask the patch behaves as the dump did before
+    labelled-union secrets were revealed. Ask with `labelled_secrets_revealed`, which answers it from the
+    replay patch where a replay checks these arguments.
     """
     if type(transports).prepare_function_call is ParameterTransports.prepare_function_call:
         return tool_args
-    return dump_json_function_args(
-        toolset,
-        tool,
+    function_schema = _validating_function_schema(toolset, tool)
+    if function_schema is None:
+        return tool_args
+    return function_schema.dump_json_parameters(
         tool_args,
         by_alias=transports._function_args_by_alias,  # pyright: ignore[reportPrivateUsage]
         round_trip=transports._function_args_round_trip,  # pyright: ignore[reportPrivateUsage]
+        reveals_labelled_secrets=reveals_labelled_secrets,
     )
+
+
+async def labelled_secrets_revealed(
+    ctx: RunContext[Any], transports: ParameterTransports, toolset: FunctionToolset[Any], tool: ToolsetTool[Any]
+) -> bool:
+    """Whether dumping this tool call's arguments may reveal a secret inside a labelled-union choice.
+
+    Where the transports do not check arguments on replay, or this tool takes no such secret, nothing recorded
+    can disagree with the dump, so it may reveal without asking. An engine that does not dump arguments at all
+    likewise never asks. Otherwise the answer is the replay patch's: see `LABELLED_UNION_SECRETS_PATCH`.
+    """
+    if type(transports).prepare_function_call is ParameterTransports.prepare_function_call:
+        return True
+    if not transports._function_args_checked_on_replay:  # pyright: ignore[reportPrivateUsage]
+        return True
+    function_schema = _validating_function_schema(toolset, tool)
+    if function_schema is None or not function_schema.takes_labelled_secrets:
+        return True
+    return await replay_patched(ctx, LABELLED_UNION_SECRETS_PATCH)
 
 
 def revalidate_function_args(

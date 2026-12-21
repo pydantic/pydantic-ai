@@ -15,11 +15,11 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Self, cast
+from typing import Annotated, Any, Literal, Self, cast
 
 import anyio
 import pytest
-from pydantic import BaseModel, ConfigDict, Json, ValidationError, computed_field
+from pydantic import BaseModel, ConfigDict, Json, SecretStr, Tag, ValidationError, computed_field
 
 from pydantic_ai import (
     Agent,
@@ -225,6 +225,15 @@ class Scenario:
 
 
 @dataclass
+class LabelledSecretScenario(Scenario):
+    """A labelled-secret scenario whose agent a test upgrades in place from a schema built as `main` built it."""
+
+    agent: Agent[Any, Any]
+    plain_run: Standalone[Prompt, dict[str, Any]]
+    tool_fn: Any
+
+
+@dataclass
 class StreamScenario:
     """A durable task running an agent that publishes its events, and the tasks a worker needs to serve it."""
 
@@ -277,6 +286,7 @@ class App:
     content_flags: dict[bool, ContentFlagScenario]
     cut_short: Scenario
     replay_patch: Scenario
+    labelled_secret_replay: LabelledSecretScenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -394,6 +404,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         },
         cut_short=_build_cut_short(hatchet),
         replay_patch=_build_replay_patch(hatchet),
+        labelled_secret_replay=_build_labelled_secret_replay(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -418,6 +429,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
         *app.cut_short.workflows,
         *app.replay_patch.workflows,
+        *app.labelled_secret_replay.workflows,
     ]
     return app, workflows
 
@@ -1523,6 +1535,106 @@ async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App
     ]
 
 
+_LABELLED_SECRET_SCHEMA_FIELDS = (
+    'secret_parameter_serializers',
+    'labelled_secret_parameters',
+    'masked_secret_bytes_parameters',
+    'secret_moving_parameters',
+    'secret_bytes_modes',
+)
+
+
+async def test_labelled_union_secret_replay_of_run_recorded_before_the_patch(app: App):
+    """A run recorded with the mask replays on code that reveals the secret, and a fresh run records one marker.
+
+    The recorded run's tool was built with labelled unions never searched, so its calls carried the mask and
+    its schema never asks for the patch. The upgrade swaps in the schema the fixed search builds: the dump
+    then stays gated on replay (no marker was recorded, and the run-start ask finds none) and reveals on a
+    fresh run, which records its marker ahead of the model request even with two labelled calls in one
+    response. An agent with no such tool records no marker. Not a VCR test: the model is a `FunctionModel`.
+    """
+    import pydantic_ai._function_schema as fs
+    from pydantic_ai.tools import GenerateToolJsonSchema
+
+    scenario = app.labelled_secret_replay
+    assert scenario.agent is not None and scenario.tool_fn is not None
+    tool = scenario.agent._function_toolset.tools['use_key']  # pyright: ignore[reportPrivateUsage]
+    schema = tool.function_schema
+
+    ref = await start(scenario.run, 'labelled secret recorded')
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    assert scenario.calls == ['**********', '**********']
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = sorted(await durable_event_log(app.hatchet, task_run.external_id), key=lambda entry: entry.node_id)
+
+    upgraded = fs.function_schema(scenario.tool_fn, GenerateToolJsonSchema)
+    assert upgraded.labelled_secret_parameters == {'choice'}
+    assert not schema.secret_parameter_serializers
+    saved = {name: getattr(schema, name) for name in _LABELLED_SECRET_SCHEMA_FIELDS}
+    for name in _LABELLED_SECRET_SCHEMA_FIELDS:
+        setattr(schema, name, getattr(upgraded, name))
+    try:
+        scenario.calls.clear()
+        await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+        assert outputs['pydantic_ai_test_labelled_secret_replay'] == first
+        # No tool re-ran: Hatchet replayed the recorded child results, which takes the gated-off dump
+        # matching the recorded inputs for granted -- a revealed dump would fail that comparison instead.
+        assert scenario.calls == []
+        after = await durable_event_log(app.hatchet, task_run.external_id)
+        assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
+            (entry.node_id, entry.kind.value) for entry in log
+        ]
+
+        scenario.calls.clear()
+        fresh = await start(scenario.run, 'labelled secret fresh')
+        await finished_in_olap(app.hatchet, fresh.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            assert await fresh.aio_result() == {'output': 'done'}
+        assert sorted(scenario.calls) == ['dummy-replay-1', 'dummy-replay-2']
+        fresh_details = await app.hatchet.runs.aio_get_details(fresh.workflow_run_id)
+        (fresh_task_run,) = fresh_details.task_runs.values()
+        fresh_log = sorted(
+            await durable_event_log(app.hatchet, fresh_task_run.external_id), key=lambda entry: entry.node_id
+        )
+        # The run's start time, the patch marker, then the model request and its three tool calls, then the
+        # model request that answers them: one entry more than the recorded run, marker ahead of the model.
+        assert [entry.kind.value for entry in fresh_log] == ['MEMO', 'MEMO', 'RUN', 'RUN', 'RUN', 'RUN', 'RUN']
+        assert len(fresh_log) == len(log) + 1
+
+        scenario.calls.clear()
+        await app.hatchet.runs.aio_reset_durable_task(
+            fresh_task_run.external_id, node_id=fresh_log[-1].node_id + 1, branch_id=1
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            fresh_outputs = await app.hatchet.runs.get_run_ref(fresh.workflow_run_id).aio_result()
+        assert fresh_outputs['pydantic_ai_test_labelled_secret_replay'] == {'output': 'done'}
+        assert scenario.calls == []
+        relog = await durable_event_log(app.hatchet, fresh_task_run.external_id)
+        assert sorted((entry.node_id, entry.kind.value) for entry in relog) == [
+            (entry.node_id, entry.kind.value) for entry in fresh_log
+        ]
+    finally:
+        for name, value in saved.items():
+            setattr(schema, name, value)
+
+    plain_ref = await start(scenario.plain_run, 'labelled secret unaffected')
+    await finished_in_olap(app.hatchet, plain_ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        assert await plain_ref.aio_result() == {'output': 'done'}
+    plain_details = await app.hatchet.runs.aio_get_details(plain_ref.workflow_run_id)
+    (plain_task_run,) = plain_details.task_runs.values()
+    plain_log = sorted(
+        await durable_event_log(app.hatchet, plain_task_run.external_id), key=lambda entry: entry.node_id
+    )
+    # The run's start time, its model request and tool call, then the answering model request: no marker.
+    assert [entry.kind.value for entry in plain_log] == ['MEMO', 'RUN', 'RUN', 'RUN']
+
+
 async def test_model_error_keeps_its_type(app: App):
     """A model error raised in a model request task reaches the durable task as the error the model raised."""
     assert await app.run_failing_model.aio_run(Prompt(prompt='hi')) == {
@@ -2588,6 +2700,92 @@ def _build_replay_patch(hatchet: Hatchet) -> Scenario:
         return {'output': (await agent.run(input.prompt)).output}
 
     return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
+
+
+class LabelledKeyA(BaseModel):
+    kind: Literal['a'] = 'a'
+    key: SecretStr
+
+
+class LabelledKeyB(BaseModel):
+    kind: Literal['b'] = 'b'
+    key: SecretStr
+
+
+def _build_labelled_secret_replay(hatchet: Hatchet) -> LabelledSecretScenario:
+    """Agents whose labelled-secret tool's schema a test swaps for the one the fixed search builds.
+
+    The labelled agent is built with labelled unions never searched, as `main` built it, so a run recorded
+    with it hands the tool the mask and asks no patch. Its model sends two labelled-secret calls in one
+    response, which is where a patch first asked at a tool call could race; the run-start ask cannot.
+    """
+    import pydantic_ai._function_schema as fs
+
+    calls: list[str] = []
+
+    async def use_key(choice: Annotated[LabelledKeyA, Tag('a')] | Annotated[LabelledKeyB, Tag('b')]) -> str:
+        calls.append(choice.key.get_secret_value())
+        return 'ok'
+
+    async def plain(note: str) -> str:
+        return note
+
+    def respond_labelled(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('use_key', {'choice': {'kind': 'b', 'key': 'dummy-replay-1'}}, tool_call_id='c1'),
+                ToolCallPart('use_key', {'choice': {'kind': 'a', 'key': 'dummy-replay-2'}}, tool_call_id='c2'),
+                ToolCallPart('plain', {'note': 'n'}, tool_call_id='c3'),
+            ]
+        )
+
+    def respond_plain(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('plain', {'note': 'n'}, tool_call_id='c1')])
+
+    design_search = fs._contains_schema  # pyright: ignore[reportPrivateUsage]
+
+    def main_search(schema: Any, matches: Any, definitions: Any, seen: Any, labelled: bool = False) -> bool:
+        return design_search(schema, matches, definitions, seen, False)
+
+    fs._contains_schema = main_search  # pyright: ignore[reportPrivateUsage]
+    try:
+        durability = HatchetDurability[None](hatchet)
+        agent = Agent(FunctionModel(respond_labelled), name='labelled', deps_type=type(None), capabilities=[durability])
+        agent.tool_plain(use_key)
+        agent.tool_plain(plain)
+    finally:
+        fs._contains_schema = design_search  # pyright: ignore[reportPrivateUsage]
+
+    plain_durability = HatchetDurability[None](hatchet)
+    plain_agent = Agent(
+        FunctionModel(respond_plain), name='unaffected', deps_type=type(None), capabilities=[plain_durability]
+    )
+    plain_agent.tool_plain(plain)
+
+    @hatchet.durable_task(
+        name='pydantic_ai_test_labelled_secret_replay', input_validator=Prompt, idempotency=one_run_per_prompt()
+    )
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        return {'output': (await agent.run(input.prompt)).output}
+
+    @hatchet.durable_task(
+        name='pydantic_ai_test_labelled_secret_unaffected', input_validator=Prompt, idempotency=one_run_per_prompt()
+    )
+    async def run_plain(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        return {'output': (await plain_agent.run(input.prompt)).output}
+
+    return LabelledSecretScenario(
+        run=run,
+        plain_run=run_plain,
+        calls=calls,
+        workflows=[run, run_plain, *durability.workflows, *plain_durability.workflows],
+        agent=agent,
+        tool_fn=use_key,
+    )
 
 
 def _build_cut_short(hatchet: Hatchet) -> Scenario:

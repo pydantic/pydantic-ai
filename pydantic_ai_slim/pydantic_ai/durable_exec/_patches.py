@@ -10,7 +10,16 @@ from typing import Any
 
 from .._run_context import RunContext
 
-__all__ = ('WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH', 'replay_patched')
+__all__ = ('LABELLED_UNION_SECRETS_PATCH', 'WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH', 'replay_patched')
+
+LABELLED_UNION_SECRETS_PATCH = 'pydantic_ai:labelled_union_secrets'
+"""Patch ID marking durable histories in which a secret in a labelled union's choice is sent to a tool call unmasked.
+
+That is a function tool argument whose parameter takes a secret only inside the choices of labelled unions. A history
+recorded before sent `'**********'` for it, so that is what its tool call's recorded arguments hold. Asked only on an
+engine that both dumps function tool arguments and checks them against the recorded ones on replay (Hatchet), and
+only by a run of an agent that has such a tool, at the start of the run.
+"""
 
 WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH = 'pydantic_ai:wrapper_relays_lowered_instructions'
 """Patch ID marking durable histories in which a wrapper states the lowered capabilities inside what it wraps.

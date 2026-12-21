@@ -634,6 +634,7 @@
         "attribute_read"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::dump_function_call_args",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::dump_json_function_args"
       ]
     },
@@ -657,6 +658,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::revalidate_function_args"
+      ]
+    },
+    "FunctionSchema.takes_labelled_secrets": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_engine_support.py::labelled_secrets_revealed"
       ]
     },
     "FunctionSchema.validator": {
@@ -3937,6 +3949,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_registration"
       ]
     },
+    "AbstractCapability._needs_replay_patch": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._needs_replay_patch"
+      ]
+    },
     "AbstractCapability._one_per_agent": {
       "engines": [
         "durable_exec"
@@ -4140,6 +4163,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.durable_traits",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::RejectWorkspaceInContainer.durable_traits"
       ]
@@ -4554,6 +4578,7 @@
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>"
       ]
     },
@@ -4567,6 +4592,17 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._has_unbound_operations",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id"
+      ]
+    },
+    "DurableTraits.replay_patches": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.durable_traits"
       ]
     },
     "DurableTraits.safe_at_runtime": {

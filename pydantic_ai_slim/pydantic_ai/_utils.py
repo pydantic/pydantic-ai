@@ -1410,6 +1410,11 @@ def is_list(obj: Any) -> TypeGuard[list[Any]]:
     return isinstance(obj, list)
 
 
+def is_tuple(obj: object) -> TypeGuard[tuple[Any, ...]]:
+    """Check if obj is a tuple, narrowing the type to `tuple[Any, ...]`."""
+    return isinstance(obj, tuple)
+
+
 def is_google_files_api_url(url: str) -> bool:
     """Whether a URL uses the Google Files API prefix recognized by the Google adapters.
 

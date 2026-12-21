@@ -503,6 +503,7 @@ class HatchetParameterTransports(ParameterTransports):
 
     # `_JSONTransport.dump` dumps the wire with `TypeAdapter.dump_python`'s defaults.
     _function_args_by_alias = None
+    _function_args_checked_on_replay = True
 
     def __init__(self, runtime: TransportRuntime) -> None:
         self._runtime = runtime

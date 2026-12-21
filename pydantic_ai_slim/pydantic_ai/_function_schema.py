@@ -32,6 +32,7 @@ from ._utils import (
     is_list,
     is_model_like,
     is_str_dict,
+    is_tuple,
     run_in_executor,
     takes_run_context,
 )
@@ -99,6 +100,21 @@ class FunctionSchema:
     """
     secret_kwargs_serializer: SchemaSerializer | None = None
     """A serializer for the arguments `**kwargs` takes, when its schema takes a secret."""
+    labelled_secret_parameters: frozenset[str] = frozenset()
+    """The parameters whose schema takes a secret only inside the choices of labelled unions.
+
+    Only a value that holds a secret is dumped for it, and only by a run that takes the patch: see
+    `dump_json_parameters`.
+    """
+    labelled_secret_kwargs: bool = False
+    """`labelled_secret_parameters` for the arguments `**kwargs` takes."""
+    masked_secret_bytes_parameters: frozenset[str] = frozenset()
+    """The `labelled_secret_parameters` in whose schema a config reads bytes as `base64` or `hex`.
+
+    `_secret_bytes_mode` follows no union, so a secret's bytes in such a parameter stay masked.
+    """
+    masked_secret_bytes_kwargs: bool = False
+    """`masked_secret_bytes_parameters` for the arguments `**kwargs` takes."""
     secret_moving_parameters: frozenset[str] = frozenset()
     """The parameters whose schema has a serializer function of its own over a secret, for `dump_json_parameters`.
 
@@ -118,6 +134,11 @@ class FunctionSchema:
     """The name and any alias of each computed field in the arguments' schemas, for `without_rejected_computed_fields`."""
     warned_of_masked_secret: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `dump_json_parameters` warned about a secret it sent masked, so it warns once per tool."""
+
+    @property
+    def takes_labelled_secrets(self) -> bool:
+        """Whether a parameter or `**kwargs` takes a secret only inside the choices of labelled unions."""
+        return bool(self.labelled_secret_parameters) or self.labelled_secret_kwargs
 
     @cached_property
     def parameter_names(self) -> dict[str, str]:
@@ -183,7 +204,12 @@ class FunctionSchema:
         return stripped if all(_removed_at(stripped, loc) for loc in locs) else None
 
     def dump_json_parameters(
-        self, args_dict: dict[str, Any], *, by_alias: bool | None, round_trip: bool
+        self,
+        args_dict: dict[str, Any],
+        *,
+        by_alias: bool | None,
+        round_trip: bool,
+        reveals_labelled_secrets: bool = True,
     ) -> dict[str, Any]:
         """Dump each argument whose parameter takes a `Json` value, a secret or computed fields, for `revalidate`.
 
@@ -205,6 +231,11 @@ class FunctionSchema:
         as the secret. So the argument is also dumped in Python mode, which keeps the secrets, and each one is
         replaced by its value. A secret whose place in the JSON-mode dump can't be found, like one inside a `Json`
         value, stays masked, and a warning says so, once per tool. Every other argument is returned as it is.
+
+        An argument whose parameter takes a secret only inside the choices of labelled unions is dumped for it only
+        when its value holds a secret, and not at all unless `reveals_labelled_secrets`: a run recorded before such a
+        secret was revealed replays with the arguments it recorded. Its secret's bytes stay masked, with the warning,
+        where a config in the parameter's schema reads bytes as `base64` or `hex`.
         """
         if not (
             self.json_parameter_serializers
@@ -218,7 +249,14 @@ class FunctionSchema:
         token = _keeps_set_file_fields.set(round_trip)
         try:
             dumped = {
-                name: self._dump_json_argument(name, value, masked, by_alias=by_alias, round_trip=round_trip)
+                name: self._dump_json_argument(
+                    name,
+                    value,
+                    masked,
+                    by_alias=by_alias,
+                    round_trip=round_trip,
+                    reveals_labelled_secrets=reveals_labelled_secrets,
+                )
                 for name, value in args_dict.items()
             }
         finally:
@@ -236,7 +274,14 @@ class FunctionSchema:
         return dumped
 
     def _dump_json_argument(
-        self, name: str, value: Any, masked: list[str], *, by_alias: bool | None, round_trip: bool
+        self,
+        name: str,
+        value: Any,
+        masked: list[str],
+        *,
+        by_alias: bool | None,
+        round_trip: bool,
+        reveals_labelled_secrets: bool,
     ) -> Any:
         """Dump one argument for `dump_json_parameters`."""
         if name in self.parameter_fields or name == self.single_arg_name:
@@ -245,23 +290,36 @@ class FunctionSchema:
             computed_serializer = self.computed_parameter_serializers.get(name)
             moves_secrets = name in self.secret_moving_parameters
             bytes_mode = self.secret_bytes_modes.get(name)
+            labelled_secret = name in self.labelled_secret_parameters
+            masks_secret_bytes = name in self.masked_secret_bytes_parameters
         else:
             bytes_mode = self.secret_bytes_kwargs_mode
+            labelled_secret, masks_secret_bytes = self.labelled_secret_kwargs, self.masked_secret_bytes_kwargs
             json_serializer, secret_serializer = self.json_kwargs_serializer, self.secret_kwargs_serializer
             computed_serializer = self.computed_kwargs_serializer
             moves_secrets = self.secret_moving_kwargs
+        kept: Any = None
+        if secret_serializer is not None:
+            # Not `round_trip`: Pydantic can't dump a secret inside a `Json` value that way. A `Json` value is a
+            # JSON string in `dumped`, so the secrets inside one stay masked. Computed fields are left out, so a secret
+            # one returns stays masked: the durable unit computes it again.
+            kept = secret_serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
+            if labelled_secret and not (reveals_labelled_secrets and _holds_secret(kept)):
+                # Dumped as it was before a labelled choice's secret was revealed: every other value is unchanged.
+                secret_serializer = None
         serializer = json_serializer or secret_serializer or (computed_serializer if round_trip else None)
         if serializer is None:
             return value
         dump_round_trip = round_trip or json_serializer is not None
         dumped = serializer.to_python(value, mode='json', by_alias=by_alias, round_trip=dump_round_trip, warnings=False)
         if secret_serializer is not None:
-            # Not `round_trip`: Pydantic can't dump a secret inside a `Json` value that way. A `Json` value is a
-            # JSON string in `dumped`, so the secrets inside one stay masked. Computed fields are left out, so a secret
-            # one returns stays masked: the durable unit computes it again.
-            kept = serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
             dumped = _with_revealed_secrets(
-                dumped, kept, name, masked, by_position=not moves_secrets, bytes_mode=bytes_mode or 'utf8'
+                dumped,
+                kept,
+                name,
+                masked,
+                by_position=not moves_secrets,
+                bytes_mode=None if masks_secret_bytes else bytes_mode or 'utf8',
             )
         if not round_trip and json_serializer is not None:
             plain = serializer.to_python(value, mode='json', by_alias=by_alias, warnings=False)
@@ -427,9 +485,14 @@ def function_schema(
         arguments, core_config, lambda node: node.get('type') == 'json'
     )
     secret_parameter_serializers, secret_kwargs_serializer = _argument_serializers(
-        arguments, core_config, _is_secret_schema
+        arguments, core_config, _is_secret_schema, labelled=True
     )
-    secret_moving_parameters, secret_moving_kwargs = _secret_moving_arguments(arguments)
+    labelled_secret_parameters, labelled_secret_kwargs, masked_secret_bytes_parameters, masked_secret_bytes_kwargs = (
+        _labelled_secret_arguments(arguments, secret_parameter_serializers, secret_kwargs_serializer)
+    )
+    secret_moving_parameters, secret_moving_kwargs = _secret_moving_arguments(
+        arguments, labelled_secret_parameters, labelled_secret_kwargs
+    )
     computed_parameter_serializers, computed_kwargs_serializer = _argument_serializers(
         arguments, core_config, lambda node: bool(node.get('computed_fields'))
     )
@@ -490,6 +553,10 @@ def function_schema(
         json_kwargs_serializer=json_kwargs_serializer,
         secret_parameter_serializers=secret_parameter_serializers,
         secret_kwargs_serializer=secret_kwargs_serializer,
+        labelled_secret_parameters=labelled_secret_parameters,
+        labelled_secret_kwargs=labelled_secret_kwargs,
+        masked_secret_bytes_parameters=masked_secret_bytes_parameters,
+        masked_secret_bytes_kwargs=masked_secret_bytes_kwargs,
         secret_moving_parameters=secret_moving_parameters,
         secret_moving_kwargs=secret_moving_kwargs,
         secret_bytes_modes={
@@ -643,7 +710,7 @@ def _with_left_out_fields(round_tripped: Any, plain: Any) -> Any:
 
 
 def _with_revealed_secrets(
-    dumped: Any, kept: Any, path: str, masked: list[str], *, by_position: bool, bytes_mode: _BytesMode
+    dumped: Any, kept: Any, path: str, masked: list[str], *, by_position: bool, bytes_mode: _BytesMode | None
 ) -> Any:
     """`dumped`, a JSON-mode dump, with each secret that `kept`, the Python-mode dump of the same value, holds revealed.
 
@@ -682,18 +749,26 @@ def _with_revealed_secrets(
 
 
 def _revealed_secret(
-    dumped: Any, secret: Secret[Any] | SecretStr | SecretBytes, path: str, masked: list[str], bytes_mode: _BytesMode
+    dumped: Any,
+    secret: Secret[Any] | SecretStr | SecretBytes,
+    path: str,
+    masked: list[str],
+    bytes_mode: _BytesMode | None,
 ) -> Any:
     """`secret`'s value where `dumped` is Pydantic's mask for it, for `_with_revealed_secrets`.
 
     A serializer that writes the secret its own way, like as a reference to it, keeps that form. A `Json` value holds
-    the mask as a JSON string, so it stays masked, and the `path` to it is added to `masked`.
+    the mask as a JSON string, so it stays masked, and the `path` to it is added to `masked`. So do bytes with no
+    `bytes_mode`: how they're read isn't known, and sent as they are they could be read as other bytes.
     """
     mask = to_jsonable_python(secret)
     if dumped == mask:
         value = secret.get_secret_value()
+        if isinstance(value, bytes) and bytes_mode is None:
+            masked.append(path)
+            return dumped
         # UTF-8 bytes stay bytes: that's how the engine's own JSON conversion writes them.
-        if isinstance(value, bytes) and bytes_mode != 'utf8':
+        if isinstance(value, bytes) and bytes_mode is not None and bytes_mode != 'utf8':
             return to_jsonable_python(value, bytes_mode=bytes_mode)
         return value
     if dumped == to_json(mask).decode():
@@ -879,6 +954,11 @@ _NON_SCHEMA_KEYS = frozenset({'metadata', 'serialization', 'default'})
 """Core schema keys whose values aren't validation schemas, so a `{'type': 'json'}` dict there isn't a `Json` value."""
 
 
+def _reads_encoded_bytes(node: Mapping[str, Any]) -> bool:
+    """Whether `node` is a config that reads bytes as `base64` or `hex`. Without one in a schema, it reads `utf8`."""
+    return node.get('val_json_bytes') in ('base64', 'hex')
+
+
 def _is_secret_schema(schema: Mapping[str, Any]) -> bool:
     """Whether `schema` is that of a `SecretStr`, `SecretBytes` or `Secret[T]`, or a subclass, which JSON mode masks."""
     serialization = schema.get('serialization')
@@ -905,24 +985,26 @@ class _ArgumentSchemas:
         definitions_by_ref = {definition['ref']: definition for definition in definitions if 'ref' in definition}
         return cls(parameters, kwargs, definitions, definitions_by_ref)
 
-    def contains(self, schema: Any, matches: Callable[[dict[str, Any]], bool]) -> bool:
-        return _contains_schema(schema, matches, self.definitions_by_ref, set())
+    def contains(self, schema: Any, matches: Callable[[dict[str, Any]], bool], *, labelled: bool = False) -> bool:
+        return _contains_schema(schema, matches, self.definitions_by_ref, set(), labelled)
 
 
 def _argument_serializers(
     arguments: _ArgumentSchemas,
     core_config: core_schema.CoreConfig,
     matches: Callable[[dict[str, Any]], bool],
+    *,
+    labelled: bool = False,
 ) -> tuple[dict[str, SchemaSerializer], SchemaSerializer | None]:
     """A serializer for each parameter, and for `**kwargs`, whose schema contains one that `matches`."""
     parameter_serializers = {
         name: _serializer(parameter_schema, arguments.definitions, core_config)
         for name, parameter_schema in arguments.parameters.items()
-        if arguments.contains(parameter_schema, matches)
+        if arguments.contains(parameter_schema, matches, labelled=labelled)
     }
     kwargs_serializer = (
         _serializer(arguments.kwargs, arguments.definitions, core_config)
-        if arguments.kwargs is not None and arguments.contains(arguments.kwargs, matches)
+        if arguments.kwargs is not None and arguments.contains(arguments.kwargs, matches, labelled=labelled)
         else None
     )
     return parameter_serializers, kwargs_serializer
@@ -1006,26 +1088,60 @@ def _alias_names(alias: Any) -> set[str]:
     return names
 
 
-def _secret_moving_arguments(arguments: _ArgumentSchemas) -> tuple[frozenset[str], bool]:
+def _labelled_secret_arguments(
+    arguments: _ArgumentSchemas,
+    secret_parameter_serializers: dict[str, SchemaSerializer],
+    secret_kwargs_serializer: SchemaSerializer | None,
+) -> tuple[frozenset[str], bool, frozenset[str], bool]:
+    """The secret parameters found only by a search that descends labelled unions, and their masked bytes ones.
+
+    A parameter is labelled where a search that does not descend labelled-union choices finds no secret in it,
+    though one that does finds one. Its bytes stay masked where a config in its schema reads them as `base64`
+    or `hex`, which `_secret_bytes_mode` does not follow unions to find.
+    """
+    labelled_parameters = frozenset(
+        name
+        for name in secret_parameter_serializers
+        if not arguments.contains(arguments.parameters[name], _is_secret_schema)
+    )
+    labelled_kwargs = secret_kwargs_serializer is not None and not arguments.contains(
+        arguments.kwargs, _is_secret_schema
+    )
+    masked_parameters = frozenset(
+        name
+        for name in labelled_parameters
+        if arguments.contains(arguments.parameters[name], _reads_encoded_bytes, labelled=True)
+    )
+    masked_kwargs = labelled_kwargs and arguments.contains(arguments.kwargs, _reads_encoded_bytes, labelled=True)
+    return labelled_parameters, labelled_kwargs, masked_parameters, masked_kwargs
+
+
+def _secret_moving_arguments(
+    arguments: _ArgumentSchemas, labelled_parameters: frozenset[str], labelled_kwargs: bool
+) -> tuple[frozenset[str], bool]:
     """The parameters, and whether `**kwargs`, whose schema has a serializer function of its own over a secret.
 
     That is a field, model or annotated serializer over a node that takes a secret or any value, which may hold one.
+    Labelled unions' choices are searched only in `labelled_parameters`, and in `**kwargs` if `labelled_kwargs`.
     """
 
-    def moves_secrets(node: dict[str, Any]) -> bool:
-        serialization = node.get('serialization')
-        if not is_str_dict(serialization) or _is_secret_schema(node):
-            return False
-        return serialization.get('type') in ('function-plain', 'function-wrap') and arguments.contains(
-            node, lambda n: _is_secret_schema(n) or n.get('type') == 'any'
-        )
+    def moves_secrets(schema: Any, labelled: bool) -> bool:
+        def matches(node: dict[str, Any]) -> bool:
+            serialization = node.get('serialization')
+            if not is_str_dict(serialization) or _is_secret_schema(node):
+                return False
+            return serialization.get('type') in ('function-plain', 'function-wrap') and arguments.contains(
+                node, lambda n: _is_secret_schema(n) or n.get('type') == 'any', labelled=labelled
+            )
+
+        return arguments.contains(schema, matches, labelled=labelled)
 
     parameters = frozenset(
         name
         for name, parameter_schema in arguments.parameters.items()
-        if arguments.contains(parameter_schema, moves_secrets)
+        if moves_secrets(parameter_schema, name in labelled_parameters)
     )
-    return parameters, arguments.contains(arguments.kwargs, moves_secrets)
+    return parameters, moves_secrets(arguments.kwargs, labelled_kwargs)
 
 
 def _argument_schemas(
@@ -1046,20 +1162,27 @@ def _serializer(
 
 
 def _contains_schema(
-    schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
+    schema: Any,
+    matches: Callable[[dict[str, Any]], bool],
+    definitions: dict[str, Any],
+    seen: set[str],
+    labelled: bool = False,
 ) -> bool:
-    """Whether `schema` validates a value with a schema that `matches` anywhere, including in the `definitions`."""
-    if is_list(schema):
-        return any(_contains_schema(item, matches, definitions, seen) for item in schema)
+    """Whether `schema` validates a value with a schema that `matches` anywhere, including in the `definitions`.
+
+    A labelled union's `choices` are `(schema, label)` tuples, which are searched only when `labelled`.
+    """
+    if is_list(schema) or (labelled and is_tuple(schema)):
+        return any(_contains_schema(item, matches, definitions, seen, labelled) for item in schema)
     if not is_str_dict(schema):
         return False
     if matches(schema):
         return True
     if schema.get('type') == 'definition-ref' and (ref := schema['schema_ref']) not in seen:
         seen.add(ref)
-        return _contains_schema(definitions.get(ref), matches, definitions, seen)
+        return _contains_schema(definitions.get(ref), matches, definitions, seen, labelled)
     return any(
-        _contains_schema(value, matches, definitions, seen)
+        _contains_schema(value, matches, definitions, seen, labelled)
         for key, value in schema.items()
         if key not in _NON_SCHEMA_KEYS
     )
