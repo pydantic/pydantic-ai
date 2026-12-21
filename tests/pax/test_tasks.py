@@ -929,10 +929,15 @@ async def test_cancelling_a_turn_leaves_its_background_child_running(
             (record,) = shell.tasks.owner.records.values()
             assert (record.status, record.outcome, record.user_stopped) == ('running', None, False)
             release.set()
-            await continued.wait()
-            assert (record.status, record.outcome, record.output) == ('finished', 'ok', 'Child finished.')
-            assert record.delivered and not record.user_stopped
             assert shell.editor is not None
+            # After a user interrupt, the finished report waits until the user presses Enter or sends a prompt.
+            while 'background task results' not in shell.editor.notice:
+                await anyio.lowlevel.checkpoint()
+            assert (record.status, record.outcome, record.output) == ('finished', 'ok', 'Child finished.')
+            assert not record.delivered and not continued.is_set()
+            pipe.send_text('\r')
+            await continued.wait()
+            assert record.delivered and not record.user_stopped
             shell.editor.submit('/exit')
 
 

@@ -2157,7 +2157,15 @@ Ctrl+C interrupts and ends the edit as Esc does:
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
 before pressing Up comes back.
-Tool cleanup finishes before the next queued message starts. Esc does not request
+Tool cleanup finishes before the next queued message starts. When nothing is queued,
+automated wake-ups (timers, background task reports, background shell job completions,
+and peer messages) pause instead of immediately restarting the agent; Pax lists any
+still-running background tasks or shell jobs and shows waiting items in the footer
+(`Waiting while paused: ... Enter continues.`). Press Enter on an empty draft to run
+waiting wake-ups, or type a prompt to resume normally. When Pax reads lines (its
+console is not a terminal), for a session the terminal is not showing, or while
+wake-ups are paused after an error, only a prompt resumes, and the line says
+`Send a prompt to continue.` instead. Esc does not request
 exit, even when pressed repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
 than passing it to the agent turn; its behavior depends on that interface.
@@ -3916,9 +3924,10 @@ reads the message from stdin. The model reads it as a peer message from the name
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 
-- `started`: the session was idle, and starts a turn on it.
-- `queued`: with `--when-idle`, a turn runs, and reads it before it ends, without touching your queued input
-  or draft. While the turn waits for you, it adds what it waits for.
+- `started`: the session was idle (and not paused after a user interrupt), and starts a turn on it.
+- `queued`: with `--when-idle`, a turn runs and reads it before it ends, without touching your queued input
+  or draft, or the session is paused after a user interrupt and holds it until the user resumes. While a turn
+  waits for you, it adds what it waits for.
 - `steered`: the session accepts it for the next feasible model request or, if the run has none
   left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
 
