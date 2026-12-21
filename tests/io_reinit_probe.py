@@ -36,6 +36,11 @@ _RECORDS_ENV = 'PYDANTIC_AI_IO_REINIT_RECORDS'
 
 _record_numbers = count()
 
+_owner: tuple[pytest.Config, str] | None = None
+"""The run that created the records directory, and the directory: the controller, or a run without `pytest-xdist`."""
+
+_installed = False
+
 
 def _record(directory: str) -> None:  # pragma: lax no cover
     test = os.environ.get('PYTEST_CURRENT_TEST', 'outside a test')
@@ -60,26 +65,29 @@ def _install(directory: str) -> None:  # pragma: lax no cover
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    global _owner, _installed
     if sys.version_info >= (3, 12):  # pragma: lax no cover
         return
     directory = os.environ.get(_RECORDS_ENV)  # pragma: lax no cover
     if directory is None:  # pragma: lax no cover
+        # Only the process that creates the directory lists and removes it: a nested pytest run inherits the variable,
+        # and removing the directory there would lose records its parent hasn't listed yet.
         directory = os.environ[_RECORDS_ENV] = tempfile.mkdtemp(prefix='pydantic-ai-io-reinit-')
-    _install(directory)  # pragma: lax no cover
+        _owner = (config, directory)
+    if not _installed:  # pragma: lax no cover
+        _installed = True
+        _install(directory)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    directory = os.environ.get(_RECORDS_ENV)
-    if hasattr(config, 'workerinput') or directory is None:
-        return
-    shutil.rmtree(directory, ignore_errors=True)  # pragma: lax no cover
+    if _owner is not None and _owner[0] is config:  # pragma: lax no cover
+        shutil.rmtree(_owner[1], ignore_errors=True)
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
-    directory = os.environ.get(_RECORDS_ENV)
-    if hasattr(config, 'workerinput') or directory is None:
+    if _owner is None or _owner[0] is not config:
         return
-    records = sorted(Path(directory).glob('*.txt'))  # pragma: lax no cover
+    records = sorted(Path(_owner[1]).glob('*.txt'))  # pragma: lax no cover
     if records:  # pragma: lax no cover
         terminalreporter.section('`_io` was created again (#19269)', yellow=True)
         for record in records:
