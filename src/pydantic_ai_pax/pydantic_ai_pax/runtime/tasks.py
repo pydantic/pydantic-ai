@@ -519,6 +519,10 @@ class _DetachedToolQueue:
         """Consume the completion delivered under `enqueue_id`."""
         return self._delivered.pop(enqueue_id, None)
 
+    def forget_delivered(self) -> None:
+        """Drop completions no renderer took, as when a run's events go to no terminal."""
+        self._delivered.clear()
+
     def _drain_pending(self, conversation_id: str, receiver: _ToolReceiver, *, priority: _ToolPriority) -> bool:
         queued = self._pending.pop(conversation_id, [])
         for index, completion in enumerate(queued):
@@ -736,9 +740,11 @@ class Tasks:
             self._call_previews.pop(event.part.tool_call_id, None)
 
     def clear_turn_tracking(self) -> None:
-        """Drop per-turn preview and handoff markers once a turn finishes so reused call IDs stay isolated."""
+        """Drop per-turn previews, handoff markers and unrendered completions once a turn finishes."""
         self._call_previews.clear()
         self._pending_handoffs.clear()
+        # A turn's renderer takes its completions as their events arrive; what is left, none will take.
+        self._tool_queue.forget_delivered()
 
     def consume_background_handoff(self, call_id: str) -> bool:
         """Consume one Ctrl+B background handoff for `call_id`, returning whether this result is that handoff."""
