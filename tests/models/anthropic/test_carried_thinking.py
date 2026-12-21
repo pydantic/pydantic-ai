@@ -31,6 +31,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import ToolSearch
 from pydantic_ai.messages import NativeToolSearchCallPart, NativeToolSearchReturnPart
+from pydantic_ai.profiles import ModelProfile
 
 from ..._inline_snapshot import snapshot
 from ...cassette_utils import single_request_body
@@ -93,7 +94,9 @@ async def test_carried_thinking_accepted_after_tool_result(
     that turn carries only the answer text the user saw. The recorded 200 behind `result.output` is the
     point — the placement the mapper chose is one the API accepts.
     """
-    model: AnthropicModel = anthropic_model('claude-sonnet-5-5', capture=True)
+    model: AnthropicModel = anthropic_model(
+        'claude-sonnet-5-5', capture=True, profile=ModelProfile(drops_carried_thinking=False)
+    )
     agent = Agent(model)
 
     @agent.tool_plain
@@ -178,7 +181,9 @@ async def test_carried_thinking_accepted_with_thinking_enabled(
     to be carried because the model produced it. The other recording here sends no `thinking` object,
     so it could not have caught a rule that only applies with the `thinking` object present.
     """
-    model: AnthropicModel = anthropic_model('claude-sonnet-4-5', capture=True)
+    model: AnthropicModel = anthropic_model(
+        'claude-sonnet-4-5', capture=True, profile=ModelProfile(drops_carried_thinking=False)
+    )
     agent = Agent(
         model, model_settings=AnthropicModelSettings(anthropic_thinking={'type': 'enabled', 'budget_tokens': 1024})
     )
@@ -265,7 +270,7 @@ async def test_carried_thinking_accepted_after_late_tool_search_result(
 ):
     """Anthropic answers a request whose late `tool_search_tool_result` is an assistant turn ahead of the reasoning."""
     agent = Agent(
-        anthropic_model(model_name, capture=True),
+        anthropic_model(model_name, capture=True, profile=ModelProfile(drops_carried_thinking=False)),
         capabilities=[ToolSearch(strategy='regex')],
         model_settings=model_settings,
     )
@@ -327,6 +332,7 @@ async def test_carried_thinking_accepted_on_bedrock_transport(
     model = AnthropicModel(
         'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
         provider=AnthropicProvider(anthropic_client=anthropic_bedrock_client),
+        profile=ModelProfile(drops_carried_thinking=False),
     )
     assert model.profile.get('mimics_assistant_message_formatting') is True
 

@@ -2427,6 +2427,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
+        messages = self._without_carried_thinking(messages)
         authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
@@ -3257,6 +3258,24 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         `response`. Empty by default.
         """
         return []
+
+    def _without_carried_thinking(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """`messages` without the reasoning this adapter would replay in a user turn, where the profile drops it."""
+        if not self.profile.get('drops_carried_thinking', False) or not self._carried_thinking(messages):
+            return messages
+        return [
+            replace(
+                m,
+                parts=[
+                    p
+                    for p in m.parts
+                    if not (isinstance(p, ThinkingPart) and self._carries_thinking_in_user_turn(m, p))
+                ],
+            )
+            if isinstance(m, ModelResponse)
+            else m
+            for m in messages
+        ]
 
     def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
         """Whether this adapter replays `part` of `message` as an `<assistant_thinking>` frame in a user turn.

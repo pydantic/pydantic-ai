@@ -413,9 +413,9 @@ async def test_anthropic_foreign_thinking_roundtrip_wire_stable(
 ):
     """Another model's thinking re-sends to Anthropic with an identical request body after a UI round-trip.
 
-    Anthropic can't replay a foreign `ThinkingPart` natively, so it sends it as text in an
-    `<assistant_thinking>` tag. UI adapters deliberately don't round-trip `ModelResponse.model_name` or
-    `provider_name`, so the tag must not be rendered from them, or the re-sent prefix misses the cache.
+    Claude is sent none of another model's reasoning. UI adapters deliberately don't round-trip
+    `ModelResponse.model_name` or `provider_name`, so what's left out must not depend on them, or the
+    re-sent prefix misses the cache.
     """
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('What is 17 * 23?')]),
@@ -439,7 +439,7 @@ async def test_anthropic_foreign_thinking_roundtrip_wire_stable(
         bodies.append(json.dumps(get_mock_chat_completion_kwargs(client)[0]['messages']))
 
     original_body, roundtripped_body = bodies
-    assert '<assistant_thinking>\\n17 * 23 is 391.\\n</assistant_thinking>' in original_body
+    assert '17 * 23 is 391.' not in original_body
     assert roundtripped_body == original_body
 
 

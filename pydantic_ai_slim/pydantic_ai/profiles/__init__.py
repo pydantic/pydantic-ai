@@ -601,6 +601,14 @@ class ModelProfile(TypedDict, total=False):
     This is currently only used by `OpenAIChatModel`, `HuggingFaceModel`, `GroqModel`, and `BedrockConverseModel`.
     """
 
+    drops_carried_thinking: bool
+    """Whether reasoning that [`mimics_assistant_message_formatting`][pydantic_ai.profiles.ModelProfile.mimics_assistant_message_formatting] would carry in a user turn is left out of the request instead. Default: `False`.
+
+    Claude refuses a request carrying another model's reasoning, or its own unsigned reasoning, as
+    `reasoning_extraction` (Anthropic) or `content_filtered` (Bedrock), and keeps refusing every later turn of that
+    history. Only what is sent changes: the stored history keeps its `ThinkingPart`s.
+    """
+
     supported_native_tools: frozenset[type[AbstractNativeTool]]
     """The set of native tool types that this model/profile supports. Default: `SUPPORTED_NATIVE_TOOLS` (all)."""
 
@@ -830,6 +838,7 @@ DEFAULT_PROFILE: ModelProfile = {
     'thinking_tags': DEFAULT_THINKING_TAGS,
     'may_tokenize_special_tokens_in_content': False,
     'mimics_assistant_message_formatting': False,
+    'drops_carried_thinking': False,
     'ignore_streamed_leading_whitespace': False,
     'supported_native_tools': SUPPORTED_NATIVE_TOOLS,
     'context_window': None,

@@ -28,6 +28,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.native_tools import CodeExecutionTool
+from pydantic_ai.profiles import ModelProfile
 
 from .conftest import RequestCapture, try_import
 from .models.conftest import content_blocks, message_shape
@@ -126,7 +127,11 @@ async def test_anthropic_code_execution_files_behind_carried_thinking(
     ]
 
     try:
-        model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=client))
+        model = AnthropicModel(
+            'claude-sonnet-5-5',
+            provider=AnthropicProvider(anthropic_client=client),
+            profile=ModelProfile(drops_carried_thinking=False),
+        )
         agent = Agent(
             model,
             capabilities=[

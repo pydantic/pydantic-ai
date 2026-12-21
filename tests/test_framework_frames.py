@@ -1652,7 +1652,11 @@ def _wire_texts(value: object) -> list[str]:
 
 
 async def _anthropic_wire(model_name: str, messages: list[ModelMessage]) -> object:
-    model = AnthropicModel(model_name, provider=AnthropicProvider(api_key='mock-api-key'))
+    model = AnthropicModel(
+        model_name,
+        provider=AnthropicProvider(api_key='mock-api-key'),
+        profile=ModelProfile(drops_carried_thinking=False),
+    )
     params = ModelRequestParameters()
     _, wire = await model._map_message(model.prepare_messages(messages, params), params, {})  # pyright: ignore[reportPrivateUsage]
     return wire
@@ -1660,7 +1664,9 @@ async def _anthropic_wire(model_name: str, messages: list[ModelMessage]) -> obje
 
 async def _bedrock_wire(_model_name: str, messages: list[ModelMessage]) -> object:
     model = BedrockConverseModel(
-        'us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=BedrockProvider(api_key='x', region_name='us-east-1')
+        'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+        provider=BedrockProvider(api_key='x', region_name='us-east-1'),
+        profile=ModelProfile(drops_carried_thinking=False),
     )
     params = ModelRequestParameters()
     _, wire = await model._map_messages(model.prepare_messages(messages, params), params, {})  # pyright: ignore[reportPrivateUsage]
@@ -1668,13 +1674,21 @@ async def _bedrock_wire(_model_name: str, messages: list[ModelMessage]) -> objec
 
 
 async def _chat_wire(_model_name: str, messages: list[ModelMessage]) -> object:
-    model = OpenAIChatModel('anthropic/claude-sonnet-4-5', provider=LiteLLMProvider(api_key='x'))
+    model = OpenAIChatModel(
+        'anthropic/claude-sonnet-4-5',
+        provider=LiteLLMProvider(api_key='x'),
+        profile=ModelProfile(drops_carried_thinking=False),
+    )
     params = ModelRequestParameters()
     return await model._map_messages(model.prepare_messages(messages, params), params)  # pyright: ignore[reportPrivateUsage]
 
 
 async def _responses_wire(_model_name: str, messages: list[ModelMessage]) -> object:
-    model = OpenAIResponsesModel('anthropic/claude-sonnet-4-5', provider=OpenRouterProvider(api_key='x'))
+    model = OpenAIResponsesModel(
+        'anthropic/claude-sonnet-4-5',
+        provider=OpenRouterProvider(api_key='x'),
+        profile=ModelProfile(drops_carried_thinking=False),
+    )
     params = ModelRequestParameters()
     _, items = await model._map_messages(model.prepare_messages(messages, params), {}, params)  # pyright: ignore[reportPrivateUsage]
     return items
@@ -1753,7 +1767,7 @@ def test_a_chat_model_notes_only_the_reasoning_it_replays_as_tags(reasoning: Thi
     model = OpenAIChatModel(
         'anthropic/claude-sonnet-4-5',
         provider=LiteLLMProvider(api_key='x'),
-        profile=ModelProfile(mimics_assistant_message_formatting=True),
+        profile=ModelProfile(mimics_assistant_message_formatting=True, drops_carried_thinking=False),
     )
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Hi')]),
@@ -1799,7 +1813,9 @@ def test_openrouter_notes_reasoning_only_when_it_cant_replay_it_natively(provide
         'anthropic/claude-sonnet-4-5',
         provider=OpenRouterProvider(api_key='x'),
         profile=OpenAIModelProfile(
-            openai_chat_send_back_thinking_parts='tags', mimics_assistant_message_formatting=True
+            openai_chat_send_back_thinking_parts='tags',
+            mimics_assistant_message_formatting=True,
+            drops_carried_thinking=False,
         ),
     )
     messages: list[ModelMessage] = [
@@ -1821,7 +1837,11 @@ def test_openrouter_notes_reasoning_only_when_it_cant_replay_it_natively(provide
     [pytest.param('snowflake', False, id='own'), pytest.param('other', True, id='other')],
 )
 def test_snowflake_notes_reasoning_only_when_it_cant_replay_it_natively(provider_name: str, noted: bool):
-    model = SnowflakeModel('claude-sonnet-4-5', provider=SnowflakeProvider(account='a', token='x'))
+    model = SnowflakeModel(
+        'claude-sonnet-4-5',
+        provider=SnowflakeProvider(account='a', token='x'),
+        profile=ModelProfile(drops_carried_thinking=False),
+    )
     reasoning = ThinkingPart(
         _QUOTED_LOOKALIKE,
         provider_name=provider_name,
