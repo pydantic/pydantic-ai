@@ -89,7 +89,7 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def no_program(name: str) -> str | None:
-    return None
+    return None  # pragma: lax no cover -- only Windows asks `windows_program`
 
 
 def which_claude(name: str) -> str:
