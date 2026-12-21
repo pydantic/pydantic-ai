@@ -91,6 +91,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     HandleDeferredToolCalls,
     Hooks,
+    ProcessHistory,
     WrapModelRequestHandler,
     WrapperCapability,
 )
@@ -6655,6 +6656,33 @@ async def test_run_stream_hook_error_skips_return_reusing_prior_tool_call_id():
 
     returns = [part for message in captured for part in message.parts if isinstance(part, ToolReturnPart)]
     assert len(returns) == 1
+
+
+async def test_run_stream_captured_history_includes_tool_return_when_history_processor_trims():
+    """A history processor trimming the history before the streamed response does not lose the tool return."""
+
+    class Out(BaseModel):
+        x: int
+
+    def trim(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[-2:]
+
+    agent = Agent(TestModel(), output_type=Out, capabilities=[ProcessHistory(trim)])
+    prior = [
+        ModelRequest(parts=[UserPromptPart(content='one')]),
+        ModelResponse(parts=[TextPart(content='first')]),
+        ModelRequest(parts=[UserPromptPart(content='two')]),
+        ModelResponse(parts=[TextPart(content='second')]),
+        ModelRequest(parts=[UserPromptPart(content='three')]),
+        ModelResponse(parts=[TextPart(content='third')]),
+    ]
+
+    with capture_run_messages() as captured:
+        async with agent.run_stream('hi', message_history=prior) as result:
+            await result.get_output()
+
+    assert captured == result.all_messages()
+    assert isinstance(captured[-1].parts[0], ToolReturnPart)
 
 
 async def test_event_stream_handler_propagates_tool_error():
