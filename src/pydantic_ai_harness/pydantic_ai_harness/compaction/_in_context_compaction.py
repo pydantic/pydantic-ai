@@ -9,6 +9,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
 from typing import Literal
 
+from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
@@ -229,8 +230,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     The record request counts as a request of the run, against its `request_limit` too, and on a compaction asked for
     automatically (any reason but `'manual'` or `'context_overflow'`) it's not made when it would leave no request after
     the one being compacted for. With `count_tokens_before_request`, its input tokens are counted ahead of it and
-    checked against the run's token limits, though not `cost_limit`: over one, or when counting fails, an automatic
-    compaction leaves the request to the next capability that compacts, and a `'manual'` one raises.
+    checked against the run's token limits and, priced, its `cost_limit`: over one, or when counting fails, an
+    automatic compaction leaves the request to the next capability that compacts, and a `'manual'` one raises.
 
     ```python
     from pydantic_ai import Agent
@@ -327,8 +328,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         """With `count_tokens_before_request`, whether the record request is over a token limit, counted ahead of it.
 
         The record request carries the whole history, so it's the one most likely to be over a limit. Its counted
-        input tokens are checked against the token limits, not `cost_limit`. Over one, or when counting fails, a
-        `'manual'` compaction raises, and any other leaves the request to the next capability, recorded on a
+        input tokens are checked against the token limits and, priced, the cost limit. Over one, or when counting
+        fails, a `'manual'` compaction raises, and any other leaves the request to the next capability, recorded on a
         `compact_messages` span.
         """
         if limits is None or not limits.count_tokens_before_request:
@@ -430,11 +431,22 @@ async def _counted_over_limit(
     # The request sent afterwards warns about settings the model ignores, so counting doesn't warn again, as in core.
     with suppress_unsupported_setting_warnings():
         counted = await model.count_tokens(sent, settings, parameters)
+    # Priced as core prices a request it counts: output tokens don't exist yet, so this is a lower bound, which only
+    # catches a request whose input alone puts the run over its cost limit.
+    price = best_effort_price(
+        counted,
+        model_name=model.model_name,
+        provider_api_url=model.base_url,
+        provider_name=model.system,
+        pricing_provider=model._pricing_provider_stamp,  # pyright: ignore[reportPrivateUsage]
+    )
+    counted.cost = price.total_price if price is not None else None
     usage = nested_usage(ctx).usage
     usage.incr(counted)
     try:
         limits.check_per_request_input_tokens(counted.input_tokens)
         limits.check_tokens(usage)
+        limits.check_cost(usage, warn_if_cost_unavailable=False)
     except UsageLimitExceeded as error:
         return error
     return None

@@ -33,11 +33,16 @@ from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceR
 from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.config import SETTING_FIELDS, Settings, api_keys, credential_store
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import SETTING_FIELDS, AccountSettings, PluginSettings, Settings, api_keys, credential_store
+from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
+from pydantic_ai_pax.models import compatible, key_profiles, openrouter
 from pydantic_ai_pax.models.chains import settings_model
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
-from pydantic_ai_pax.plugins import ModelProvider, PluginHost
+from pydantic_ai_pax.plugins import ModelProvider, NoSettings, Plugin, PluginHost, SessionStart
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     InheritedSelectionFallback,
@@ -779,6 +784,8 @@ def test_delegate_model_credentials_follow_pooling_and_plugin_logins(tmp_path: P
     assert not model_has_credentials(store, 'claude-code@work:sonnet')
     store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
     assert model_has_credentials(store, 'claude-code@work:sonnet')
+    store.add_account(StoredAccount(provider='openai-codex', profile='plugin', plugin_login='codex'))
+    assert model_has_credentials(store, 'openai-codex@plugin:gpt-x')
 
 
 async def _async_value(value: str | None) -> str | None:
@@ -908,3 +915,221 @@ async def test_delegate_without_options_or_fallback_keeps_model_defaults_off(tmp
     (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
     assert not any(isinstance(cap, (SessionModels, ModelDefaults)) for cap in delegation.shared_capabilities)
     assert any(isinstance(cap, InheritedSelectionFallback) for cap in delegation.shared_capabilities)
+
+
+class _AcmeModelPlugin(Plugin[NoSettings, object]):
+    def get_model_providers(self) -> list[ModelProvider]:
+        return [
+            ModelProvider(prefix='acme', models=('fast',), resolve=lambda name: TestModel()),
+            ModelProvider(
+                prefix='claude-code',
+                models=('sonnet',),
+                resolve=lambda name: TestModel(),
+                resolve_profile=lambda name, profile: TestModel(),
+            ),
+        ]
+
+
+async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp_path: Path) -> None:
+    """Plugin models with a saved `base_url` or `api_key` are omitted.
+
+    A core-provider model keeps its saved `api_key` even when a stale `plugin_login` row names its profile.
+    Not a VCR test: local `FunctionModel` tool-schema assembly and the credential predicate against an isolated
+    settings database, with no provider requests.
+    """
+    api_keys.save_key(name='WORK_KEY', value='work-secret')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    store.add_account(StoredAccount(provider='openai', profile='stale', plugin_login='old-plugin'))
+    store.save_model_settings('claude-code@work:sonnet-url', {'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('claude-code@work:sonnet-key', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('acme:with-url', {'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('acme:with-key', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('openai@stale:gpt-5', {'api_key': 'WORK_KEY'})
+    store.save_chain(name='plugin-url', models=['fixture:active', 'acme:with-url'])
+    for name in (
+        'fixture:active',
+        'claude-code@work:sonnet',
+        'claude-code@work:sonnet-url',
+        'claude-code@work:sonnet-key',
+        'acme:fast',
+        'acme:with-url',
+        'acme:with-key',
+        'chain:plugin-url',
+        'openai@stale:gpt-5',
+    ):
+        store.add_model(name=name)
+
+    loader = SessionPlugins[object](
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent()),
+        builtin=(
+            PluginSettings(
+                id='coder',
+                factory='pydantic_ai_pax.builtin_plugins.coder',
+                settings={'repo_context': False, 'skill_folders': [], 'agent_folders': [], 'sub_agents': True},
+            ),
+            PluginSettings(id='acme', factory=f'{__name__}:{_AcmeModelPlugin.__name__}'),
+        ),
+        default_model_name=lambda: _async_value('fixture:active'),
+    )
+    await loader.load_all()
+    try:
+
+        async def offered_enum() -> list[str]:
+            schemas: list[dict[str, JsonValue]] = []
+
+            def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+                schemas.append(delegation.parameters_json_schema['properties']['model'])
+                return ModelResponse(parts=[TextPart('done')])
+
+            agent = Agent(FunctionModel(parent), deps_type=object, capabilities=loader.capabilities())
+            await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+            assert len(schemas) == 1
+            enum = schemas[0]['enum']
+            assert isinstance(enum, list)
+            return [item for item in enum if isinstance(item, str)]
+
+        assert await offered_enum() == [
+            'acme:fast',
+            'claude-code@work:sonnet',
+            'fixture:active',
+            'openai@stale:gpt-5',
+        ]
+    finally:
+        await loader.close('exit')
+
+
+async def test_delegation_hides_accounts_with_deleted_key_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Profiles and connections whose saved token references a deleted `/keys` entry are omitted, read once per account.
+
+    Not a VCR test: exercises local `FunctionModel` tool-schema assembly and saved-model filtering against an
+    isolated settings database and credential store without making provider requests.
+    """
+    api_keys.save_key(name='WORK_KEY', value='work-secret')
+    api_keys.save_key(name='OR_KEY', value='or-secret')
+    api_keys.save_key(name='COMPAT_KEY', value='compat-secret')
+    api_keys.save_key(name='LIVE_KEY', value='live-secret')
+
+    save_token_connection(key_profiles.KeyConnection(token=KeyReference(name='WORK_KEY')), account='openai@work')
+    save_token_connection(openrouter.Connection(token=KeyReference(name='OR_KEY')), account='openrouter')
+    save_token_connection(
+        compatible.Connection(url='https://llm.test/v1', token=KeyReference(name='COMPAT_KEY')),
+        account='openai-compatible',
+    )
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai-compatible:overridden', {'api_key': 'LIVE_KEY'})
+    for name in (
+        'fixture:active',
+        'openai@work:gpt-5',
+        'openai@work:gpt-5-mini',
+        'openai@*:gpt-5',
+        'openrouter:model-a',
+        'openrouter:model-b',
+        'openai-compatible:plain',
+        'openai-compatible:overridden',
+    ):
+        store.add_model(name=name)
+
+    async def offered_enum() -> list[str]:
+        host = PluginHost[object](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+            settings_database=store.path,
+            default_model_name=lambda: _async_value('fixture:active'),
+        )
+        schemas: list[dict[str, JsonValue]] = []
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+            schemas.append(delegation.parameters_json_schema['properties']['model'])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = await _stock_agent(host, FunctionModel(parent))
+        await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+        assert len(schemas) == 1
+        enum = schemas[0]['enum']
+        assert isinstance(enum, list)
+        return [item for item in enum if isinstance(item, str)]
+
+    reads: list[str] = []
+    real_load = credential_store.load_credentials
+
+    def counted_load(*, account: str = 'openai-codex', fallback: Path | None = None) -> str | None:
+        reads.append(account)
+        return real_load(account=account, fallback=fallback)
+
+    monkeypatch.setattr(credential_store, 'load_credentials', counted_load)
+
+    # Baseline: every key exists, so every saved model is offered, and each distinct account is read at most once.
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+        'openai-compatible:plain',
+        'openai@*:gpt-5',
+        'openai@work:gpt-5',
+        'openai@work:gpt-5-mini',
+        'openrouter:model-a',
+        'openrouter:model-b',
+    ]
+    assert reads.count('openai@work') == 1
+    assert reads.count('openrouter') == 1
+    assert reads.count('openai-compatible') == 1
+
+    # Deleting the referenced keys hides the profile, pooled profile, and connection models,
+    # while keeping a compatible model whose `/model settings` `api_key` overrides the connection's token.
+    api_keys.delete_key(name='WORK_KEY')
+    api_keys.delete_key(name='OR_KEY')
+    api_keys.delete_key(name='COMPAT_KEY')
+    reads.clear()
+
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+    ]
+    assert reads.count('openai@work') == 1
+    assert reads.count('openrouter') == 1
+    assert reads.count('openai-compatible') == 1
+
+    # A pooled model stays usable when each member's pinned model overrides the deleted account key with a live key.
+    store.save_model_settings('openai@work:gpt-5-override', {'api_key': 'LIVE_KEY'})
+    assert model_has_credentials(store, 'openai@*:gpt-5-override')
+    store.save_model_settings('openai-compatible:pool-overridden', {'api_key': 'LIVE_KEY'})
+    assert model_has_credentials(store, 'openai-compatible@*:pool-overridden')
+
+    # Inline (non-`KeyReference`) connections stay usable, hosted default accounts fail closed when their
+    # referenced key is deleted, env-backed pooled default accounts stay usable, and unreadable credentials fail closed.
+    save_token_connection(compatible.Connection(url='https://llm.test/v1'), account='anthropic-compatible')
+    assert model_has_credentials(store, 'anthropic-compatible:claude')
+
+    api_keys.save_key(name='HOSTED_KEY', value='hosted-secret')
+    save_token_connection(key_profiles.KeyConnection(token=KeyReference(name='HOSTED_KEY')), account='deepinfra')
+    assert model_has_credentials(store, 'deepinfra:model')
+    api_keys.delete_key(name='HOSTED_KEY')
+    assert not model_has_credentials(store, 'deepinfra:model')
+
+    monkeypatch.setenv('OPENAI_API_KEY', 'env-secret')
+    assert model_has_credentials(store, 'openai@*:gpt-5', listed_accounts=[AccountSettings(account='openai')])
+
+    # Unreadable or corrupt credential files fail closed without blocking unrelated models.
+    credential_store.credentials_path(account='openai@corrupt').write_bytes(b'\xff\xfe')
+    store.add_model(name='openai@corrupt:gpt-5')
+    credential_store.credentials_path(account='openai@truncated').write_text('{"token":')
+    store.add_model(name='openai@truncated:gpt-5')
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+    ]
+
+    def unreadable(*, account: str = 'openai-codex', fallback: Path | None = None) -> str | None:
+        raise OSError('Permission denied')
+
+    monkeypatch.setattr(credential_store, 'load_credentials', unreadable)
+    assert not model_has_credentials(store, 'anthropic-compatible:claude')

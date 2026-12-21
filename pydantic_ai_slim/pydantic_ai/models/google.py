@@ -15,7 +15,7 @@ import httpx2
 
 from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
-from .._file_input import files_outside_media_types
+from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
@@ -75,7 +75,9 @@ from ..native_tools import (
 from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
+    _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
+    _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
     _with_google_cloud_media_types,  # pyright: ignore[reportPrivateUsage]
 )
 from ..providers import Provider, infer_provider
@@ -759,8 +761,9 @@ class GoogleModel(Model[Client]):
         user who has checked it there can turn it back on with `profile=`.
 
         The Gemini API rejects `presence_penalty` and `frequency_penalty` for every model (verified live 2026-11-04),
-        while Google Cloud accepts them for the models `google_model_profile` says do. Google Cloud also reads more
-        image and document media types than the Gemini API.
+        while Google Cloud accepts them for the models `google_model_profile` says do. Google Cloud also reads TIFF
+        images, which the Gemini API rejected for Gemini 2.5. For Gemini 3 and `gemini-4-argon` it rejects the Word and
+        Excel documents the Gemini API reads, so those are left out there.
         On the Gemini API, `gemini-2.5-flash-lite` also gets `google_minimal_thinking_budget=512`, and `gemini-2.5-flash`
         gets `thinking_always_enabled`, so `thinking=False` sends the minimum `thinking_budget` that its reroute target
         accepts instead of 0.
@@ -773,7 +776,21 @@ class GoogleModel(Model[Client]):
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
-            return _with_google_cloud_media_types(profile)
+            profile = _with_google_cloud_media_types(profile)
+            # A Gemini model is one `google_model_profile` judged, which sets its image types. The 400 was recorded
+            # for Gemini, so a model it didn't judge keeps its documents.
+            if profile.get('supported_image_media_types') is None or not _google_cloud_rejects_office_documents(
+                self._model_name
+            ):
+                return profile
+            # Vertex AI answers Word and Excel files with a 400 for these models, where the Gemini API reads them
+            # (`tests/models/test_file_format_support.py`, and Google's document understanding page). Set here rather
+            # than in `google_cloud_model_profile`, as that's where it was recorded: gateways that reuse that profile
+            # weren't probed.
+            documents = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            return merge_profile(
+                profile, ModelProfile(supported_document_media_types=documents - _OFFICE_DOCUMENT_MEDIA_TYPES)
+            )
         profile = merge_profile(
             profile, GoogleModelProfile(google_supports_batch_api=True, google_supports_penalties=False)
         )

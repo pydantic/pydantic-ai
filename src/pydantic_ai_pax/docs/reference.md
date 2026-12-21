@@ -1845,8 +1845,13 @@ model | context: ... | running: shell
 ```
 
 The prompt sits above the footer with one editable line when empty, after a `❯ `
-marker in the theme's accent colour (changing to `! ` while typing a `!` shell command);
-wrapped and multiline text is indented to match. It grows
+marker in the theme's accent colour, and wrapped or multiline text is indented to
+match. Typing `!` at the start switches the composer into shell mode. The marker
+becomes `!` (`!!` for a command that takes the terminal), and the marker and the
+rules around the draft take the theme's shell colour. The rule below the draft
+says where the line runs. In shell mode, Ctrl+U, Ctrl+W, Alt+Backspace and the
+cursor keys stop at the hidden `!`, so only Backspace at the start of the draft
+leaves shell mode, and Enter on a bare `!` or `!!` still sends it as a prompt. It grows
 for wrapped or pasted text, not to fill the terminal. Text pastes of five or more
 lines, or at least 1,000 characters, display as `[paste N lines]`. The full text
 is still submitted and saved in input history. Move the cursor inside a folded
@@ -2435,7 +2440,7 @@ streaming):
   (naming any failures inside the folded span).
 - In the interactive prompt, Ctrl+O expands the full chronological turn process (thinking,
   intermediate text, tool headers, shell status and masked output clipped to `display.shell_lines`,
-  and syntax-highlighted diffs) and collapses it again. `/resume` replays saved turns in the same layout.
+  syntax-highlighted diffs, and compaction summaries) and collapses it again. `/resume` replays saved turns in the same layout.
 
 `/set` previews both `full` and `compact` styles when you pick `display.transcript`. The default is
 `full`, which leaves existing `display.tool_calls` behavior unchanged.
@@ -3311,7 +3316,14 @@ the prompt cache, and replaces it with an opaque compaction, keeping only the tu
 with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
-window by default). To change when, run `/auto-compact`, or `/plugins configure compaction`: both
+window by default). While automatic compaction runs, the status row shows `compacting` and both the
+terminal and web UI show `Compacting history (<reason>)...`, then update in place to a collapsed
+marker with the message count, handler, and reason (`Compacted N messages down to M (<handler>,
+<reason>)`). On `/resume`, `/fork`, and web reload, each saved `CompactionPart` renders the shorter
+part-only marker (`Compacted history (summary)`, `(native, <provider>)`, or `(truncated)`), because
+the saved part does not store the live message counts or trigger reason. Press Ctrl+O in the
+interactive prompt (or click the row in the web UI) to expand and read a compaction's summary. To
+change when automatic compaction runs, run `/auto-compact`, or `/plugins configure compaction`: both
 open the compaction settings, with **Compact at** first.
 
 ```text
@@ -5090,12 +5102,22 @@ On Windows, the agent's workspace is a `WindowsWorkspace` on the launch director
 in PowerShell; Pax does not provide repository context or skills there yet.
 `coder` clears old tool results as the context fills, and exposes Harness
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
-scoped to the current conversation and earlier unarchived saved sessions in the same repository
-(including verified linked and removed worktrees) or directory outside Git, so the model can recall
-turns compaction dropped or prior decisions without reaching other repositories. While **Conversation
+over the current conversation and every earlier unarchived saved session that Pax has run, so the model can recall
+turns compaction dropped or prior decisions from any repository. It searches a full-text index in
+`sessions.db` that Pax builds in the background from session start; on a large existing `sessions.db`
+the first build can take many minutes, and until it finishes, search covers the
+current conversation and the saved sessions in the same repository (including verified linked and
+removed worktrees) or directory outside Git. That search reads the sessions newest first and stops after
+30 seconds, answering from what it read and saying that older messages were not searched. Imported
+sessions that were never continued have no records to index, so only that search before the build
+finishes finds them. A build that is cut short, by quitting for example,
+resumes where it stopped the next time Pax starts. The index needs a Python whose SQLite has FTS5;
+without it, search keeps covering only this repository's sessions. Deleting a session and
+`pax sessions prune` remove what they delete from the index too. While **Conversation
 search** (`conversation_search`, saved as `session_recall`; on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
-`/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
+`/plugins configure coder` searches sessions held with any model (every saved session once the index
+is built, and the repository's until then), and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
 whatever the provider, and relies on argument repair and retries instead. A tool that sets `strict`
 keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`

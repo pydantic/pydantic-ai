@@ -2028,12 +2028,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if not self.in_durable_context:
             return await handler()
         agent = self._agent
-        # Without a durable timer, the waits stay as they are outside the durable context, including a sleep
-        # registered with `Agent.using_sleep`.
+        # Register the container sleep when the engine has a durable timer, and also when it has none but no
+        # sleeper is registered yet: an engine whose loop records plain sleeps (the default `durable_sleep` is a
+        # plain sleep) must still record the wait, and a sleeper registered with `Agent.using_sleep` wins.
         has_timer = type(self).durable_sleep is not BaseDurabilityCapability.durable_sleep
-        sleep_scope = (
-            set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
-        )
+        sleep_scope = set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id), replace=has_timer)
         waiter = self.external_event_waiter()
         waiter_scope = (
             external_event_scope(waiter)
