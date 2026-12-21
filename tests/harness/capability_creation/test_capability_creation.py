@@ -36,6 +36,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_harness.capability_creation import (
     AuthoredCapability,
     CapabilityCreation,
@@ -1290,6 +1291,23 @@ class TestEndToEnd:
         agent = Agent(TestModel(), capabilities=[CapabilityCreation(directory=tmp_path)])
         with pytest.raises(UserError, match='imports model-written Python into the agent process'):
             await agent.run('go', workspace=backends[workspace])
+
+    @pytest.mark.parametrize('via', ['run', 'capability'])
+    async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
+        # It reports the local backend's ref, but authored code would run outside `bwrap`.
+        workspace: Workspace | None = None
+        if via == 'run':
+            agent = Agent(_authoring_model(tmp_path), capabilities=[CapabilityCreation(tmp_path / 'store')])
+            workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        else:
+            agent = Agent(
+                _authoring_model(tmp_path),
+                capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), CapabilityCreation(tmp_path / 'store')],
+            )
+        with pytest.raises(UserError, match='imports model-written Python into the agent process'):
+            await agent.run('go', workspace=workspace)
+        assert not (tmp_path / 'store').exists()
+        assert not (tmp_path / 'ran').exists()
 
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_refuses_a_store_directory_below_operator_authority(

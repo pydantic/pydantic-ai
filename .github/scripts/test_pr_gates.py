@@ -3066,7 +3066,7 @@ def test_publisher_still_reads_a_legacy_job_output(monkeypatch: pytest.MonkeyPat
         publish_douwebot_review.main()
         assert len(posts) == 1
     else:
-        with pytest.raises(SystemExit, match='job output that matches a secret'):
+        with pytest.raises(SystemExit, match='dropped the job output because it matched a secret'):
             publish_douwebot_review.main()
         assert posts == []
 
