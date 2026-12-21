@@ -480,6 +480,14 @@ async def write_locations(workspace: Workspace, path: str) -> list[str] | None:
         return [written]
 
 
+async def write_matches(
+    workspace: Workspace, path: str, globs: Sequence[str], *, posix: bool
+) -> list[ProtectedMatch] | None:
+    """Each of `globs` a file write to `path` matches; `None` when where it lands can't be known, as protected."""
+    locations = await write_locations(workspace, path)
+    return None if locations is None else protected_matches(locations, globs, posix=posix)
+
+
 async def _elsewhere(workspace: Workspace, path: str) -> bool:
     """Whether the Windows `path` is on neither a local drive nor the drive of the working directory, already in use."""
     paths = workspace.paths

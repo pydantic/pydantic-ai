@@ -56,7 +56,7 @@ from pydantic_ai_harness.permissions._protected import (
     command_names_variable,
     protected_matches,
     working_dir,
-    write_locations,
+    write_matches,
 )
 from pydantic_ai_harness.permissions._rules import (
     COMMAND_LIMIT,
@@ -695,8 +695,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return None
         durable = ctx.durability.active
         if action == 'write':
-            locations = await write_locations(ctx.workspace, text)
-            found = None if locations is None else protected_matches(locations, self.protected_paths, posix=posix)
+            found = await write_matches(ctx.workspace, text, self.protected_paths, posix=posix)
         else:
             cwd = await working_dir(ctx.workspace)
             # Inside a durable run, expanding `~` or a variable from this process's environment could decide
