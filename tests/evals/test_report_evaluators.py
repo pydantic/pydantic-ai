@@ -7,7 +7,7 @@ import math
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel, TypeAdapter
@@ -483,6 +483,30 @@ def test_curve_threshold_counting(rows: list[tuple[float, bool]], expected: dict
         'roc_points': [(point.x, point.y) for point in roc.curves[0].points],
         'roc_auc': roc_scalar.value,
     } == expected
+
+
+@pytest.mark.parametrize('score_from', ['scores', 'metrics'])
+def test_curve_statistics_preserve_integer_ranking(score_from: Literal['scores', 'metrics']) -> None:
+    # Adjacent integers above the float precision boundary must not become a tie.
+    cases = [
+        _make_report_case(
+            str(i),
+            expected_output=bool(i),
+            scores={'score': 2**53 + i} if score_from == 'scores' else None,
+            metrics={'score': 2**53 + i} if score_from == 'metrics' else None,
+        )
+        for i in range(2)
+    ]
+    ctx = ReportEvaluatorContext(name='test', report=_make_report(cases), experiment_metadata=None)
+    for evaluator in (ROCAUCEvaluator, PrecisionRecallEvaluator, KolmogorovSmirnovEvaluator):
+        chart, scalar = evaluator(score_key='score', score_from=score_from, positive_from='expected_output').evaluate(
+            ctx
+        )
+        assert isinstance(scalar, ScalarResult)
+        assert scalar.value == 1.0
+        if isinstance(chart, PrecisionRecall):
+            # Chart thresholds stay floats even though ranking kept the integers exact.
+            assert all(isinstance(point.threshold, float) for point in chart.curves[0].points)
 
 
 def test_curve_threshold_counting_with_nan() -> None:
