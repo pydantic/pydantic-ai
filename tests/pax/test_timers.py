@@ -861,6 +861,24 @@ async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_pro
     plugin.timers.sleep = clock.sleep
     conversation_id = shell.session.summary.id
 
+    def fired() -> list[str]:
+        return [
+            part.content
+            for message in shell.session.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, TimerFiredPart)
+        ]
+
+    def peers() -> list[tuple[str, str]]:
+        return [
+            (part.sender, part.content)
+            for message in shell.session.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, PeerMessagePart)
+        ]
+
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             shell.send_input('start')
@@ -880,6 +898,8 @@ async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_pro
             shell.send_input('carry on')
             await resumed.wait()
             await _wait_until_idle(shell)
+            assert fired() == ['Check status']
+            assert peers() == [('alice', 'peer ping')]
             # After user resumed, a new timer wakes normally again.
             plugin.timers.schedule(prompt='Later check', delay_seconds=5, conversation_id=conversation_id)
             await clock.advance(5)
@@ -895,19 +915,5 @@ async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_pro
     assert reason == 'exit'
     await shell.close(reason)
     assert calls == 3
-    fired = [
-        part.content
-        for message in shell.session.messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, TimerFiredPart)
-    ]
-    assert fired == ['Check status', 'Later check']
-    peers = [
-        (part.sender, part.content)
-        for message in shell.session.messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, PeerMessagePart)
-    ]
-    assert ('alice', 'peer ping') in peers
+    assert fired() == ['Check status', 'Later check']
+    assert peers() == [('alice', 'peer ping')]

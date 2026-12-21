@@ -467,8 +467,10 @@ async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
         unsubscribe()
 
 
-async def test_empty_enter_continues_held_task_and_peer_wakes_after_interrupt(tmp_path: Path) -> None:
-    """Task reports and peer messages wait after Esc, running background work is listed, and empty Enter resumes them.
+async def test_empty_enter_continues_held_wakes_and_peer_messages_after_interrupt(tmp_path: Path) -> None:
+    """Wake-ups and peer messages wait after Esc, running background tasks are listed, and empty Enter resumes them.
+
+    A held task report reaching the model is `test_tasks.py::test_cancelling_a_turn_leaves_its_background_child_running`.
 
     Not a VCR test: drives local `FunctionModel` turns and shell/editor events with no provider request.
     """
@@ -486,7 +488,6 @@ async def test_empty_enter_continues_held_task_and_peer_wakes_after_interrupt(tm
             streaming.set()
             await anyio.sleep_forever()
         if calls == 2:
-            finished_bg.delivered = True
             yield 'handled report'
             resumed_report.set()
             return
@@ -515,14 +516,7 @@ async def test_empty_enter_continues_held_task_and_peer_wakes_after_interrupt(tm
     cid = shell.session.summary.id
     running_bg = task(task_id='a' * 32, conversation_id=cid)
     running_bg.background = True
-    finished_bg = task(task_id='b' * 32, conversation_id=cid)
-    finished_bg.background, finished_bg.status, finished_bg.outcome, finished_bg.output = (
-        True,
-        'finished',
-        'ok',
-        'child result',
-    )
-    shell.tasks.owner.records.update({running_bg.id: running_bg, finished_bg.id: finished_bg})
+    shell.tasks.owner.records[running_bg.id] = running_bg
 
     async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
         live.interrupts = shell.interrupts
@@ -544,8 +538,8 @@ async def test_empty_enter_continues_held_task_and_peer_wakes_after_interrupt(tm
                     await anyio.lowlevel.checkpoint()
                 assert calls == 1
                 assert 'Still running in background:' in output.getvalue()
-                assert 'background task results' in live.notice
-                # Empty Enter resumes the held task report and automated wake-up.
+                assert 'automated wake-up' in live.notice
+                # Empty Enter resumes the held wake-up.
                 live.feed('enter')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await resumed_report.wait()
