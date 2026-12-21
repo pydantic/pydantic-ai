@@ -26,6 +26,7 @@ from anyio import (
     create_memory_object_stream,
     create_task_group,
     get_cancelled_exc_class,
+    sleep,
     to_thread,
 )
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -113,6 +114,7 @@ from pydantic_ai_pax.plugins import (
     TranscriptSelection,
     TurnEnd,
     TurnStart,
+    bare_screen,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
 from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -223,6 +225,10 @@ from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
+
+
+_LINE_TERMINAL_POLL = 0.05
+"""Seconds between a `!` line's checks for the terminal while a menu, dialog or command has it."""
 
 
 @dataclass(frozen=True)
@@ -2150,21 +2156,24 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return True
 
     def _released(self) -> AbstractAsyncContextManager[None]:
-        """Hand the terminal to a command or shell, restoring the editor afterwards.
-
-        It owns the screen as a mid-turn menu does, so a `!` line waits rather than reading keys under it.
-        """
-        return self.screen.overlay()
+        """Hand the terminal to a command or shell, restoring the editor afterwards."""
+        return (self.editor.suspended if self.editor is not None else bare_screen)()
 
     @asynccontextmanager
     async def _line_terminal(self) -> AsyncGenerator[bool]:
-        """Whether a `!` line may have the terminal: owned as a dialog owns it, one at a time, while this session shows."""
-        if self.editor is None:
-            yield False
-            return
-        async with self.screen.overlay():
-            # The session may have left the terminal while the line waited for its turn.
-            yield self.screen.editor is not None
+        """Whether a `!` line may have the terminal: once no menu, dialog or command has it, one line at a time.
+
+        `False` once this session no longer shows on the terminal.
+        """
+        while (editor := self.editor) is not None:
+            if editor.stepped_aside < 1:
+                async with self.screen.overlay():
+                    # Taken whole: nothing else stepped the editor aside while the line waited for its turn.
+                    if editor.stepped_aside == 1 and self.editor is editor:
+                        yield True
+                        return
+            await sleep(_LINE_TERMINAL_POLL)
+        yield False
 
     def run_now(self, text: str) -> bool:
         """Run a `during_turn` command, or a `!` line, over a streaming turn instead of queueing it.

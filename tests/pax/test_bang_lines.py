@@ -371,34 +371,40 @@ async def test_a_line_from_a_cleared_conversation_is_not_saved_into_the_next(
 async def test_a_line_waits_for_a_dialog_holding_the_screen(tmp_path: Path) -> None:
     """A `!` line takes the terminal through the same owner a dialog holds, so the two never read keys at once."""
     entered: list[bool] = []
+    done = anyio.Event()
 
     async def line() -> None:
         async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
             entered.append(granted)
+        done.set()
 
     async with live_shell(tmp_path) as (runtime, _), anyio.create_task_group() as group:
         async with runtime.screen.overlay():
             group.start_soon(line)
             await anyio.wait_all_tasks_blocked()
             assert entered == []
-        await anyio.wait_all_tasks_blocked()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await done.wait()
         assert entered == [True]
 
 
 async def test_a_line_waits_for_an_idle_command_holding_the_terminal(tmp_path: Path) -> None:
     """An idle command or menu holds the terminal through `_released()`, so a `!` line asking for it waits."""
     entered: list[bool] = []
+    done = anyio.Event()
 
     async def line() -> None:
         async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
             entered.append(granted)
+        done.set()
 
     async with live_shell(tmp_path) as (runtime, _), anyio.create_task_group() as group:
         async with runtime._released():  # pyright: ignore[reportPrivateUsage]
             group.start_soon(line)
             await anyio.wait_all_tasks_blocked()
             assert entered == []
-        await anyio.wait_all_tasks_blocked()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await done.wait()
         assert entered == [True]
 
 
@@ -423,10 +429,12 @@ async def test_a_failed_save_keeps_finished_lines_for_the_next(tmp_path: Path, m
 
 async def test_one_line_at_a_time_has_the_terminal(tmp_path: Path) -> None:
     entered: list[str] = []
+    done = anyio.Event()
 
     async def second() -> None:
         async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
             entered.append(f'second {granted}')
+        done.set()
 
     async with live_shell(tmp_path) as (runtime, live), anyio.create_task_group() as group:
         async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
@@ -434,7 +442,8 @@ async def test_one_line_at_a_time_has_the_terminal(tmp_path: Path) -> None:
             group.start_soon(second)
             await anyio.wait_all_tasks_blocked()
             assert entered == []
-        await anyio.wait_all_tasks_blocked()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await done.wait()
         assert entered == ['second True']
 
 

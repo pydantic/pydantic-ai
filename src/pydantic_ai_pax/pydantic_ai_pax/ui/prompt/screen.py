@@ -38,9 +38,7 @@ class Screen:
     the first to exit. It is not re-entrant; a widget that opens another widget does so inside
     its own block, not through a nested `full()`. The exception is a command run inside
     `overlay()`: it owns the screen already, so plugin code it runs (loading or configuring a
-    plugin mid-turn) passes straight through `full()` instead of waiting for itself. Idle commands,
-    menus, `!!` lines and `/rewind` hold `overlay()` too, through `SessionRuntime._released()`, so a
-    `!` line's password relay or full-screen handover waits for them.
+    plugin mid-turn) passes straight through `full()` instead of waiting for itself.
     """
 
     def __init__(self) -> None:
@@ -101,7 +99,7 @@ class Screen:
 
     @asynccontextmanager
     async def overlay(self) -> AsyncGenerator[None]:
-        """Own the terminal for a menu or command, mid-turn or idle, leaving any stream running.
+        """Own the terminal for a menu the user opened mid-turn, leaving the stream running.
 
         Unlike `full()`, the turn is not paused: its output is held by the menu worker
         instead. Widgets still take turns, so a question the agent asks waits for the menu.
