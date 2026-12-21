@@ -72,8 +72,9 @@ async def test_sigint_retains_request_and_partial_response(stage: str) -> None:
         for part in message.parts
     )
     if stage == 'stream':
-        response = session.messages[-1]
-        assert isinstance(response, ModelResponse)
+        response = next(
+            message for message in reversed(session.messages) if isinstance(message, ModelResponse)
+        )  # Pax's interrupt note follows it.
         assert response.state == 'interrupted'
         assert any(isinstance(part, TextPart) and part.content for part in response.parts)
 

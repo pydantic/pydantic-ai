@@ -1675,6 +1675,7 @@ async def test_interrupt_note_follows_the_stored_history_after_a_restart(tmp_pat
 
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first = Session(Agent(FunctionModel(stream_function=hang)), deps=None, conversations=store, workspace=tmp_path)
+    first.interrupt_note = 'Stopped on purpose.'
     interrupts = Interrupts(signals=False)
 
     async def start() -> None:
@@ -1687,7 +1688,6 @@ async def test_interrupt_note_follows_the_stored_history_after_a_restart(tmp_pat
         assert interrupts.cancel(exit_on_repeat=False)
 
     second = Session(Agent(FunctionModel(stream_function=answer)), deps=None, conversations=store, workspace=tmp_path)
-    second.interrupt_note = 'Stopped on purpose.'
     await second.resume(first.summary.id, unattended=True)
     await second.prompt('next')
     await second.prompt('again')
@@ -1705,3 +1705,42 @@ async def test_interrupt_note_follows_the_stored_history_after_a_restart(tmp_pat
     note = next(i for i, text in enumerate(first_run) if 'Stopped on purpose.' in text)
     assert note < first_run.index('next')
     assert sum('Stopped on purpose.' in text for text in texts(seen[1])) == 1
+
+
+async def test_interrupt_note_survives_a_shell_line_before_the_next_prompt(tmp_path: Path) -> None:
+    """Esc, then a `!` line to check what the stopped turn did, then a prompt: the model still hears of the interrupt."""
+    streaming = anyio.Event()
+    done = anyio.Event()
+    seen: list[list[ModelMessage]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(list(messages))
+        if len(seen) == 1:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        yield 'ok'
+        done.set()
+
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await streaming.wait()
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while shell.turning or shell.interrupts.active:  # pragma: lax no cover
+                    await anyio.lowlevel.checkpoint()
+            _queue(live, '!true')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while not any(isinstance(part, ShellOutputPart) for m in shell.session.messages for part in m.parts):
+                    await anyio.lowlevel.checkpoint()  # pragma: lax no cover
+            _queue(live, 'next')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await done.wait()
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    assert len(_notes(seen[1])) == 1

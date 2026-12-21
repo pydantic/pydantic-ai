@@ -122,7 +122,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.imported_history import with_imported_parts
-from pydantic_ai_pax.runtime.interrupt_note import needs_interrupt_note, with_interrupt_note
+from pydantic_ai_pax.runtime.interrupt_note import with_interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
@@ -1774,7 +1774,7 @@ class Session(Generic[DepsT, OutputT]):
         A stock agent rebuilt for its plugins binds them too, so delegated tasks get them; otherwise each run
         gets them. Either way they are read on each request, so changing them does not rebuild the agent."""
         self.interrupt_note = ''
-        """What the prompt after a cancelled turn tells the model, the `run.interrupt_note` setting; empty is Pax's own."""
+        """What a cancelled turn tells the model, the `run.interrupt_note` setting; empty is Pax's own note."""
         self.trust: WorkspaceTrust | None = None
         """Whether you trust `workspace`, which sets the `authority` of the `LocalWorkspace` Pax adds to each run.
 
@@ -3242,9 +3242,6 @@ class Session(Generic[DepsT, OutputT]):
             self._delivered_steering = 0
             self._accepting_steering = True
             self.unknown_outcome_calls = ()
-            if self.summary.outcome == 'cancelled' and needs_interrupt_note(self._messages):
-                # The saved outcome says the last turn was cut off, so this holds after a restart too.
-                self._messages = with_interrupt_note(self._messages, self.interrupt_note)
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
                     effective_text,
@@ -3364,13 +3361,13 @@ class Session(Generic[DepsT, OutputT]):
         self._close_steering()
         self._messages = messages
         self._mark_interrupted()
-        # Recorded even when no store or a locked one doesn't save it: the next prompt tells the model.
-        self.summary = replace(self.summary, outcome='cancelled')
         try:
             with move_on_after(5, shield=True):
                 self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                     self._messages, run_id=run_id, response_ran=False
                 )
+                # In the history, so every later commit, run and restart carries it.
+                self._messages = with_interrupt_note(self._messages, self.interrupt_note)
                 await self._save_turn(outcome='cancelled')
         except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
             cancelled.add_note(f'Could not save cancelled turn: {exc}')

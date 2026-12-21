@@ -14,7 +14,7 @@ from pydantic_ai_pax.ui.rendering import theme
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
-_SESSION_KEYS = ('model', 'run.tool_retries', 'run.request_limit', 'run.instructions')
+_SESSION_KEYS = ('model', 'run.tool_retries', 'run.request_limit', 'run.instructions', 'run.interrupt_note')
 
 
 class SessionSettings(Generic[DepsT, OutputT]):
