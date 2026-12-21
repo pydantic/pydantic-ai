@@ -910,6 +910,7 @@ def _usable_saved_models(
         candidates.append(active)
     all_chains = {**store.chains(), **configured_chains}
     keys = saved_key_names()
+    checked_accounts: dict[str, bool] = {}
     return [
         name
         for name in candidates
@@ -920,6 +921,7 @@ def _usable_saved_models(
             listed_accounts=listed_accounts,
             chains=all_chains,
             keys=keys,
+            checked_accounts=checked_accounts,
         )
     ]
 

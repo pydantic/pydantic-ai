@@ -34,9 +34,12 @@ from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceR
 from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.config import SETTING_FIELDS, Settings, api_keys, credential_store
+from pydantic_ai_pax.config import SETTING_FIELDS, AccountSettings, Settings, api_keys, credential_store
+from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
+from pydantic_ai_pax.models import compatible, key_profiles, openrouter
 from pydantic_ai_pax.models.chains import settings_model
+from pydantic_ai_pax.models.connections import save_token_connection
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
 from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
@@ -783,6 +786,8 @@ def test_delegate_model_credentials_follow_pooling_and_plugin_logins(tmp_path: P
     assert not model_has_credentials(store, 'claude-code@work:sonnet')
     store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
     assert model_has_credentials(store, 'claude-code@work:sonnet')
+    store.add_account(StoredAccount(provider='openai-codex', profile='plugin', plugin_login='codex'))
+    assert model_has_credentials(store, 'openai-codex@plugin:gpt-x')
 
 
 async def _async_value(value: str | None) -> str | None:
@@ -1150,3 +1155,135 @@ async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persist
         with owner.bind():
             await agent_quota.run('go once more', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
     assert reloaded_cooldowns.remaining('anthropic:claude-opus-5-5') == pytest.approx(600.0)
+
+
+async def test_delegation_hides_accounts_with_deleted_key_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Profiles and connections whose saved token references a deleted `/keys` entry are omitted, read once per account.
+
+    Not a VCR test: exercises local `FunctionModel` tool-schema assembly and saved-model filtering against an
+    isolated settings database and credential store without making provider requests.
+    """
+    api_keys.save_key(name='WORK_KEY', value='work-secret')
+    api_keys.save_key(name='OR_KEY', value='or-secret')
+    api_keys.save_key(name='COMPAT_KEY', value='compat-secret')
+    api_keys.save_key(name='LIVE_KEY', value='live-secret')
+
+    save_token_connection(key_profiles.KeyConnection(token=KeyReference(name='WORK_KEY')), account='openai@work')
+    save_token_connection(openrouter.Connection(token=KeyReference(name='OR_KEY')), account='openrouter')
+    save_token_connection(
+        compatible.Connection(url='https://llm.test/v1', token=KeyReference(name='COMPAT_KEY')),
+        account='openai-compatible',
+    )
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai-compatible:overridden', {'api_key': 'LIVE_KEY'})
+    for name in (
+        'fixture:active',
+        'openai@work:gpt-5',
+        'openai@work:gpt-5-mini',
+        'openai@*:gpt-5',
+        'openrouter:model-a',
+        'openrouter:model-b',
+        'openai-compatible:plain',
+        'openai-compatible:overridden',
+    ):
+        store.add_model(name=name)
+
+    async def offered_enum() -> list[str]:
+        host = PluginHost[object](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+            settings_database=store.path,
+            default_model_name=lambda: _async_value('fixture:active'),
+        )
+        schemas: list[dict[str, JsonValue]] = []
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+            schemas.append(delegation.parameters_json_schema['properties']['model'])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = await _stock_agent(host, FunctionModel(parent))
+        await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+        assert len(schemas) == 1
+        enum = schemas[0]['enum']
+        assert isinstance(enum, list)
+        return [item for item in enum if isinstance(item, str)]
+
+    reads: list[str] = []
+    real_load = credential_store.load_credentials
+
+    def counted_load(*, account: str = 'openai-codex', fallback: Path | None = None) -> str | None:
+        reads.append(account)
+        return real_load(account=account, fallback=fallback)
+
+    monkeypatch.setattr(credential_store, 'load_credentials', counted_load)
+
+    # Baseline: every key exists, so every saved model is offered, and each distinct account is read at most once.
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+        'openai-compatible:plain',
+        'openai@*:gpt-5',
+        'openai@work:gpt-5',
+        'openai@work:gpt-5-mini',
+        'openrouter:model-a',
+        'openrouter:model-b',
+    ]
+    assert reads.count('openai@work') == 1
+    assert reads.count('openrouter') == 1
+    assert reads.count('openai-compatible') == 1
+
+    # Deleting the referenced keys hides the profile, pooled profile, and connection models,
+    # while keeping a compatible model whose `/model settings` `api_key` overrides the connection's token.
+    api_keys.delete_key(name='WORK_KEY')
+    api_keys.delete_key(name='OR_KEY')
+    api_keys.delete_key(name='COMPAT_KEY')
+    reads.clear()
+
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+    ]
+    assert reads.count('openai@work') == 1
+    assert reads.count('openrouter') == 1
+    assert reads.count('openai-compatible') == 1
+
+    # A pooled model stays usable when each member's pinned model overrides the deleted account key with a live key.
+    store.save_model_settings('openai@work:gpt-5-override', {'api_key': 'LIVE_KEY'})
+    assert model_has_credentials(store, 'openai@*:gpt-5-override')
+    store.save_model_settings('openai-compatible:pool-overridden', {'api_key': 'LIVE_KEY'})
+    assert model_has_credentials(store, 'openai-compatible@*:pool-overridden')
+
+    # Inline (non-`KeyReference`) connections stay usable, hosted default accounts fail closed when their
+    # referenced key is deleted, env-backed pooled default accounts stay usable, and unreadable credentials fail closed.
+    save_token_connection(compatible.Connection(url='https://llm.test/v1'), account='anthropic-compatible')
+    assert model_has_credentials(store, 'anthropic-compatible:claude')
+
+    api_keys.save_key(name='HOSTED_KEY', value='hosted-secret')
+    save_token_connection(key_profiles.KeyConnection(token=KeyReference(name='HOSTED_KEY')), account='deepinfra')
+    assert model_has_credentials(store, 'deepinfra:model')
+    api_keys.delete_key(name='HOSTED_KEY')
+    assert not model_has_credentials(store, 'deepinfra:model')
+
+    monkeypatch.setenv('OPENAI_API_KEY', 'env-secret')
+    assert model_has_credentials(store, 'openai@*:gpt-5', listed_accounts=[AccountSettings(account='openai')])
+
+    # Unreadable or corrupt credential files fail closed without blocking unrelated models.
+    credential_store.credentials_path(account='openai@corrupt').write_bytes(b'\xff\xfe')
+    store.add_model(name='openai@corrupt:gpt-5')
+    credential_store.credentials_path(account='openai@truncated').write_text('{"token":')
+    store.add_model(name='openai@truncated:gpt-5')
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+    ]
+
+    def unreadable(*, account: str = 'openai-codex', fallback: Path | None = None) -> str | None:
+        raise OSError('Permission denied')
+
+    monkeypatch.setattr(credential_store, 'load_credentials', unreadable)
+    assert not model_has_credentials(store, 'anthropic-compatible:claude')
