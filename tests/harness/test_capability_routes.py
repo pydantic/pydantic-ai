@@ -172,6 +172,10 @@ INAPPLICABLE: dict[tuple[str, Route], str] = {
     ),
     ('SummarizingCompaction', 'vercel_ai'): _UI_COMPACTS,
     ('SummarizingCompaction', 'ag_ui'): _UI_COMPACTS,
+    ('Freehand', 'background_tools'): (
+        "`Freehand`'s per-turn status meter enqueues one request-scoped `FreehandMeterPart` per model request, so "
+        "`background_tools`'s extra waiting request records one more meter part than native"
+    ),
     # Lowered, its call goes through a gate tool whose catalog is in the first request, which the summary replaces
     # with less, so the compaction it requests is kept.
     ('CompactOnRequest', 'vercel_ai'): _UI_COMPACTS,
