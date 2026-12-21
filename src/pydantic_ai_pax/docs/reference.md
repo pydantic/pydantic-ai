@@ -1103,8 +1103,8 @@ a different endpoint or key, when the copy would pin its API key on a pooled (`@
 name or a provider that takes no key from `/model settings`, or when another model
 depending on the new ID (a
 saved chain member, a plugin pin in a `model` or `summarization_model` field or a
-delegate/sub-agent model dict, or another session's model) would change connection
-settings; set explicit connection settings first. Plugin pins in other shapes are
+delegate/sub-agent model dict, or another live session's model in this process) would
+change connection settings; set explicit connection settings first. Plugin pins in other shapes are
 not inventoried. These keys still edit and rename fallback chains on chain rows.
 **Display label** is cosmetic: menus show it alongside the provider-qualified ID,
 and requests keep using that ID. Clear or reset the label to show the ID alone.
