@@ -191,11 +191,7 @@ class Terminal(Generic[DepsT, OutputT]):
             toggle_plan_mode=lambda: self._shown().plan_mode.toggle(),
             pinned=lambda: self._shown().speculation.row(),
             spinner=lambda: self._shown().spinners.active(),
-            panel=lambda glyph: (
-                *self._shown().tool_activity_rows(glyph),
-                *self._shown().tasks.rows(glyph),
-                *self._shown().forks.rows(glyph),
-            ),
+            panel=lambda glyph: (*self._shown().tasks.rows(glyph), *self._shown().forks.rows(glyph)),
             queue_changed=lambda: self._shown().live_session.changed(),
             bindings=lambda: self._shown().context.settings.input_bindings,
             keyboard_labels=lambda: self._shown().context.settings.keyboard_labels,

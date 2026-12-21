@@ -1,6 +1,6 @@
 """Live foreground tool-call activity rows: elapsed time, output tail, nested `run_code` calls, and quiet-for.
 
-Not VCR tests: they exercise `ToolActivityTracker` and `SessionRuntime` offline with synthetic events and `FunctionModel`.
+Not VCR tests: they exercise `ToolActivityTracker`, `Tasks.rows`, and `SessionRuntime` offline with `FunctionModel`.
 """
 
 import asyncio
@@ -26,6 +26,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -38,121 +39,189 @@ from pydantic_ai_pax.runtime.sandbox_calls import (
     SandboxCallStartedEvent,
 )
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.tool_activity import QUIET_AFTER, TOOL_PANEL_DELAY, ToolActivityTracker
+from pydantic_ai_pax.runtime.tasks import TOOL_HINT_DELAY
+from pydantic_ai_pax.runtime.tool_activity import QUIET_AFTER, ToolActivityTracker
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.pax.live_tools import live_tools
+from tests.pax.live_tools import live_tools, tasks_with
 
 
 def _plain(rows: tuple[str, ...]) -> list[str]:
     return [Text.from_ansi(row).plain for row in rows]
 
 
-def test_shell_tool_row_tracks_delay_tail_carriage_return_quiet_and_finish() -> None:
+def test_shell_activity_strips_sgr_prefers_live_cr_tail_tracks_quiet_and_renamed_shell() -> None:
     now = [100.0]
     tracker = ToolActivityTracker(clock=lambda: now[0])
 
+    # Renamed shell tool works purely from `Command*Event`, with no hardcoded `'shell'` name check.
     tracker.observe(
-        FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'make test\n# extra'}, tool_call_id='c1'))
+        FunctionToolCallEvent(part=ToolCallPart('run_bash', {'command': 'make test\n# extra'}, tool_call_id='c1'))
     )
-    # Duplicate call_id is ignored while active.
-    tracker.observe(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'ignored'}, tool_call_id='c1')))
     tracker.observe(CommandStartedEvent(tool_call_id='c1', command='make test\necho done', pid=10))
-    # Unrelated and delegation events do not create foreground tool rows.
+    # Unrelated and delegation events do not mutate tool activity.
     tracker.observe(PartStartEvent(index=0, part=TextPart('hi')))
     tracker.observe(DelegationToolCallEvent(part=ToolCallPart('delegate', {}, tool_call_id='del1')))
     tracker.observe(DelegationCallStartedEvent(call=ToolCallPart('delegate', {}, tool_call_id='rc1__d1')))
 
-    # Hidden before `TOOL_PANEL_DELAY` to avoid flicker on fast calls.
-    assert tracker.rows('⠦') == ()
-    now[0] += TOOL_PANEL_DELAY - 0.1
-    assert tracker.rows('⠦') == ()
+    assert (
+        Text.from_ansi(
+            tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=1.5, now=101.5, inline_hint=True)
+        ).plain
+        == '⠦ run_bash make test · 1s · Ctrl+B background'
+    )
 
-    now[0] = 100.0 + TOOL_PANEL_DELAY
-    assert _plain(tracker.rows('⠦')) == ['⠦ shell make test · 1s']
-
-    # Streams masked output chunks, sanitising escapes, counting lines, and handling `\r` overwrites.
+    # Streams masked output chunks, stripping SGR colour sequences and preferring live `\r` pending progress.
     now[0] = 105.0
     tracker.observe(CommandOutputEvent(tool_call_id='c1', text=''))
-    tracker.observe(CommandOutputEvent(tool_call_id='c1', text='old\rprogress 50%\n'))
-    assert _plain(tracker.rows('⠦')) == ['⠦ shell make test · 5s · progress 50% · 1 line']
+    tracker.observe(CommandOutputEvent(tool_call_id='c1', text='starting\nprogress 50%\rprogress 90%\r'))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=5.0, now=now[0])).plain
+        == '⠦ run_bash make test · 5s · progress 90% · 1 line'
+    )
 
+    # SGR codes are stripped before clipping so ANSI bytes neither leak into text nor eat the tail budget.
     now[0] = 234.0
     long_line = 'tests/test_foo.py::test_bar PASSED ' + ('x' * 200)
-    tracker.observe(CommandOutputEvent(tool_call_id='c1', text=f'\x1b[31m{long_line}\x1b[0m\n   \npartial'))
-    rows = _plain(tracker.rows('⠦'))
-    assert len(rows) == 1
-    assert rows[0].startswith('⠦ shell make test · 2m 14s · \\x1b[31mtests/test_foo.py::test_bar PASSED ')
-    assert '… · 3 lines' in rows[0]
+    tracker.observe(CommandOutputEvent(tool_call_id='c1', text=f'\n\x1b[31m{long_line}\x1b[0m\n   \npartial'))
+    row = Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=134.0, now=now[0])).plain
+    assert row == '⠦ run_bash make test · 2m 14s · partial · 4 lines'
+    # Flush partial via newline of spaces and verify the long coloured line was stored plain without ANSI escapes.
+    tracker.observe(CommandOutputEvent(tool_call_id='c1', text='\x1b[32m\n\x1b[0m'))
+    # Next chunk has a coloured completed line followed by blank lines so `last_line` is displayed.
+    tracker.observe(CommandOutputEvent(tool_call_id='c1', text=f'\x1b[31m{long_line}\x1b[0m\n   \n'))
+    plain_row = Text.from_ansi(
+        tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=134.0, now=now[0])
+    ).plain
+    assert plain_row.startswith('⠦ run_bash make test · 2m 14s · tests/test_foo.py::test_bar PASSED ')
+    assert '\x1b' not in plain_row and '\\x1b' not in plain_row
+    assert '… · 7 lines' in plain_row
 
     # Once `QUIET_AFTER` elapses without output, the tail switches to `quiet <duration>`.
     now[0] = 234.0 + QUIET_AFTER + 30.0
-    assert _plain(tracker.rows('⠦')) == ['⠦ shell make test · 2m 59s · quiet 45s · 3 lines']
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=179.0, now=now[0])).plain
+        == '⠦ run_bash make test · 2m 59s · quiet 45s · 7 lines'
+    )
 
-    # `CommandFinishedEvent` flushes any partial line, and `FunctionToolResultEvent` removes the call.
+    # `CommandFinishedEvent` flushes any partial line, and `FunctionToolResultEvent` clears the call.
     now[0] = 235.0
+    tracker.observe(CommandOutputEvent(tool_call_id='c1', text='final chunk'))
     tracker.observe(
         CommandFinishedEvent(
             tool_call_id='c1', pid=10, exit_code=0, output_path='/tmp/out', status_path='/tmp/status', truncated=False
         )
     )
-    assert 'partial' in _plain(tracker.rows('⠦'))[0]
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
+        == '⠦ run_bash make test · 2m 15s · final chunk · 7 lines'
+    )
+    # Whitespace-only pending line on `CommandFinishedEvent` does not overwrite `last_line`.
+    tracker.observe(CommandOutputEvent(tool_call_id='c1', text='   '))
+    tracker.observe(
+        CommandFinishedEvent(
+            tool_call_id='c1', pid=10, exit_code=0, output_path='/tmp/out', status_path='/tmp/status', truncated=False
+        )
+    )
+    assert (
+        'final chunk'
+        in Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
+    )
 
-    # Excluded (backgrounded) call IDs are omitted from foreground rows.
-    assert tracker.rows('⠦', exclude={'c1'}) == ()
+    tracker.observe(FunctionToolResultEvent(part=ToolReturnPart('run_bash', 'ok', tool_call_id='c1')))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
+        == '⠦ run_bash · 2m 15s'
+    )
 
-    tracker.observe(FunctionToolResultEvent(part=ToolReturnPart('shell', 'ok', tool_call_id='c1')))
-    assert tracker.rows('⠦') == ()
 
-
-def test_run_code_shows_current_nested_call_and_nested_shell_tail() -> None:
+def test_run_code_nested_calls_and_eager_nested_reconciliation() -> None:
     now = [10.0]
     tracker = ToolActivityTracker(clock=lambda: now[0])
 
+    # Eager nested call arriving BEFORE parent `FunctionToolCallEvent` is retained and reconciled under the parent.
+    tracker.observe(
+        SandboxCallStartedEvent(
+            call=ToolCallPart('shell', {'command': 'python3 scripts/migrate.py'}, tool_call_id='rc1__1')
+        )
+    )
+    tracker.observe(CommandStartedEvent(tool_call_id='rc1__1', command='python3 scripts/migrate.py', pid=99))
     tracker.observe(FunctionToolCallEvent(part=ToolCallPart('run_code', {'code': 'print(1)'}, tool_call_id='rc1')))
-    now[0] = 20.0
-    assert _plain(tracker.rows('⠦')) == ['⠦ run_code · 10s']
+    now[0] = 407.0
+    tracker.observe(CommandOutputEvent(tool_call_id='rc1__1', text='migrated batch 1\nmigrated batch 2\n'))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
+        == '⠦ run_code · 6m 37s · shell python3 scripts/migrate.py · migrated batch 2 · 2 lines'
+    )
+    # Finishing the eager nested shell clears nested state cleanly without leaving any standalone entry.
+    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__1')))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
+        == '⠦ run_code · 6m 37s'
+    )
 
     # Nested non-shell call inside `run_code`.
     tracker.observe(
-        SandboxCallStartedEvent(call=ToolCallPart('read_file', {'path': 'src/app.py'}, tool_call_id='rc1__1'))
+        SandboxCallStartedEvent(call=ToolCallPart('read_file', {'path': 'src/app.py'}, tool_call_id='rc1__2'))
     )
-    assert _plain(tracker.rows('⠦')) == ['⠦ run_code · 10s · read_file src/app.py']
-    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc1__1')))
-    assert _plain(tracker.rows('⠦')) == ['⠦ run_code · 10s']
-
-    # Nested shell call inside `run_code` updates tail and line count on the parent `run_code` row.
-    tracker.observe(
-        SandboxCallStartedEvent(
-            call=ToolCallPart('shell', {'command': 'python3 scripts/migrate.py'}, tool_call_id='rc1__2')
-        )
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
+        == '⠦ run_code · 6m 37s · read_file src/app.py'
     )
-    tracker.observe(CommandStartedEvent(tool_call_id='rc1__2', command='python3 scripts/migrate.py', pid=99))
-    now[0] = 407.0
-    tracker.observe(CommandOutputEvent(tool_call_id='rc1__2', text='migrated batch 1\nmigrated batch 2\n'))
-    assert _plain(tracker.rows('⠦')) == [
-        '⠦ run_code · 6m 37s · shell python3 scripts/migrate.py · migrated batch 2 · 2 lines'
-    ]
+    # Unrelated finish / malformed IDs without `__` are ignored cleanly.
+    tracker.observe(SandboxCallStartedEvent(call=ToolCallPart('read_file', {}, tool_call_id='no_parent')))
+    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc1__wrong')))
+    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc1__2')))
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
+        == '⠦ run_code · 6m 37s'
+    )
 
-    # Standalone `CommandStartedEvent` without prior `FunctionToolCallEvent` and fallback `tool_call_id=None`.
-    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__2')))
+    # `tool_call_id=None` shell events attach to the sole active call, and unknown explicit IDs do not bleed across calls.
     tracker.observe(FunctionToolResultEvent(part=ToolReturnPart('run_code', 'ok', tool_call_id='rc1')))
     tracker.observe(CommandStartedEvent(tool_call_id=None, command='ignored', pid=1))
-    tracker.observe(CommandStartedEvent(tool_call_id='direct_sh', command='   \n  ', pid=2))
+    tracker.observe(CommandOutputEvent(tool_call_id=None, text='ignored\n'))
+    tracker.observe(CommandOutputEvent(tool_call_id='unknown', text='ignored\n'))
+    tracker.observe(
+        CommandFinishedEvent(
+            tool_call_id=None, pid=1, exit_code=0, output_path='/tmp/o', status_path='/tmp/s', truncated=False
+        )
+    )
+    tracker.observe(FunctionToolCallEvent(part=ToolCallPart('custom_exec', {}, tool_call_id='solo')))
+    tracker.observe(CommandStartedEvent(tool_call_id=None, command='   \n  ', pid=2))
     tracker.observe(CommandOutputEvent(tool_call_id=None, text='only active shell\n'))
-    now[0] += TOOL_PANEL_DELAY
-    assert _plain(tracker.rows('⠦')) == ['⠦ shell · 1s · only active shell · 1 line']
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('solo', 'custom_exec', glyph='⠦', elapsed=2.0, now=now[0])).plain
+        == '⠦ custom_exec · 2s · only active shell · 1 line'
+    )
     tracker.clear()
-    assert tracker.rows('⠦') == ()
+    assert (
+        Text.from_ansi(tracker.format_foreground_row('solo', 'custom_exec', glyph='⠦', elapsed=2.0, now=now[0])).plain
+        == '⠦ custom_exec · 2s'
+    )
 
 
-def test_nested_events_for_unknown_parent_are_ignored() -> None:
-    tracker = ToolActivityTracker(clock=lambda: 0.0, delay=0.0)
-    tracker.observe(SandboxCallStartedEvent(call=ToolCallPart('shell', {'command': 'ls'}, tool_call_id='missing__1')))
-    tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='missing__1')))
-    assert tracker.rows('⠦') == ()
+async def test_pending_approval_shows_no_row_and_elapsed_starts_at_readiness() -> None:
+    """Calls waiting for approval are not in `RunningCalls.live()`, so no panel row appears and wait time is excluded."""
+    now = [100.0]
+    calls = RunningCalls()
+    ui, _ = tasks_with(calls, clock=lambda: now[0])
+
+    # `FunctionToolCallEvent` fires before approval checks: even after 10s of approval wait, `Tasks.rows` stays empty.
+    ui.tool_activity.observe(
+        FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'rm -rf build'}, tool_call_id='c_approve'))
+    )
+    now[0] = 110.0
+    assert ui.rows('⠦') == ()
+
+    # Once approved and ready in `RunningCalls.live()`, elapsed counts from readiness (t=110), not t=100.
+    async with live_tools(('c_approve', 'shell'), calls=calls):
+        assert ui.rows('⠦') == ()
+        now[0] = 110.0 + TOOL_HINT_DELAY + 2.5
+        rows = _plain(ui.rows('⠦'))
+        assert rows == ['⠦ shell rm -rf build · 4s · Ctrl+B background']
 
 
-async def test_session_runtime_wires_tool_activity_and_excludes_backgrounded_calls(tmp_path: Path) -> None:
+async def test_session_runtime_renders_unified_foreground_row_and_transitions_on_ctrl_b(tmp_path: Path) -> None:
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -191,35 +260,38 @@ async def test_session_runtime_wires_tool_activity_and_excludes_backgrounded_cal
         workspace=tmp_path,
         load_plugins=False,
     )
+    assert runtime.tasks.calls is not None
+    runtime.session.running_calls = lambda: runtime.tasks.calls
     now = [0.0]
-    runtime.tool_activity.clock = lambda: now[0]
+    runtime.tasks.clock = lambda: now[0]
     observed_output = asyncio.Event()
-    original_observe = runtime.tool_activity.observe
+    original_observe = runtime.tasks.tool_activity.observe
 
     def track_observe(event: AgentStreamEvent) -> None:
         original_observe(event)
         if isinstance(event, CommandOutputEvent):
             observed_output.set()
 
-    runtime.tool_activity.observe = track_observe  # type: ignore[method-assign]
+    setattr(runtime.tasks.tool_activity, 'observe', track_observe)
 
     async with runtime.process, agent:
         turn_task = asyncio.create_task(runtime.run_turn(TurnStart(text='check')))
         await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
         await asyncio.wait_for(observed_output.wait(), timeout=READINESS_WAIT_TIMEOUT)
-        now[0] = TOOL_PANEL_DELAY + 2.0
-        rows = _plain(runtime.tool_activity_rows('⠦'))
-        assert rows == ['⠦ shell make check · 3s · running suite · 1 line']
 
-        # Once a call is backgrounded in `RunningCalls`, `tool_activity_rows` excludes it so it never duplicates.
-        assert runtime.tasks.calls is not None
-        async with live_tools(
-            ('call_live', 'shell'), calls=runtime.tasks.calls, conversation_id=runtime.session.summary.id
-        ):
-            assert runtime.tasks.promote() == 'Moved `shell` to background.'
-            assert runtime.tool_activity_rows('⠦') == ()
+        # First paint records readiness at t=0; after 3.5s, `Tasks.rows` shows ONE unified row with tail & Ctrl+B hint.
+        assert runtime.tasks.rows('⠦') == ()
+        now[0] = TOOL_HINT_DELAY + 2.0
+        rows = _plain(runtime.tasks.rows('⠦'))
+        assert rows == ['⠦ shell make check · 3s · running suite · 1 line · Ctrl+B background']
+
+        # Ctrl+B moves the call to the background: the foreground row disappears and becomes a single background row.
+        assert runtime.tasks.promote() == 'Moved `shell` to background.'
+        bg_rows = _plain(runtime.tasks.rows('⠦'))
+        assert len(bg_rows) == 1 and 'background' in bg_rows[0] and 'Ctrl+B' not in bg_rows[0]
 
         release.set()
         outcome = await asyncio.wait_for(turn_task, timeout=READINESS_WAIT_TIMEOUT)
         assert outcome.outcome == 'completed', outcome.error
-        assert runtime.tool_activity_rows('⠦') == ()
+        await runtime.tasks.aclose_tools()
+        assert runtime.tasks.rows('⠦') == ()

@@ -71,6 +71,7 @@ from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import folder_lowered_paths
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
+from pydantic_ai_pax.runtime.tool_activity import ToolActivityTracker
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.status import Status
@@ -603,6 +604,7 @@ class Tasks:
         self._tool_records: dict[str, BackgroundToolRecord] = {}
         self._tool_keys: dict[object, str] = {}
         self._first_seen: dict[object, float] = {}
+        self.tool_activity = ToolActivityTracker(clock=lambda: self.clock())
         self.request_picker = request_picker
         self._pending_rows: dict[str, DelegationStartedEvent] = {}
         """Start rows held until their child names its model, by task ID."""
@@ -1063,7 +1065,21 @@ class Tasks:
         live_tools = self._live_tools()
         rows.extend(self._tool_panel_row(call, glyph=glyph) for call in live_tools if call.backgrounded)
         hint_tools = self._hint_tools()
-        if has_tasks or hint_tools:
+        now = self.clock()
+        inline_hint = not has_tasks and len(hint_tools) == 1
+        for call in hint_tools:
+            elapsed = now - self._first_seen.get(call.invocation, now)
+            rows.append(
+                self.tool_activity.format_foreground_row(
+                    call.call_id,
+                    call.tool_name,
+                    glyph=glyph,
+                    elapsed=elapsed,
+                    now=now,
+                    inline_hint=inline_hint,
+                )
+            )
+        if has_tasks or (hint_tools and not inline_hint):
             rows.append(self._panel_hint(has_tasks=has_tasks, hint_tools=hint_tools))
         return tuple(rows)
 
@@ -1103,8 +1119,7 @@ class Tasks:
         accent, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.MUTED)
         can_background = bool(hint_tools) or any(record.backgroundable for record in self._foreground_tasks())
         if not has_tasks:
-            target = f' {terminal_text(hint_tools[0].tool_name, keep="")}' if len(hint_tools) == 1 else ''
-            return f'{accent}Ctrl+B{muted} background{target}\x1b[0m'
+            return f'{accent}Ctrl+B{muted} background\x1b[0m'
         hint = f'{accent}/tasks{muted} inspect'
         if can_background:
             hint += f' · {accent}Ctrl+B{muted} background'
