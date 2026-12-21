@@ -165,8 +165,8 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     hotkeys = {
         'ctrl-d': _delete_key,
         'delete': _delete_key,
-        'ctrl-e': partial(_edit_key, EditChain),
-        'ctrl-r': partial(_edit_key, RenameChain),
+        'ctrl-e': partial(_edit_key, EditChain, EditModelSettings),
+        'ctrl-r': partial(_edit_key, RenameChain, EditDisplayLabel),
         'ctrl-y': _duplicate_key,
     }
     footer = fit_hints(_HINTS, width=terminal_size()[0] - 1 - len(SEARCH_HINT), last='Esc close')
@@ -195,16 +195,19 @@ def _duplicate_key(menu: Menu, item: MenuItem) -> MenuResult | None:
     return MenuResult(item=MenuItem(item.label, value=DuplicateModel(name=item.value)))
 
 
-def _edit_key(action: type[EditChain] | type[RenameChain], menu: Menu, item: MenuItem) -> MenuResult | None:
+def _edit_key(
+    chain_action: type[EditChain] | type[RenameChain],
+    model_action: type[EditModelSettings] | type[EditDisplayLabel],
+    menu: Menu,
+    item: MenuItem,
+) -> MenuResult | None:
     if item.disabled or not isinstance(item.value, str):
         return None
     chain = chain_name(item.value)
     if chain is not None:
-        value: EditChain | RenameChain | EditModelSettings | EditDisplayLabel = action(name=chain)
-    elif action is RenameChain:
-        value = EditDisplayLabel(name=item.value)
+        value: EditChain | RenameChain | EditModelSettings | EditDisplayLabel = chain_action(name=chain)
     else:
-        value = EditModelSettings(name=item.value)
+        value = model_action(name=item.value)
     return MenuResult(item=MenuItem(item.label, value=value))
 
 

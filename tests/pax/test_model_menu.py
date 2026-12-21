@@ -341,6 +341,36 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert run_model_flow(menu, Script(lists=[pick(0)], choices=[], texts=[]).runners) == []
 
 
+async def test_browse_refocuses_the_just_edited_model(tmp_path: Path) -> None:
+    """A second Tab-edit inside the browse loop reopens the list on the model just edited, not the stale focus."""
+
+    class FocusScript(Script):
+        def __init__(self, lists: list[MenuResult], choices: list[MenuResult], texts: list[TextInputResult]) -> None:
+            super().__init__(lists=lists, choices=choices, texts=texts)
+            self.highlighted: list[object] = []
+
+        def run_list(self, menu: Menu) -> MenuResult:
+            self.highlighted.append(menu.highlighted.value if menu.highlighted is not None else None)
+            return super().run_list(menu)
+
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context, provider='anthropic')
+    anthropic = [item for item in menu.items() if isinstance(item.value, str)]
+    first, second = anthropic[1], anthropic[3]
+    first_marker = menu.settings_marker(object(), first)
+    second_marker = menu.settings_marker(object(), second)
+    assert first_marker is not None and second_marker is not None
+    closed = MenuResult(cancelled=True)
+    script = FocusScript(
+        lists=[pick('anthropic'), first_marker, closed, second_marker, closed, closed, closed],
+        choices=[],
+        texts=[],
+    )
+    assert await open_add_model_menu(context, console=QUIET, runners=script.runners) == 'No changes.'
+    model_lists = [value for value in script.highlighted if isinstance(value, str) and value.startswith('anthropic:')]
+    assert model_lists[1:] == [first.value, second.value]
+
+
 async def test_open_add_model_menu_and_settings_reach_the_run(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     assert await open_add_model_menu(context, console=QUIET, run=lambda menu: []) == 'No changes.'

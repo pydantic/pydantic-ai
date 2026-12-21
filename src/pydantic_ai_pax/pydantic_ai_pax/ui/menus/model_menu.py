@@ -525,6 +525,7 @@ async def _browse(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         except _OpenSettings as request:
             edited = await edit_model_settings(menu.context, request.model, runners)
             messages += edited
+            focus = request.model
             menu = ModelMenu(menu.context, provider=menu.provider, discovered=menu.discovered)
 
 
