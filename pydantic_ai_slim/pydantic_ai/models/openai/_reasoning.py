@@ -13,6 +13,7 @@ from ...messages import ThinkingPart
 from ...profiles.openai import OPENAI_REASONING_EFFORT_MAP, SAMPLING_PARAMS, OpenAIModelProfile, OpenAIReasoningEffort
 from ...settings import ThinkingLevel
 from .. import ModelRequestParameters
+from ._persistent import timing_input
 from ._settings import OpenAIChatModelSettings, OpenAIResponsesModelSettings
 
 _REASONING_EFFORT_ORDER: tuple[OpenAIReasoningEffort, ...] = get_args(OpenAIReasoningEffort)
@@ -149,6 +150,20 @@ def set_reasoning_context(
             supports_reasoning_context = profile.get('openai_supports_reasoning', False)
         if supports_reasoning_context:
             reasoning['context'] = reasoning_context
+
+
+def is_empty_reasoning_part(part: ThinkingPart) -> bool:
+    """Whether a thinking part carries no summary text, no encrypted content, and no raw content.
+
+    Persistent-reasoning timing items are `ThinkingPart`s too; they are not empty reasoning.
+    """
+    return bool(
+        part.id
+        and not part.content
+        and not part.signature
+        and not (part.provider_details or {}).get('raw_content')
+        and timing_input(part.provider_details) is None
+    )
 
 
 def map_reasoning_item(
