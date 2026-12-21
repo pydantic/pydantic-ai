@@ -142,6 +142,34 @@ async def test_custom_model_wizard_reasks_the_id_when_the_name_is_taken_at_save(
     assert context.store.model_settings('openai:taken') == {}
 
 
+async def test_custom_model_wizard_reasks_with_the_edit_message_when_the_account_name_is_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    save_credentials(account='openai@team', value='{}')
+    context.settings = Settings.model_validate({'accounts': [{'account': 'openai'}, {'account': 'openai@team'}]})
+    context.store.add_model(name='openai@team:my-deployment', settings={'max_tokens': 5})
+    dialogs = ScriptedDialogs(
+        [
+            Type(text='my-deployment'),
+            Type(text='Work'),
+            Pick(value='openai@team:my-deployment'),
+            Type(text='free'),
+            Type(text='Work'),
+            Pick(value='openai@team:free'),
+        ]
+    )
+    assert await create_custom_model(context, dialogs, provider='openai') == 'openai@team:free'
+    assert not dialogs.unused
+    retry = dialogs.asked[3]
+    assert retry.kind == 'text'
+    assert "'openai@team:my-deployment' already has a saved entry or settings" in retry.description
+    assert 'Edit it with /model settings.' in retry.description
+    assert 'saved elsewhere meanwhile' not in retry.description
+    assert context.store.model_settings('openai@team:my-deployment') == {'max_tokens': 5}
+
+
 @pytest.mark.parametrize('label', ['', '  '])
 async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path, label: str) -> None:
     context, _ = make_context(tmp_path)

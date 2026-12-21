@@ -38,6 +38,9 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         if chosen is None:
             return None
         name = chosen
+        if error := new_model_id_problem(context.store, name, validate=partial(context.validate, 'model')):
+            note = f' {error}'
+            continue
         label = label.strip()
         settings: dict[str, JsonValue] = {DISPLAY_NAME: label} if label else {}
         try:

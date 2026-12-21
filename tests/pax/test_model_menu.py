@@ -791,6 +791,21 @@ def test_duplicate_refuses_a_different_account(tmp_path: Path, source: str, name
     assert context.store.model_settings(name) == {}
 
 
+async def test_duplicate_model_prompt_refuses_a_pooled_name(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.set_setting(['model', 'openai:source'])
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+    script = Script(
+        lists=[pick(DuplicateModel(name='openai:source')), CLOSE],
+        choices=[],
+        texts=[typed('openai@*:copy')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'pooled (@*) model' in result
+    assert 'openai@*:copy' not in context.store.models()
+    assert context.store.model_settings('openai@*:copy') == {}
+
+
 async def test_duplicate_model_prompt_refuses_another_provider_prefix(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.set_setting(['model', 'openai:source'])
