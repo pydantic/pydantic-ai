@@ -5,8 +5,8 @@ content; when it also has no reasoning summary, its reasoning item must still be
 back by ID while the stored response is young, or OpenAI rejects the next request. Once the
 response may be gone, replay drops item IDs instead.
 
-The mocked cases here are not VCR tests because cassette replay does not compare request
-bodies; these pin the outgoing input the adapter builds.
+The mocked cases pin the outgoing input the adapter builds directly; the live cases capture
+the outgoing request with `request_capture`, which cassette replay alone does not compare.
 """
 
 from __future__ import annotations as _annotations
@@ -20,6 +20,8 @@ import pytest
 from cassetter import Cassette, RecordMode
 
 from pydantic_ai import Agent
+from pydantic_ai._utils import now_utc as _real_now_utc
+from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -35,6 +37,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.native_tools import CodeExecutionTool
 from pydantic_ai.usage import RequestUsage
 
 from .._inline_snapshot import snapshot
@@ -57,6 +60,7 @@ with try_import() as imports_successful:
     from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -81,7 +85,7 @@ async def test_background_empty_reasoning_with_tool_vcr(
     request inside the same run sends it back by ID instead of failing with a 400. The captured
     second request pins that wire shape, which cassette replay alone does not compare.
     """
-    if vcr.record_mode == RecordMode.NONE:
+    if vcr.record_mode == RecordMode.NONE:  # pragma: no branch
         # Playback runs long after the recorded completion, so pin "now" just after it to keep
         # replay on the under-5-minutes path the cassette was recorded on (completed_at
         # 1797878513 in this cassette).
@@ -617,39 +621,29 @@ async def test_expired_background_reasoning_missing_completed_at(allow_model_req
 async def test_pre_fix_background_history_without_thinking_part(allow_model_requests: None):
     """A history saved before empty items were kept: reasoning tokens spent, but no thinking part.
 
-    Young, it replays as on main (function call by ID); past 5 minutes, without item IDs.
+    It goes without item IDs at once, since no `completed_at` was recorded.
     """
-    mock_client = MockOpenAIResponses.create_mock([response_message([]), response_message([])])
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     call, tool_return = _tool_call_and_return()
-    usage = RequestUsage(details={'reasoning_tokens': 120})
-    settings = OpenAIResponsesModelSettings(openai_background=True)
-
-    young = _history_with_empty_thinking([call], usage=usage)
-    young.append(tool_return)
-    await model.request(young, settings, ModelRequestParameters())
-
-    expired = _history_with_empty_thinking([call], completed_at=datetime.now(UTC) - timedelta(minutes=6), usage=usage)
-    expired.append(tool_return)
-    await model.request(expired, settings, ModelRequestParameters())
-
-    young_input, expired_input = (kwargs['input'] for kwargs in get_mock_responses_kwargs(mock_client))
-    young_calls: list[Any] = [
-        i for i in young_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call'
-    ]
-    expired_calls: list[Any] = [
-        i for i in expired_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call'
-    ]
-    assert young_calls == snapshot(
-        [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call', 'id': 'fc_1'}]
+    history = _history_with_empty_thinking(
+        [call], completed_at=None, usage=RequestUsage(details={'reasoning_tokens': 120})
     )
+    history.append(tool_return)
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    expired_calls: list[Any] = [
+        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call'
+    ]
     assert expired_calls == snapshot(
         [{'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call'}]
     )
 
 
 async def test_background_without_reasoning_unchanged(allow_model_requests: None):
-    """A background response that never reasoned replay exactly as on main, IDs included."""
+    """A background response that never reasoned replays unchanged, IDs included."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     history = _history_with_empty_thinking(
@@ -757,7 +751,7 @@ async def test_expired_code_interpreter_sent_as_function_call(allow_model_reques
 
 
 async def test_non_openai_provider_does_not_keep_empty_background_reasoning(allow_model_requests: None):
-    """The provider gate: an Azure model's background response drops the empty item as on main."""
+    """The provider gate: an Azure model's background response drops the empty item."""
     completed = _background_completed([_empty_background_reasoning_item(), _function_call_item('fc_1', '{}')])
     producer_client = MockOpenAIResponses.create_mock(completed)
     producer = OpenAIResponsesModel(
@@ -818,7 +812,7 @@ async def test_stream_fallback_retrieve_keeps_empty_background_reasoning(allow_m
 
 
 async def test_expired_web_search_with_recorded_results_sends_results(allow_model_requests: None):
-    """Past 5 minutes with recorded results: results win, as on main, over the bare call form."""
+    """Past 5 minutes with recorded results: recorded results win over the bare call form."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     history = _history_with_empty_thinking(
@@ -866,7 +860,7 @@ async def test_expired_web_search_with_recorded_results_sends_results(allow_mode
 
 
 async def test_expired_background_from_other_endpoint_sends_only_text(allow_model_requests: None):
-    """Past 5 minutes from another endpoint: no search or code call is sent, only text, as on main."""
+    """Past 5 minutes from another endpoint: no search or code call is sent, only text."""
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
     history = _history_with_empty_thinking(
@@ -906,3 +900,254 @@ async def test_expired_background_from_other_endpoint_sends_only_text(allow_mode
     assert 'web_search_call' not in types
     assert 'function_call' not in types
     assert {'role': 'assistant', 'content': 'done'} in sent_input
+
+
+async def test_signed_empty_reasoning_not_sent_by_id_at_any_age(allow_model_requests: None):
+    """A signed empty part whose signature the receiving model cannot use is left out, at any age.
+
+    A streamed background response can hold such a part; sending it by ID with no encrypted
+    content is rejected once OpenAI has dropped the response, so it is left out instead.
+    """
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel(
+        'custom-model',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile=OpenAIModelProfile(openai_supports_encrypted_reasoning_content=False),
+    )
+    history = _history_with_empty_thinking(
+        [
+            ThinkingPart(content='', id='rs_1', signature='sig123', provider_name='openai'),
+            TextPart(content='done', id='msg_1', provider_name='openai'),
+        ]
+    )
+
+    await model.request(
+        history,
+        OpenAIResponsesModelSettings(openai_background=True, openai_send_reasoning_ids=True),
+        ModelRequestParameters(),
+    )
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    assert _reasoning_inputs(sent_input) == snapshot([])
+
+
+async def test_expired_failed_web_search_keeps_failed_status(allow_model_requests: None):
+    """Past 5 minutes, a failed web search goes back with its recorded `failed` status, without its ID."""
+    mock_client = MockOpenAIResponses.create_mock(response_message([]))
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    history = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            NativeToolCallPart(
+                tool_name='web_search',
+                args={'type': 'search', 'query': 'quito'},
+                tool_call_id='ws_1',
+                id='ws_1',
+                provider_name='openai',
+            ),
+            NativeToolReturnPart(
+                tool_name='web_search',
+                tool_call_id='ws_1',
+                content={'status': 'failed'},
+                provider_name='openai',
+            ),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+
+    await model.request(history, OpenAIResponsesModelSettings(openai_background=True), ModelRequestParameters())
+
+    sent_input = get_mock_responses_kwargs(mock_client)[0]['input']
+    web_search_items: list[Any] = [
+        i for i in sent_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'web_search_call'
+    ]
+    assert web_search_items == snapshot(
+        [{'action': {'type': 'search', 'query': 'quito'}, 'status': 'failed', 'type': 'web_search_call'}]
+    )
+
+
+async def test_mixed_summary_and_empty_reasoning_expires_as_a_whole(allow_model_requests: None):
+    """One response with a summarized and an empty reasoning item: expiry applies to the whole response.
+
+    Past 5 minutes neither reasoning item goes back as reasoning: the summary travels as text
+    and the function call without its ID. Under 5 minutes both go back by ID.
+    """
+    mock_client = MockOpenAIResponses.create_mock([response_message([]), response_message([])])
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    parts = [
+        ThinkingPart(content='partial summary', id='rs_1', provider_name='openai'),
+        _empty_thinking_part('rs_2'),
+        ToolCallPart(tool_name='lookup', args='{}', tool_call_id='call_1', id='fc_1', provider_name='openai'),
+    ]
+    settings = OpenAIResponsesModelSettings(openai_background=True)
+
+    young = _history_with_empty_thinking(parts)
+    young.append(ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='ok', tool_call_id='call_1')]))
+    await model.request(young, settings, ModelRequestParameters())
+
+    expired = _history_with_empty_thinking(parts, completed_at=datetime.now(UTC) - timedelta(minutes=6))
+    expired.append(ModelRequest(parts=[ToolReturnPart(tool_name='lookup', content='ok', tool_call_id='call_1')]))
+    await model.request(expired, settings, ModelRequestParameters())
+
+    young_input, expired_input = (kwargs['input'] for kwargs in get_mock_responses_kwargs(mock_client))
+    assert _reasoning_inputs(young_input) == snapshot(
+        [
+            {
+                'summary': [{'text': 'partial summary', 'type': 'summary_text'}],
+                'encrypted_content': None,
+                'type': 'reasoning',
+                'id': 'rs_1',
+            },
+            {'id': 'rs_2', 'summary': [], 'encrypted_content': None, 'type': 'reasoning'},
+        ]
+    )
+    assert _reasoning_inputs(expired_input) == snapshot([])
+    assert {'role': 'assistant', 'content': '<think>\npartial summary\n</think>'} in expired_input
+
+
+async def test_azure_client_under_openai_provider_does_not_keep_empty_background_reasoning(
+    allow_model_requests: None,
+):
+    """An Azure client under `OpenAIProvider` is not OpenAI's API: the empty item is dropped."""
+    completed = _background_completed([_empty_background_reasoning_item(), _function_call_item('fc_1', '{}')])
+    mock_client = MockOpenAIResponses.create_mock(completed)
+    azure_client = AsyncAzureOpenAI(
+        api_key='not-used', api_version='2024-10-21', azure_endpoint='https://example.openai.azure.com'
+    )
+    cast(Any, azure_client).responses = mock_client.responses
+    producer = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=azure_client))
+
+    response = await producer.request(
+        [ModelRequest(parts=[UserPromptPart(content='q')])],
+        OpenAIResponsesModelSettings(openai_background=True),
+        ModelRequestParameters(),
+    )
+    assert [type(part).__name__ for part in response.parts] == ['ToolCallPart']
+
+
+async def test_expired_code_interpreter_status_from_return_part(allow_model_requests: None):
+    """Past 5 minutes, the synthesized output carries the recorded status; no return part means completed."""
+    mock_client = MockOpenAIResponses.create_mock([response_message([]), response_message([])])
+    model = OpenAIResponsesModel('gpt-5.6-sol', provider=OpenAIProvider(openai_client=mock_client))
+    settings = OpenAIResponsesModelSettings(openai_background=True)
+    call = NativeToolCallPart(
+        tool_name='code_execution',
+        args={'container_id': 'cntr_1', 'code': 'print(1)'},
+        tool_call_id='ci_1',
+        id='ci_1',
+        provider_name='openai',
+    )
+
+    failed = _history_with_empty_thinking(
+        [
+            _empty_thinking_part(),
+            call,
+            NativeToolReturnPart(
+                tool_name='code_execution',
+                tool_call_id='ci_1',
+                content={'status': 'failed', 'logs': []},
+                provider_name='openai',
+            ),
+        ],
+        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+    )
+    await model.request(failed, settings, ModelRequestParameters())
+
+    no_return = _history_with_empty_thinking(
+        [_empty_thinking_part(), call], completed_at=datetime.now(UTC) - timedelta(minutes=6)
+    )
+    await model.request(no_return, settings, ModelRequestParameters())
+
+    failed_input, no_return_input = (kwargs['input'] for kwargs in get_mock_responses_kwargs(mock_client))
+    failed_outputs: list[Any] = [
+        i for i in failed_input if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call_output'
+    ]
+    no_return_outputs: list[Any] = [
+        i
+        for i in no_return_input
+        if isinstance(i, dict) and cast(dict[str, Any], i).get('type') == 'function_call_output'
+    ]
+    assert failed_outputs == snapshot(
+        [{'type': 'function_call_output', 'call_id': 'ci_1', 'output': '{"status":"failed"}'}]
+    )
+    assert no_return_outputs == snapshot(
+        [{'type': 'function_call_output', 'call_id': 'ci_1', 'output': '{"status":"completed"}'}]
+    )
+
+
+@pytest.mark.vcr()
+async def test_background_expired_web_search_and_code_interpreter_vcr(
+    allow_model_requests: None,
+    openai_api_key: str,
+    vcr: Cassette,
+    request_capture: RequestCapture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Live past-the-limit follow-up (#15815): web search and code interpreter in one background response.
+
+    The recorded first response holds both native calls; the follow-up, moved past 5 minutes,
+    sends no reasoning item and no item IDs: web search as a bare call (or its recorded results
+    as a function call), code interpreter as a function call with its status.
+    """
+    model = OpenAIResponsesModel(
+        'gpt-6.2-sol', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+    )
+    agent = Agent(
+        model=model,
+        capabilities=[NativeTool(CodeExecutionTool())],
+        model_settings=OpenAIResponsesModelSettings(
+            openai_background=True,
+            openai_reasoning_effort='high',
+            openai_native_tools=[{'type': 'web_search'}],
+        ),
+    )
+    _, sleep = _tracking_sleep(real_sleep=vcr.record_mode != RecordMode.NONE)
+    with Agent.using_sleep(sleep):
+        first = await agent.run(
+            'Search the web for the current population of Quito, then use the python tool to '
+            'multiply that population by 3. Think carefully about both steps. Answer with the product only.'
+        )
+
+    first_response = first.all_messages()[1]
+    assert isinstance(first_response, ModelResponse)
+    native_kinds = {part.tool_name for part in first_response.parts if isinstance(part, NativeToolCallPart)}
+    assert native_kinds == snapshot({'web_search', 'code_execution'})
+
+    # Move the clock past the limit instead of waiting: at record time, real now plus 6 minutes;
+    # at playback, just after the recorded completion (1797882789 in this cassette).
+    if vcr.record_mode != RecordMode.NONE:  # pragma: no branch
+        monkeypatch.setattr(
+            'pydantic_ai.models.openai._responses_model._now_utc', lambda: _real_now_utc() + timedelta(minutes=6)
+        )
+    else:
+        monkeypatch.setattr(
+            'pydantic_ai.models.openai._responses_model._now_utc',
+            lambda: datetime.fromtimestamp(1797882789, tz=UTC) + timedelta(minutes=6),
+        )
+    with Agent.using_sleep(sleep):
+        await agent.run('again', message_history=first.all_messages())
+
+    bodies = request_capture.bodies('/responses')
+    assert len(bodies) == 2
+    follow_up_input: Any = bodies[1]['input']
+    assert _reasoning_inputs(follow_up_input) == snapshot([])
+    input_items: list[Any] = [item for item in follow_up_input if isinstance(item, dict)]
+    types = [cast(dict[str, Any], item).get('type') for item in input_items]
+    assert 'code_interpreter_call' not in types
+    assert all(not str(cast(dict[str, Any], item).get('id') or '').startswith(('ws_', 'ci_')) for item in input_items)
+    code_calls: list[Any] = [
+        item
+        for item in input_items
+        if cast(dict[str, Any], item).get('type') == 'function_call'
+        and cast(dict[str, Any], item).get('name') == 'code_execution'
+    ]
+    assert len(code_calls) == 1
+    bare_web_search = [item for item in input_items if cast(dict[str, Any], item).get('type') == 'web_search_call']
+    web_search_results = [
+        item
+        for item in input_items
+        if cast(dict[str, Any], item).get('type') == 'function_call'
+        and cast(dict[str, Any], item).get('name') == 'web_search'
+    ]
+    assert bare_web_search or web_search_results
+    assert all('id' not in cast(dict[str, Any], item) for item in bare_web_search)

@@ -181,7 +181,8 @@ def map_reasoning_item(
     elif signature or provider_details or (keep_empty and item.id):
         # A background response retrieved by polling carries no encrypted content. With no
         # summary either, the item would otherwise be dropped, but OpenAI requires it by ID
-        # before the items that followed it, so keep it for those responses (issue #15815).
+        # before the items that followed it, so keep it for those responses
+        # (https://github.com/pydantic/pydantic-ai/issues/15815).
         parts.append(
             ThinkingPart(
                 content='',

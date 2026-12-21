@@ -9,7 +9,7 @@ import warnings
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from functools import cached_property
 from random import random
 from types import TracebackType
@@ -1375,7 +1375,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                         map_reasoning_item(
                             item,
                             self.system,
-                            keep_empty=bool(response.background) and self._provider.name == 'openai',
+                            keep_empty=bool(response.background) and self._is_direct_openai_provider(),
                         )
                     )
                 case responses.ResponseOutputMessage():
@@ -3241,27 +3241,34 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 if additional_tools['tools']:
                     context.openai_messages.append(additional_tools)
 
+    def _is_direct_openai_provider(self) -> bool:
+        """Whether this model's provider talks to OpenAI's own API.
+
+        An Azure client handed to `OpenAIProvider` carries the `openai` name but is not
+        OpenAI's API, whose background retention was not verified there (see `_chat_model.py`).
+        """
+        return self._provider.name == 'openai' and not is_azure(self._provider.client, self._provider.name)
+
     def _is_expired_background_response(self, message: ModelResponse) -> bool:
         """Whether a background response's stored items may be gone, so it must replay without item IDs.
 
-        Only for the `openai` provider's own background responses that lost or hold an empty
-        reasoning item: a kept empty `ThinkingPart`, or a history saved before empty items were
-        kept (no thinking part, but reasoning tokens were spent). OpenAI documents roughly
+        Only for direct OpenAI background responses that lost or hold an empty reasoning
+        item: a kept empty `ThinkingPart`, or a history saved before empty items were
+        kept (no thinking part, but reasoning tokens were spent). OpenAI
+        [documents](https://developers.openai.com/api/docs/guides/your-data) roughly
         10 minutes of storage for background responses unless `store=true` was set explicitly,
         which the adapter leaves out by default and a saved history does not record, so the
         cutoff is 5 minutes from `completed_at` either way. A response with a summary and no
-        empty item is untouched; its own after-expiry 404 is issue #19243.
+        empty item is untouched; its own after-expiry 404 is
+        https://github.com/pydantic/pydantic-ai/issues/19243.
         """
-        if self._provider.name != 'openai' or message.provider_name != self.system:
+        if not self._is_direct_openai_provider() or message.provider_name != self.system:
             return False
         provider_details = message.provider_details or {}
         if not provider_details.get('background'):
             return False
         thinking_parts = [part for part in message.parts if isinstance(part, ThinkingPart)]
-        has_empty_reasoning = any(
-            part.id and not part.content and not part.signature and not (part.provider_details or {}).get('raw_content')
-            for part in thinking_parts
-        )
+        has_empty_reasoning = any(_is_empty_reasoning_part(part) for part in thinking_parts)
         if not has_empty_reasoning and not _background_reasoning_lost(message, thinking_parts):
             return False
         completed = _completed_at_datetime(provider_details.get('completed_at'))
@@ -3629,7 +3636,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         elif results := self._web_search_results_sent_back(
             item, response_context.message, from_same_provider=from_same_provider
         ):
-            # Recorded results win over every other replay form, expired or not: main sends them
+            # Recorded results win over every other replay form, expired or not: they go back
             # as a function call and its output whenever they were recorded.
             self._map_web_search_with_results(item, results, response_context, context)
         elif (
@@ -3640,10 +3647,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             and (args := item.args_as_dict())
         ):
             # An expired background response: a `web_search_call` without its ID is accepted and
-            # the model still sees the call, where an ID OpenAI no longer knows would 404.
+            # the model still sees the call, where an ID OpenAI no longer knows would 404
+            # (live, 2026-12-21, gpt-5.6-luna and gpt-6.2-sol).
             web_search_item = map_web_search_call_for_replay(item, args)
             web_search_item.pop('id', None)
-            response_context.web_search_item = web_search_item
+            if (
+                recorded_status := _recorded_native_status(_native_tool_return_part(response_context.message, item))
+            ) is not None:
+                web_search_item['status'] = cast(
+                    Literal['completed', 'failed', 'in_progress', 'searching'], recorded_status
+                )
             context.openai_messages.append(web_search_item)
         elif (
             context.send_item_ids
@@ -3654,7 +3667,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             and (code := args.get('code'))
         ):
             # An expired background response: a `code_interpreter_call` refuses to replay without
-            # its ID, so send it as a function call and its output instead (live-verified).
+            # its ID, so send it as a function call and its output instead (live, 2026-12-21,
+            # gpt-5.6-luna and gpt-6.2-sol).
             self._map_code_execution_as_function_call(item, code, response_context, context)
         elif should_send_item_id:  # pragma: no branch
             self._map_stateful_native_tool_call(item, response_context, context)
@@ -3691,32 +3705,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         The pattern `_map_web_search_with_results` uses for web search: an expired background
         response's `code_interpreter_call` cannot replay by ID once OpenAI has dropped it, and
-        the API refuses one sent without an ID, so the code travels as function arguments and
-        the recorded output as the call's result.
+        the API refuses one sent without an ID (live, 2026-12-21, gpt-5.6-luna and
+        gpt-6.2-sol), so the code travels as function arguments and the call's status as its
+        result. The recorded output is not sent: OpenAI sends `outputs: None` for the call
+        itself, and sending the output would be new behavior needing its own handling.
         """
         call = ToolCallPart(tool_name=item.tool_name, args={'code': code}, tool_call_id=item.tool_call_id)
-        return_part = next(
-            (
-                part
-                for part in response_context.message.parts
-                if isinstance(part, NativeToolReturnPart)
-                and part.tool_name == item.tool_name
-                and part.tool_call_id == item.tool_call_id
-            ),
-            None,
-        )
-        # Status only, as main sends `outputs: None` for the call itself: the recorded logs are
-        # not replayed, so nothing in them needs lookalike handling on the way back in.
-        status = 'completed'
-        if return_part is not None and _is_str_dict(return_part.content):
-            if isinstance(content_status := return_part.content.get('status'), str):
-                status = content_status
+        return_part = _native_tool_return_part(response_context.message, item)
+        status = _recorded_native_status(return_part) or 'completed'
         output = to_json({'status': status}).decode()
         context.openai_messages += [
             self._map_function_call(call, item.tool_call_id, None, context, should_send_item_id=False),
             FunctionCallOutput(type='function_call_output', call_id=item.tool_call_id, output=output),
         ]
-        response_context.code_interpreter_item = None
 
     def _map_stateful_native_tool_call(
         self,
@@ -3910,10 +3911,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             or raw_content
             # An empty reasoning item from a background response has no summary or encrypted
             # content to send, but OpenAI requires it by ID before the items that followed it
-            # while the stored response exists (issue #15815). The caller only reaches here for
-            # such a part when item IDs are being sent, which an expired background response
-            # (see `_is_expired_background_response`) turns off.
-            or (self._provider.name == 'openai' and (response_context.message.provider_details or {}).get('background'))
+            # while the stored response exists
+            # (https://github.com/pydantic/pydantic-ai/issues/15815). The caller only reaches
+            # here for such a part when item IDs are being sent, which an expired background
+            # response (see `_is_expired_background_response`) turns off.
+            or (
+                self._is_direct_openai_provider()
+                and (response_context.message.provider_details or {}).get('background')
+                and _is_empty_reasoning_part(item)
+            )
         ):  # pragma: no branch
             # The SDK types `id` as required, but the API accepts a reasoning item without one: it's left out below
             # for a part from another provider or endpoint.
@@ -4188,16 +4194,42 @@ class _ResponsesMapMessagesContext:
     )
 
 
+def _is_empty_reasoning_part(part: ThinkingPart) -> bool:
+    """Whether a thinking part carries no summary text, no encrypted content, and no raw content."""
+    return bool(
+        part.id and not part.content and not part.signature and not (part.provider_details or {}).get('raw_content')
+    )
+
+
 def _background_reasoning_lost(message: ModelResponse, thinking_parts: list[ThinkingPart]) -> bool:
     """Whether a response with no thinking part still spent reasoning tokens (a pre-fix history)."""
-    if thinking_parts or not message.usage:
-        return False
-    reasoning_tokens = (message.usage.details or {}).get('reasoning_tokens')
-    return isinstance(reasoning_tokens, int) and reasoning_tokens > 0
+    return not thinking_parts and message.usage.details.get('reasoning_tokens', 0) > 0
+
+
+def _recorded_native_status(return_part: NativeToolReturnPart | None) -> str | None:
+    """The status recorded on a native tool return part, if it holds one."""
+    if return_part is not None and _is_str_dict(return_part.content):
+        status = return_part.content.get('status')
+        return status if isinstance(status, str) else None
+    return None
+
+
+def _native_tool_return_part(message: ModelMessage, item: NativeToolCallPart) -> NativeToolReturnPart | None:
+    """The return part recorded for a native tool call, if the history holds one."""
+    return next(
+        (
+            part
+            for part in message.parts
+            if isinstance(part, NativeToolReturnPart)
+            and part.tool_name == item.tool_name
+            and part.tool_call_id == item.tool_call_id
+        ),
+        None,
+    )
 
 
 def _completed_at_datetime(value: object) -> datetime | None:
-    """A `completed_at` provider detail as an aware datetime, from the datetime or JSON string form."""
+    """A `completed_at` provider detail as a datetime, from the datetime or JSON string form."""
     completed: datetime | None = None
     if isinstance(value, datetime):
         completed = value
@@ -4206,8 +4238,6 @@ def _completed_at_datetime(value: object) -> datetime | None:
             completed = datetime.fromisoformat(value)
         except ValueError:
             pass
-    if completed is not None and completed.tzinfo is None:
-        completed = completed.replace(tzinfo=UTC)
     return completed
 
 

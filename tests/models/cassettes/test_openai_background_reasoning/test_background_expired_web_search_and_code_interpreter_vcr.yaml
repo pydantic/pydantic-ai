@@ -1,0 +1,1534 @@
+version: 1
+interactions:
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "38"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65
+        object: response
+        created_at: 1797882780
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:53:02.789945+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "307"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65
+        object: response
+        created_at: 1797882780
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:53:05.308483+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "36"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65
+        object: response
+        created_at: 1797882780
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:53:07.520393+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "44"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65
+        object: response
+        created_at: 1797882780
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:53:09.762376+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "113"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65
+        object: response
+        created_at: 1797882780
+        status: completed
+        access_programs: null
+        background: true
+        billing:
+          payer: developer
+        completed_at: 1797882789
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output:
+        - id: ws_091d36a851257564006b29839ea3bc87d2ada4b630e9bfbe2a
+          type: web_search_call
+          status: completed
+          action:
+            type: search
+            queries:
+            - INEC Quito 2026 proyección población Quito ciudad urbana 2026 1.865.632 Ecuador
+            - >-
+              Quito Ecuador 2026 city population Quito 2026 World Population Review UN World
+              Urbanization Prospects Quito Ecuador
+            - Quito 2026 población 2026 1.865.632 urbano INEC proyección cantón Quito
+            query: INEC Quito 2026 proyección población Quito ciudad urbana 2026 1.865.632 Ecuador
+        - id: ci_091d36a851257564006b2983a2315c87d2b23fb836f64dfee9
+          type: code_interpreter_call
+          status: completed
+          code: |
+            1_865_632 * 3
+          container_id: cntr_6b29839d4ac08191832a1ac23f5c9e41054773327b3468f7
+          outputs: null
+        - id: msg_091d36a851257564006b2983a52ee087d2801bc69dbadac22d
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: 5,596,896
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 1
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 11764
+          input_tokens_details:
+            cache_write_tokens: 185
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 185
+            cached_tokens: 5607
+          output_tokens: 124
+          output_tokens_details:
+            reasoning_tokens: 115
+          total_tokens: 11888
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:53:12.072837+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "36"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+        object: response
+        created_at: 1797882768
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:52:50.846586+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "45"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+        object: response
+        created_at: 1797882768
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:52:53.081003+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "55"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+        object: response
+        created_at: 1797882768
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:52:55.345064+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "46"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+        object: response
+        created_at: 1797882768
+        status: in_progress
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:52:57.557556+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44?stream=false
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "126"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+        object: response
+        created_at: 1797882768
+        status: completed
+        access_programs: null
+        background: true
+        billing:
+          payer: developer
+        completed_at: 1797882778
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output:
+        - id: ws_0f084e1ffb5c7348006b2983925adc87d29cae02af1e5e6f20
+          type: web_search_call
+          status: completed
+          action:
+            type: search
+            queries:
+            - >-
+              Quito current population 2026 Quito Ecuador population 2026 metro area World
+              Population Review Macrotrends Quito INEC 2026
+            query: >-
+              Quito current population 2026 Quito Ecuador population 2026 metro area World
+              Population Review Macrotrends Quito INEC 2026
+        - id: ws_0f084e1ffb5c7348006b298394fdd887d2853783d8bc6c74f0
+          type: web_search_call
+          status: completed
+          action:
+            type: search
+            queries:
+            - >-
+              site:ecuadorencifras.gob.ec "1.865.632" Quito 2026 urbano proyecciones
+              población INEC
+            - >-
+              INEC Ecuador estimaciones proyecciones población revisión 2024 urbano cantonal
+              2026 Quito 1865632
+            query: >-
+              site:ecuadorencifras.gob.ec "1.865.632" Quito 2026 urbano proyecciones
+              población INEC
+        - id: ci_0f084e1ffb5c7348006b2983984d0487d2b99ccd35048394bb
+          type: code_interpreter_call
+          status: completed
+          code: |
+            1865632 * 3
+          container_id: cntr_6b29839126288191b5e1cc57ecfd358403c1e03a90250856
+          outputs: null
+        - id: msg_0f084e1ffb5c7348006b29839a318487d28dd5c11cec6a600e
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: 5,596,896
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 2
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage:
+          input_tokens: 17683
+          input_tokens_details:
+            cache_write_tokens: 5607
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 5607
+            cached_tokens: 0
+          output_tokens: 152
+          output_tokens_details:
+            reasoning_tokens: 143
+          total_tokens: 17835
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:52:59.905757+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "472"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.2-sol
+        stream: false
+        background: true
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Search the web for the current population of Quito, then use the python tool to
+            multiply that population by 3. Think carefully about both steps. Answer with the
+            product only.
+        reasoning:
+          effort: high
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "485"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+        object: response
+        created_at: 1797882768
+        status: queued
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:52:48.593602+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1699"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.2-sol
+        stream: false
+        background: true
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: >-
+            Search the web for the current population of Quito, then use the python tool to
+            multiply that population by 3. Think carefully about both steps. Answer with the
+            product only.
+        - action:
+            type: search
+            queries:
+            - >-
+              Quito current population 2026 Quito Ecuador population 2026 metro area World
+              Population Review Macrotrends Quito INEC 2026
+            query: >-
+              Quito current population 2026 Quito Ecuador population 2026 metro area World
+              Population Review Macrotrends Quito INEC 2026
+          status: completed
+          type: web_search_call
+        - action:
+            type: search
+            queries:
+            - >-
+              site:ecuadorencifras.gob.ec "1.865.632" Quito 2026 urbano proyecciones
+              población INEC
+            - >-
+              INEC Ecuador estimaciones proyecciones población revisión 2024 urbano cantonal
+              2026 Quito 1865632
+            query: >-
+              site:ecuadorencifras.gob.ec "1.865.632" Quito 2026 urbano proyecciones
+              población INEC
+          status: completed
+          type: web_search_call
+        - name: code_execution
+          arguments: "{\"code\":\"1865632 * 3\\n\"}"
+          call_id: ci_0f084e1ffb5c7348006b2983984d0487d2b99ccd35048394bb
+          type: function_call
+        - type: function_call_output
+          call_id: ci_0f084e1ffb5c7348006b2983984d0487d2b99ccd35048394bb
+          output: "{\"status\":\"completed\"}"
+        - role: assistant
+          content: 5,596,896
+          phase: final_answer
+        - role: user
+          content: again
+        prompt_cache_options:
+          comparison_response_id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+        reasoning:
+          effort: high
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "488"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_091d36a851257564006b29839c101887d29c90eeaf185e1d65
+        object: response
+        created_at: 1797882780
+        status: queued
+        access_programs: null
+        background: true
+        completed_at: null
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6.2-sol
+        moderation: null
+        output: []
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0f084e1ffb5c7348006b298390130487d28925d43762050c44
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: auto
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: code_interpreter
+          container:
+            type: auto
+        - type: web_search
+          return_token_budget: default
+          search_content_types:
+          - text
+          search_context_size: medium
+          user_location:
+            type: approximate
+            city: null
+            country: US
+            region: null
+            timezone: null
+        top_logprobs: 0
+        top_p: 1.0
+        truncation: disabled
+        usage: null
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T19:53:00.583460+00:00

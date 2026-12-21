@@ -652,9 +652,15 @@ When the response comes back still pending (`'queued'` or `'in_progress'`), Pyda
 
 Because the request is queued server-side, the time to the first token is higher than for a synchronous request. While a background response is still pending, Pydantic AI polls for completion at a fixed interval.
 
-A background response that Pydantic AI polls for carries no encrypted reasoning (a streamed one does). If its reasoning has no summary either, Pydantic AI sends it back by its ID for 5 minutes after the response completed, because OpenAI requires that while it stores the response. OpenAI documents storing background responses for roughly 10 minutes unless `store=true` is set. After 5 minutes, the response goes back without item IDs and without that reasoning. File search, image generation, and MCP calls are left out then too, because Pydantic AI can only send them back by ID. The limit is the same with [`openai_store=True`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], because the message history doesn't record that setting.
+A background response that Pydantic AI polls for carries no encrypted reasoning (a streamed one does). If any of its reasoning has no summary either, Pydantic AI sends that reasoning back by its ID for 5 minutes after the response completed, because OpenAI requires that while it stores the response. OpenAI [documents](https://developers.openai.com/api/docs/guides/your-data) storing background responses for roughly 10 minutes unless `store=true` is set. After 5 minutes, the response goes back without item IDs and without that reasoning:
 
-Reasoning that has a summary always goes back by its ID, so resuming the conversation after OpenAI has dropped the response fails with a 404. To send every response without item IDs instead, set [`openai_send_reasoning_ids=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids].
+- Web search calls are still sent.
+- A code interpreter call is sent as a function call with its code and status, but not its output.
+- File search, image generation, and MCP calls are left out, because Pydantic AI can only send them back by ID.
+
+The limit is the same with [`openai_store=True`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], because the message history doesn't record that setting. All of this applies to OpenAI's own API, not to Azure.
+
+If all of a polled response's reasoning has a summary, the reasoning always goes back by its ID, so resuming the conversation after OpenAI has dropped the response fails with a 404. To send every response without item IDs instead, set [`openai_send_reasoning_ids=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids].
 
 To end the run instead of waiting, add [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse] to the agent's `output_type`: the run then ends with a `PendingModelResponse` as soon as the background response is queued (when streaming, the response streams until it's finished, unless the stream drops before then), and running the agent again with the run's message history checks on the same background response. See [Ending a run while it waits](../batch.md#ending-a-run-while-it-waits).
 
