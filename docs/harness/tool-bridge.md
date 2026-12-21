@@ -46,6 +46,8 @@ agent = Agent('{{ anthropic:large }}', capabilities=[ToolBridge()])
 
 A tool added, removed or changed mid-run changes what `tool_search` finds, not the tool definitions sent to the provider. A tool reached through the bridge is validated and run through the same path as a direct call, under the `tool_call` call's ID: argument validation, tool hooks, `ModelRetry` and usage limits apply to it as to any tool (approval works differently, see [What stays native](#what-stays-native)), and an unknown name or invalid arguments ask the model to retry. Both `tool_call` and the bridged tool count as tool calls, and `tool_calls_limit` is checked for both before the bridged tool runs. A bridged tool's retries are counted under its own name, as for a direct call, so its `ctx.retry` and `max_retries` see only its own failures; each one also spends a retry of `tool_call`. If any bridged tool is `sequential`, so is `tool_call`.
 
+The agent's tools leave the tools the model is sent without leaving the run, so while this capability is part of the agent, loaded or [deferred](../capabilities/on-demand.md), no tool is recorded as [no longer available](../tools-advanced.md#mid-run-tool-removals): a call to a tool that really left is refused as an unknown tool.
+
 ## Options
 
 - `tools` (default `'all'`): which tools to bridge, as a list of names, a metadata dict such as `{'bridge': True}` (matching the tools whose metadata contains those entries, for example tools tagged by `SetToolMetadata`; like a list of names, it survives spec serialization), or a `(ctx, tool_def) -> bool` callable, sync or async. The rest stay visible to the model as normal tools.

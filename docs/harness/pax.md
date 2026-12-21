@@ -143,7 +143,7 @@ A few keys to know:
 |---|---|
 | <kbd>Enter</kbd> | Send. While Pax works, <kbd>Enter</kbd> steers your message into the running turn at its next model request. |
 | <kbd>Alt</kbd>+<kbd>Enter</kbd> (<kbd>Option</kbd>+<kbd>Enter</kbd>; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> on [Windows](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#windows-terminal)) | Follow-up: while Pax works, queue your message as a separate turn after the current one. |
-| <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays, and queued messages run next, in order. |
+| <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the current turn. Your draft stays; queued messages run next with a hand-over line, and a stray <kbd>Esc</kbd> within 1.5s warns instead of cancelling them. |
 | <kbd>Up</kbd> | Edit a queued message. <kbd>Esc</kbd> stops editing; clear it to remove it. |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | Steer the oldest queued message into the running turn, keeping your draft. |
 | <kbd>Esc</kbd> <kbd>Esc</kbd> | Rewind to an earlier prompt ([see below](#rewind-a-conversation)). |
@@ -165,8 +165,11 @@ tool work and before the next feasible model request; older queued entries keep 
 Alt+Enter (the steer key) queues the message as a follow-up **after the turn** instead. If the run
 can no longer take steering, the message is queued after the turn and the footer says why;
 nothing is dropped and no menu opens. Commands and `!` lines keep their own routing.
-After an interrupted turn, consecutive plain queued prompts go into one turn as separate user
-parts, stopping at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation.
+After an interrupted turn, Pax announces `Interrupted. Sending N queued message(s)...` and sends
+consecutive plain queued prompts in one turn as separate user parts, stopping at a command,
+`!` line, `$MODEL`/`+EFFORT` override, held edit, or hook cancellation. A stray Esc within 1.5
+seconds of starting that queued turn warns (`Sending queued message(s). Press Esc again to cancel.`)
+instead of cancelling it, and any cancelled turn preserves its submitted prompts in history.
 F4 (configurable in `/input`) then `m` swaps the two keys' timing persistently. Held edits say
 **Editing - won't send while you edit it** and do not count as pending.
 See [Prompt area](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#prompt-area)
@@ -229,7 +232,7 @@ Turn on more when you need them, such as `planning` (a todo list the model keeps
 conversation), `memory` (notes the model keeps for later sessions in the
 same project), `github`, `linear`, `notion`, `slack`, `google_workspace`, `logfire_mcp`,
 `web_search` (keyless web search; your queries go to [Keenable](https://keenable.ai)),
-`browser` (a headless Chromium the model drives; it needs the `playwright` extra),
+`browser` (drives your installed Chrome or Chromium via Chrome DevTools Protocol),
 `macroscope` (local Macroscope code review with `/review`), `spend_limits`, which caps what
 a run or a conversation spends, `advisor`, which lets the model consult a second model you
 choose, and `pydantic_ai_docs` (Pydantic AI's docs on demand, from your checkout's `docs/` when

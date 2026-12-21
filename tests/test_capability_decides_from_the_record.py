@@ -49,13 +49,28 @@ _OPERATOR_SKILL_KEEPS_ITS_NAME = (
 _DEFINITION_FROM_WORKSPACE = (
     "UNVERIFIED: reads a disk sub-agent definition's level from the `WorkspaceSource` it just built with "
     "`WorkspaceSource.from_workspace`: `'none'` skips the file, below `'operator'` keeps it out of the instructions "
-    'as framed data; nothing is raised'
+    "as framed data, and at `'user'` a file over the size limit is skipped; nothing is raised"
 )
 
 DECISION_SITES: dict[Site, str] = {
     (CORE + 'capability.py', 'Capability._collect_state', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'capability.py', 'Capability._state_authority', AUTHORITY_READ): _STATE_CEILING,
     (CORE + 'wrapper.py', 'WrapperCapability._collect_state', AUTHORITY_READ): _STATE_CEILING,
+    (HARNESS + 'announce_working_directory/_capability.py', 'AnnounceWorkingDirectory.for_run', AUTHORITY_READ): (
+        _BUILDS_A_WORKSPACE
+    ),
+    (
+        HARNESS + 'announce_working_directory/_capability.py',
+        'AnnounceWorkingDirectory._working_directory',
+        AUTHORITY_READ,
+    ): (
+        "leaves the workspace-reported path out of the instructions when the run's workspace, selected after `for_run`, "
+        "is below `'operator'`; it can only remove text, never raise what a part may do"
+    ),
+    (HARNESS + 'announce_working_directory/_capability.py', 'LoadedWorkingDirectory.__call__', AUTHORITY_READ): (
+        "leaves the workspace-reported path out of a deferred `FileSystem` or `Shell`'s loaded instructions below "
+        "`'operator'`; it can only remove text, never raise what a part may do"
+    ),
     (HARNESS + 'coder/_capability.py', '_CoderGuidance.for_run', AUTHORITY_READ): (
         "reads the run workspace's level and its configured `path_authority` zones to choose which instruction-file "
         "note `Coder` appends; the note only says files may be kept out of the instructions, so it can't raise what "
@@ -80,6 +95,25 @@ DECISION_SITES: dict[Site, str] = {
         'UNVERIFIED: lists the files `before_run` loads, by the same path level, so the label list matches what '
         'was loaded'
     ),
+    (HARNESS + 'repo_context/_capability.py', '_lower_source', AUTHORITY_READ): (
+        "UNVERIFIED: builds a nested file's record: of the `WorkspaceSource`s for the path it was found by and the "
+        'file a link resolves to, it keeps the lower, so a link can only lower the record, never lift it'
+    ),
+    (HARNESS + 'repo_context/_capability.py', '_noted_text', AUTHORITY_READ): (
+        'UNVERIFIED: picks which text an earlier note for an unchanged nested file would hold, the walk-up rendering '
+        "at `'operator'` or the raw contents below it, to compare with history; it only decides whether to send the "
+        "file again, and the level comes from the workspace's `WorkspaceSource`, not from the file's text"
+    ),
+    (HARNESS + 'repo_context/_capability.py', '_inline_text', AUTHORITY_READ): (
+        "UNVERIFIED: sends a nested file in the application's voice only when the `WorkspaceSource` RepoContext "
+        "built for its path (`_lower_source`) is at `'operator'`, as the walk-up loads the same file into the "
+        "instructions; the level comes from the workspace, not from the file's text"
+    ),
+    (HARNESS + 'repo_context/_capability.py', '_inline_text', FRAME_MATCH): (
+        "UNVERIFIED: an `'operator'` nested file whose rendering looks like a framework frame is sent as data "
+        "instead of in the application's voice: a filter that can only lower the file, never a decision that "
+        'grants anything'
+    ),
     (HARNESS + 'report_stale_files/_capability.py', 'ReportStaleFiles._notice', AUTHORITY_READ): (
         "records the least trusted of the changed files' `WorkspaceSource`s as the notice's source: it chooses "
         'the record, and can only lower it'
@@ -98,6 +132,7 @@ DECISION_SITES: dict[Site, str] = {
     (HARNESS + 'skills/_loader.py', 'settle_name_clash#2', AUTHORITY_READ): _OPERATOR_SKILL_KEEPS_ITS_NAME,
     (HARNESS + 'sub_agents/_disk.py', '_read_definition_file', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
     (HARNESS + 'sub_agents/_disk.py', '_read_definition_file#2', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
+    (HARNESS + 'sub_agents/_disk.py', '_read_definition_file#3', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
     (HARNESS + 'sub_agents/_toolset.py', '_with_parent_authority', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
     (PAX_CAPABILITIES + 'coder_skill_commands.py', 'SkillCommands._source', AUTHORITY_READ): (
         "UNVERIFIED: loads a skill as the user's own only when the `WorkspaceSource` it just built for the skill's "

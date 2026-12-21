@@ -219,7 +219,9 @@ Ctrl+C during an agent run keeps the prompt and captured partial messages in
 conversation history for the next turn. Cancellation still reaches the running
 tools for cleanup; it does not undo completed side effects or retry the run.
 Retained failed turns and restored interrupted sessions are marked interrupted so
-core can close unanswered tool calls on the next prompt without replaying them.
+core can close unanswered tool calls on the next prompt without replaying them. A
+call the turn left running instead gets a result from Pax saying its outcome is
+unknown (or what its recorded tool effect says), so it never runs again.
 A prompt cancelled by `on_turn_start` never starts an agent run and is not retained.
 For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus
 each batched follow-up) and `on_turn_end` fires once with `TurnEnd.text` holding the
@@ -688,9 +690,12 @@ The editor remains active during agent turns. By default
 active run through the same native enqueue path described below, whatever is already
 queued; the steer key (Alt+Enter by default) queues it as a separate turn with its own
 `on_turn_start` and `on_turn_end` hooks instead. `input.busy_delivery=after-turn` swaps the two.
-After an interrupted turn, consecutive plain queued prompts go into one turn as separate
-user parts (stopping at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or
-`on_turn_start` cancellation).
+After an interrupted turn, Pax announces `Interrupted. Sending N queued message(s)...`
+and sends consecutive plain queued prompts in one turn as separate user parts (stopping
+at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or `on_turn_start`
+cancellation); a stray Esc within 1.5 seconds of starting that queued turn warns instead
+of cancelling it, and prompts cancelled before `Session.prompt` finishes are still
+persisted as interrupted history.
 The configured queue key (F4 by default) shows the saved delivery
 mode; `m` changes it, including when no input is queued. Current tool work finishes
 before the next feasible model request receives that input. It never answers
@@ -943,14 +948,12 @@ class MyPlugin(Plugin[MySettings]):
 
 `SavedKey` is a capability `auth` function. It looks the key up on every run and
 raises with `setup` when the key is missing, so a deleted key fails closed rather
-than falling back to something else. To let the user choose a key, call `prompt_api_key(prompt=..., label=...)`: it
-returns a `KeyReference` to a saved key, a masked new value for you to
-`save_key(name=..., value=...)`, or `None` when cancelled. Then call
-`self.host.save_settings(settings)` with the new reference. It saves your plugin's
-declaration as `plugins add` would, and `self.current_settings()` (or
-`self.host.settings(Model)`) returns the new
-values from then on. From a settings menu, `choose_key` (below) asks through the
-menu's `Dialogs` and saves the new value for you.
+than falling back to something else. To let the user choose a key, call
+`choose_key` (below): it returns a `KeyReference` to a saved key or to a new one
+it saved, or `None` when cancelled. Then call `self.host.save_settings(settings)`
+with the new reference. It saves your plugin's declaration as `plugins add`
+would, and `self.current_settings()` (or `self.host.settings(Model)`) returns the
+new values from then on. `prompt_api_key` is deprecated in its favour.
 
 ### Offer a settings menu: `def settings_menu(self)`
 
@@ -1081,7 +1084,7 @@ declared menu, as a command can, stays supported. Declare every menu with
 `settings_menu()`; an action can open further dialogs through the `Dialogs` it is given.
 
 Plugin settings are plaintext SQLite. Never save a token, API key, or client
-secret in them: keep it in `/keys` with `prompt_api_key` and `save_key`, save only
+secret in them: keep it in `/keys` with `choose_key` or `save_key`, save only
 its name as a `KeyReference`, and call `resolve_key` when connecting, so a key
 replaced in `/keys` applies and a deleted one fails closed. Name a new key with
 the conventional environment-style label (`GITHUB_TOKEN`, `ORDINAL_ACCESS_TOKEN`)
@@ -1092,9 +1095,11 @@ For a token row, `await choose_key(name=..., label=..., dialogs=...)` (from `pyd
 offers the saved `/keys` by name, or a masked input when no keys are saved. Pass
 the `Dialogs` your settings menu action receives, so it asks wherever the menu was
 opened. `check`, if given, raises `ValueError` for a picked or typed value the
-service would reject. It saves a new value under `name` only after confirming a
-replacement, and returns a `KeyReference` to persist in place of the secret, or
-`None` when the user backed out. The built-in `slack` plugin is a complete
+service would reject. It runs in a worker thread, so it must be a blocking,
+thread-safe callable, and it is abandoned if the user cancels. It saves a new
+value under `name` only after confirming a replacement, and returns a
+`KeyReference` to persist in place of the secret, or `None` when the user backed
+out. The built-in `slack` plugin is a complete
 example.
 
 When a plugin keeps its chosen key name in Pax's credential store rather than in
@@ -1112,7 +1117,8 @@ saved in plugin settings is protected from renames the same way:
 - `.save(ref)` saves a reference under the `/keys` lock.
 - `.clear()` forgets the slot reference without touching `/keys`.
 - `await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
-  optional `label` and `check`) and saves the picked reference.
+  optional `label` and `check`, which runs in a worker thread as there) and saves
+  the picked reference.
 - `.pick_action(*, label, chosen, unchanged=(), check=...)` returns a settings menu
   action that runs `.choose` and answers `[chosen(reference)]`, `unchanged` when the
   user backed out, or the error when the key was rejected or deleted meanwhile.

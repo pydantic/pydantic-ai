@@ -150,9 +150,18 @@ class _ToolLog(AbstractCapability[object]):
         return args
 
 
+def _prompt(messages: list[ModelMessage]) -> str:
+    """The task or prompt the run was started with, past what a workspace below `'operator'` states as data.
+
+    `AnnounceWorkingDirectory` states the working directory as framed data in the first request then, after the
+    prompt, with a `<system>` note about the frame.
+    """
+    return next(text for text in reversed(sent_texts(messages[:1])) if not text.lstrip().startswith('<'))
+
+
 def _finish_or_delegate(seen: dict[str, str], messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Record the guidance the run was given, and require it to be a static instruction."""
-    seen.setdefault(sent_texts(messages[:1])[-1], info.instructions or '')
+    seen.setdefault(_prompt(messages), info.instructions or '')
     guidance = next(
         part
         for part in info.model_request_parameters.instruction_parts or []
@@ -164,7 +173,7 @@ def _finish_or_delegate(seen: dict[str, str], messages: list[ModelMessage], info
 
 def _delegate_a_command(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """The parent run delegates, the delegate runs one command, and both then finish."""
-    prompt = sent_texts(messages[:1])[-1]
+    prompt = _prompt(messages)
     if len(messages) > 1:
         return ModelResponse(parts=[TextPart('done')])
     if prompt == 'Delegate it':
@@ -231,6 +240,8 @@ class TestCoder:
             # `Skills` looks for each of its project folders, `.agents/skills` and `.claude/skills`, as `for_run` starts,
             # unless the run was recorded before `Coder` bundled it.
             *[('coder__capability__workspace.call', 'stat')] * (0 if recorded_before_skills else 2),
+            # `RepoContext` asks whether nested files take their own authority, once, before its workspace calls.
+            ('patch', 'pydantic_ai_harness:repo_context_nested_file_authority'),
             # `RepoContext` checks where the working directory leads before trusting nested instruction files.
             ('coder__capability__workspace.call', 'realpath'),
             ('coder__capability__workspace.call', 'exists'),
@@ -642,7 +653,7 @@ class TestCoder:
         assert _DELEGATION_RULE not in '\n'.join(part.content for part in parts)
         assert 'delegation' not in {part.name for part in parts}
         # No model-specific block is registered; the one dynamic part is `AnnounceWorkingDirectory`'s line.
-        assert [part.content for part in parts if part.dynamic] == [f'The working directory is `{tmp_path.resolve()}`.']
+        assert [part.content for part in parts if part.dynamic] == [f'The working directory is "{tmp_path.resolve()}".']
 
     @pytest.mark.parametrize('autonomy', ['high', 'max'])
     @pytest.mark.parametrize('flag', [None, *_MAX_GUIDANCE_FLAGS])
@@ -672,7 +683,7 @@ class TestCoder:
             # Below `'max'` the blocks aren't registered, so `Coder`'s instructions stay all static. The one
             # dynamic part is `AnnounceWorkingDirectory`'s line, which asks the workspace.
             assert [part.content for part in parts if part.dynamic] == [
-                f'The working directory is `{tmp_path.resolve()}`.'
+                f'The working directory is "{tmp_path.resolve()}".'
             ]
         guidance = next(part.content for part in parts if 'software engineering agent' in part.content)
         assert (_MISREAD_MAX_TEXT in guidance) is is_max
@@ -687,7 +698,7 @@ class TestCoder:
         assert model.last_model_request_parameters is not None
         contents = [part.content for part in model.last_model_request_parameters.instruction_parts or []]
         # `AnnounceWorkingDirectory`'s line names the run's own directory, so it's checked on its own.
-        contents.remove(f'The working directory is `{tmp_path.resolve()}`.')
+        contents.remove(f'The working directory is "{tmp_path.resolve()}".')
         assert contents == snapshot(
             [
                 """\
@@ -836,7 +847,7 @@ Available sub-agents:
         assert model.last_model_request_parameters is not None
         parts = model.last_model_request_parameters.instruction_parts or []
         notes = [part.content for part in parts if 'working directory is' in part.content]
-        assert notes == [f'The working directory is `{tmp_path.resolve()}`.']
+        assert notes == [f'The working directory is "{tmp_path.resolve()}".']
 
     @pytest.mark.parametrize(
         ('config', 'loaded', 'nested'),
@@ -963,6 +974,7 @@ Available sub-agents:
         agent = Agent(FunctionModel(stream_function=stream), capabilities=[Coder()])
         result = await agent.run('Delegate it', workspace=workspace)
         assert result.output == 'done'
+        assert set(seen) == {'Delegate it', 'Run it'}
         for prompt in ('Delegate it', 'Run it'):
             assert _NOT_LOADED in seen[prompt]
 
@@ -1030,15 +1042,18 @@ Available sub-agents:
         assert "if any, are already in your context; don't search for them." in text
         assert 'loaded as instructions' not in text
 
-    async def test_a_change_of_authority_between_runs_appends_the_note_instead_of_rewriting_the_instructions(
-        self, tmp_path: Path
-    ) -> None:
+    @pytest.mark.moves_cache_prefix(
+        reason='the working directory moves between the instructions and the conversation when the authority crosses '
+        "`'operator'`, restating the instructions (#18719)"
+    )
+    async def test_a_change_of_authority_between_runs_appends_the_note(self, tmp_path: Path) -> None:
         """One conversation, stored as JSON between runs, at `'operator'`, then `'user'` (as after Pax's `/trust` is
         withdrawn), then `'operator'` with a `'none'` zone (as `pin_accepted_files` adds), then plain `'operator'`.
 
-        The instructions are stated once, and each change of the note is appended to the history: the note, the
-        qualified note, and then its withdrawal. The first run's instructions are the guidance as `Coder` sent it
-        before the note existed, with nothing added.
+        The working directory `Shell` and `FileSystem` announce moves between the instructions and the conversation
+        when the authority crosses `'operator'`, so those runs state the instructions again, with the note they call
+        for (#18719). The note's withdrawal, at plain `'operator'` after the zone, is appended. The first run's
+        instructions are the guidance as `Coder` sent it before the note existed, with nothing added.
         """
         backend = LocalWorkspaceBackend(tmp_path)
         workspaces: list[Workspace] = [
@@ -1055,26 +1070,33 @@ Available sub-agents:
             )
             stored = ModelMessagesTypeAdapter.dump_json(result.all_messages())
         messages = ModelMessagesTypeAdapter.validate_json(stored)
-        assert len(_instruction_records(messages, InstructionBaselinePart)) == 1
+        assert [
+            [
+                part.content
+                for part in baseline.instructions
+                if isinstance(part, InstructionPart) and part.name == 'instruction_files'
+            ]
+            for baseline in _instruction_records(messages, InstructionBaselinePart)
+            if isinstance(baseline, InstructionBaselinePart)
+        ] == [
+            # An append-mode block is recorded in full, empty when there's no note yet.
+            [''],
+            [
+                "At this workspace's authority, instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's, "
+                "aren't loaded as instructions, so they aren't in your context as instructions, "
+                'whatever the guidance above says.'
+            ],
+            [
+                'Per-path authority in this workspace can keep instruction files (AGENTS.md, CLAUDE.md), including a '
+                "subdirectory's, from being loaded as instructions; only those that were loaded are in your context "
+                'as instructions.'
+            ],
+        ]
         assert [
             (str(part.id), part.content)
             for part in _instruction_records(messages, InstructionDeltaPart)
             if isinstance(part, InstructionDeltaPart) and str(part.id).startswith('capability:coder_instructions')
-        ] == [
-            (
-                'capability:coder_instructions:instruction_files',
-                "At this workspace's authority, instruction files (AGENTS.md, CLAUDE.md), including a subdirectory's, "
-                "aren't loaded as instructions, so they aren't in your context as instructions, "
-                'whatever the guidance above says.',
-            ),
-            (
-                'capability:coder_instructions:instruction_files',
-                'Per-path authority in this workspace can keep instruction files (AGENTS.md, CLAUDE.md), including a '
-                "subdirectory's, from being loaded as instructions; only those that were loaded are in your context "
-                'as instructions.',
-            ),
-            ('capability:coder_instructions:instruction_files', None),
-        ]
+        ] == [('capability:coder_instructions:instruction_files', None)]
         guidance, _ = coder_instructions(autonomy='high', repo_context=RepoContext(walk_up='repo_root'))
         first = messages[0]
         assert isinstance(first, ModelRequest)

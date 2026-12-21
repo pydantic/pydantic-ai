@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import weakref
+from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
@@ -55,6 +56,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
     Authority,
     BinaryContent,
     CompactionReason,
@@ -64,6 +66,8 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     TextPart,
+    ToolCallPart,
+    ToolReturnPart,
     UserContent,
     UserPromptPart,
 )
@@ -73,7 +77,13 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, WorkspaceBackend, WorkspaceRef
+from pydantic_ai.workspaces import (
+    LocalWorkspaceBackend,
+    WindowsWorkspaceBackend,
+    WorkspaceBackend,
+    WorkspaceRef,
+    host_realpath,
+)
 from pydantic_ai.workspaces._authority_paths import authority_layer
 from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
@@ -140,6 +150,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
 )
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -1086,14 +1097,17 @@ def global_files_authority(
 
 
 def _readings(path: Path) -> list[Path]:
-    """`path` in every way it can be read: as written, with `..` collapsed, and where its links lead."""
-    # The workspace collapses `..` before following links, while `resolve` follows them first: keep both readings.
+    """`path` in every way it can be read: as written, with `..` collapsed, and where its links lead.
+
+    A Windows link to a network share is not followed past its target, as in `_resolved`.
+    """
+    # The workspace collapses `..` before following links, while resolving follows them first: keep both readings.
     normalized = Path(os.path.normpath(path))
     readings = [path, normalized]
     for reading in (path, normalized):
-        # Before Python 3.13, resolving a symlink loop raises; a path that cannot be resolved counts as written.
-        with suppress(OSError, RuntimeError):
-            readings.append(reading.resolve())
+        # A path that cannot be resolved, as past too many links, counts as written.
+        with suppress(OSError):
+            readings.append(Path(host_realpath(reading)))
     return readings
 
 
@@ -1146,10 +1160,10 @@ def _submodule_paths(working_dir: Path) -> list[str]:
 
 
 def _resolved(path: Path) -> Path | None:
-    """`path` resolved; `None` when it cannot be, as for a symlink loop before Python 3.13."""
+    """`path` resolved without following Windows symlinks to network shares; `None` when it cannot be."""
     resolved = None
-    with suppress(OSError, RuntimeError):
-        resolved = path.resolve()
+    with suppress(OSError):
+        resolved = Path(host_realpath(path))
     return resolved
 
 
@@ -1402,6 +1416,21 @@ def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -
     return capped
 
 
+def _cancelled_messages(
+    messages: list[ModelMessage],
+    *,
+    previous: Sequence[ModelMessage],
+    submitted: Sequence[ModelMessage],
+    run_id: str,
+) -> list[ModelMessage]:
+    """Keep `submitted` when cancellation lands before any message for `run_id` reached `messages`."""
+    if not messages:
+        return [*previous, *submitted]
+    if submitted and not any(message.run_id == run_id for message in messages):
+        return [*messages, *submitted]
+    return messages
+
+
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """`messages` with the last one marked interrupted, so core closes unanswered calls without replaying them."""
     marked = list(messages)
@@ -1410,6 +1439,109 @@ def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
         if not isinstance(last, ModelResponse) or last.state != 'suspended':
             marked[-1] = replace(last, state='interrupted')
     return marked
+
+
+UNKNOWN_OUTCOME_TOOL_RETURN = (
+    'The outcome of this tool call is unknown: the turn failed or was cancelled while it was running, before its '
+    'result was recorded. It was not run again. Check its effects before calling it again.'
+)
+"""What the model is told about a call a stopped turn left running, when no tool effect recorded how it ended."""
+
+
+def _stopped_call_result(effect: ToolEffectRecord | None) -> tuple[str, Literal['interrupted', 'failed']]:
+    """What the model is told about a call a stopped turn left running, and the result's outcome, given its effect."""
+    match effect.status if effect else None:
+        case 'completed':
+            return (
+                'This tool call completed, but the turn stopped before its result was recorded. It was not run again.',
+                'interrupted',
+            )
+        case 'failed':
+            return (
+                'This tool call failed, and the turn stopped before its error was recorded. It was not run again.',
+                'failed',
+            )
+        case _:
+            return UNKNOWN_OUTCOME_TOOL_RETURN, 'interrupted'
+
+
+def stopped_tool_calls(messages: Sequence[ModelMessage], *, response_ran: bool) -> list[ToolCallPart]:
+    """The last response's unanswered calls, when the end of `messages` says they may have started running.
+
+    Core ends a run that stopped while running a response's tools with an `'interrupted'` request holding the results
+    that came in. A history that ends on the response itself may have run them too when `response_ran`: a step store
+    saves the response before its tools run, so a turn that crashed after that ends there.
+    """
+    tail: list[ModelRequest] = []
+    for response in reversed(messages):
+        if not isinstance(response, ModelResponse):
+            tail.insert(0, response)
+            continue
+        if not (tail[-1].state == 'interrupted' if tail else response_ran):
+            return []
+        return _unanswered_calls(response, tail)
+    return []
+
+
+def _unanswered_calls(response: ModelResponse, requests: Sequence[ModelRequest]) -> list[ToolCallPart]:
+    """`response`'s calls that none of `requests` answered; a result answers one call of its tool and ID."""
+    answered = Counter(
+        (part.tool_name, part.tool_call_id)
+        for request in requests
+        for part in request.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    unanswered: list[ToolCallPart] = []
+    for call in response.tool_calls:
+        key = (call.tool_name, call.tool_call_id)
+        if answered[key]:
+            answered[key] -= 1
+        else:
+            unanswered.append(call)
+    return unanswered
+
+
+def close_stopped_tool_calls(
+    messages: Sequence[ModelMessage], calls: Sequence[ToolCallPart], effects: Mapping[str, ToolEffectRecord]
+) -> list[ModelMessage]:
+    """`messages` with a result for each of `calls`, so no later run executes them again.
+
+    The result says how the call ended when its tool effect in `effects` recorded that, and that its outcome is
+    unknown otherwise.
+    """
+    if not calls:
+        return list(messages)
+    returns: list[ModelRequestPart] = []
+    for call in calls:
+        content, outcome = _stopped_call_result(effects.get(call.tool_call_id))
+        returns.append(
+            ToolReturnPart(
+                tool_name=call.tool_name,
+                content=content,
+                tool_call_id=call.tool_call_id,
+                tool_kind=call.tool_kind,
+                ui_visibility=call.ui_visibility,
+                metadata={SYNTHESIZED_TOOL_RETURN_METADATA_KEY: True},
+                outcome=outcome,
+            )
+        )
+    last = messages[-1]
+    if isinstance(last, ModelRequest):
+        return [*messages[:-1], replace(last, parts=[*last.parts, *returns])]
+    return [*messages, ModelRequest(parts=returns, state='interrupted')]
+
+
+def unknown_outcome_notice(tool_names: Sequence[str]) -> str:
+    """Tell the user which tool calls a stopped turn left with an unknown outcome, and that none runs again.
+
+    A tool with several such calls is named once, with their count. The model named the tools, so their control
+    characters are made inert before the notice reaches a terminal.
+    """
+    names = ', '.join(
+        terminal_text(name, keep='') + (f' ({count} calls)' if count > 1 else '')
+        for name, count in Counter(tool_names).items()
+    )
+    return f'Outcome unknown, not run again: {names}. Check their effects before continuing.'
 
 
 def fork_summary(source: ConversationSummary) -> ConversationSummary:
@@ -1725,6 +1857,10 @@ class Session(Generic[DepsT, OutputT]):
         """Whether `on_unread_steering` reported the last turn's unread steering, so `close()` doesn't list it again."""
         self.unread_steering: list[str] = []
         """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
+        self.unknown_outcome_calls: tuple[str, ...] = ()
+        """The tools whose calls the last turn left running when it failed or was cancelled, with no recorded outcome.
+
+        Their calls got a result saying so, and never run again."""
         self._monty_notes: list[tuple[str, MontyCellPart]] = []
         """Cells the user ran in Monty since the last prompt, with the conversation they ran in."""
         self.typed_prompt: str | Sequence[UserContent] | None = None
@@ -2335,12 +2471,41 @@ class Session(Generic[DepsT, OutputT]):
             if snapshot is not None:
                 messages = snapshot.messages
         if summary.outcome in ('running', 'failed', 'cancelled'):
-            return (
-                interrupted_history(messages),
-                ' Interrupted session: inspect external effects before continuing. No tools were replayed.',
-                None,
+            # A crashed turn's snapshot can end on a response whose calls were already running.
+            messages, unknown = await self._close_stopped_calls(
+                messages, run_id=summary.run_id, response_ran=summary.outcome == 'running'
             )
+            notice = ' Interrupted session: inspect external effects before continuing. No tools were replayed.'
+            if unknown:
+                notice += f' {unknown_outcome_notice(unknown)}'
+            return interrupted_history(messages), notice, None
         return messages, '', None
+
+    async def _close_stopped_calls(
+        self, messages: Sequence[ModelMessage], *, run_id: str | None, response_ran: bool
+    ) -> tuple[list[ModelMessage], tuple[str, ...]]:
+        """`messages` with the calls a stopped turn may have left running closed, and the tools of the unknown ones.
+
+        A call's tool effect, recorded under `run_id` when the session saves steps, says how it ended where it
+        recorded that; a store that can't be read leaves every such call unknown.
+        """
+        calls = stopped_tool_calls(messages, response_ran=response_ran)
+        effects: dict[str, ToolEffectRecord] = {}
+        if calls and run_id is not None and self.step_store is not None:
+            try:
+                for call in calls:
+                    effect = await self.step_store.get_tool_effect(run_id=run_id, tool_call_id=call.tool_call_id)
+                    if effect is not None:
+                        effects[call.tool_call_id] = effect
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning("Could not read the stopped turn's tool effects: %s", exc)
+                effects = {}
+        unknown = tuple(
+            call.tool_name
+            for call in calls
+            if (effect := effects.get(call.tool_call_id)) is None or effect.status == 'started'
+        )
+        return close_stopped_tool_calls(messages, calls, effects), unknown
 
     def check_workspace(self, workspace: str) -> None:
         """Refuse a conversation from another directory unless the `/resume` browser confirmed it."""
@@ -3088,6 +3253,7 @@ class Session(Generic[DepsT, OutputT]):
             )
             self._delivered_steering = 0
             self._accepting_steering = True
+            self.unknown_outcome_calls = ()
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
                     effective_text,
@@ -3143,6 +3309,10 @@ class Session(Generic[DepsT, OutputT]):
                     pending=pending,
                     deferred_results=deferred_results,
                 )
+            except get_cancelled_exc_class() as cancelled:
+                self._checkpoint.requests = pending
+                await self._save_cancelled_turn(cancelled, [*previous, *submitted], run_id=run_id)
+                raise
             except Exception:
                 # Ownership stays with the caller until `_begin_turn` succeeds: a strict-delete lock
                 # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
@@ -3185,9 +3355,8 @@ class Session(Generic[DepsT, OutputT]):
                     await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
-                    # Core captures partial responses and tool results during cleanup.
-                    # If cancellation precedes graph startup, retain at least the prompt.
-                    await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted])
+                    captured = _cancelled_messages(messages, previous=previous, submitted=submitted, run_id=run_id)
+                    await self._save_cancelled_turn(cancelled, captured, run_id=run_id)
                     raise
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id)
@@ -3200,13 +3369,28 @@ class Session(Generic[DepsT, OutputT]):
                 self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
             )
 
-    async def _save_cancelled_turn(self, cancelled: BaseException, messages: list[ModelMessage]) -> None:
+    async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
+        """Record prompts popped for a turn cancelled before `prompt()` ran its own save."""
+        parts: list[ModelRequestPart] = [UserPromptPart(_prompt_content(text, images)) for text, images in prompts]
+        self._messages = [*self._messages, ModelRequest(parts=parts, state='interrupted')]
+        try:
+            with move_on_after(5, shield=True):
+                await self._save_turn(outcome='cancelled')
+        except Exception as exc:  # noqa: BLE001 -- a failed save keeps the prompts in memory; the next save writes them.
+            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+
+    async def _save_cancelled_turn(
+        self, cancelled: BaseException, messages: list[ModelMessage], *, run_id: str
+    ) -> None:
         """Save a cancelled turn as `cancelled`, noting on `cancelled` a save failure instead of raising it."""
         self._close_steering()
         self._messages = messages
         self._mark_interrupted()
         try:
             with move_on_after(5, shield=True):
+                self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
+                    self._messages, run_id=run_id, response_ran=False
+                )
                 await self._save_turn(outcome='cancelled')
         except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
             cancelled.add_note(f'Could not save cancelled turn: {exc}')
@@ -3225,6 +3409,10 @@ class Session(Generic[DepsT, OutputT]):
         ):
             self._messages = messages or self._messages
             self._mark_interrupted()
+            # A call the turn left running may have had its effect: it gets a result saying so, never a second run.
+            self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
+                self._messages, run_id=run_id, response_ran=False
+            )
         if self.conversations is not None:
             await self._save_turn(outcome='failed')
 

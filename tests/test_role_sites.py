@@ -102,7 +102,7 @@ ROLE_SITES: dict[Site, str] = {
         '`model_request_parameters.instruction_parts`, the same prefix the request already sends, which holds only '
         "'operator' instructions, since a capability's instructions below 'operator' go into history as framed data"
     ),
-    (CORE + 'models/__init__.py', '_tool_change_announcements', SYSTEM_PART): (
+    (CORE + 'models/__init__.py', '_tool_change_announcement', SYSTEM_PART): (
         "the framework's fixed announcement of removed tools: only names matching `[A-Za-z0-9_-]{1,64}` (#15747) are "
         'stated, so no toolset- or server-chosen text beyond an identifier reaches system voice'
     ),
@@ -365,6 +365,13 @@ ROLE_SITES: dict[Site, str] = {
     (HARNESS + 'compaction/_summarizing_compaction.py', '_capability_part_element', ROLE_LITERAL): (
         'labels only a capability part with `effective_authority(part) == \'operator\'` as `role="system"` in the '
         'summarizer transcript; below it the transcript uses a `<harness_data>` element'
+    ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint', SYSTEM_PART): (
+        "builds a fixed `'probe'` message only to fingerprint how the search index derives its keys; it is never sent"
+    ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#2', SYSTEM_PART): (
+        'builds a fixed probe of a compaction summary only to fingerprint how the search index derives its keys; it '
+        'is never sent'
     ),
     (HARNESS + 'tool_output_limits/_payload.py', 'measure', SYSTEM_PART): (
         'builds a throwaway request only to estimate tokens of `text`; it is never sent'
