@@ -103,6 +103,34 @@ _STOP_SEQUENCES_ADAPTER = TypeAdapter(list[str])
 _EXTENSIONS_ADAPTER = TypeAdapter(dict[str, dict[str, Any]])
 
 
+def _unwrap_return_schema(output_schema: dict[str, Any]) -> dict[str, Any]:
+    """Align `return_schema` with what `_map_mcp_call_tool_result` returns.
+
+    MCP servers wrap a non-object return value as `{"result": X}` in the tool's
+    `outputSchema`, and the call path unwraps a single-key `{"result": X}` object back to
+    `X`. The schema must do the same so `ToolDefinition.return_schema` describes the value
+    the model actually gets.
+
+    A schema only counts as wrapped when it is a single-property object whose only required
+    key is `result`, so an object return that happens to have extra optional properties is
+    left alone.
+    """
+    properties = output_schema.get('properties')
+    if (
+        output_schema.get('type') == 'object'
+        and isinstance(properties, dict)
+        and list(properties) == ['result']
+        and output_schema.get('required') == ['result']
+    ):
+        unwrapped = dict(properties['result'])
+        # Keep shared definitions the inner schema refers to via `$ref`.
+        for key in ('$defs', 'definitions'):
+            if key in output_schema and key not in unwrapped:
+                unwrapped[key] = output_schema[key]
+        return unwrapped
+    return output_schema
+
+
 class _ToolTask(Protocol):
     async def result(self) -> CallToolResult: ...
 
@@ -1543,7 +1571,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                         'task': not _MCP_SDK_V2
                         and (task_support == 'required' or (task_support == 'optional' and self.prefer_tasks)),
                     },
-                    return_schema=output_schema or None,
+                    return_schema=_unwrap_return_schema(output_schema) if output_schema else None,
                     include_return_schema=self.include_return_schema,
                 ),
                 ctx=ctx,
