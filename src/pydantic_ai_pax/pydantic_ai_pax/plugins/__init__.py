@@ -58,7 +58,7 @@ from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key  # pyright: ignore[reportDeprecated]
     from pydantic_ai_pax.mcp.tokens import OAuthSignIn
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
     from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key

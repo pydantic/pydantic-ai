@@ -123,8 +123,10 @@ the labelling jobs and `PR Review Checks` skip it. After each Dependabot push, a
 and reapplies `trusted:ci-run`. Until then the head has no `PR Review Checks` status.
 
 The review and report labels check their own sender instead. `douwebot`,
-`douwebot:review-agent-config`, `trigger:docs-preview` and `trigger:ci-duration-report` each require
-the sender's `write` or `admin` permission. The triage role, below write, can apply labels.
+`douwebot:review-agent-config`, `trigger:docs-preview`, `trigger:ci-duration-report` and
+`trigger:latest-versions` each require the sender's `write` or `admin` permission. The triage role,
+below write, can apply labels. `latest-versions-canary-pr.yml` handles `trigger:latest-versions` with
+`contents: read` only, so it leaves the label on the PR.
 
 ## A douwebot review of a PR that changes `bots.yml` uses that PR's `bots.yml`
 
@@ -912,8 +914,8 @@ The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and o
 it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-integration` and
 `harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
 that `latest-versions-canary-tag.yml` runs on tags. Those two reusable workflows read it wherever
-they run, so it also moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
-`latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
+they run, so it also moves the build that `pax-bleeding.yml` publishes, the scheduled canary of
+`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. A fork or other copy sets it when GitHub's standard runners
 are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
 job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
 `all-extras` uv cache (see below), and `ubuntu-latest` for the rest.

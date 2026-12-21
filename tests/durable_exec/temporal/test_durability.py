@@ -1426,7 +1426,7 @@ class WrapperRelayDurableAgentWorkflow:
 async def test_durability_wrapper_relays_lowered_instructions_only_in_patched_histories(
     client: Client, monkeypatch: pytest.MonkeyPatch, record_patched: bool
 ):
-    """A history recorded before a wrapper relayed a wrapped container's lowered blocks replays without them.
+    """A history recorded before a wrapper relayed a wrapped container's lowered instructions replays without them.
 
     Relaying them asks the MCP server for its instructions in an activity, which that history doesn't have. A new run
     relays them, and its history replays too. Not a VCR test: a FunctionModel isolates Temporal markers and activities.
@@ -1460,7 +1460,11 @@ async def test_durability_wrapper_relays_lowered_instructions_only_in_patched_hi
         assert any('Be a helpful assistant.' in content for _, content in statements)
         assert get_instructions == ['agent__durability_wrapper_relay_agent__mcp_server__relay_mcp__get_instructions']
     else:
-        assert statements == []
+        # Lowered with the container, the MCP server's tools are offered through a gate tool, and their catalog is
+        # stated in the container's block. It's built from the tool list the history already has an activity for.
+        assert [(part_id, json.loads(content)['toolset']) for part_id, content in statements] == [
+            ('capability:relay_child', 'relay_child')
+        ]
         assert get_instructions == []
 
     replay = await Replayer(
