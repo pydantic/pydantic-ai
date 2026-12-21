@@ -1677,7 +1677,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         owner = self._owner()
         record = self._visible(ctx, owner, task_id)
-        error = record.output if record.status != 'running' and record.outcome != 'ok' and record.output else None
+        error = record.output if record.status != 'running' and record.outcome == 'failed' and record.output else None
         return _snapshot_text(owner.snapshot(record.id), background=record.background, error=error)
 
     async def message_task(self, ctx: RunContext[AgentDepsT], task_id: str, message: str) -> object:
@@ -2275,7 +2275,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """Return a child's soft model error to the parent, or raise it as a retry, per `on_model_error`."""
         error_summary: str | None = None
         if isinstance(exc, ContentFilterError):
-            failure, error_summary = format_classified_error(exc)
+            formatted, error_summary = format_classified_error(exc)
+            failure = f'Sub-agent {agent_name!r} failed: {formatted}'
         else:
             failure = f'Sub-agent {agent_name!r} failed: {exc}'
         if sub_agent.on_model_error == 'return':

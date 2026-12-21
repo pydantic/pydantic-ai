@@ -1080,6 +1080,23 @@ class TestSubAgentsTaskControl:
         assert result.output.endswith('s. Its result went to the call that started it.')
         assert 'child output' not in result.output
 
+    async def test_check_task_shows_no_partial_output_for_a_timed_out_task(self) -> None:
+        gate = Gate()
+        halfway = ModelResponse(parts=[TextPart('half done'), ToolCallPart('pause', {})])
+        slow = Agent(scripted(halfway, text('late')), tools=[gate.pause], name='slow')
+
+        def check(messages: list[ModelMessage]) -> ModelResponse:
+            return call('check_task', task_id=task_id_in(tool_returns(messages)[-1]))
+
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='slow', task='Wait.'), check, echo_last_return),
+            capabilities=[controlled(SubAgent(slow, timeout=0.01, keep_partial_output=True))],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert 'finished (timeout)' in result.output
+        assert 'half done' not in result.output
+
     async def test_check_task_on_a_task_with_no_response_yet(self) -> None:
         started, opened = anyio.Event(), anyio.Event()
 
