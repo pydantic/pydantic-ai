@@ -210,7 +210,7 @@ async def test_carried_thinking_accepted_with_thinking_enabled(
 # A `tool_search` call whose result opens the next response
 # (https://github.com/pydantic/pydantic-ai/issues/13239): the API stopped for `get_time` before the search result,
 # and the response with the result also carries reasoning. The result goes out as an assistant turn of its own,
-# ahead of the carried reasoning, so nothing sits between the `server_tool_use` and its result.
+# ahead of the carried reasoning, so no user turn with text sits between the `server_tool_use` and its result.
 _LATE_TOOL_SEARCH_RESULT_HISTORY: list[ModelMessage] = [
     ModelRequest(parts=[UserPromptPart(content='Find the weather tool, and also call get_time.')]),
     ModelResponse(
@@ -313,8 +313,8 @@ async def test_carried_thinking_accepted_after_late_tool_search_result(
 
 # The same late result after text in its response
 # (https://github.com/pydantic/pydantic-ai/issues/16040): the text and the result go out as an
-# assistant turn ahead of the carried reasoning, so nothing sits between the `server_tool_use`
-# and its result.
+# assistant turn ahead of the carried reasoning, so no user turn with text sits between
+# the `server_tool_use` and its result.
 _LATE_TOOL_SEARCH_RESULT_AFTER_TEXT_HISTORY: list[ModelMessage] = [
     ModelRequest(parts=[UserPromptPart(content='Find the weather tool, and also call get_time.')]),
     ModelResponse(

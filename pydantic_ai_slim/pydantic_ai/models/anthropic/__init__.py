@@ -3788,8 +3788,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 # rejects the request (https://github.com/pydantic/pydantic-ai/issues/13239,
                 # https://github.com/pydantic/pydantic-ai/issues/16040). Send everything up to
                 # and including the last such result as its own assistant turn ahead of the
-                # carried-thinking user turn, so the call and its result stay adjacent and the
-                # thinking is still sent. The rest of the content follows as today.
+                # carried-thinking user turn, so no user turn with text sits between the call
+                # and its result and the thinking is still sent. The rest follows as today.
                 anthropic_messages.insert(
                     insert_at, {'role': 'assistant', 'content': assistant_content_params[:late_results]}
                 )
