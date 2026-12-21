@@ -3465,6 +3465,59 @@ class TestTaskControlEdges:
             started = await owner.publish(record, TaskStartedEvent(task_id=task_id, agent_name='worker'), observe=False)
             assert started.capability_id is None
 
+    async def test_a_question_a_failed_run_saved_in_its_request_is_not_asked_again(self) -> None:
+        """A question a run took into its request, then ended without acknowledging, isn't asked again (#19163).
+
+        A run that continues from the failed run's messages holds the question already, so it doesn't get it twice.
+        """
+        owner = SavingTasks()
+        async with owner.opened():
+
+            async def run(record: DelegationTask) -> str:
+                return await owner.ask(record.id, question_id='q1', question='Which?')
+
+            receipt = await owner.delegate(
+                agent_name='worker',
+                prompt='p',
+                conversation_id='root',
+                model=None,
+                background=True,
+                resume=None,
+                run=run,
+            )
+            task_id = task_id_in(receipt)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await owner.asking.wait()
+            parts: list[TaskOutputPart | TaskQuestionPart] = []
+
+            def enqueue(part: TaskOutputPart | TaskQuestionPart) -> str:
+                parts.append(part)
+                return f'e{len(parts)}'
+
+            # A run takes the question, then ends before acknowledging it.
+            with owner.receiving(conversation_id='root', parent_id=None, enqueue=enqueue):
+                pass
+            (asked,) = parts
+            assert isinstance(asked, TaskQuestionPart)
+
+            # Another question of the task, or a question of a task this owner doesn't know, isn't this one.
+            await owner.held_in_history(
+                [ModelRequest(parts=[replace(asked, question_id='other'), replace(asked, task_id='unknown')])]
+            )
+            with owner.receiving(conversation_id='root', parent_id=None, enqueue=enqueue):
+                pass
+            assert len(parts) == 2
+
+            await owner.held_in_history([ModelRequest(parts=[asked])])
+            with owner.receiving(conversation_id='root', parent_id=None, enqueue=enqueue):
+                pass
+            assert len(parts) == 2
+
+            assert owner.answer(task_id, question_id='q1', answer='yes')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await owner.settled.wait()
+            assert owner.records[task_id].output == 'yes'
+
     async def test_a_queued_question_gets_no_answer_once_the_task_is_asked_to_stop(self) -> None:
         asker = Agent(
             scripted(
