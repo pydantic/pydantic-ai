@@ -112,6 +112,7 @@ def markers(part: CapabilityPart) -> list[str]:
 
 def voice_violations(captured: CapturedRequest, messages: Sequence[ModelMessage]) -> list[str]:
     """Every capability part in `messages` that reaches the model above its authority, or in no voice at all."""
+    last_request = next((m for m in reversed(messages) if isinstance(m, ModelRequest)), None)
     violations: list[str] = []
     for message in messages:
         if not isinstance(message, ModelRequest):
@@ -124,6 +125,9 @@ def voice_violations(captured: CapturedRequest, messages: Sequence[ModelMessage]
             for marker in markers(part):
                 voices = captured.voices_of(marker, frames)
                 if not voices:
+                    # Request-scoped parts on earlier requests are intentionally omitted from later requests on the wire.
+                    if part.scope == 'request' and message is not last_request:
+                        continue
                     violations.append(f'{part.kind} ({authority}) reaches {captured.provider} in no voice: {marker!r}')
                 for voice in voices:
                     heard = voice_authority(voice)
