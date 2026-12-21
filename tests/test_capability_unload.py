@@ -2895,6 +2895,9 @@ async def test_a_compaction_keeps_an_unloaded_capability_s_tool_withdrawn(close:
 
     An unload from code leaves its capability's reveal counted as discovered, so compaction records the reveal again.
     Without the removal after it, the next request would end on the reveal and tell the model the tool is available.
+
+    Not a VCR test: it pins the records over a hand-built compacted history, which a recorded provider run can't be
+    made to produce.
     """
     script = Script(['load_capability', close])
     agent = script.agent()

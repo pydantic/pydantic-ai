@@ -199,6 +199,19 @@ def _load_reveals(messages: Sequence[ModelMessage]) -> set[str]:
     return {name for load in _loads(messages).values() for name in load.tools or ()}
 
 
+def _reveal_again(original: Sequence[ModelMessage], lost: list[str]) -> ToolAvailabilityDeltaPart:
+    """A reveal of the *lost* tools, keeping which of them *original*'s reveals recorded as `'private'`."""
+    private = {
+        name
+        for message in post_compaction_window(original)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part._private_tools  # pyright: ignore[reportPrivateUsage]
+    }
+    return ToolAvailabilityDeltaPart(tools_added=lost, _private_tools=[name for name in lost if name in private])
+
+
 def keep_tool_discoveries(
     original: Sequence[ModelMessage], compacted: list[ModelMessage], *, index: int
 ) -> list[ModelMessage]:
@@ -218,18 +231,7 @@ def keep_tool_discoveries(
     by_loads = _load_reveals(original)
     lost = [name for name in discovered_tool_names_in_order(original) if name not in after and name not in by_loads]
     removals = sorted(removed_tool_names(original) - removed_tool_names(compacted))
-    parts: list[ModelRequestPart] = []
-    if lost:
-        private = {
-            name
-            for message in post_compaction_window(original)
-            if isinstance(message, ModelRequest)
-            for part in message.parts
-            if isinstance(part, ToolAvailabilityDeltaPart)
-            for name in part._private_tools  # pyright: ignore[reportPrivateUsage]
-        }
-        kept_private = [name for name in lost if name in private]
-        parts.append(ToolAvailabilityDeltaPart(tools_added=lost, _private_tools=kept_private))
+    parts: list[ModelRequestPart] = [_reveal_again(original, lost)] if lost else []
     if removals:
         # A part of its own: a removal and a reveal of the same tool in one part leave it revealed.
         parts.append(ToolAvailabilityDeltaPart(tools_removed=removals))
