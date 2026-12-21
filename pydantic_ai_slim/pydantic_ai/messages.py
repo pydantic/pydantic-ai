@@ -6046,16 +6046,15 @@ class CapabilityPart:
         if self.rendering.voice == 'instruction':
             if not isinstance(content, str):
                 raise UserError(f"{owner} speaks in the application's voice, so its `content` must be a string.")
-            self._lower_to_text_origin(content)
+            self._lower_to_text_origin(_held_text_origin(content))
         elif self.scope == 'request':
             raise UserError(f"{owner} is data; only an `InstructionCapabilityPart` can have `scope='request'`.")
 
-    def _lower_to_text_origin(self, content: object) -> None:
-        """Lower the source to the workspace `content` was read from, if it's an `OperatorText` with less authority.
+    def _lower_to_text_origin(self, origin: WorkspaceSource | None) -> None:
+        """Lower the source to `origin`, the workspace the part's text was read from, if it has less authority.
 
         Text read from a workspace never has more authority than that workspace, whatever source the part names.
         """
-        origin = content._source if isinstance(content, OperatorText) else None  # pyright: ignore[reportPrivateUsage]
         if origin is not None and _lower_authority(origin.authority, self.source.authority) != self.source.authority:
             self.source = origin
 
@@ -6627,7 +6626,8 @@ def _held_items(value: object) -> Iterable[object] | None:
         case list() | tuple() | set() | frozenset():
             return cast('Collection[object]', value)
         case pydantic.BaseModel():
-            return value.__dict__.values()
+            # A model's extra fields aren't in `__dict__`, and they're serialized too.
+            return (*value.__dict__.values(), *(value.__pydantic_extra__ or {}).values())
         case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
             return [getattr(value, f.name) for f in dataclasses.fields(value)]
         case _:
@@ -6667,9 +6667,7 @@ class _StateContentPart(CapabilityPart, _register=False):
         super()._check_voice(owner)
         # State reaches the model at up to `'operator'` authority, as an instruction does, so text read from a
         # workspace caps it the same way, also when it's held in structured content.
-        origin = _held_text_origin(self.content)
-        if origin is not None and _lower_authority(origin.authority, self.source.authority) != self.source.authority:
-            self.source = origin
+        self._lower_to_text_origin(_held_text_origin(self.content))
 
 
 PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
