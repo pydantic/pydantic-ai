@@ -3236,10 +3236,11 @@ class TestSubAgentMessages:
     def test_a_message_kind_registered_later_round_trips_and_drops_the_old_adapter(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        built: list[weakref.ref[TypeAdapter[Any]]] = []
+        """Not a VCR test: it checks adapter lifetime in local JSON serialization, with no provider request."""
+        built: list[weakref.ref[TypeAdapter[CapabilityEvent]]] = []
 
-        def build(type_hint: Any) -> TypeAdapter[Any]:
-            adapter = TypeAdapter[Any](type_hint)
+        def build(type_hint: type[CapabilityEvent]) -> TypeAdapter[CapabilityEvent]:
+            adapter = TypeAdapter[CapabilityEvent](type_hint)
             built.append(weakref.ref(adapter))
             return adapter
 
