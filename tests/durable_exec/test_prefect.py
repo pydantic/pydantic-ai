@@ -100,6 +100,7 @@ from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._base import (
     BaseDurabilityCapability,
     _DynamicCallToolCacheIdentity,  # pyright: ignore[reportPrivateUsage]
+    _ModelRequestCacheIdentity,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.durable_exec._codec import IDENTITY_CODEC, JSON_CODEC
 from pydantic_ai.durable_exec._operation import (
@@ -107,6 +108,7 @@ from pydantic_ai.durable_exec._operation import (
     DurableOperationId,
     DynamicToolsetCallToolParams,
     ModelRequestId,
+    ModelRequestParams,
     ToolsetCallToolId,
 )
 from pydantic_ai.durable_exec._toolset import (
@@ -3902,6 +3904,29 @@ def test_dynamic_tool_cache_identity_leaves_out_the_discovered_fingerprint() -> 
         )
 
     assert key_for(with_fingerprint) == key_for(without_fingerprint)
+
+
+def test_model_request_cache_identity_keys_the_attempt_only_after_the_first() -> None:
+    """A first attempt keeps the five-element key a recorded flow holds; a later attempt appends its number.
+
+    A unit test, not a VCR one: a cache key never appears in a recorded exchange, so only the projection can pin it.
+    """
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    parameters = ModelRequestParameters()
+
+    def project(attempt: int) -> tuple[object, ...]:
+        params = ModelRequestParams(
+            messages=messages,
+            model_settings=None,
+            model_request_parameters=parameters,
+            run_context=ctx,
+            attempt=attempt,
+        )
+        return _ModelRequestCacheIdentity().project(params)
+
+    assert project(1) == (None, messages, None, parameters, ctx)
+    assert project(2) == (None, messages, None, parameters, ctx, 2)
 
 
 def test_cache_policy_keys_the_run_context_tool_call_id_verbatim():

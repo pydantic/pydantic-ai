@@ -551,7 +551,7 @@ Instructions and model settings are resolved again for each model a step falls b
     Resolving instructions and settings again for a fallback attempt changes what a run records once it falls back. Before upgrading, let in-flight runs finish, or deploy the upgrade as a new version:
 
     - A run recorded before the upgrade that already fell back, and whose instructions make a durable call, schedules a durable unit on replay that its history doesn't have. That's a nondeterminism error on Temporal, Azure and Render, a `DBOSUnexpectedStepError` on DBOS, and shifted `#n` step names on Lambda, Absurd and pgtask.
-    - On Prefect, a flow run retried across the upgrade whose fallback attempt now gets different instructions or settings misses the model request's task cache and sends that request again.
+    - On Prefect, a flow run retried across the upgrade whose fallback attempt now gets different instructions or settings misses the model request's task cache and sends that request again. Every later attempt misses once after upgrading in the same way, since its task key now includes the attempt number and a same-model [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] needs a fresh call instead of the rejected response's cache entry; see [Model request cache keys for later attempts changed](../harness/prefect.md#caching-and-idempotency).
 
 A `FallbackModel` instead runs its whole chain inside one activity, along with the deadlines it gives each model, and when every model fails, its [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] reaches the workflow without the attempts it lists, so the usage of the responses it rejected isn't recorded.
 
