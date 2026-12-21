@@ -890,6 +890,38 @@ class TestFreehandEditableTranscript:
         assert result.output == 'done'
         assert 'EDITED' in str(result.all_messages())
 
+    @pytest.mark.moves_cache_prefix(reason='Each edit rewrites the opening summary.')
+    async def test_model_can_edit_its_own_earlier_summary_again(self, tmp_path: Path) -> None:
+        transcript_file = tmp_path / 'transcript.json'
+        first_edit: list[dict[str, str]] = []
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step in (2, 3):
+                data = json.loads(transcript_file.read_text(encoding='utf-8'))
+                if step == 2:
+                    data[0]['parts'] = [{'part_kind': 'user-prompt', 'content': 'SUMMARY ONE'}]
+                else:
+                    first_edit.append(data[0]['parts'][0])
+                    data[0]['parts'] = [{**data[0]['parts'][0], 'content': 'SUMMARY TWO'}]
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+            if step <= 3:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': f'echo {step}'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        result = await agent.run('original')
+        assert result.output == 'done'
+        [summary] = [p for m in result.all_messages() for p in m.parts if isinstance(p, FreehandEditedTranscriptPart)]
+        assert summary.content == 'SUMMARY TWO'
+        assert [(part['part_kind'], part['content']) for part in first_edit] == [('capability', 'SUMMARY ONE')]
+        assert summary.record_id != first_edit[0]['record_id']
+
     async def test_empty_conversation_id_uses_the_shared_default_path(self, tmp_path: Path) -> None:
         agent = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),

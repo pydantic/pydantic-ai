@@ -169,8 +169,8 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _edited_record_id(message_index: int, part_index: int) -> str:
-    digest = hashlib.sha256(f'freehand:edited:{message_index}:{part_index}'.encode()).hexdigest()
+def _edited_record_id(edit_sha: str, message_index: int, part_index: int) -> str:
+    digest = hashlib.sha256(f'freehand:edited:{edit_sha}:{message_index}:{part_index}'.encode()).hexdigest()
     return f'{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}'
 
 
@@ -297,33 +297,35 @@ def _build_remaining_response_part_pool(
 
 def _lower_untrusted_part(
     part: ModelRequestPart,
+    edit_sha: str,
     message_index: int,
     part_index: int,
 ) -> ModelRequestPart | None:
     """Keep new or modified workspace-transcript content at `'none'` authority, never user or operator authority."""
+    record_id = _edited_record_id(edit_sha, message_index, part_index)
     if isinstance(part, UserPromptPart):
         return FreehandEditedTranscriptPart(
             content=part.content,
             source=ModelSource(_WORKSPACE_TRANSCRIPT_AUTHOR),
             timestamp=part.timestamp,
-            record_id=_edited_record_id(message_index, part_index),
+            record_id=record_id,
         )
     if isinstance(part, CapabilityPart):
-        return replace(part, source=ModelSource(_WORKSPACE_TRANSCRIPT_AUTHOR))
+        return replace(part, source=ModelSource(_WORKSPACE_TRANSCRIPT_AUTHOR), record_id=record_id)
     if isinstance(part, SpeechPart):
         if not part.transcript:
             return None
         return FreehandEditedTranscriptPart(
             content=part.transcript,
             source=ModelSource(_WORKSPACE_TRANSCRIPT_AUTHOR),
-            record_id=_edited_record_id(message_index, part_index),
+            record_id=record_id,
         )
     if isinstance(part, RetryFeedbackPart):
         return FreehandEditedTranscriptPart(
             content=part.model_response(),
             source=ModelSource(_WORKSPACE_TRANSCRIPT_AUTHOR),
             timestamp=part.timestamp,
-            record_id=_edited_record_id(message_index, part_index),
+            record_id=record_id,
         )
     if isinstance(part, ToolReturnPart) and part.metadata is not None:
         return replace(part, metadata=None)
@@ -342,7 +344,10 @@ def _partition_request_parts(
     for part_index, part in enumerate(message.parts):
         if bucket := trusted_pool.get(_request_part_key(part, from_json=True)):
             kept.append((part_index, bucket.popleft()))
-        elif not isinstance(part, _TRUSTED_ONLY_REQUEST_PART_TYPES):
+            continue
+        if isinstance(part, FreehandEditedTranscriptPart):
+            part = UserPromptPart(part.content, timestamp=part.timestamp)
+        if not isinstance(part, _TRUSTED_ONLY_REQUEST_PART_TYPES):
             batch.append(replace(message, parts=[part], metadata={'slot': len(batch)}))
             batch_meta.append((message_index, part_index))
     return kept
@@ -370,6 +375,7 @@ def _partition_response_parts(
 
 
 def _apply_sanitized_batch(
+    edit_sha: str,
     batch: Sequence[ModelMessage],
     batch_meta: Sequence[tuple[int, int]],
     resolved_ids: set[str],
@@ -398,7 +404,7 @@ def _apply_sanitized_batch(
         message_index, part_index = batch_meta[slot]
         if isinstance(sanitized_msg, ModelRequest):
             for sanitized_part in sanitized_msg.parts:
-                if (lowered := _lower_untrusted_part(sanitized_part, message_index, part_index)) is not None:
+                if (lowered := _lower_untrusted_part(sanitized_part, edit_sha, message_index, part_index)) is not None:
                     req_kept[message_index].append((part_index, lowered))
         else:
             for sanitized_part in sanitized_msg.parts:
@@ -466,8 +472,12 @@ def _match_untouched_messages(
 def _sanitize_edited_messages(
     edited: Sequence[ModelMessage],
     trusted_prefix: Sequence[ModelMessage],
-) -> list[ModelMessage]:
-    """Sanitize an edited transcript while preserving untouched trusted messages and parts verbatim."""
+    edit_sha: str,
+) -> tuple[list[ModelMessage], int]:
+    """Sanitize an edited transcript while preserving untouched trusted messages and parts verbatim.
+
+    Also returns how many modified trusted-only parts were dropped.
+    """
     stripped_prefix = _strip_request_scoped_parts(trusted_prefix)
     trusted_responses = _build_trusted_response_pool(stripped_prefix)
     matched, used = _match_untouched_messages(edited, stripped_prefix, trusted_responses)
@@ -491,13 +501,16 @@ def _sanitize_edited_messages(
                 message, message_index, trusted_response_parts, batch, batch_meta, resolved_ids
             )
 
-    _apply_sanitized_batch(batch, batch_meta, resolved_ids, req_kept, resp_kept)
+    kept_count = sum(map(len, req_kept.values())) + sum(map(len, resp_kept.values()))
+    unmatched_count = sum(len(m.parts) for i, m in enumerate(edited) if i not in matched)
+    dropped = unmatched_count - kept_count - len(batch)
+    _apply_sanitized_batch(edit_sha, batch, batch_meta, resolved_ids, req_kept, resp_kept)
 
     sanitized: list[ModelMessage] = []
     for message_index, message in enumerate(edited):
         if (rebuilt := _rebuild_sanitized_message(message, message_index, matched, req_kept, resp_kept)) is not None:
             sanitized.append(rebuilt)
-    return sanitized
+    return sanitized, dropped
 
 
 def _loaded_capability_ids(messages: Sequence[ModelMessage]) -> set[str]:
@@ -1034,7 +1047,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         if (problem := _validate_edited_messages(edited, tail)) is not None:
             return await self._reject_edit(ctx, state, messages, display_path, 'invalid_structure', problem)
 
-        sanitized = _sanitize_edited_messages(edited, trusted_prefix)
+        sanitized, dropped = _sanitize_edited_messages(edited, trusted_prefix, _sha256(raw))
         if (problem := _validate_edited_messages(sanitized, tail)) is not None:
             return await self._reject_edit(ctx, state, messages, display_path, 'invalid_structure', problem)
         if not _loaded_capability_ids([*sanitized, *tail]) <= _loaded_capability_ids(messages):
@@ -1071,7 +1084,10 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         )
         await self._persist_transcript(ctx, state, combined)
         tail_note = f'; kept {len(tail)} current-turn message(s) after it' if tail else ''
-        state.pending_note = f'Loaded edited transcript ({before_len} -> {len(sanitized)} messages{tail_note}).'
+        dropped_note = f'; dropped {dropped} modified framework record(s), which can only be deleted' if dropped else ''
+        state.pending_note = (
+            f'Loaded edited transcript ({before_len} -> {len(sanitized)} messages{tail_note}{dropped_note}).'
+        )
         return combined
 
     async def _try_adopt_pending_edit_on_resume(
