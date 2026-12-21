@@ -1236,7 +1236,7 @@ class TestEndToEnd:
         assert [call.tool_name for call in result.output.approvals] == ['author_capability']
         assert list(tmp_path.iterdir()) == []
 
-    @pytest.mark.parametrize('workspace', ['none', 'read-only', 'sandbox', 'bubblewrap'])
+    @pytest.mark.parametrize('workspace', ['none', 'read-only', 'sandbox'])
     async def test_refuses_a_workspace_that_is_not_this_machine_and_writable(
         self, tmp_path: Path, workspace: str
     ) -> None:
@@ -1244,20 +1244,23 @@ class TestEndToEnd:
             'none': None,
             'read-only': ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
             'sandbox': _Sandbox(tmp_path),
-            # Reports the local backend's ref, but authored code would run outside `bwrap`.
-            'bubblewrap': BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
         }
         agent = Agent(TestModel(), capabilities=[CapabilityCreation(directory=tmp_path)])
         with pytest.raises(UserError, match='imports model-written Python into the agent process'):
             await agent.run('go', workspace=backends[workspace])
 
-    async def test_refuses_a_bubblewrapped_local_workspace_capability(self, tmp_path: Path) -> None:
-        agent = Agent(
-            _authoring_model(tmp_path),
-            capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), CapabilityCreation(tmp_path / 'store')],
-        )
+    @pytest.mark.parametrize('via', ['run', 'capability'])
+    async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
+        # It reports the local backend's ref, but authored code would run outside `bwrap`.
+        capabilities: list[AbstractCapability[None]] = [CapabilityCreation(tmp_path / 'store')]
+        workspace: Workspace | None = None
+        if via == 'run':
+            workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        else:
+            capabilities.insert(0, BubblewrappedWorkspace(LocalWorkspace(tmp_path)))
+        agent = Agent(_authoring_model(tmp_path), capabilities=capabilities)
         with pytest.raises(UserError, match='imports model-written Python into the agent process'):
-            await agent.run('go')
+            await agent.run('go', workspace=workspace)
         assert not (tmp_path / 'store').exists()
         assert not (tmp_path / 'ran').exists()
 

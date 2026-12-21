@@ -1441,26 +1441,29 @@ class TestDynamicOutput:
         assert len(retried) == 1
         assert "'type': 'object'" in str(retried[0].content)
 
-    @pytest.mark.parametrize('workspace_kind', ['none', 'read-only', 'sandbox', 'bubblewrap'])
+    @pytest.mark.parametrize('workspace_kind', ['none', 'read-only', 'sandbox'])
     async def test_refuses_non_local_or_read_only_workspace(self, tmp_path: Path, workspace_kind: str) -> None:
         backends: dict[str, WorkspaceBackend | None] = {
             'none': None,
             'read-only': ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
             'sandbox': _SandboxBackend(tmp_path),
-            # Reports the local backend's ref, but the authored modules would be imported outside `bwrap`.
-            'bubblewrap': BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
         }
         agent = Agent(TestModel(), capabilities=[DynamicOutput(directory=tmp_path / 'models')])
         with pytest.raises(UserError, match='imports generated and hand-edited Python modules'):
             await agent.run('go', workspace=backends[workspace_kind])
 
-    async def test_refuses_a_bubblewrapped_local_workspace_capability(self, tmp_path: Path) -> None:
-        agent = Agent(
-            TestModel(),
-            capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), DynamicOutput(tmp_path / 'models')],
-        )
+    @pytest.mark.parametrize('via', ['run', 'capability'])
+    async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
+        # It reports the local backend's ref, but the authored modules would be imported outside `bwrap`.
+        capabilities: list[AbstractCapability[None]] = [DynamicOutput(tmp_path / 'models')]
+        workspace: Workspace | None = None
+        if via == 'run':
+            workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        else:
+            capabilities.insert(0, BubblewrappedWorkspace(LocalWorkspace(tmp_path)))
+        agent = Agent(TestModel(), capabilities=capabilities)
         with pytest.raises(UserError, match='imports generated and hand-edited Python modules'):
-            await agent.run('go')
+            await agent.run('go', workspace=workspace)
 
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_refuses_directory_below_operator_authority(self, tmp_path: Path, authority: Authority) -> None:
