@@ -1693,6 +1693,8 @@ class TestMCPToolsetIntegration:
             assert tools_first['echo'].tool_def.description == tools_second['echo'].tool_def.description
 
     async def test_listen_refused_or_unanswered_falls_back_to_cache_as_today(self, monkeypatch: pytest.MonkeyPatch):
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
         from contextlib import asynccontextmanager
 
         from mcp.client import subscriptions
@@ -1724,12 +1726,15 @@ class TestMCPToolsetIntegration:
         with pytest.warns(UserWarning, match=r'Could not listen.*\(RuntimeError\)\.') as caught:
             async with toolset:
                 first = await toolset.list_tools()
+                assert toolset._cached_tools is not None  # pyright: ignore[reportPrivateUsage]
                 second = await toolset.list_tools()
         # The server's error text is untrusted; only the exception type is reported.
         assert 'listen is not supported' not in str(caught[0].message)
         assert [tool.name for tool in first] == [tool.name for tool in second]
 
     async def test_listen_success_starts_background_watcher(self, monkeypatch: pytest.MonkeyPatch):
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
         """A successful `listen()` starts a background watcher that disables caching when the stream ends."""
         from contextlib import asynccontextmanager
 
@@ -1776,6 +1781,8 @@ class TestMCPToolsetIntegration:
         assert [tool.name for tool in tools] == ['ping']
 
     async def test_listen_honoring_no_requested_lists_disables_caching(self, monkeypatch: pytest.MonkeyPatch):
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
         """A listen ack that declines the requested tools notification leaves tools uncached for the session."""
         from contextlib import asynccontextmanager
 
@@ -1808,17 +1815,146 @@ class TestMCPToolsetIntegration:
                 await asyncio.Event().wait()
                 raise StopAsyncIteration  # pragma: no cover
 
+        closed: list[bool] = []
+
         @asynccontextmanager
         async def partial_listen(*args: object, **kwargs: object):
-            yield FakeSubscription()
+            try:
+                yield FakeSubscription()
+            finally:
+                closed.append(True)
 
         monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
         monkeypatch.setattr(subscriptions, 'listen', partial_listen)
         async with toolset:
             assert toolset._subscription_cache_tools is False  # pyright: ignore[reportPrivateUsage]
+            # No list is honored, so the stream is closed again right away instead of being held open.
+            assert closed == [True]
             tools = await toolset.list_tools()
             assert toolset._cached_tools is None  # pyright: ignore[reportPrivateUsage]
         assert [tool.name for tool in tools] == ['ping']
+
+    async def test_listen_not_opened_on_legacy_session(self, monkeypatch: pytest.MonkeyPatch):
+        """A legacy (handshake-era) session never opens `subscriptions/listen` and never warns about it."""
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
+        server: FastMCP[None] = FastMCP('listen_legacy')
+
+        @server.tool()
+        async def ping() -> str:
+            return 'pong'
+
+        toolset = MCPToolset(make_legacy_client(server))
+        original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
+
+        def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.tools is None:
+                object.__setattr__(capabilities, 'tools', mcp_types.ToolsCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.tools, 'list_changed', True)
+            return info, capabilities, instructions
+
+        listen_calls: list[bool] = []
+
+        @asynccontextmanager
+        async def recording_listen(*args: object, **kwargs: object):
+            listen_calls.append(True)
+            yield None
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', recording_listen)
+        async with toolset:
+            tools = await toolset.list_tools()
+        assert listen_calls == []
+        assert [tool.name for tool in tools] == ['ping']
+
+    async def test_listen_not_opened_for_prebuilt_client(self, monkeypatch: pytest.MonkeyPatch):
+        """A pre-built `fastmcp.Client` gets no listen stream: its events would not reach the toolset's caches."""
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
+        server: FastMCP[None] = FastMCP('listen_prebuilt')
+
+        @server.tool()
+        async def ping() -> str:
+            return 'pong'
+
+        toolset = MCPToolset(Client(server))
+        original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
+
+        def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.tools is None:
+                object.__setattr__(capabilities, 'tools', mcp_types.ToolsCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.tools, 'list_changed', True)
+            return info, capabilities, instructions
+
+        listen_calls: list[bool] = []
+
+        @asynccontextmanager
+        async def recording_listen(*args: object, **kwargs: object):
+            listen_calls.append(True)
+            yield None
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', recording_listen)
+        async with toolset:
+            tools = await toolset.list_tools()
+        assert listen_calls == []
+        assert [tool.name for tool in tools] == ['ping']
+
+    async def test_watch_subscription_unexpected_end_warns_with_type_only(self):
+        """A stream that raises ends the watcher with a type-only warning and stops caching that list."""
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        server: FastMCP[None] = FastMCP('listen_watcher_raises')
+
+        @server.tool()
+        async def ping() -> str:
+            return 'pong'
+
+        toolset = MCPToolset(server)
+
+        class RaisingSubscription:
+            honored = mcp_types.SubscriptionFilter(tools_list_changed=True)
+
+            def __aiter__(self) -> Self:
+                return self
+
+            async def __anext__(self) -> str:
+                raise RuntimeError('server secret text')
+
+        with pytest.warns(UserWarning, match=r'listener .* ended unexpectedly \(RuntimeError\)') as caught:
+            await toolset._watch_subscription(RaisingSubscription(), True, False, False)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+        assert 'server secret text' not in str(caught[0].message)
+        assert toolset._subscription_cache_tools is False  # pyright: ignore[reportPrivateUsage]
+
+    async def test_narrow_to_honored_disables_only_declined_lists(self):
+        """`_narrow_to_honored` disables caching for declined resources/prompts and keeps honored tools."""
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        server: FastMCP[None] = FastMCP('listen_narrow')
+
+        @server.tool()
+        async def ping() -> str:
+            return 'pong'
+
+        toolset = MCPToolset(server)
+        honored = mcp_types.SubscriptionFilter(tools_list_changed=True)
+        result = toolset._narrow_to_honored(honored, True, True, True)  # pyright: ignore[reportPrivateUsage]
+        assert result == (True, False, False)
+        assert toolset._subscription_cache_tools is True  # pyright: ignore[reportPrivateUsage]
+        assert toolset._subscription_cache_resources is False  # pyright: ignore[reportPrivateUsage]
+        assert toolset._subscription_cache_prompts is False  # pyright: ignore[reportPrivateUsage]
 
     async def test_tools_list_changed_during_list_tools_is_not_lost(self):
         """A tools `list_changed` notification that arrives while `tools/list` is in flight isn't lost.

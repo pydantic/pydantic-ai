@@ -909,8 +909,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     - The server sends a `notifications/tools/list_changed` notification
     - The toolset is fully exited (last `__aexit__` matches the first `__aenter__`)
 
-    On the 2026-07-28 MCP protocol (FastMCP 4's default), a server can only send that notification
-    while it handles a request, so a change it makes between requests doesn't invalidate the cache.
+    On the 2026-07-28 MCP protocol (FastMCP 4's default), the toolset also listens for that
+    notification between requests with `subscriptions/listen`. If the server refuses or does not
+    answer the listen request it warns and keeps caching; if the listener ends, or the server does
+    not honor the notification for a list, that list is not cached until the next session. On HTTP
+    transports the listen stream holds one connection from the transport's pool for the session.
 
     Set to `False` for servers that change tools dynamically without sending notifications, or when
     passing a pre-built FastMCP Client (the cache-invalidation message handler isn't installed in
@@ -1599,7 +1602,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                                 UserWarning,
                                 stacklevel=3,
                             )
-            await self._listen_for_list_changes(exit_stack, server_capabilities)
+            await self._listen_for_list_changes(exit_stack, server_capabilities, modern_session)
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
@@ -1608,7 +1611,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             self._calling_run_contexts = [] if keeps_connection else None
 
     async def _listen_for_list_changes(
-        self, exit_stack: AsyncExitStack, server_capabilities: ServerCapabilities
+        self, exit_stack: AsyncExitStack, server_capabilities: ServerCapabilities, modern_session: bool
     ) -> None:
         """Open a `subscriptions/listen` stream for the cached lists the server advertises as changeable.
 
@@ -1619,16 +1622,24 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._subscription_cache_tools = True
         self._subscription_cache_resources = True
         self._subscription_cache_prompts = True
+        # `subscriptions/listen` exists only on modern (2026-07-28) sessions of MCP SDK v2, and a
+        # pre-built `fastmcp.Client` has no toolset message handler for its events to invalidate
+        # through, so opening a stream there would only hold a connection and drop every event.
+        if not modern_session or not _MCP_SDK_V2 or self._client_source is None:
+            return
         listen_tools = self.cache_tools and server_capabilities.tools_list_changed
         listen_resources = self.cache_resources and server_capabilities.resources_list_changed
         listen_prompts = self.cache_prompts and server_capabilities.prompts_list_changed
         if not (listen_tools or listen_resources or listen_prompts):
             return
+        # Entered on a temporary stack first: if the ack honors none of the requested lists, the
+        # stream is closed again instead of being held open for the whole session.
+        subscription_stack = AsyncExitStack()
         try:
             from mcp.client.subscriptions import listen
 
             with anyio.fail_after(5):
-                subscription = await exit_stack.enter_async_context(
+                subscription = await subscription_stack.enter_async_context(
                     listen(
                         self.client.session,
                         tools_list_changed=listen_tools,
@@ -1637,6 +1648,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     )
                 )
         except Exception as e:
+            await subscription_stack.aclose()
             # Name only the exception type: a server rejection's text is untrusted, and a bare
             # `TimeoutError` stringifies to nothing.
             warnings.warn(
@@ -1649,6 +1661,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         listen_tools, listen_resources, listen_prompts = self._narrow_to_honored(
             subscription.honored, listen_tools, listen_resources, listen_prompts
         )
+        if not (listen_tools or listen_resources or listen_prompts):
+            await subscription_stack.aclose()
+            return
+        exit_stack.push_async_callback(subscription_stack.aclose)
         # The MCP SDK is asyncio-only, and an anyio task group entered here would be
         # closed by `__aexit__` in a different task than the one that entered it.
         watch_task = asyncio.create_task(
