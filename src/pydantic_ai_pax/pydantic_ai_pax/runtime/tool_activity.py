@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent
+from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, ToolCallPart
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_pax.runtime.sandbox_calls import (
     DelegationCallStartedEvent,
@@ -58,10 +58,10 @@ def _first_non_empty(text: str, *, limit: int = _MAX_ARG_CHARS) -> str:
     return ''
 
 
-def _argument_preview(event: FunctionToolCallEvent) -> str:
-    args = event.part.args_as_dict()
-    for key in ('command', 'path', 'pattern', 'query', 'url'):
-        if isinstance(value := args.get(key), str) and (preview := _first_non_empty(value)):
+def _argument_preview(part: ToolCallPart) -> str:
+    """The first line of the call's first non-blank string argument, in the order the model sent them."""
+    for value in part.args_as_dict().values():
+        if isinstance(value, str) and (preview := _first_non_empty(value)):
             return preview
     return ''
 
@@ -169,7 +169,7 @@ class ToolActivityTracker:
 
     def _start_call(self, event: FunctionToolCallEvent) -> None:
         entry = self._calls.setdefault(event.part.tool_call_id, ToolCallActivity())
-        if preview := _argument_preview(event):
+        if preview := _argument_preview(event.part):
             entry.argument = preview
 
     def _start_nested(self, event: SandboxCallStartedEvent) -> None:
@@ -180,7 +180,7 @@ class ToolActivityTracker:
         parent = self._calls.setdefault(parent_id, ToolCallActivity())
         parent.nested[event.call.tool_call_id] = ToolCallActivity(
             name=one_line(event.call.tool_name),
-            argument=_argument_preview(FunctionToolCallEvent(event.call)),
+            argument=_argument_preview(event.call),
         )
 
     def _finish_nested(self, event: SandboxCallFinishedEvent) -> None:

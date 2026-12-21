@@ -172,7 +172,7 @@ def test_run_code_nested_calls_and_eager_nested_reconciliation() -> None:
     tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('shell', 'ok', tool_call_id='rc1__1')))
     assert (
         Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
-        == '⠦ run_code · 6m 37s'
+        == '⠦ run_code print(1) · 6m 37s'
     )
 
     # Nested non-shell call inside `run_code`.
@@ -190,7 +190,7 @@ def test_run_code_nested_calls_and_eager_nested_reconciliation() -> None:
     tracker.observe(SandboxCallFinishedEvent(result=ToolReturnPart('read_file', 'ok', tool_call_id='rc1__2')))
     assert (
         Text.from_ansi(tracker.format_foreground_row('rc1', 'run_code', glyph='⠦', elapsed=397.0, now=now[0])).plain
-        == '⠦ run_code · 6m 37s'
+        == '⠦ run_code print(1) · 6m 37s'
     )
 
     # Concurrent nested shell calls keep isolated output buffers; finishing the newer one reveals the still-running earlier one.
