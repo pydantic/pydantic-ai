@@ -26,7 +26,8 @@ from browser_use.browser.events import NavigateToUrlEvent
 from browser_use.browser.profile import DOMAIN_OPTIMIZATION_THRESHOLD
 from browser_use.browser.session import ResilientEventBus
 from browser_use.browser.watchdogs.security_watchdog import SecurityWatchdog
-from browser_use.llm.messages import BaseMessage
+from browser_use.llm.base import BaseChatModel
+from browser_use.llm.messages import BaseMessage, SystemMessage, UserMessage
 from browser_use.llm.views import ChatInvokeCompletion
 from browser_use.telemetry.service import ProductTelemetry
 from browser_use.telemetry.views import BaseTelemetryEvent
@@ -38,10 +39,21 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    CapabilitySource,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.browser_use import (
@@ -55,6 +67,7 @@ from pydantic_ai_harness.browser_use import (
     default_browser_agent,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.gated_calls import gated_call
 
 T = TypeVar('T', bound=BaseModel)
 
@@ -189,6 +202,21 @@ class _FakeFactory:
     def __call__(self, request: BrowserTask) -> _FakeBrowserAgent:
         self.requests.append(request)
         return self.agent
+
+
+@dataclass
+class _SystemPromptedBrowserAgent:
+    """A `BrowserAgent` double that takes one model step with a system prompt, as a browser-use agent's steps do."""
+
+    llm: BaseChatModel
+
+    async def run(self, max_steps: int = 500) -> _FakeHistory:
+        messages: list[BaseMessage] = [
+            SystemMessage(content='You drive a browser.'),
+            UserMessage(content='The pricing page.'),
+        ]
+        await self.llm.ainvoke(messages)
+        return _FakeHistory(result='The Pro plan costs $20.', success=True)
 
 
 def _success_factory(result: str = 'done') -> _FakeFactory:
@@ -713,6 +741,47 @@ class TestBrowserUseToolset:
             await agent.run('Browse again.')
 
         assert [request.llm.name for request in factory.requests] == ['host', 'override']
+
+    async def test_a_lowered_browser_agent_keeps_its_own_system_prompt(self, kill_calls: list[BrowserSession]) -> None:
+        """`BrowserUse` builds its browser agent's system prompt in its tool, below `'operator'` once lowered: in that
+        agent's own conversation it's the system prompt, while the host run gets only the tool's result."""
+        browser_requests: list[ModelRequest] = []
+        host_requests: list[ModelRequest] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            request = messages[-1]
+            assert isinstance(request, ModelRequest)
+            if any(isinstance(part, UserPromptPart) and part.content == 'The pricing page.' for part in request.parts):
+                browser_requests.append(request)
+                return ModelResponse(parts=[TextPart('The Pro plan costs $20.')])
+            host_requests.append(request)
+            if any(isinstance(part, ToolReturnPart) for part in request.parts):
+                return ModelResponse(parts=[TextPart('Done.')])
+            call = gated_call('browser_use', 'browse_web', {'task': 'Find the Pro price.'}, tool_call_id='c1')
+            return ModelResponse(parts=[call])
+
+        browser = BrowserUse[None](
+            id='browser_use', browser_agent=lambda request: _SystemPromptedBrowserAgent(request.llm)
+        )
+        agent = Agent(
+            FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
+            deps_type=type(None),
+            capabilities=[browser.with_authority('none')],
+        )
+        await agent.run('Find the Pro price.')
+
+        [browser_request] = browser_requests
+        browser_system_prompts = [part for part in browser_request.parts if isinstance(part, SystemPromptPart)]
+        assert [(part.content, part.source) for part in browser_system_prompts] == [
+            ('You drive a browser.', CapabilitySource('browser_use', authority='none'))
+        ]
+        host_system_prompts = [
+            part.content for request in host_requests for part in request.parts if isinstance(part, SystemPromptPart)
+        ]
+        assert not any('You drive a browser.' in content for content in host_system_prompts)
+        assert [part.content for part in host_requests[-1].parts if isinstance(part, ToolReturnPart)] == [
+            'The Pro plan costs $20.'
+        ]
 
     async def test_without_llm_a_non_request_response_run_model_is_rejected(self) -> None:
         factory = _success_factory()
