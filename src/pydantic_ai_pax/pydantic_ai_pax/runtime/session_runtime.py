@@ -673,6 +673,7 @@ def create_shell(
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
         shell.shell_jobs.wake_if_waiting()
+        await shell.tasks.reconcile()
         shell.tasks.wake_if_waiting()
         await shell.speculation.close()
 
