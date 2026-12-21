@@ -294,6 +294,17 @@ class SystemPromptPart:
     part_kind: Literal['system-prompt'] = 'system-prompt'
     """Part type identifier, this is available on all parts as a discriminator."""
 
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: Any, handler: pydantic.GetCoreSchemaHandler
+    ) -> pydantic_core.core_schema.CoreSchema:
+        schema = handler(source)
+        if schema['type'] == 'dataclass':
+            # Loading a stored part, such as a durable unit's result a capability's hook waits on, isn't building
+            # one: the source it was stored with stands, so validation skips the stamp in `__post_init__`.
+            schema['post_init'] = False
+        return schema
+
     def __post_init__(self) -> None:
         # Built by a capability below `'operator'`: it speaks with no more than that capability's authority.
         if (running := running_capability()) is not None:

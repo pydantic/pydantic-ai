@@ -76,6 +76,8 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -2656,6 +2658,46 @@ class DurableProcessHistory(AbstractCapability[Any]):
                 and any(isinstance(part, UserPromptPart) and part.content == 'earlier' for part in message.parts)
             )
         ]
+
+
+class _KeepingDurableProcessHistory(AbstractCapability[Any]):
+    id = 'keep'
+
+    @durable_operation('process_history')
+    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages
+
+
+async def test_a_lowered_durable_process_history_leaves_the_agents_system_prompt_the_applications() -> None:
+    """The journal's codec rebuilds the history the unit returns while the lowered hook runs: loading isn't building.
+
+    So the agent's own system prompt in it keeps its `OperatorSource()`, and is still sent as a system message.
+    """
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart('answered')])
+
+    agent = Agent(
+        FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True)),
+        name='kept',
+        system_prompt='Be brief.',
+        capabilities=[_KeepingDurableProcessHistory().with_authority('none'), RecordingDurability()],
+    )
+    result = await agent.run('Hi')
+
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    assert 'kept__capability__keep.process_history' in [name for name, _ in durability.calls]
+    first = result.all_messages()[0]
+    assert isinstance(first, ModelRequest)
+    assert [(part.content, part.source) for part in first.parts if isinstance(part, SystemPromptPart)] == [
+        ('Be brief.', OperatorSource())
+    ]
+    [[sent]] = received
+    assert isinstance(sent, ModelRequest)
+    assert [part.content for part in sent.parts if isinstance(part, SystemPromptPart)] == ['Be brief.']
 
 
 async def test_decorated_process_history_runs_as_one_durable_operation_per_step() -> None:
