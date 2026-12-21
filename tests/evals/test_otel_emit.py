@@ -178,7 +178,10 @@ def test_string_label_only(capfire: CaptureLogfire):
 
 
 def test_failure_emits_error_type_and_no_score(capfire: CaptureLogfire):
-    from opentelemetry._logs import SeverityNumber
+    try:
+        from opentelemetry.logs import SeverityNumber
+    except ImportError:  # opentelemetry-api < 1.46
+        from opentelemetry._logs import SeverityNumber
 
     failure = EvaluatorFailure(
         name='X',
