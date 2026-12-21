@@ -660,7 +660,7 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
     model, output = Model(), io.StringIO()
     # Events, not timed polling: on a slow runner the fork had not finished, or announced, within the polls (#19259).
     finished, announced = asyncio.Event(), asyncio.Event()
-    finish, announce = Forks._finish, Forks._announce  # pyright: ignore[reportPrivateUsage]
+    finish, announce = Forks[None, str]._finish, Forks[None, str]._announce  # pyright: ignore[reportPrivateUsage]
 
     def finishing(self: Forks[None, str], fork_id: int, status: ForkStatus, session: Session[None, str]) -> ForkRecord:
         record = finish(self, fork_id, status, session)
