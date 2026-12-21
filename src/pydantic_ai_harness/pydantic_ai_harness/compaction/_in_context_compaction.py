@@ -229,7 +229,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     The record request counts as a request of the run, against its `request_limit` too, and on a compaction asked for
     automatically (any reason but `'manual'` or `'context_overflow'`) it's not made when it would leave no request after
     the one being compacted for. With `count_tokens_before_request`, its input tokens are counted ahead of it and
-    checked against the run's token limits: over one, or when counting fails, an automatic compaction leaves the
+    checked against the run's token limits, though not `cost_limit`: over one, or when counting fails, an automatic compaction leaves the
     request to the next capability that compacts, and a `'manual'` one raises.
 
     ```python
@@ -326,8 +326,8 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
     ) -> bool:
         """With `count_tokens_before_request`, whether the record request is over a token limit, counted ahead of it.
 
-        The record request carries the whole history, so it's the one most likely to be over a limit: it's counted
-        as core counts the run's own requests. Over one, or when counting fails, a `'manual'` compaction raises, and
+        The record request carries the whole history, so it's the one most likely to be over a limit. Its counted
+        input tokens are checked against the token limits, not `cost_limit`. Over one, or when counting fails, a `'manual'` compaction raises, and
         any other leaves the request to the next capability, recorded on a `compact_messages` span.
         """
         if limits is None or not limits.count_tokens_before_request:

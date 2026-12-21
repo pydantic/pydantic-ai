@@ -255,4 +255,4 @@ reason = "Prepares, then sends through `pydantic_ai.direct` to hit the conversat
 [[allow]]
 path = "src/pydantic_ai_harness/pydantic_ai_harness/compaction/_in_context_compaction.py"
 function = "_counted_over_limit"
-reason = "Counts the record request's input tokens ahead of it under `count_tokens_before_request`, as core counts the run's own requests."
+reason = "Counts the record request's input tokens ahead of it under `count_tokens_before_request`, to check the token limits."
