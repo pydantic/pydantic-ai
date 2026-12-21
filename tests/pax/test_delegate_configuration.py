@@ -33,11 +33,13 @@ from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceR
 from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.config import SETTING_FIELDS, Settings, api_keys, credential_store
+from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings, api_keys, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
-from pydantic_ai_pax.plugins import ModelProvider, PluginHost
+from pydantic_ai_pax.plugins import ModelProvider, NoSettings, Plugin, PluginHost, SessionStart
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     InheritedSelectionFallback,
@@ -908,3 +910,78 @@ async def test_delegate_without_options_or_fallback_keeps_model_defaults_off(tmp
     (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
     assert not any(isinstance(cap, (SessionModels, ModelDefaults)) for cap in delegation.shared_capabilities)
     assert any(isinstance(cap, InheritedSelectionFallback) for cap in delegation.shared_capabilities)
+
+
+class _AcmeModelPlugin(Plugin[NoSettings, object]):
+    def get_model_providers(self) -> list[ModelProvider]:
+        return [ModelProvider(prefix='acme', models=('fast',), resolve=lambda name: TestModel())]
+
+
+async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp_path: Path) -> None:
+    """Plugin models with a saved `base_url` or `api_key` are omitted from `delegate_task`, as the resolver refuses them.
+
+    Not a VCR test: exercises local `SessionPlugins` loading, `FunctionModel` tool-schema assembly, and
+    saved-model filtering against an isolated settings database without making provider requests.
+    """
+    api_keys.save_key(name='WORK_KEY', value='work-secret')
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    store.save_model_settings('claude-code@work:sonnet-url', {'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('claude-code@work:sonnet-key', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('acme:with-url', {'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('acme:with-key', {'api_key': 'WORK_KEY'})
+    store.save_chain(name='plugin-url', models=['fixture:active', 'acme:with-url'])
+    for name in (
+        'fixture:active',
+        'claude-code@work:sonnet',
+        'claude-code@work:sonnet-url',
+        'claude-code@work:sonnet-key',
+        'acme:fast',
+        'acme:with-url',
+        'acme:with-key',
+        'chain:plugin-url',
+    ):
+        store.add_model(name=name)
+
+    loader = SessionPlugins[object](
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent()),
+        builtin=(
+            PluginSettings(id='acme', factory=f'{__name__}:{_AcmeModelPlugin.__name__}'),
+            PluginSettings(
+                id='coder',
+                factory='pydantic_ai_pax.builtin_plugins.coder',
+                settings={'repo_context': False, 'skill_folders': [], 'agent_folders': [], 'sub_agents': True},
+            ),
+        ),
+        default_model_name=lambda: _async_value('fixture:active'),
+    )
+    await loader.load_all()
+    try:
+        schemas: list[dict[str, JsonValue]] = []
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+            schemas.append(delegation.parameters_json_schema['properties']['model'])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(parent), deps_type=object, capabilities=loader.capabilities())
+        await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+        assert len(schemas) == 1
+        assert schemas[0]['enum'] == [
+            'acme:fast',
+            'claude-code@work:sonnet',
+            'fixture:active',
+        ]
+    finally:
+        await loader.close('exit')
+
+    # A plugin provider shadowing a core prefix (`openai`) also refuses both `base_url` and `api_key`.
+    store.save_model_settings('openai:shadow-url', {'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('openai:shadow-key', {'api_key': 'WORK_KEY'})
+    assert model_has_credentials(store, 'openai:shadow-url')
+    assert not model_has_credentials(store, 'openai:shadow-url', plugin_providers={'openai'})
+    assert model_has_credentials(store, 'openai:shadow-key')
+    assert not model_has_credentials(store, 'openai:shadow-key', plugin_providers={'openai'})

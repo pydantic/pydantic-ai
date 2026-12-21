@@ -111,6 +111,14 @@ def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str,
     return None
 
 
+def _is_plugin_account(store: SettingsStore, ref: ModelRef) -> bool:
+    """Whether `ref` names a profile backed by a plugin sign-in in `store`."""
+    return ref.profile not in (None, DEFAULT, ALL) and any(
+        row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
+        for row in store.accounts()
+    )
+
+
 def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str, keys: Collection[str]) -> bool:
     """Whether the single account named by `ref` has stored, env, or model-level credentials."""
     from pydantic_ai_pax.config.credential_store import has_credentials
@@ -126,10 +134,7 @@ def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str, 
         if ref.provider in (*LOGINS, *CONNECTIONS):
             return has_credentials(account=ref.provider)
         return True
-    return has_credentials(account=account(ref.provider, ref.profile)) or any(
-        row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
-        for row in store.accounts()
-    )
+    return has_credentials(account=account(ref.provider, ref.profile)) or _is_plugin_account(store, ref)
 
 
 def _pooling(
@@ -170,11 +175,13 @@ def model_has_credentials(
     listed_accounts: Sequence[AccountSettings] = (),
     chains: Mapping[str, Sequence[str]] | None = None,
     keys: Collection[str] | None = None,
+    plugin_providers: Collection[str] = (),
 ) -> bool:
     """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
 
     Shares `ModelResolver`'s account pooling, saved-setting lookups and refusals, without building a model.
     `keys` are the `/keys` entry names, as `saved_key_names` reads them once for a pass over many models.
+    `plugin_providers` are the model prefixes registered by loaded plugins.
     """
     from pydantic_ai_pax.models.chains import chain_name
 
@@ -195,6 +202,7 @@ def model_has_credentials(
                 listed_accounts=listed_accounts,
                 chains=all_chains,
                 keys=keys,
+                plugin_providers=plugin_providers,
             )
             for member in members
         )
@@ -202,9 +210,14 @@ def model_has_credentials(
     ref = parse_model(name)
     if not ref.provider:
         return True
+    built: dict[str, str] = {}
     if _saved_api_key(store, name) is not None:
+        built['api_key'] = ''
+    if _saved_base_url(store, name) is not None:
+        built['base_url'] = ''
+    if built:
         try:
-            _check_built(ref.provider, {'api_key': ''}, plugin=False)
+            _check_built(ref.provider, built, plugin=ref.provider in plugin_providers or _is_plugin_account(store, ref))
         except UserError:
             return False
     if (

@@ -67,6 +67,7 @@ from pydantic_ai_pax.plugins import (
     TurnEnd,
     TurnStart,
 )
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
@@ -664,6 +665,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
         pool_accounts, listed_accounts, configured_chains = self._model_filter_options()
+        plugins: object = self.host.plugins
+        plugin_providers: frozenset[str] = (
+            frozenset(plugins.model_providers()) if isinstance(plugins, SessionPlugins) else frozenset()
+        )
 
         def load_usable() -> list[str]:
             store = SettingsStore(database)
@@ -685,6 +690,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                     listed_accounts=listed_accounts,
                     chains=all_chains,
                     keys=keys,
+                    plugin_providers=plugin_providers,
                 )
             ]
 
