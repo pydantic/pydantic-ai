@@ -1,6 +1,6 @@
 """What the live sessions of one Pax process share."""
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -11,6 +11,7 @@ from anyio import Lock, to_thread
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.resolver import CodexProviderHold
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(kw_only=True)
-class ClaiProcess(Generic[DepsT]):
+class PaxProcess(Generic[DepsT]):
     """The services a Pax process holds once for every session it runs.
 
     Each `SessionRuntime` is built over the process it belongs to and joins its `live` sessions. The
@@ -44,10 +45,32 @@ class ClaiProcess(Generic[DepsT]):
     """The live sessions, by ID and by conversation, which process-scoped plugins reach as `host.live`."""
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, shared by every session's `ModelResolver`, so each refreshes once."""
+    _codex_hold: CodexProviderHold = field(init=False, repr=False, compare=False)
     trusts: dict[Path, WorkspaceTrust] = field(default_factory=dict[Path, WorkspaceTrust])
     """Shared folder trust per `TrustScope.key`, accessed on the event loop so every live session in scope shares it."""
     _trust_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
     """Serializes async store reads and writes across `resolve_trust`, `decide_trust`, and `run_trust_command`."""
+
+    def __post_init__(self) -> None:
+        self._codex_hold = CodexProviderHold(self.codex_providers)
+
+    async def hold_codex_provider(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
+        """Hold one entry on `provider` until it is released or this process closes, so turns exiting a model leave it open."""
+        return await self._codex_hold.hold(provider)
+
+    async def release_codex_provider(self, provider: 'OpenAICodexProvider') -> None:
+        """Release a provider `hold_codex_provider` held, or one cached but never held, closing it."""
+        await self._codex_hold.release(provider)
+
+    async def aclose(self) -> None:
+        """Close process-owned resources, including cached Codex providers."""
+        await self._codex_hold.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
 
     def trust_for(self, directory: Path, *, initial: WorkspaceTrust | None = None) -> WorkspaceTrust:
         """The shared `WorkspaceTrust` for `directory`'s scope; `initial` seeds its key (for `/reload`)."""
@@ -104,11 +127,22 @@ class ClaiProcess(Generic[DepsT]):
             other.apply_saved(saved)
 
     @classmethod
-    def open(cls, store: SettingsStore | None = None, *, builtin_plugins: Sequence[PluginSettings] = ()) -> Self:
-        """The process over `store`, by default the user's settings database, with `builtin_plugins` shipped."""
+    def open(
+        cls,
+        store: SettingsStore | None = None,
+        *,
+        builtin_plugins: Sequence[PluginSettings] = (),
+        only_plugins: Collection[str] | None = None,
+        launch_plugins: Sequence[str] = (),
+    ) -> Self:
+        """The process over `store`, by default the user's settings database, with `builtin_plugins` shipped.
+
+        `only_plugins` limits this launch to those plugins, as `pax --minimal` does. `launch_plugins` are loaded at
+        the start of every session, enabled or not, without saving anything.
+        """
         store = store or SettingsStore()
         conversations = SqliteSessionStore(database=store.path.with_name('sessions.db'))
-        plugins = ProcessPlugins[DepsT](store=store, builtin=builtin_plugins)
+        plugins = ProcessPlugins[DepsT](store=store, builtin=builtin_plugins, only=only_plugins, launch=launch_plugins)
         plugins.live = live = LiveRuntimes(conversations=conversations)
         return cls(
             store=store,

@@ -4,14 +4,18 @@ import os
 from datetime import timedelta
 from typing import TYPE_CHECKING, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS, ComputerTool
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
+from pydantic_ai.profiles.meta import _is_muse_model  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.profiles.openai import (
-    _GPT_6_2_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     _GPT_6_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _RESPONSES_AUDIO_INPUT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
     OpenAIJsonSchemaTransformer,
     OpenAIModelProfile,
     # Keep the provider-specific specialization private; the provider only selects it.
@@ -51,6 +55,9 @@ class OpenAIProvider(_OpenAISDKProvider):
     [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider].
     See [OpenAI-compatible models](https://pydantic.dev/docs/ai/models/openai/#openai-compatible-models).
     """
+
+    # Not read through `credential_from_env()`: the OpenAI SDK reads the variable itself, as it always has.
+    credential_env_vars = ('OPENAI_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -102,6 +109,12 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # WebP (checked live with `gpt-5-mini` on Chat Completions and Responses, 2026-11-04). Set here
                 # rather than in `openai_model_profile`, which OpenAI-compatible servers that read more types share.
                 supported_image_media_types=KNOWN_IMAGE_MEDIA_TYPES,
+                # A `system` message after a tool result is accepted and followed on Chat Completions and Responses
+                # (checked live with `gpt-4.1-mini` and `gpt-6.1-terra`, 2026-11-23). Set here rather than in
+                # `openai_model_profile`, which OpenAI-compatible endpoints share, and strict ones reject a
+                # mid-conversation `system` message with a 400 (https://github.com/pydantic/pydantic-ai/issues/14135).
+                # gpt-oss and GPT-6.1 Sol keep the `<system>` blocks their own profile asks for (see `openai_model_profile`).
+                supports_inline_system_prompts=profile.get('supports_inline_system_prompts') is not False,
                 # Fine-tuned models keep the conservative string-bound behavior.
                 json_schema_transformer=(
                     OpenAIJsonSchemaTransformer if model_name.startswith('ft:') else _OpenAIJsonSchemaTransformer
@@ -148,24 +161,29 @@ class OpenAIProvider(_OpenAISDKProvider):
                 ),
                 # Only OpenAI's audio models (`gpt-audio*`, `gpt-4o-audio-preview`, `gpt-4o-mini-audio-preview`) take
                 # `input_audio` on Chat Completions; the others reject it with a 400, so a tool-returned audio file
-                # would end the run instead of becoming a note. Responses takes no audio input on any model, which
-                # `OpenAIResponsesModel` already declares. Set here rather than in `openai_model_profile`, which is
-                # the fallback for unknown models on OpenAI-compatible endpoints, some of which serve audio models.
+                # would end the run instead of becoming a note. Set here rather than in `openai_model_profile`, which
+                # is the fallback for unknown models on OpenAI-compatible endpoints, some of which serve audio models.
                 # https://developers.openai.com/api/docs/guides/audio
                 supports_audio_file_input='audio' in model_name,
+                # On Responses, only GPT-6.3 Astra takes `input_audio` (live-verified 2026-12-12; GPT-6.2 and GPT-5.6
+                # answer "Audio input is not supported by this model").
+                # https://developers.openai.com/api/docs/guides/audio-understanding
+                openai_responses_supports_audio_input=model_name.startswith(_RESPONSES_AUDIO_INPUT_MODEL_PREFIXES),
                 # Measured live: every model from `gpt-4o-mini` through `gpt-5.5` rejects a `tool_choice` naming a tool
                 # that only an `additional_tools` item declares, and GPT-5.6 and GPT-6 accept it. Those are the models
                 # with explicit cache breakpoints. Set here with `tool_addition_mode`, since the item is first-party.
                 openai_responses_tool_choice_accepts_additional_tools=bool(
                     profile.get('openai_supports_prompt_cache_breakpoints')
                 ),
-                # `gpt-6.2-sol` and `gpt-6.2-astra` put the top-level `instructions` after `input` and bill them at
-                # the uncached rate, and OpenAI recommends leading input messages for reusable instructions
+                # `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra` put the top-level `instructions` after `input`
+                # and bill them at the uncached rate, and OpenAI recommends leading input messages for reusable instructions
                 # (measured live: https://github.com/pydantic/pydantic-ai/pull/14095). Set here rather than in
                 # `openai_model_profile` because OpenAI-compatible endpoints that share it may render instructions
                 # differently.
                 # https://developers.openai.com/api/docs/guides/latest-model
-                openai_responses_stable_instructions_as_input=model_name.startswith(_GPT_6_2_MODEL_PREFIXES),
+                openai_responses_stable_instructions_as_input=model_name.startswith(
+                    _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES
+                ),
                 # GPT-5.6 and later, the models with explicit cache breakpoints, accept `reasoning.effort='max'`
                 # (verified live). Set here rather than in `openai_model_profile` because `max` is unverified on
                 # the OpenAI-compatible endpoints that share it.
@@ -210,6 +228,12 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # the live probe on https://github.com/pydantic/pydantic-ai/issues/14291. Set here rather than in
                 # `openai_model_profile` for the same reason as the key above.
                 openai_chat_completion_tokens_omit_reasoning=model_name.startswith('gemini'),
+                # OpenAI doesn't store a response whose stream is cut off, and answers a 404 to a request that sends back
+                # its unfinished reasoning item (verified live on gpt-5-mini, gpt-5.6-luna and gpt-6.2-sol, 2026-12).
+                # Set here rather than in `openai_model_profile` because the behavior is unverified on the
+                # OpenAI-compatible endpoints that share it. `OpenAIResponsesModel` turns it off for an Azure OpenAI
+                # client.
+                openai_responses_rejects_cut_off_reasoning=True,
                 # The Batch API is OpenAI's own: set here rather than in `openai_model_profile`, which OpenAI-compatible
                 # providers share without necessarily serving `/v1/batches`. `OpenAIResponsesModel` turns it off for an
                 # Azure OpenAI client.
@@ -228,6 +252,13 @@ class OpenAIProvider(_OpenAISDKProvider):
                 rejects_unpaired_tool_calls=True,
             ),
             special_token_route_profile('openai', model_name),
+            # Muse ids reach `OpenAIProvider` through OpenAI-compatible routes such as the Gateway's (a BYOK route to
+            # Meta's API, or Doubleword's vLLM), not from OpenAI. Meta's API rejects a forced `tool_choice` with a 400
+            # ("only "auto" is supported"), and Doubleword answers one with the tool call written as text, so forcing
+            # falls back to `auto` as on `MetaProvider`. https://github.com/pydantic/pydantic-ai/issues/14996
+            OpenAIModelProfile(supports_forced_tool_choice=False)
+            if _is_muse_model(model_name.rpartition('/')[2])
+            else None,
             # `gpt-5-search-api` matches the shared `'gpt-5'` reasoning row, but OpenAI's API rejects any
             # `reasoning_effort` on it with a 400, so unified `thinking` sends none; sampling parameters stay dropped,
             # as it rejects `temperature` too (verified live, 2026-11). Set here rather than in `openai_model_profile`
@@ -253,7 +284,7 @@ class OpenAIProvider(_OpenAISDKProvider):
     def __init__(
         self,
         base_url: str | None = None,
-        api_key: OpenAIAPIKey | None = None,
+        api_key: OpenAIAPIKey | SecretStr | None = None,
         openai_client: None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
@@ -261,7 +292,7 @@ class OpenAIProvider(_OpenAISDKProvider):
     def __init__(
         self,
         base_url: str | None = None,
-        api_key: OpenAIAPIKey | None = None,
+        api_key: OpenAIAPIKey | SecretStr | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
@@ -278,6 +309,8 @@ class OpenAIProvider(_OpenAISDKProvider):
                 client to use. If provided, `base_url`, `api_key`, and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        if isinstance(api_key, SecretStr):
+            api_key = api_key.get_secret_value()
         if api_key is None and 'OPENAI_API_KEY' not in os.environ and openai_client is None:
             if base_url is None and 'OPENAI_BASE_URL' not in os.environ:
                 # When talking to OpenAI directly, a missing key would otherwise surface as a raw

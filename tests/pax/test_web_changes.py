@@ -3,10 +3,11 @@
 import json
 import os
 import subprocess
+import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 import anyio
@@ -26,6 +27,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai_harness.file_system import WRITE_FILE_KIND, EditFileCallPart, WriteFileCallPart
 from pydantic_ai_pax.builtin_plugins.web import changes as changes_module
 from pydantic_ai_pax.builtin_plugins.web.changes import Changes, ChangeScope, session_changes
+from pydantic_ai_pax.runtime import git_diff as git_diff_module
 from pydantic_ai_pax.runtime.session import STEERING
 
 from .test_web_sessions import MakeFleet, make_fleet as make_fleet
@@ -45,11 +47,11 @@ class History:
         self,
         prompt: str,
         *calls: Call,
-        steering: bool = False,
+        steering: bool | str = False,
         outcome: Literal['success', 'failed', 'denied', 'interrupted', 'retried'] = 'success',
         at: datetime | None = None,
     ) -> None:
-        metadata = {STEERING: True} if steering else None
+        metadata = {steering if isinstance(steering, str) else STEERING: True} if steering else None
         prompt_part = UserPromptPart(prompt, timestamp=at or datetime.now(UTC))
         self.messages.append(ModelRequest(parts=[prompt_part], metadata=metadata))
         for part, name, args in calls:
@@ -142,13 +144,14 @@ async def test_edits_of_a_file_the_session_did_not_create_are_undone_from_the_di
     assert listed(await session_changes(history.messages, tmp_path, scope='turn')) == []
 
 
-async def test_replacements_and_steering_stay_in_their_turn(tmp_path: Path) -> None:
+@pytest.mark.parametrize('steering', [True, 'clai2_steering'], ids=['pax', 'saved-before-pax'])
+async def test_replacements_and_steering_stay_in_their_turn(tmp_path: Path, steering: bool | str) -> None:
     (tmp_path / 'main.py').write_text('x = 3\ny = 4\n')
     history = History()
     history.turn('one', edit('main.py', 'x = 1', 'x = 2'))
     replacements = [{'old_text': 'x = 2', 'new_text': 'x = 3'}, {'old_text': 'y = 1', 'new_text': 'y = 4'}]
     history.turn('two', (EditFileCallPart, 'edit_file', {'path': 'main.py', 'replacements': replacements}))
-    history.turn('more', steering=True)
+    history.turn('more', steering=steering)
 
     assert listed(await session_changes(history.messages, tmp_path, scope='turn')) == [('main.py', 'M', 2, 2)]
 
@@ -327,6 +330,15 @@ async def test_uncommitted_matches_git_diff_head(repo: Path, monkeypatch: pytest
     capped = await session_changes([], repo, scope='uncommitted')
     assert ([change.path for change in capped.files], capped.omitted) == (['a.py', 'b.py', 'c.py'], 1)
 
+    git(repo, 'config', 'diff.mnemonicPrefix', 'true')
+    monkeypatch.setattr(changes_module, 'MAX_FILES', 300)
+    mnemonic = await session_changes([], repo, scope='uncommitted')
+    assert mnemonic.files[0].diff.diff.startswith('--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@')
+
+    monkeypatch.setattr(git_diff_module, 'MAX_PATCH_BYTES', 8)
+    byte_capped = await session_changes([], repo, scope='uncommitted')
+    assert byte_capped.files[0].diff.truncated and byte_capped.files[0].note == 'Diff output exceeded size limit.'
+
 
 async def test_uncommitted_lists_untracked_files_as_git_status_does(repo: Path) -> None:
     """New files Git does not track yet are added, as the git chip counts them; ignored ones stay out."""
@@ -381,6 +393,29 @@ async def test_branch_against_its_base(repo: Path) -> None:
     git(repo, 'update-ref', 'refs/remotes/origin/trunk', unrelated_commit)
     unrelated = await session_changes([], repo, scope='branch')
     assert (unrelated.base, unrelated.note) == ('origin/trunk', 'Git could not compare: git merge-base failed')
+
+
+async def test_git_scopes_pin_prefixes_disable_textconv_and_detect_racy_edits(repo: Path) -> None:
+    """Web Changes pins `a/`/`b/` diff prefixes, skips configured textconv helpers, and catches same-second edits."""
+    git(repo, 'config', 'diff.mnemonicPrefix', 'true')
+    git(repo, 'config', 'diff.srcPrefix', 'old/')
+    git(repo, 'config', 'diff.dstPrefix', 'new/')
+    (repo / '.gitattributes').write_text('*.py diff=failconv\n')
+    git(repo, 'config', 'diff.failconv.textconv', 'false')
+    (repo / 'a.py').write_text('def a():\n    return 5\n')
+
+    found = await session_changes([], repo, scope='uncommitted')
+    a_web = next(file for file in found.files if file.path == 'a.py')
+    assert '+    return 5' in a_web.diff.diff
+
+    # Same-size edit with the exact mtime recorded in `.git/index` (racy git) is still detected.
+    git(repo, 'add', '.gitattributes', 'a.py')
+    git(repo, 'commit', '-q', '-m', 'pin a')
+    st = (repo / '.git' / 'index').stat()
+    (repo / 'a.py').write_text('def a():\n    return 6\n')
+    os.utime(repo / 'a.py', ns=(st.st_atime_ns, st.st_mtime_ns))
+    racy = await session_changes([], repo, scope='uncommitted')
+    assert [file.path for file in racy.files] == ['a.py']
 
 
 @pytest.mark.parametrize('scope', ['uncommitted', 'branch'])
@@ -485,3 +520,80 @@ def test_changes_route_counts_a_running_turns_writes(make_fleet: MakeFleet, tmp_
             assert [(file['path'], file['status']) for file in files] == [('a.py', 'A')]
     finally:
         fleet.portal.call(release.set)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='probe helpers and hooks are POSIX shell scripts')
+@pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
+async def test_git_scopes_ignore_config_helpers_and_hooks(
+    repo: Path, tmp_path: Path, isolated_git_config: None, via_config: bool
+) -> None:
+    """Changes panel Git calls do not run `core.fsmonitor`, `diff.*.textconv`, or `post-index-change` hooks."""
+    marker = tmp_path / 'ran.log'
+    probe = tmp_path / 'probe.sh'
+    probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')
+    probe.chmod(0o755)
+
+    (repo / '.gitattributes').write_text('*.py diff=evil\n')
+    (repo / 'a.py').write_text('def a():\n    return 2\n')
+    (repo / 'new.py').write_text('x = 1\n')
+    git(repo, 'config', 'core.fsmonitor', str(probe))
+    git(repo, 'config', 'diff.evil.textconv', str(probe))
+    if via_config:
+        hooks_dir = tmp_path / 'hooks'
+        hooks_dir.mkdir()
+        git(repo, 'config', 'core.hooksPath', str(hooks_dir))
+    else:
+        hooks_dir = repo / '.git' / 'hooks'
+    hook = hooks_dir / 'post-index-change'
+    hook.write_text(f'#!/bin/sh\necho "post-index-change" >> "{marker}"\nexit 0\n')
+    hook.chmod(0o755)
+
+    messages = [ModelRequest(parts=[UserPromptPart('hi', timestamp=datetime(2020, 1, 1, tzinfo=UTC))])]
+    for scope in ('uncommitted', 'branch', 'session'):
+        await session_changes(messages, repo, scope=scope)
+        assert not marker.exists(), f'session_changes({scope!r}) ran a helper or hook: {marker.read_text()}'
+
+
+async def test_git_is_asked_only_for_what_a_session_scope_can_show(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without file tool calls there is no commit to read: only a turn's search for other changes runs Git.
+
+    Not a VCR test: it counts local Git calls, with no provider request.
+    """
+    asked: list[str] = []
+    git, run_git = changes_module.git, changes_module.run_git
+
+    async def spy_git(workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None) -> str:
+        asked.append(args[0])
+        return await git(workspace, *args, input=input, timeout=timeout)
+
+    async def spy_run_git(
+        workspace: Path, *args: str, input: bytes | None = None, timeout: float | None = None
+    ) -> bytes:
+        asked.append(args[0])
+        return await run_git(workspace, *args, input=input, timeout=timeout)
+
+    monkeypatch.setattr(changes_module, 'git', spy_git)
+    monkeypatch.setattr(changes_module, 'run_git', spy_run_git)
+    history = History()
+    assert (await session_changes(history.messages, repo, scope='session')).files == []
+    assert asked == []
+    history.turn('just talk')
+    assert (await session_changes(history.messages, repo, scope='session')).files == []
+    assert asked == ['ls-files', 'diff']
+    asked.clear()
+    history.turn('write', write('a.py', 'def a():\n    return 1\n'))
+    await session_changes(history.messages, repo, scope='session')
+    assert asked == ['rev-parse', 'cat-file', 'ls-files', 'diff']
+
+
+def test_windows_paths_are_shown_relative_to_their_workspace() -> None:
+    """Not a VCR test: path handling is local, with no provider request, and a Windows workspace cannot be reached
+    through `session_changes` on a POSIX test host.
+    """
+    shown = changes_module._shown_path  # pyright: ignore[reportPrivateUsage]
+    workspace = PureWindowsPath('C:/Users/me/repo')
+    assert shown(r'src\a.py', workspace) == 'src/a.py'
+    assert shown(r'C:\Users\me\repo\src\..\b.py', workspace) == 'b.py'
+    assert shown('c:/users/ME/repo/c.py', workspace) == 'c.py'
+    assert shown(r'D:\elsewhere\d.py', workspace) == 'D:/elsewhere/d.py'
+    assert shown('src/../../out.py', PurePosixPath('/repo')) == '/out.py'

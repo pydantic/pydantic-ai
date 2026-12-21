@@ -1,14 +1,18 @@
 {
   "pull": {
     "base": {
+      "ref": "main",
       "repo": {
+        "full_name": "pydantic/pydantic-ai",
         "id": 818331198
       },
       "sha": "46de184b6a8ec095ffd4057c6d37e239ad839a72"
     },
     "changed_files": 5,
     "head": {
+      "ref": "clai-hb-12648",
       "repo": {
+        "full_name": "pydantic/pydantic-ai",
         "id": 818331198
       },
       "sha": "bb9501c6ef6b06e1075aacd61163cd1680fe7189"

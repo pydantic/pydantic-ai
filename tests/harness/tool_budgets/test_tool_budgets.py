@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, SkipToolExecution, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -280,9 +280,13 @@ class TestToolBudgets:
             return ModelResponse(parts=next(steps, [TextPart('done')]))
 
         ran: list[str] = []
-        compaction = SummarizingCompaction(model=FunctionModel(summarize), max_messages=4, keep_messages=1)
+        compaction = SummarizingCompaction(model=FunctionModel(summarize), keep_messages=1)
         agent = _agent(
-            FunctionModel(model), ToolBudgets(per_tool={'search': 2}, refuse_repeats={'search'}), compaction, ran=ran
+            FunctionModel(model),
+            ToolBudgets(per_tool={'search': 2}, refuse_repeats={'search'}),
+            CompactionThreshold(tokens=1),
+            compaction,
+            ran=ran,
         )
 
         result = await agent.run('Research it')
@@ -305,14 +309,20 @@ class TestToolBudgets:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        agent = _agent(_scripted([_search('a')], [_search('b')]), ToolBudgets(total=1))
+        agent = _agent(_scripted([_search('a')], [_search('b')]), ToolBudgets(total=1, id='budgets'))
         agent.instrument = InstrumentationSettings(tracer_provider=provider)
 
         await agent.run('Research it')
 
         [span] = [span for span in exporter.get_finished_spans() if span.name == 'tool call refused']
         assert dict(span.attributes or {}) == snapshot(
-            {'tool_budgets.reason': 'total', 'tool_budgets.tool_name': 'search'}
+            {
+                'pydantic_ai.tool_budgets.reason': 'total',
+                'gen_ai.tool.name': 'search',
+                'gen_ai.tool.call.id': 'search-b',
+                'pydantic_ai.capability.id': 'budgets',
+                'pydantic_ai.capability.namespace': 'tool_budgets',
+            }
         )
 
     @pytest.mark.parametrize(

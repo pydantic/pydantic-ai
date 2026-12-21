@@ -174,7 +174,7 @@ agent = Agent('{{ anthropic:large }}', capabilities=[DaytonaSandbox(), Coder(), 
 
 A sandbox you don't delete keeps its disk, and a later run starts it again:
 
-- A container sandbox is stopped after 15 idle minutes and archived after 7 days. Set `auto_stop_interval=` in minutes to change the idle time, or `0` to keep it running.
+- A container sandbox is stopped after 15 idle minutes and archived after 7 days. Set `idle_timeout=` in seconds, a multiple of 60, to change the idle time, or `0` to keep it running.
 - A sandbox from a VM snapshot is paused after 60 idle minutes instead, and is never archived.
 
 ### Find a lost sandbox
@@ -190,7 +190,7 @@ Then delete it: `await DaytonaSandbox().destroy(WorkspaceRef(provider='daytona',
 
 Pass `secrets` to give a new sandbox Daytona [Secrets](https://www.daytona.io/docs/en/secrets), as a map from environment variable name to Secret name. The variable holds a placeholder, and Daytona swaps in the real value as requests leave for the Secret's `hosts`. Create the Secret once, then use it:
 
-```python {test="skip"}
+```python
 from daytona import AsyncDaytona, CreateSecretParams
 
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox
@@ -228,16 +228,16 @@ git config --global credential.https://github.com.helper '!f() { echo username=x
 | --- | --- |
 | `client` | A `daytona.AsyncDaytona` to share across runs on one event loop, or to configure its API URL or target. Default: `None`, a client each run opens from `DAYTONA_API_KEY` and closes when it ends. You close a client you pass. |
 | `snapshot` | Daytona snapshot a new sandbox starts from. Default: `None`, Daytona's default. An unknown snapshot fails on first use. |
-| `auto_stop_interval` | Idle minutes before Daytona stops a new sandbox. `0` disables it. Default: `None`, Daytona's default of 15 minutes for a container. A VM pauses after 60 minutes instead. |
+| `idle_timeout` | Idle seconds, a whole number of minutes, before Daytona stops a new sandbox. `auto_stop_interval`, in minutes, is its deprecated form and still works, with a warning: `auto_stop_interval=30` is `idle_timeout=1800`. `0` disables it. Default: `None`, Daytona's default of 15 minutes for a container. A VM pauses after 60 minutes instead. |
 | `allow_internet_access` | Whether a new sandbox can reach the internet. Default: `True`. `False` blocks everything only for Tier 3 and 4 organizations. Lower tiers can still reach package registries, GitHub and AI APIs, so `False` doesn't stop data leaving the sandbox there. See [Daytona's network limits](https://www.daytona.io/docs/en/network-limits/). |
 | `working_dir` | Absolute directory commands start in and relative paths resolve against. Default: `None`, `/home/daytona`. Created on a new sandbox. On an attached one, it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |
 | `secrets` | Daytona Secrets for a new sandbox, as a map from environment variable name to the name of an existing organization Secret. Passed to `AsyncDaytona.create` unchanged. Default: `None`. An attached sandbox keeps the ones it was created with. See [Keep a token out of the sandbox](#keep-a-token-out-of-the-sandbox). |
-| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. |
-| `path_authority` | Levels for some directories and files, overriding `authority` under them. The longest matching path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](../workspace-custom.md#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. A mapping gives directories and files their own levels, such as `{'.': 'none', 'AGENTS.md': 'operator'}`: `'.'` is the working directory (`'operator'` when left out), and the most specific path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 | `desktop` | Give the sandbox a graphical display for [`ComputerUse`](computer-use.md): `True` for 1280x800, or its `(width, height)`. The size applies to a new sandbox. Default: `False`. |
 
-`client`, `working_dir`, `env`, `desktop` (but not its size), `authority` and `path_authority` also apply when you reattach, and `destroy` uses `client`. The other options only shape a new sandbox.
+`client`, `working_dir`, `env`, `desktop` (but not its size) and `authority` also apply when you reattach, and `destroy` uses `client`. The other options only shape a new sandbox.
 
 ## Limits
 
@@ -256,7 +256,7 @@ Add `TemporalDurability()` next to `DaytonaSandbox()` and install the `temporal`
 
 ## Telemetry
 
-`DaytonaSandbox` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
+`DaytonaSandbox` records creating its sandbox, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, under the call that needed it ([workspace spans](../logfire.md#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](../capabilities/instrumentation.md) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](../logfire.md#workspace-spans) under its tool call's span.
 
 ## API reference
 

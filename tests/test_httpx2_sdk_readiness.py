@@ -4,12 +4,13 @@ import importlib
 import inspect
 import subprocess
 import sys
-from importlib.metadata import requires
+from importlib.metadata import requires, version
 from types import ModuleType
 
 import httpx2
 import pytest
 from packaging.requirements import Requirement
+from packaging.version import Version
 
 import pydantic_ai
 from pydantic_ai._http import create_async_httpx2_client
@@ -23,7 +24,8 @@ with try_import() as groq_imports_successful:
     from groq import AsyncGroq
 
 with try_import() as cohere_imports_successful:
-    from cohere import AsyncClientV2, TextAssistantMessageResponseContentItem, UserChatMessageV2
+    from cohere import AsyncClientV2, ChatMessageV2, TextAssistantMessageResponseContentItem, UserChatMessageV2
+    from httpx import USE_CLIENT_DEFAULT
 
 with try_import() as huggingface_imports_successful:
     from huggingface_hub import AsyncInferenceClient
@@ -177,6 +179,41 @@ asyncio.run(construct_provider())
 assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), 'Mistral provider imported httpx'
 """
 
+# google-genai 3 makes legacy HTTPX an extra of its own, so `pydantic-ai-slim[google]` installs without it.
+_HTTPX_FREE_GOOGLE = """
+import asyncio
+
+import httpx2
+
+from pydantic_ai.messages import ModelRequest
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+from pydantic_ai.providers.google import GoogleProvider
+
+timeouts = []
+completed = {'status': 'completed', 'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': 'hi'}]}]}
+
+
+def handle(request):
+    timeouts.append(request.extensions['timeout'])
+    return httpx2.Response(200, json=completed)
+
+
+async def request_interaction():
+    async with httpx2.AsyncClient(timeout=600, transport=httpx2.MockTransport(handle)) as client:
+        provider = GoogleProvider(api_key='test', http_client=client)
+        GoogleModel('gemini-3.8-flash', provider=provider)
+        model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider)
+        await model.request([ModelRequest.user_text_prompt('hello')], {'timeout': 5}, ModelRequestParameters())
+
+
+asyncio.run(request_interaction())
+assert timeouts == [dict.fromkeys(['connect', 'read', 'write', 'pool'], 5)], timeouts
+
+assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modules), 'Google models imported httpx'
+"""
+
 # The public download boundary, with `_ssrf`'s resolver and client stood in for: it patches module
 # globals, so it runs last.
 _HTTPX_FREE_SAFE_DOWNLOAD = """
@@ -233,6 +270,14 @@ assert not any(name == 'httpx' or name.startswith('httpx.') for name in sys.modu
 """
 
 
+def _google_runs_without_httpx() -> bool:
+    """Whether the installed google-genai leaves legacy HTTPX out, as 3.x does, so the httpx-free run can import it."""
+    return google_imports_successful() and not any(
+        requirement.name == 'httpx' and (requirement.marker is None or requirement.marker.evaluate({'extra': ''}))
+        for requirement in map(Requirement, requires('google-genai') or [])
+    )
+
+
 @pytest.fixture(scope='module')
 def httpx_free_run() -> subprocess.CompletedProcess[str]:
     """Run every stage in one interpreter, printing each stage's name once it passes.
@@ -246,6 +291,8 @@ def httpx_free_run() -> subprocess.CompletedProcess[str]:
         stages['anthropic'] = _HTTPX_FREE_ANTHROPIC
     if mistral_imports_successful():
         stages['mistral'] = _HTTPX_FREE_MISTRAL
+    if _google_runs_without_httpx():
+        stages['google'] = _HTTPX_FREE_GOOGLE
     stages['safe_download'] = _HTTPX_FREE_SAFE_DOWNLOAD
     script = _BLOCK_HTTPX + ''.join(f'{code}\nprint({name!r}, flush=True)\n' for name, code in stages.items())
     return subprocess.run([sys.executable, '-W', 'error', '-c', script], capture_output=True, text=True)
@@ -277,6 +324,12 @@ def test_anthropic_providers_run_without_httpx(httpx_free_run: subprocess.Comple
 @pytest.mark.skipif(not mistral_imports_successful(), reason='mistral not installed')
 def test_mistral_provider_runs_without_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
     _assert_stage_passed(httpx_free_run, 'mistral')
+
+
+@pytest.mark.xdist_group(name='httpx_free_run')
+@pytest.mark.skipif(not _google_runs_without_httpx(), reason='google-genai not installed, or requires legacy httpx')
+def test_google_models_run_without_httpx(httpx_free_run: subprocess.CompletedProcess[str]) -> None:
+    _assert_stage_passed(httpx_free_run, 'google')
 
 
 @pytest.mark.xdist_group(name='httpx_free_run')
@@ -360,20 +413,28 @@ def _requirement_names(distribution: str) -> set[str]:
 
 @pytest.mark.skipif(not cohere_imports_successful(), reason='cohere not installed')
 async def test_cohere_drives_an_httpx2_client_but_declares_legacy_httpx() -> None:
-    """Cohere holds `CohereProvider` back for typing and packaging reasons, not runtime ones.
+    """Cohere holds `CohereProvider` back for typing and packaging reasons, and from cohere 7.0.6 for a runtime one.
 
     Unlike Groq, Cohere never checks the client's type: `httpx_client` is duck-typed all the way down
-    to `AsyncClient.request`, so an HTTPX2 client both constructs and completes a request. What blocks
-    the migration is the `pyright: ignore` below — `httpx_client` is still annotated
-    `httpx.AsyncClient` — plus Cohere pulling legacy HTTPX into the install unconditionally.
+    to `AsyncClient.request`. Before 7.0.6 an HTTPX2 client both constructs and completes a request.
+    From 7.0.6, a client passed without `timeout=` gets legacy HTTPX's `USE_CLIENT_DEFAULT` as each
+    request's timeout, which HTTPX2 can't read: 2.17 and later reject it when building the request,
+    and earlier versions build a request whose timeouts are that sentinel, which a real transport
+    fails on at connect. `CohereProvider` sets no timeout. The same request completes once
+    `timeout=` is set. Also blocking the migration: the `pyright: ignore` below — `httpx_client` is
+    still annotated `httpx.AsyncClient` — plus Cohere pulling legacy HTTPX into the install
+    unconditionally.
 
     Trips when Cohere widens that annotation, because `reportUnnecessaryTypeIgnoreComment` then fails
-    the unused ignore, or when it drops the legacy HTTPX requirement: migrate `CohereProvider` then.
-    Trips the other way if the request stops working, which means the duck-typing broke and the
-    migration is further off than this file records.
+    the unused ignore, when it drops the legacy HTTPX requirement, or when it stops handing over legacy
+    HTTPX's sentinel: once all three hold, migrate `CohereProvider`. Trips the other way if the request
+    stops working, which means the duck-typing broke further and the migration is further off than
+    this file records.
     """
+    request_timeouts: list[dict[str, object]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
+        request_timeouts.append(request.extensions['timeout'])
         return httpx2.Response(
             200,
             json={
@@ -383,10 +444,24 @@ async def test_cohere_drives_an_httpx2_client_but_declares_legacy_httpx() -> Non
             },
         )
 
+    messages: list[ChatMessageV2] = [UserChatMessageV2(content='hello')]
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
         cohere_client = AsyncClientV2(api_key='test', httpx_client=client)  # pyright: ignore[reportArgumentType]
 
-        response = await cohere_client.chat(model='command-r', messages=[UserChatMessageV2(content='hello')])
+        if Version(version('cohere')) < Version('7.0.6'):
+            response = await cohere_client.chat(model='command-r', messages=messages)
+        # The lock and the lowest-versions job install a cohere below 7.0.6; the latest-versions canary runs this.
+        else:  # pragma: lax no cover
+            try:
+                await cohere_client.chat(model='command-r', messages=messages)
+            except TypeError as error:
+                assert 'Invalid timeout' in str(error)
+            else:
+                assert request_timeouts[-1] == dict.fromkeys(['connect', 'read', 'write', 'pool'], USE_CLIENT_DEFAULT)
+
+            timed_client = AsyncClientV2(api_key='test', httpx_client=client, timeout=60)  # pyright: ignore[reportArgumentType]
+            response = await timed_client.chat(model='command-r', messages=messages)
+            assert request_timeouts[-1] == dict.fromkeys(['connect', 'read', 'write', 'pool'], 60)
 
     assert response.message.content == [TextAssistantMessageResponseContentItem(text='hello')]
     assert 'httpx' in _requirement_names('cohere')

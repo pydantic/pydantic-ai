@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "Pax's plugin API names the session's folder `directory`, not `workspace`, since core and the Harness use `Workspace` for where tools run (#16764, ruling 1826): `PluginHost`, `LiveSession`, `LiveSessions.new`, `ConversationDeleted` and `resume(allow_other_directory=)`. `PluginHost.workspace` stays as a deprecated alias.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18041"
+}

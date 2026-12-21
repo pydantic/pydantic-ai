@@ -41,13 +41,21 @@ from pydantic_ai import (
     AgentRunResultEvent,
     ApprovalRequired,
     CancellationToken,
+    EndStrategy,
     RunCancelled,
     UserError,
     capture_run_messages,
 )
-from pydantic_ai._cancel import RunCancellation
+from pydantic_ai._cancel import RunCancellation, claim_run_work, claim_run_work_task
 from pydantic_ai._utils import BaseExceptionGroup, get_event_loop
-from pydantic_ai.capabilities import AbstractCapability, Hooks, WrapModelRequestHandler, WrapRunHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    Hooks,
+    RawToolArgs,
+    WrapModelRequestHandler,
+    WrapRunHandler,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolResultEvent,
@@ -67,12 +75,12 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRun, AgentRunResult
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from .conftest import IsNow, IsStr, no_leaked_tasks
+from .conftest import IsNow, IsStr, StreamCountingModel, no_leaked_tasks
 
 
 def _fail_first_tool() -> None:
@@ -190,6 +198,23 @@ async def test_exhaustive_keeps_completed_tool_return_on_cancellation() -> None:
     _assert_interrupted_fast_result(messages[-1])
 
 
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_run_stream_events_break_while_a_tool_runs_keeps_completed_tool_result(end_strategy: EndStrategy) -> None:
+    """A consumer that breaks out of `run_stream_events()` while a tool is still running cancels it, keeps its
+    finished sibling's return in the interrupted request, and leaves no task behind."""
+    agent = _parallel_sibling_tools_agent(lambda: None, end_strategy=end_strategy)
+
+    with no_leaked_tasks():
+        async with agent.run_stream_events('go') as events:
+            async for event in events:
+                # `fast_tool`'s result: `first_tool` is still running, as it only returns after a long wait.
+                if isinstance(event, FunctionToolResultEvent):
+                    break
+
+    assert events.result is None
+    _assert_interrupted_fast_result(events.all_messages()[-1])
+
+
 def _approval_required() -> str:
     raise ApprovalRequired
 
@@ -258,8 +283,46 @@ async def test_exhaustive_sibling_exception_keeps_tool_result_finished_in_same_i
     assert interrupted.parts == interrupted_parts
 
 
+async def test_exhaustive_sibling_cancellation_keeps_tool_result_finished_in_same_iteration() -> None:
+    """Under `'exhaustive'`, a return that finished in the same loop iteration as an earlier-emitted sibling that
+    raised `CancelledError` survives in the interrupted request."""
+    sibling_may_finish = asyncio.Event()
+
+    def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('first_tool', {}, tool_call_id='call_first'),
+                ToolCallPart('fast_tool', {}, tool_call_id='call_fast'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def first_tool() -> str:
+        sibling_may_finish.set()
+        # `fast_tool` finishes in the next iteration, ahead of this tool, so the run sees both tasks done
+        # at once and takes this one first, in emission order.
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError('stop tools')
+
+    @agent.tool_plain
+    async def fast_tool() -> str:
+        await sibling_may_finish.wait()
+        return 'fast result'
+
+    with capture_run_messages() as messages:
+        with pytest.raises(asyncio.CancelledError):
+            await agent.run('go')
+
+    _assert_interrupted_fast_result(messages[-1])
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
 @pytest.mark.parametrize('message', [None, '', 'stop tools'])
-async def test_tool_cancellation_preserves_sibling_cancellation_message(message: str | None) -> None:
+async def test_tool_cancellation_preserves_sibling_cancellation_message(
+    message: str | None, end_strategy: EndStrategy
+) -> None:
     tool_started = asyncio.Event()
     cancellation_args: list[tuple[object, ...]] = []
     error = asyncio.CancelledError() if message is None else asyncio.CancelledError(message)
@@ -267,7 +330,7 @@ async def test_tool_cancellation_preserves_sibling_cancellation_message(message:
     def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('cancel_tool', {}), ToolCallPart('tool', {})])
 
-    agent = Agent(FunctionModel(call_tools))
+    agent = Agent(FunctionModel(call_tools), end_strategy=end_strategy)
 
     @agent.tool_plain
     async def cancel_tool() -> None:
@@ -878,6 +941,142 @@ async def test_agent_run_cancel_from_another_task():
 
     with pytest.raises(RunCancelled):
         await asyncio.wait_for(task, timeout=READINESS_WAIT_TIMEOUT)
+
+
+@pytest.mark.parametrize('interrupt', ['cancelled run', 'failing event handler'])
+@pytest.mark.parametrize('wrapper', ['task group child', 'raw task'])
+async def test_a_handler_run_in_another_task_ends_cancelled_when_the_consumer_stops_the_stream(
+    interrupt: Literal['cancelled run', 'failing event handler'], wrapper: Literal['task group child', 'raw task']
+):
+    """A `wrap_model_request` that runs its handler in another task gets the cancel a stopped stream implies.
+
+    The request is cancelled before the stream is signalled done, so the cancel reaches the handler where it waits for
+    the stream to end, through whichever task it runs in. Signalling first would wake the handler to close the stream
+    ahead of the cancel: the wrappers inside it would see the stopped stream's response and `after_model_request` would
+    run on it, and the cancel could cut the stream's close short. They see the cancellation instead, and the stream
+    closes.
+    """
+    seen: list[str] = []
+    streaming = asyncio.Event()
+
+    class InAnotherTask(AbstractCapability[object]):
+        def get_ordering(self) -> CapabilityOrdering:
+            return CapabilityOrdering(position='outermost')
+
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            async def run_handler() -> ModelResponse:
+                return await handler(request_context)
+
+            if wrapper == 'raw task':
+                task = asyncio.create_task(run_handler())
+                try:
+                    await asyncio.wait({task})
+                    return task.result()  # pragma: no cover
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+            responses: list[ModelResponse] = []
+
+            async def collect_response() -> None:
+                responses.append(await run_handler())
+
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(collect_response)
+            return responses[0]  # pragma: no cover
+
+    class Inside(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            try:
+                return await handler(request_context)
+            except BaseException as error:
+                seen.append(f'wrap_model_request raised {type(error).__name__}')
+                raise
+
+        async def after_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            seen.append('after_model_request')  # pragma: no cover
+            return response  # pragma: no cover
+
+    async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial'
+        yield 'unreached'  # pragma: no cover
+
+    async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        await anext(aiter(events))
+        streaming.set()
+        if interrupt == 'failing event handler':
+            raise RuntimeError('the handler failed')
+        await asyncio.Event().wait()
+
+    model = StreamCountingModel(FunctionModel(stream_function=stream))
+    agent = Agent(model, capabilities=[Inside(), InAnotherTask()])
+    with no_leaked_tasks():
+        run = asyncio.create_task(agent.run('go', event_stream_handler=handle_events))
+        await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        if interrupt == 'cancelled run':
+            run.cancel()
+        with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await run
+
+    assert seen == snapshot(['wrap_model_request raised CancelledError'])
+    assert model.open_streams == 0
+
+
+@pytest.mark.parametrize('interrupt', ['cancelled run', 'failing event handler'])
+async def test_a_wrapper_that_shields_its_handler_task_is_released_when_the_consumer_stops_the_stream(
+    interrupt: Literal['cancelled run', 'failing event handler'],
+):
+    """A `wrap_model_request` that keeps its handler on its own task under `asyncio.shield()` doesn't hang the run.
+
+    The shielded task isn't cancelled, so it only ends once the stream is done. The request's cancel gets a bounded
+    number of passes of the event loop to reach the handler, then the stream is signalled done as it always was, so
+    the wrapper's wait for the task, which the documented pattern awaits after the cancel, ends.
+    """
+    streaming = asyncio.Event()
+
+    class ShieldsHandler(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            async def run_handler() -> ModelResponse:
+                return await handler(request_context)
+
+            task = asyncio.create_task(run_handler())
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                return await task
+
+    async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial'
+        yield 'unreached'  # pragma: no cover
+
+    async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        await anext(aiter(events))
+        streaming.set()
+        if interrupt == 'failing event handler':
+            raise RuntimeError('the handler failed')
+        await asyncio.Event().wait()
+
+    model = StreamCountingModel(FunctionModel(stream_function=stream))
+    agent = Agent(model, capabilities=[ShieldsHandler()])
+    with no_leaked_tasks():
+        run = asyncio.create_task(agent.run('go', event_stream_handler=handle_events))
+        await asyncio.wait_for(streaming.wait(), timeout=READINESS_WAIT_TIMEOUT)
+        if interrupt == 'cancelled run':
+            run.cancel()
+        with pytest.raises(asyncio.CancelledError if interrupt == 'cancelled run' else RuntimeError):
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await run
+
+    assert model.open_streams == 0
 
 
 async def test_iter_cancellation_is_typed_only_after_context_exit():
@@ -1824,6 +2023,51 @@ async def test_run_stream_events_external_cancel_caught_in_task():
     (cancelled,) = recorded
     assert cancelled is not None
     assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse, ModelRequest]
+
+
+@pytest.mark.parametrize(
+    'teardown_aborts',
+    [
+        pytest.param(True, id='teardown-aborts'),
+        # Control: the run's own `CancelledError` already carries the state.
+        pytest.param(False, id='teardown-propagates'),
+    ],
+)
+async def test_run_stream_events_external_cancel_during_teardown(teardown_aborts: bool):
+    """Cancelling the consumer task while a toolset's teardown blocks, after the body exited
+    normally, still attaches the run state. A teardown that lets the cancellation propagate hands
+    back the run's own `CancelledError`, which carries it already. One that turns the cancellation
+    into another error leaves `asyncio` to raise a bare `CancelledError` instead."""
+    in_teardown = asyncio.Event()
+
+    class SlowExitToolset(FunctionToolset[object]):
+        async def __aexit__(self, *args: Any) -> bool | None:
+            in_teardown.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if teardown_aborts:
+                    raise RuntimeError('toolset teardown aborted') from None
+                raise
+
+    agent = Agent(TestModel(), toolsets=[SlowExitToolset()])
+
+    async def consume() -> None:
+        async with agent.run_stream_events('go') as events:
+            await anext(events)
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(in_teardown.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await task
+
+    assert task.cancelled()
+    cancelled = RunCancelled.from_cancellation(exc_info.value)
+    assert cancelled is not None
+    # The drain finishes the run before the state is read: the prompt and the interrupted response.
+    assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse]
+    assert cancelled.usage.requests == 1
 
 
 async def test_run_stream_events_external_cancel_before_iteration_attaches_nothing():
@@ -2968,3 +3212,473 @@ def test_keyboard_interrupt_raised_in_iter_body_propagates_from_the_caller():
         asyncio.run(interrupted_run())
 
     assert events == ['wrap_run: CancelledError', 'wrap_run: cleanup done']
+
+
+async def test_cancel_from_before_model_request_is_delivered_at_the_hooks_next_await():
+    """`RunContext.cancel()` is delivered at the calling code's next `await`, so a `before_model_request` hook
+    that cancels never lets the request it precedes reach the model (#16334)."""
+    hook_awaits_raised: list[bool] = []
+    model_calls: list[int] = []
+
+    class StopBeforeRequest(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                hook_awaits_raised.append(True)
+                raise
+            # The regression this test pins: never reached once the cancellation is delivered.
+            hook_awaits_raised.append(False)  # pragma: no cover
+            return request_context  # pragma: no cover
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        await asyncio.sleep(0)  # stands in for the provider round trip
+        model_calls.append(len(messages))
+        return ModelResponse(parts=[TextPart('never sent')])
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[StopBeforeRequest()])
+    with pytest.raises(RunCancelled) as exc_info:
+        await agent.run('go')
+
+    assert hook_awaits_raised == [True]
+    assert model_calls == []
+    assert [type(message) for message in exc_info.value.all_messages()] == [ModelRequest]
+
+
+async def test_cancel_from_a_tool_is_delivered_at_the_tools_next_await():
+    """A tool runs in a task of its own; `RunContext.cancel()` there lands at the tool's next `await` (#16334)."""
+    tool_awaits_raised: list[bool] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('stop', {}, tool_call_id='stop')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def stop(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            tool_awaits_raised.append(True)
+            raise
+        # The regression this test pins: never reached once the cancellation is delivered.
+        tool_awaits_raised.append(False)  # pragma: no cover
+        return 'discarded'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert tool_awaits_raised == [True]
+
+
+async def test_a_repeated_cancel_from_a_tool_lets_its_shielded_cleanup_finish():
+    """A second `RunContext.cancel()` from a tool that is already being cancelled doesn't cancel it again, which would
+    cut cleanup the tool shields from cancellation (#16334)."""
+    log: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('stop', {})])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def stop(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        finally:
+            ctx.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                log.append('cleanup finished')
+        return 'never returned'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == ['cleanup finished']
+
+
+class _CancelBeforeToolValidate(AbstractCapability[None]):
+    def __init__(self) -> None:
+        self.awaits_raised: list[bool] = []
+
+    async def before_tool_validate(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: RawToolArgs
+    ) -> RawToolArgs:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            self.awaits_raised.append(True)
+            raise
+        self.awaits_raised.append(False)  # pragma: no cover
+        return args  # pragma: no cover
+
+
+async def test_cancel_from_before_tool_validate_is_delivered_at_the_hooks_next_await():
+    """A tool validate hook runs in the task of the node that calls the tools; `RunContext.cancel()` there lands at
+    the hook's next `await` (#16334)."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('noop', {})])
+
+    capability = _CancelBeforeToolValidate()
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[capability])
+
+    @agent.tool_plain
+    def noop() -> str:  # pragma: no cover
+        return 'never called'
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert capability.awaits_raised == [True]
+
+
+class _CancelAnotherRun(AbstractCapability[None]):
+    def __init__(self, other: asyncio.Future[RunContext[None]]) -> None:
+        self.other = other
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        (await self.other).cancel()
+        await asyncio.sleep(0)
+        return request_context
+
+
+async def test_cancelling_a_run_from_a_hook_of_another_run_leaves_that_hook_running():
+    """`RunContext.cancel()` of one run, called from a hook of a concurrent run, cancels the first run only (#16334)."""
+    other_ctx: asyncio.Future[RunContext[None]] = asyncio.get_running_loop().create_future()
+
+    def model_a(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('wait', {})])
+
+    agent_a = Agent(FunctionModel(model_a), deps_type=type(None))
+
+    @agent_a.tool
+    async def wait(ctx: RunContext[None]) -> str:
+        other_ctx.set_result(ctx)
+        await anyio.Event().wait()
+        return 'never returned'  # pragma: no cover
+
+    agent_b = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+        deps_type=type(None),
+        capabilities=[_CancelAnotherRun(other_ctx)],
+    )
+
+    run_a = asyncio.create_task(agent_a.run('go'))
+    result_b = await agent_b.run('go')
+    with pytest.raises(RunCancelled):
+        await run_a
+
+    assert result_b.output == 'done'
+
+
+class _CancelBeforeRequest(AbstractCapability[None]):
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.cancel()
+        return request_context
+
+
+class _CancelWhilePreparingRequest(AbstractCapability[None]):
+    async def prepare_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.cancel()
+        return request_context
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [_CancelBeforeRequest(), _CancelWhilePreparingRequest()],
+    ids=['before_model_request', 'prepare_model_request'],
+)
+async def test_cancel_from_a_request_hook_without_awaiting_skips_the_request(capability: AbstractCapability[None]):
+    """A request hook that calls `RunContext.cancel()` and returns without awaiting still stops the request, even
+    when the model wouldn't suspend before answering (#16334)."""
+    model_calls: list[int] = []
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        # Never suspends, so only a check before dispatch can keep it from running.
+        model_calls.append(len(messages))
+        return ModelResponse(parts=[TextPart('never sent')])
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[capability])
+    with pytest.raises(RunCancelled) as exc_info:
+        await agent.run('go')
+
+    assert model_calls == []
+    assert [type(message) for message in exc_info.value.all_messages()] == [ModelRequest]
+
+
+async def test_cancel_from_a_tool_lets_its_shielded_cleanup_finish():
+    """A tool that calls `RunContext.cancel()` is cancelled once: the run's teardown doesn't cancel it again, which
+    would cut cleanup the tool shields from cancellation (#16334)."""
+    log: list[str] = []
+    sibling_torn_down = anyio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('stop', {}), ToolCallPart('wait', {})])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def stop(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        finally:
+            with anyio.CancelScope(shield=True):
+                # Still running when the teardown cancels the sibling, as cleanup that outlasts it would be.
+                await sibling_torn_down.wait()
+                log.append('cleanup finished')
+        return 'never returned'  # pragma: no cover
+
+    @agent.tool_plain
+    async def wait() -> str:
+        try:
+            await anyio.Event().wait()
+        finally:
+            sibling_torn_down.set()
+        return 'never returned'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == ['cleanup finished']
+
+
+async def test_external_cancellation_does_not_stop_a_tool_before_its_body_starts():
+    """Only `RunContext.cancel()` stops a dispatch at its checkpoint: a tool dispatched after a `CancellationToken`
+    was cancelled still starts its body, as it did before (#16334)."""
+    token = CancellationToken()
+    started: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield {
+            0: DeltaToolCall(name='stop', json_args='{}', tool_call_id='stop'),
+            1: DeltaToolCall(name='after', json_args='{}', tool_call_id='after'),
+        }
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def stop() -> str:
+        token.cancel()
+        await anyio.Event().wait()
+        return 'never returned'  # pragma: no cover
+
+    @agent.tool_plain
+    async def after() -> str:
+        started.append('after')
+        await anyio.Event().wait()
+        return 'never returned'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        async with agent.run_stream_events('go', cancellation_token=token) as events:
+            async for _ in events:
+                pass
+
+    assert started == ['after']
+
+
+async def test_cancel_from_before_model_request_skips_prepare_model_request():
+    """A `before_model_request` hook's `RunContext.cancel()` stops the attempt before the `prepare_model_request`
+    hooks, which may do I/O of their own (#16334)."""
+    prepared: list[int] = []
+
+    class Prepare(AbstractCapability[None]):
+        async def prepare_model_request(  # pragma: no cover
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            # The regression this test pins: never reached once the cancellation is delivered.
+            prepared.append(1)
+            return request_context
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        return ModelResponse(parts=[TextPart('never sent')])
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[_CancelBeforeRequest(), Prepare()])
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert prepared == []
+
+
+async def test_cancel_from_a_task_a_tool_left_running_after_the_run_finished_is_a_noop():
+    """A task a tool started that calls `RunContext.cancel()` once the run has finished changes nothing: the run keeps
+    its result, and the call doesn't cancel the finished run's task (#16334)."""
+    release = anyio.Event()
+    spawned: list[asyncio.Task[None]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('spawn', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def spawn(ctx: RunContext) -> str:
+        async def cancel_later() -> None:
+            await release.wait()
+            ctx.cancel()
+
+        # Inherits the run-work context, so its `RunContext.cancel()` is the run's own cancel request.
+        spawned.append(asyncio.create_task(cancel_later()))
+        return 'spawned'
+
+    result = await agent.run('go')
+    release.set()
+    await spawned[0]
+
+    assert result.output == 'done'
+
+
+async def test_cancel_from_a_task_a_tool_started_leaves_that_task_running():
+    """A task a tool starts itself isn't cancelled by its own `RunContext.cancel()`, which still stops the run (#16334)."""
+    cancelled = anyio.Event()
+    log: list[str] = []
+    spawned: list[asyncio.Task[None]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('spawn', {})])
+        # The run is cancelled during the first tool call, so the model is never asked again.
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def spawn(ctx: RunContext) -> str:
+        async def audit() -> None:
+            ctx.cancel()
+            cancelled.set()
+            await asyncio.sleep(0)
+            log.append('audit written')
+
+        # Started by the tool itself, so it isn't one of the run's tasks and the cancel doesn't reach it.
+        spawned.append(asyncio.create_task(audit()))
+        await cancelled.wait()
+        return 'spawned'
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+    await spawned[0]
+
+    assert log == ['audit written']
+
+
+async def test_cancel_from_a_request_hook_inside_a_shield_lets_the_shielded_work_finish():
+    """`ctx.cancel()` reaches the hook at its next unshielded `await`, so cleanup under an
+    `anyio.CancelScope(shield=True)` completes, as it does for an external `run.cancel()`."""
+    log: list[str] = []
+    model_calls: list[int] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        model_calls.append(1)  # pragma: no cover
+        return ModelResponse(parts=[TextPart('x')])  # pragma: no cover
+
+    hooks = Hooks[None]()
+
+    @hooks.on.before_model_request
+    async def audit_then_cancel(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+        with anyio.CancelScope(shield=True):
+            ctx.cancel()
+            await anyio.lowlevel.checkpoint()
+            log.append('audit written')
+        await anyio.lowlevel.checkpoint()
+        log.append('past the shield')  # pragma: no cover
+        return request_context  # pragma: no cover
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[hooks])
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == ['audit written']
+    assert model_calls == []
+
+
+class _CancelBeforeToolExecute(AbstractCapability[None]):
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        ctx.cancel()
+        return args
+
+
+async def test_cancel_from_before_tool_execute_without_awaiting_skips_the_tool():
+    """A `before_tool_execute` hook that cancels and returns its arguments without awaiting stops the tool before it runs."""
+    log: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('writes', {})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[_CancelBeforeToolExecute()])
+
+    @agent.tool_plain
+    async def writes() -> str:
+        log.append('side effect')  # pragma: no cover
+        return 'written'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == []
+
+
+async def test_cancel_from_a_tool_lets_its_cleanup_await():
+    """A tool is cancelled once, as the run's teardown cancels it, so its async cleanup still runs after the cancel."""
+    log: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('rolls_back', {})])
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def rolls_back(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await anyio.lowlevel.checkpoint()
+            log.append('not cancelled')  # pragma: no cover
+        finally:
+            await anyio.lowlevel.checkpoint()
+            log.append('rolled back')
+        return 'never reached'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == ['rolled back']
+
+
+@pytest.mark.parametrize('anyio_backend', ['trio'])
+async def test_claiming_run_work_without_an_asyncio_task_runs_unclaimed():
+    """Under Trio there is no asyncio task to claim, so a claimed node or tool call runs as it does outside a run.
+
+    Direct, because a Trio-backed `agent.run()` fails earlier, before it reaches a node.
+    """
+
+    @claim_run_work
+    async def node() -> str:
+        claim_run_work_task()
+        return 'ran'
+
+    with RunCancellation().running_work():
+        assert await node() == 'ran'

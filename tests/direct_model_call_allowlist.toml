@@ -1,0 +1,253 @@
+# Call sites allowed to call a model's `request`, `request_stream`, `count_tokens` or `compact_messages`
+# directly, or to use `pydantic_ai.direct`, checked by `test_no_direct_model_calls.py`.
+#
+# Every other model call goes through an agent run (https://github.com/pydantic/pydantic-ai/issues/18546).
+# `function` is the qualified name of the function the call is in, nested functions included.
+# An entry that no longer matches a call fails the test, so remove it with the call.
+
+# Agent graph: the agent run's own request, after preparation, hooks and history processors.
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/_agent_graph.py"
+function = "model_request"
+reason = "The agent run's model request, sent with the messages `ModelRequestNode` already prepared."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/_agent_graph.py"
+function = "ModelRequestNode._check_counted_tokens"
+reason = "The agent run's token count for `UsageLimits`, on the request it is about to send."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/_fallback.py"
+function = "request_stream_until_first_event"
+reason = "Opens a stream the agent run or `FallbackModel` already prepared, to fall back on an early error."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/_continuation.py"
+function = "_ContinuationStreamedResponse._open_segment"
+reason = "Opens each segment of the agent run's stream that continues a suspended response."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/_request_timeout.py"
+function = "open_request_stream"
+reason = "Opens a stream under its deadlines for the agent run and `pydantic_ai.direct`, which prepare it."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/_request_timeout.py"
+function = "open_durable_unit_stream"
+reason = "Opens the stream inside a durable execution unit, with messages the agent run prepared."
+
+# Wrapper models: forward a request that is already prepared to the model they wrap.
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/wrapper.py"
+function = "WrapperModel.request"
+reason = "`WrapperModel` forwards an already prepared request to the wrapped model."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/wrapper.py"
+function = "WrapperModel.request_stream"
+reason = "`WrapperModel` forwards an already prepared request to the wrapped model."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/wrapper.py"
+function = "WrapperModel.count_tokens"
+reason = "`WrapperModel` forwards an already prepared request to the wrapped model."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/wrapper.py"
+function = "WrapperModel.compact_messages"
+reason = "`WrapperModel` forwards a compaction request to the wrapped model."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/instrumented.py"
+function = "InstrumentedModel.request"
+reason = "`InstrumentedModel` forwards an already prepared request inside its span."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/instrumented.py"
+function = "InstrumentedModel.request_stream"
+reason = "`InstrumentedModel` forwards an already prepared request inside its span."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/concurrency.py"
+function = "ConcurrencyLimitedModel.request"
+reason = "`ConcurrencyLimitedModel` forwards an already prepared request under its limiter."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/concurrency.py"
+function = "ConcurrencyLimitedModel.request_stream"
+reason = "`ConcurrencyLimitedModel` forwards an already prepared request under its limiter."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/concurrency.py"
+function = "ConcurrencyLimitedModel.count_tokens"
+reason = "`ConcurrencyLimitedModel` forwards an already prepared request under its limiter."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/concurrency.py"
+function = "ConcurrencyLimitedModel.compact_messages"
+reason = "`ConcurrencyLimitedModel` forwards a compaction request under its limiter."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/capabilities/conformance.py"
+function = "_UnavailableStepModel.request"
+reason = "Conformance-suite `WrapperModel` that fails the first request, then forwards to `WrapperModel`."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/capabilities/conformance.py"
+function = "_UnavailableStepModel.request_stream"
+reason = "Conformance-suite `WrapperModel` that fails the first request, then forwards to `WrapperModel`."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/capabilities/model_fallback.py"
+function = "_JudgingSettingsModel.request"
+reason = "`ModelFallback`'s `WrapperModel` that turns setting warnings into errors, then forwards."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/capabilities/model_fallback.py"
+function = "_JudgingSettingsModel.request_stream"
+reason = "`ModelFallback`'s `WrapperModel` that turns setting warnings into errors, then forwards."
+
+# Models that route a request to another model, or to themselves.
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/fallback.py"
+function = "FallbackModel.request"
+reason = "`FallbackModel` sends to the pinned model the messages it prepared for that model."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/fallback.py"
+function = "FallbackModel._request_chain"
+reason = "`FallbackModel` sends to each candidate the messages it prepared for that model."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/openai/_responses_model.py"
+function = "OpenAIResponsesModel.request"
+reason = "Hands the same request to the WebSocket transport's model instead of HTTP."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/openai/_responses_model.py"
+function = "OpenAIResponsesModel.request_stream"
+reason = "Hands the same request to the WebSocket transport's model instead of HTTP."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/openrouter.py"
+function = "OpenRouterModel.request"
+reason = "Subclass override calling `super()` with the request it was given."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/openrouter.py"
+function = "OpenRouterModel.request_stream"
+reason = "Subclass override calling `super()` with the request it was given."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/decision.py"
+function = "DecisionModel.request_stream"
+reason = "Decision models answer in one piece, so the stream is the model's own `request`."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/_batch_model.py"
+function = "BatchedModel.request_stream"
+reason = "A batch result arrives in one piece, so the stream is the model's own `request`."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/claude_agent.py"
+function = "ClaudeAgentModel.request"
+reason = "Claude Code only streams, so the request is the model's own `request_stream`, run to the end."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/_in_memory_batch.py"
+function = "InMemoryBatchModel.batch_create"
+reason = "Runs each batched request, prepared when it was submitted, through the model's own `request`."
+
+# SDK calls that share a model method name.
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/models/anthropic/__init__.py"
+function = "AnthropicModel._count_message_tokens"
+reason = "Calls the Anthropic SDK's token counter with provider parameters, not a Pydantic AI model."
+
+# Durable execution: the activity, step or task that runs a request the agent run already prepared.
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py"
+function = "BaseDurabilityCapability._model_request_operation"
+reason = "Durable operation that sends the agent run's prepared request inside the engine's unit."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py"
+function = "BaseDurabilityCapability._count_tokens_operation"
+reason = "Durable operation that counts the agent run's prepared request inside the engine's unit."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py"
+function = "BaseDurabilityCapability._compact_messages_operation"
+reason = "Durable operation that runs the agent run's compaction request inside the engine's unit."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py"
+function = "BaseDurabilityCapability._build_durable_model.count_tokens_segment"
+reason = "Counts the agent run's prepared request outside a durable unit when the engine doesn't need one."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py"
+function = "BaseDurabilityCapability._build_durable_model.compact_messages_segment"
+reason = "Dispatches the agent run's compaction request to its durable operation."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py"
+function = "TemporalModel.__init__.request_activity"
+reason = "Temporal activity that sends the agent run's prepared request."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py"
+function = "TemporalModel.request"
+reason = "Outside a workflow, `TemporalModel` forwards to the wrapped model like any `WrapperModel`."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py"
+function = "TemporalModel.request_stream"
+reason = "Outside a workflow, `TemporalModel` forwards to the wrapped model like any `WrapperModel`."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_model.py"
+function = "DBOSModel.__init__.wrapped_request_step"
+reason = "DBOS step that sends the agent run's prepared request."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_model.py"
+function = "DBOSModel.request_stream"
+reason = "DBOS forwards the agent run's prepared stream request to the wrapped model."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_model.py"
+function = "PrefectModel.__init__.wrapped_request"
+reason = "Prefect task that sends the agent run's prepared request."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_model.py"
+function = "PrefectModel.request_stream"
+reason = "Prefect forwards the agent run's prepared stream request to the wrapped model."
+
+# Direct requests by design.
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/direct.py"
+function = "model_request"
+reason = "`pydantic_ai.direct` itself; it prepares a history holding parts only preparation renders."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/mcp.py"
+function = "_build_sampling_handler.handler"
+reason = "MCP sampling sends the server's freshly built prompt through `pydantic_ai.direct`; there is no stored history."
+
+[[allow]]
+path = "pydantic_ai_slim/pydantic_ai/capabilities/_native_compaction.py"
+function = "compact_with_model"
+reason = "`NativeCompaction` compacts with the conversation's own request to read its prompt cache; it must prepare the messages first (#18547, #18548)."
+
+[[allow]]
+path = "src/pydantic_ai_harness/pydantic_ai_harness/compaction/_in_context_compaction.py"
+function = "InContextCompaction._request_record"
+reason = "Prepares, then sends through `pydantic_ai.direct` to hit the conversation's cached prefix byte for byte."

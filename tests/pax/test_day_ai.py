@@ -36,7 +36,6 @@ from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, ht
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
@@ -81,7 +80,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, force_terminal=terminal, color_system=None, width=200),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -113,7 +112,7 @@ class Shell:
         assert entry.loaded is not None
         plugin = entry.loaded.plugin
         assert isinstance(plugin, day_ai.DayAIPlugin)
-        assert self.loader.capabilities() == [WorkspacelessCapability(plugin.for_run)]
+        assert self.loader.capabilities() == [plugin.for_run]
         capability = await plugin.for_run(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
         assert capability is None or capability.defer_loading
         return capability
@@ -178,7 +177,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
             'Saved Server instructions.',
         ]
     )
-    assert 'Not signed in to Day AI. Run /day_ai login to sign in.' in shell.output.getvalue()
+    assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
     assert shown.opened == ['list', 'choice', 'text', 'list', 'choice', 'list']
     assert api_keys.load_keys()['DAY_AI_ACCESS_TOKEN'].get_secret_value() == 'day-secret'
     assert shell.saved() == {'auth': {'name': 'DAY_AI_ACCESS_TOKEN'}, 'include_instructions': False}
@@ -227,7 +226,7 @@ async def test_browser_sign_in_is_the_default_even_with_the_conventional_key_sav
     await shell.loader.enable('day_ai')
     assert await shell.run_capability() is None, 'a run without a sign-in leaves Day AI out'
     assert SignIn.attempts == 0, 'neither loading nor a run signs in'
-    assert 'Not signed in to Day AI. Run /day_ai login to sign in.' in shell.output.getvalue()
+    assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
     source = DayAISource(shell.host())
     [auth, _] = source.rows()
     assert source.current(auth) == 'oauth' and auth.note == ''
@@ -272,7 +271,7 @@ async def test_failed_sign_in_is_reported_and_adds_no_capability(
         [
             'Saved Sign-in.',
             'Could not sign in to Day AI: Client failed to connect: authorization denied. '
-            'Run /day_ai login to try again.',
+            'Run /day-ai login to try again.',
         ]
     )
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
@@ -302,7 +301,7 @@ async def test_an_unfinished_sign_in_never_holds_up_loading(tmp_path: Path) -> N
         with anyio.fail_after(5):
             await shell.loader.enable('day_ai')
             assert await shell.run_capability() is None
-        assert 'Not signed in to Day AI. Run /day_ai login to sign in.' in shell.output.getvalue()
+        assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
         assert SignIn.attempts == 0
         await shell.loader.close('exit')
 
@@ -316,10 +315,10 @@ async def test_esc_cancels_an_unfinished_sign_in_and_leaves_day_ai_signed_out(
     script(monkeypatch, lists=[pick('auth')], choices=[pick('oauth'), CLOSE])
     with anyio.fail_after(5):
         message = await shell.loader.configure('day_ai')
-    assert message == 'Saved Sign-in.\nDay AI sign-in cancelled. Run /day_ai login to try again.'
+    assert message == 'Saved Sign-in.\nDay AI sign-in cancelled. Run /day-ai login to try again.'
     assert SignIn.attempts == 1
     assert await shell.run_capability() is None
-    assert 'Not signed in to Day AI. Run /day_ai login to sign in.' in shell.output.getvalue()
+    assert 'Not signed in to Day AI. Run /day-ai login to sign in.' in shell.output.getvalue()
     await shell.loader.close('exit')
 
 
@@ -327,17 +326,33 @@ async def test_day_ai_login_signs_in_and_the_next_run_connects_without_a_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        'pydantic_ai_pax.plugins.sign_in.RUNNERS', Script(lists=[], choices=[UNTIL_CLOSED], texts=[]).runners
+        'pydantic_ai_pax.plugins.sign_in.RUNNERS',
+        Script(lists=[], choices=[UNTIL_CLOSED, UNTIL_CLOSED], texts=[]).runners,
     )
     shell = Shell(tmp_path, settings={'auth': 'oauth'})
     await shell.loader.enable('day_ai')
     assert await shell.run_capability() is None
     commands = shell.commands
-    assert await commands.execute_async('/day_ai') == 'Not signed in to Day AI. Run /day_ai login to sign in.'
-    assert await commands.execute_async('/day_ai login') == 'Signed in to Day AI.'
-    assert isinstance(await shell.client(), Client), 'no reload needed'
-    assert await commands.execute_async('/day_ai logout') == 'Signed out of Day AI. Run /day_ai login to sign in again.'
-    assert await shell.run_capability() is None
+    for name in ('/day-ai', '/day_ai'):  # the second, deprecated, still works
+        assert await commands.execute_async(name) == 'Not signed in to Day AI. Run /day-ai login to sign in.'
+        assert await commands.execute_async(f'{name} login') == 'Signed in to Day AI.'
+        assert isinstance(await shell.client(), Client), 'no reload needed'
+        assert (
+            await commands.execute_async(f'{name} logout')
+            == 'Signed out of Day AI. Run /day-ai login to sign in again.'
+        )
+        assert await shell.run_capability() is None
+    await shell.loader.close('exit')
+
+
+async def test_day_ai_status_reports_the_key_in_key_mode(tmp_path: Path) -> None:
+    shell = Shell(tmp_path, terminal=False, settings={'auth': {'name': 'WORK_DAY_AI'}})
+    await shell.loader.enable('day_ai')
+    assert await shell.commands.execute_async('/day-ai') == (
+        f'Day AI uses WORK_DAY_AI, which is missing from /keys, so runs fail. {day_ai.SETUP}'
+    )
+    api_keys.save_key(name='WORK_DAY_AI', value='saved')
+    assert await shell.commands.execute_async('/day-ai status') == 'Day AI uses WORK_DAY_AI from /keys.'
     await shell.loader.close('exit')
 
 
@@ -510,7 +525,7 @@ async def test_the_sign_in_action_signs_in_through_the_dialogs_it_is_given(tmp_p
         'choose',
         'Choose Sign-in',
         AUTH_OPTIONS,
-        'GONE',
+        'key',
     )
     assert (wait.kind, wait.title) == ('wait', 'Signing in to Day AI')
     assert shell.saved() == {'auth': 'oauth', 'include_instructions': True}
@@ -528,7 +543,7 @@ async def test_backing_out_of_the_sign_in_wait_leaves_day_ai_signed_out(tmp_path
     scripted = ScriptedDialogs([Pick(value='oauth'), Back()])
     with anyio.fail_after(5):
         messages = await shell.choose_auth(scripted)
-    assert messages == ['Saved Sign-in.', 'Day AI sign-in cancelled. Run /day_ai login to try again.']
+    assert messages == ['Saved Sign-in.', 'Day AI sign-in cancelled. Run /day-ai login to try again.']
     assert await shell.run_capability() is None
     await shell.loader.close('exit')
 

@@ -1,4 +1,4 @@
-"""Named API keys and a shared, name-only picker for credential prompts."""
+"""Named API keys, and the saved connections and plugin slots that reference them by name."""
 
 import json
 import re
@@ -9,23 +9,25 @@ from typing import Protocol
 
 from anyio import to_thread
 from prompt_toolkit import PromptSession
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
-from termflow.tui import MenuBuilder, MenuItem
-from termflow.tui.menu import Menu
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter, ValidationError
+from typing_extensions import deprecated
 
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import PydanticAIDeprecationWarning, UserError
 from pydantic_ai_pax.config.credential_store import (
+    PLUGIN_KEY_PREFIX,
     credential_lock,
     credentials_path,
     delete_credentials,
-    load_codex_credentials,
+    load_credentials,
+    plugin_key_accounts,
     profile_accounts,
-    save_codex_credentials,
+    save_credentials,
 )
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import hosted
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.menu_worker import menu_key, require_terminal, run_worker
-from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.menus.menu_worker import require_terminal
 
 
 class KeyReference(BaseModel):
@@ -68,14 +70,13 @@ class SavedKey:
         return keys[self.name].get_secret_value()
 
 
-def save_key_connection(*, account: str, token: SecretStr | KeyReference, value: str) -> None:
+def save_key_connection(*, account: str, token: SecretStr | KeyReference, value: str, setup: str | None = None) -> None:
     """Validate references and save atomically with respect to key renames and deletions."""
     with key_transaction():
         if isinstance(token, KeyReference) and token.name not in _load_keys():
-            raise UserError(
-                f'The selected API key no longer exists. Select a saved key again through {_setup(account)}.'
-            )
-        save_codex_credentials(account=account, value=value)
+            guidance = setup if setup is not None else f'Select a saved key again through {_setup(account)}.'
+            raise UserError(f'The selected API key no longer exists. {guidance}')
+        save_credentials(account=account, value=value)
 
 
 def forget_connection(*, account: str) -> None:
@@ -119,7 +120,7 @@ def load_keys() -> dict[str, SecretStr]:
 
 
 def _load_keys() -> dict[str, SecretStr]:
-    raw = load_codex_credentials(account='api-keys')
+    raw = load_credentials(account='api-keys')
     if raw is None:
         return {}
     try:
@@ -156,16 +157,18 @@ def save_key(*, name: str, value: str, replace: bool = True) -> str:
 
 
 def _save_keys(*, keys: dict[str, SecretStr]) -> None:
-    save_codex_credentials(
+    save_credentials(
         account='api-keys', value=json.dumps({label: key.get_secret_value() for label, key in keys.items()})
     )
 
 
 _KEY_CONSUMERS = {
+    'openai-compatible': '/model add',
+    'anthropic-compatible': '/model add',
     'vllm': '/model add',
     'openrouter': '/model add',
-    'google-workspace': '/google_workspace',
-    'pylon': '/pylon',
+    'google-workspace': '/google-workspace',
+    'pylon': '/pylon key',
     'ordinal': '/ordinal',
     'notion': '/plugins configure notion',
     'slack': '/plugins configure slack',
@@ -183,28 +186,136 @@ def _setup(account: str) -> str:
     return _KEY_CONSUMERS.get(account, f'/login {account}')
 
 
+PLUGIN_SLOT_NAME = re.compile(r'^[a-z0-9][a-z0-9_-]*$')
+"""Filename-safe lowercase third-party `KeySlot` account names, distinct from `PROVIDER@PROFILE` accounts."""
+
+
+def validate_plugin_slot_name(account: str) -> str:
+    """Validate a `KeySlot` account name, rejecting path separators, uppercase, and profile syntax."""
+    if PLUGIN_SLOT_NAME.fullmatch(account) is None:
+        raise ValueError(
+            f'Invalid KeySlot account {account!r}: use lowercase letters, digits, hyphens, and underscores.'
+        )
+    return account
+
+
+def forget_plugin_slot(*, account: str) -> str:
+    """Forget a third-party `plugin-key-*` slot reference (orphaned or corrupt); the key stays in `/keys`."""
+    validate_plugin_slot_name(account)
+    storage = f'{PLUGIN_KEY_PREFIX}{account}'
+    busy = f'Another Pax process is updating the {storage} login. Try again.'
+    with key_transaction(), credential_lock(account=storage, busy=busy):
+        if storage not in plugin_key_accounts():
+            raise ValueError(f'No saved plugin key slot named {account!r}.')
+        delete_credentials(account=storage)
+    return f'Forgot plugin key slot {account}.'
+
+
 class _Credential(BaseModel):
     token: SecretStr | KeyReference = Field(default_factory=lambda: SecretStr(''))
 
 
-def key_users(*, name: str) -> list[str]:
-    """Find saved provider and plugin references without exposing their inline credentials."""
-    users: list[str] = []
-    for account in [*_KEY_CONSUMERS, *profile_accounts()]:
-        command = _setup(account)
-        raw = load_codex_credentials(account=account)
-        if raw is not None:
-            try:
-                credential = _Credential.model_validate_json(raw)
-            except ValidationError:
-                raise UserError(f'Reconfigure the invalid {account} connection through {command} first.') from None
-            if isinstance(credential.token, KeyReference) and credential.token.name == name:
-                users.append(account)
-    return users
+class _SavedKeyRef(BaseModel):
+    """A `KeySlot`'s credential-store JSON, `{"token": {"name": "..."}}`, that `key_users` recognises."""
+
+    token: KeyReference
+    setup: str | None = None
 
 
-def rename_key(*, name: str, new_name: str) -> str:
-    """Rename unused keys; do not strand saved connections or overwrite another key."""
+@dataclass(frozen=True)
+class _KeyUser:
+    label: str
+    setup: str | None = None
+    plugin_slot: str | None = None
+
+
+def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> _KeyUser | None:
+    """Inspect one credential account for a reference to `name`; corrupt third-party slots are skipped."""
+    raw = load_credentials(account=account)
+    if raw is None:
+        return None
+    if is_plugin_slot:
+        try:
+            slot_cred = _SavedKeyRef.model_validate_json(raw)
+        except ValidationError:
+            # One corrupt or stale third-party slot must not wedge `/keys` for every key;
+            # `KeySlot.load()` and `resolve()` still fail closed for that plugin.
+            return None
+        if slot_cred.token.name == name:
+            slot = account.removeprefix(PLUGIN_KEY_PREFIX)
+            return _KeyUser(label=f'plugin {slot}', setup=slot_cred.setup, plugin_slot=slot)
+        return None
+    try:
+        credential = _Credential.model_validate_json(raw)
+    except ValidationError:
+        raise UserError(f'Reconfigure the invalid {account} connection through {_setup(account)} first.') from None
+    if isinstance(credential.token, KeyReference) and credential.token.name == name:
+        return _KeyUser(label=account)
+    return None
+
+
+def _key_users_with_setup(*, name: str, store: SettingsStore) -> list[_KeyUser]:
+    """Find saved provider and plugin references without exposing inline credentials, with any stored setup hint.
+
+    `store` is the session's settings database, whose model and plugin settings are checked too.
+    """
+    candidates = [
+        *((account, False) for account in (*_KEY_CONSUMERS, *hosted.ENDPOINTS, *profile_accounts())),
+        *((account, True) for account in plugin_key_accounts()),
+    ]
+    users: list[_KeyUser] = []
+    for account, is_plugin_slot in candidates:
+        if (entry := _key_user_entry(account=account, is_plugin_slot=is_plugin_slot, name=name)) is not None:
+            users.append(entry)
+    return [*users, *_settings_key_users(name, store=store)]
+
+
+def _settings_key_users(name: str, *, store: SettingsStore) -> list[_KeyUser]:
+    """Models and plugins whose settings in `store` name the key."""
+    models = [
+        _KeyUser(label=f'model {model}', setup=f'/model settings {model}')
+        for model, settings in store.all_model_settings().items()
+        if settings.get('api_key') == name
+    ]
+    plugins = [
+        _KeyUser(label=f'plugin {plugin.id}', setup=f'/plugins configure {plugin.id}')
+        for plugin in store.plugins()
+        if _names_key(plugin.settings, name=name)
+    ]
+    return [*models, *plugins]
+
+
+def _names_key(value: JsonValue, *, name: str) -> bool:
+    """Whether `value` holds a `KeyReference` to `name` at any depth."""
+    if isinstance(value, dict):
+        return value == {'name': name} or any(_names_key(item, name=name) for item in value.values())
+    return isinstance(value, list) and any(_names_key(item, name=name) for item in value)
+
+
+def key_users(*, name: str, store: SettingsStore | None = None) -> list[str]:
+    """Find saved provider and plugin references, and model and plugin settings in `store`, without exposing secrets.
+
+    `store` defaults to the user's settings database; pass the session's own when it has one.
+    """
+    return [user.label for user in _key_users_with_setup(name=name, store=store or SettingsStore())]
+
+
+def _rename_refusal(users: list[_KeyUser]) -> str:
+    names = ', '.join(user.label for user in users)
+    parts = [f'Key is used by {names}. Reconfigure those connections before renaming.']
+    parts.extend(dict.fromkeys(user.setup for user in users if user.setup))
+    slots = list(dict.fromkeys(user.plugin_slot for user in users if user.plugin_slot))
+    if slots:
+        commands = ', '.join(f'/keys forget {slot}' for slot in slots)
+        parts.append(f'If a plugin was removed, run {commands}.')
+    return ' '.join(parts)
+
+
+def rename_key(*, name: str, new_name: str, store: SettingsStore | None = None) -> str:
+    """Rename unused keys; do not strand saved connections, settings in `store`, or overwrite another key.
+
+    `store` defaults to the user's settings database; pass the session's own when it has one.
+    """
     new_name = normalize_name(name=new_name)
     with key_transaction():
         keys = _load_keys()
@@ -214,9 +325,9 @@ def rename_key(*, name: str, new_name: str) -> str:
             return 'API key unchanged.'
         if new_name in keys:
             raise ValueError('That key name already exists.')
-        users = key_users(name=name)
+        users = _key_users_with_setup(name=name, store=store or SettingsStore())
         if users:
-            raise ValueError(f'Key is used by {", ".join(users)}. Reconfigure those connections before renaming.')
+            raise ValueError(_rename_refusal(users))
         keys[new_name] = keys.pop(name)
         _save_keys(keys=keys)
     telemetry.record('key renamed', key_name=name, new_key_name=new_name)
@@ -252,54 +363,19 @@ async def set_api_key(*, args: list[str]) -> str:
     return await to_thread.run_sync(partial(save_key, name=name, value=value), abandon_on_cancel=True)
 
 
-def build_key_menu(*, names: list[str], label: str, optional: bool) -> Menu:
-    """Build a picker that never receives secret values."""
-    items = [MenuItem(name, value=name) for name in sorted(names)]
-    items.append(MenuItem('Enter a different API key', value='enter'))
-    if optional:
-        items.append(MenuItem('No API key', value='none'))
-    return (
-        MenuBuilder(label)
-        .style(markdown_style())
-        .items(items)
-        .searchable()
-        .preview(lambda item: 'Choose a saved key for this connection. Only key names are displayed.')
-        .footer_hint('Enter selects - Esc closes')
-        .key_source(menu_key)
-        .build()
-    )
-
-
+@deprecated(
+    '`prompt_api_key` is deprecated, use `choose_key` from `pydantic_ai_pax.plugins`.',
+    category=PydanticAIDeprecationWarning,
+)
 async def prompt_api_key(*, prompt: SecretPrompt, label: str, optional: bool = False) -> str | KeyReference | None:
-    """Return a saved-key reference or a masked inline value; None means cancellation."""
+    """Return a saved-key reference or a masked inline value; None means cancellation.
+
+    Asks through the running command's `Dialogs`, so `prompt` is unused.
+    """
+    from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+    from pydantic_ai_pax.ui.menus.key_picker import answer_kind, ask_key
+
     with telemetry.span('key prompt', label=label) as span:
-        choice = await _prompt_api_key(prompt=prompt, label=label, optional=optional)
-        span.set('answer', _answer(choice))
+        choice = await ask_key(label=label, dialogs=command_dialogs(), optional=optional)
+        span.set('answer', answer_kind(choice))
         return choice
-
-
-def _answer(choice: str | KeyReference | None) -> str:
-    """What kind of answer the key prompt got; never the key's value."""
-    if choice is None:
-        return 'cancelled'
-    if isinstance(choice, KeyReference):
-        return 'saved key'
-    return 'typed' if choice else 'no key'
-
-
-async def _prompt_api_key(*, prompt: SecretPrompt, label: str, optional: bool) -> str | KeyReference | None:
-    keys = await to_thread.run_sync(load_keys, abandon_on_cancel=True)
-    if keys:
-        menu = build_key_menu(names=list(keys), label=label, optional=optional)
-        result = await run_worker(lambda: menu.run())
-        if result.cancelled or result.item is None:
-            return None
-        selected = result.item.value
-        if selected == 'none':
-            return ''
-        if isinstance(selected, str) and selected in keys:
-            return KeyReference(name=selected)
-    try:
-        return await prompt.prompt_async(label, is_password=True)
-    except (EOFError, KeyboardInterrupt):
-        return None

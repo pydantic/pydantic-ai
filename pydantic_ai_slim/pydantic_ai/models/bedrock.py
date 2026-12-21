@@ -32,6 +32,7 @@ try:
         ReadTimeoutError,
     )
     from botocore.model import StructureShape
+    from botocore.response import StreamingBody
     from urllib3.exceptions import HTTPError as Urllib3HTTPError, TimeoutError as Urllib3TimeoutError
 except ImportError as _import_error:
     raise ImportError(
@@ -59,6 +60,7 @@ from pydantic_ai import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -76,9 +78,8 @@ from pydantic_ai import (
     _utils,
     usage,
 )
-from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES
+from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES, file_input_feature
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
-from pydantic_ai._output import DEFAULT_OUTPUT_TOOL_NAME
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from pydantic_ai.exceptions import (
@@ -88,9 +89,11 @@ from pydantic_ai.exceptions import (
     ModelSchemaTooComplexError,
     ModelServerError,
     UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.messages import (
     ERROR_OUTCOMES,
+    RETURN_VALUE_KEY,
     InstructionPart,
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
@@ -98,6 +101,7 @@ from pydantic_ai.models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -107,7 +111,6 @@ from pydantic_ai.models import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from pydantic_ai.models._anthropic_max_tokens import cap_max_tokens
 from pydantic_ai.models._anthropic_sampling import drop_conflicting_sampling_settings
@@ -132,9 +135,9 @@ from pydantic_ai.models._tool_choice import (
     support_tool_forcing,
     tool_forcing_unavailable_reason,
 )
-from pydantic_ai.models._transport_errors import transport_error_message
+from pydantic_ai.models._transport_errors import redact_echoed_header_value, transport_error_message
 from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool
-from pydantic_ai.output import StructuredOutputMode
+from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME, StructuredOutputMode
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.anthropic import (
     ANTHROPIC_SAMPLING_PARAMS,
@@ -230,7 +233,9 @@ def _map_api_errors(
     except (HTTPClientError, BotocoreConnectionError) as e:
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
-        raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
+        raise _model_errors.connection_error(model_name, redact_echoed_header_value(str(e)), e, timeout=timeout) from e
+    except _model_errors.aws_credential_retrieval_errors() as e:
+        raise _model_errors.bedrock_credential_error(model_name, e) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
         # times out mid-stream raises the raw urllib3 error rather than a botocore one.
@@ -320,21 +325,26 @@ class _BotocoreRequestParams(TypedDict):
 
 
 @dataclass
-class _ExtraHeadersState:
+class _BedrockCallState:
     client_id: int
     headers: dict[str, str]
+    abandoned: threading.Event
     claimed: bool = False
 
 
-_EXTRA_HEADERS_REGISTRATION_LOCK = Lock()
+class _RequestAbandoned(Exception):
+    """Ends botocore's retry loop in a thread whose request was given up on."""
+
+
+_CALL_HANDLERS_REGISTRATION_LOCK = Lock()
 _EXTRA_HEADERS_CONTEXT_KEY = 'pydantic_ai_extra_headers'
-_EXTRA_HEADERS_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens')
-_extra_headers_var: ContextVar[_ExtraHeadersState | None] = ContextVar('_extra_headers_var', default=None)
+_BEDROCK_CALL_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens', 'InvokeModel')
+_bedrock_call_var: ContextVar[_BedrockCallState | None] = ContextVar('_bedrock_call_var', default=None)
 _BedrockCallResult = TypeVar('_BedrockCallResult', bound=Mapping[str, object])
 
 
 def _claim_extra_headers(client_id: int, context: dict[str, Any], **_: Any) -> None:
-    if (active := _extra_headers_var.get()) and active.client_id == client_id and not active.claimed:
+    if (active := _bedrock_call_var.get()) and active.client_id == client_id and not active.claimed:
         active.claimed = True
         context[_EXTRA_HEADERS_CONTEXT_KEY] = active.headers
 
@@ -349,12 +359,25 @@ def _inject_extra_headers(params: _BotocoreRequestParams, context: dict[str, Any
         headers[key] = value
 
 
-def _register_extra_headers(client: BedrockRuntimeClient) -> None:
-    """Register request-scoped header handlers once per client."""
+def _stop_abandoned_request(client_id: int, **_: object) -> None:
+    # botocore creates each attempt's request right before sending it, retries included, so raising here sends no
+    # attempt once the request was given up on. A `needs-retry` handler would check too early: botocore decides on a
+    # retry, then sleeps before sending it, and the request can be given up on during that sleep.
+    if (active := _bedrock_call_var.get()) and active.client_id == client_id and active.abandoned.is_set():
+        raise _RequestAbandoned
+
+
+def _register_call_handlers(client: BedrockRuntimeClient) -> None:
+    """Register request-scoped handlers once per client."""
     # botocore's first registration mutates an unsynchronized handler trie and lookup cache; serialize it so a
     # concurrent pydantic-ai request can't emit against a half-updated cache.
-    with _EXTRA_HEADERS_REGISTRATION_LOCK:
-        for operation in _EXTRA_HEADERS_OPERATIONS:
+    with _CALL_HANDLERS_REGISTRATION_LOCK:
+        for operation in _BEDROCK_CALL_OPERATIONS:
+            client.meta.events.register_first(
+                f'request-created.bedrock-runtime.{operation}',
+                functools.partial(_stop_abandoned_request, id(client)),
+                unique_id=f'pydantic-ai-stop-abandoned-request-{operation}',
+            )
             client.meta.events.register_first(
                 f'provide-client-params.bedrock-runtime.{operation}',
                 functools.partial(_claim_extra_headers, id(client)),
@@ -373,27 +396,30 @@ async def _call_bedrock(
     params: Mapping[str, Any],
     extra_headers: dict[str, str] | None,
 ) -> _BedrockCallResult:
-    _register_extra_headers(client)
+    _register_call_handlers(client)
     headers = dict(extra_headers or {})
 
     # botocore blocks its thread until the provider answers or its `read_timeout` passes, so a request that's
-    # cancelled, like one its `request_timeout` ran out on, gives up on the thread rather than wait for it. What the
-    # thread then gets, like a `ConverseStream` response's open event stream, is closed rather than left open: by the
-    # thread when it sees the request was given up on, or by the request when the thread had already finished. Both
-    # may close it, which is harmless; neither can miss it.
+    # cancelled, like one its `request_timeout` ran out on, gives up on the thread rather than wait for it. The thread
+    # then sends no further attempt (`_stop_abandoned_request`), and what it gets, like a `ConverseStream` response's
+    # open event stream or an `InvokeModel` response's unread body, is closed rather than left open: by the thread when
+    # it sees the request was given up on, or by the request when the thread had already finished. Both may close it,
+    # which is harmless; neither can miss it.
     abandoned = threading.Event()
     results: list[_BedrockCallResult] = []
 
     def close_abandoned_result(result: Mapping[str, object]) -> None:
         if (stream := result.get('stream')) is not None:
             cast('EventStream[Any]', stream).close()
+        if isinstance(body := result.get('body'), StreamingBody):
+            body.close()
 
     def call() -> _BedrockCallResult:
-        context_token = _extra_headers_var.set(_ExtraHeadersState(id(client), headers))
+        context_token = _bedrock_call_var.set(_BedrockCallState(id(client), headers, abandoned))
         try:
             result = method(**params)
         finally:
-            _extra_headers_var.reset(context_token)
+            _bedrock_call_var.reset(context_token)
         results.append(result)
         if abandoned.is_set():
             close_abandoned_result(result)
@@ -551,6 +577,8 @@ LatestBedrockModelNames = Literal[
     'global.anthropic.claude-sonnet-4-6',
     'global.anthropic.claude-haiku-4-5-20251001-v1:0',
     # OpenAI
+    'global.openai.gpt-6.2-sol',
+    'global.openai.gpt-6.2-astra',
     'global.openai.gpt-6.1-sol',
     'global.openai.gpt-6.1-terra',
     'global.openai.gpt-6-luna',
@@ -570,6 +598,7 @@ LatestBedrockModelNames = Literal[
     'global.zai.glm-5.3',
     'zai.glm-4.7',
     # Amazon
+    'global.amazon.ergo-1.0',
     'global.amazon.nova-2-lite-v1:0',
     'us.amazon.nova-premier-v1:0',
     'us.amazon.nova-pro-v1:0',
@@ -652,6 +681,18 @@ def _map_citations(
 
 def _citations_provider_details(citations: Sequence[CitationOutputTypeDef | CitationsDeltaTypeDef]) -> dict[str, Any]:
     return {'citations': [dict(citation) for citation in citations]}
+
+
+def _exposed_additional_model_response_fields(fields: object) -> object | None:
+    """The `additionalModelResponseFields` to expose in `provider_details`, or `None` when there is nothing to expose.
+
+    The gateway reports a stream's cost inside this dict (see `gateway_reported_cost`); those blocks are the
+    gateway's, not the model's, so they stay out, and a response carrying only them exposes nothing.
+    """
+    if _utils.is_str_dict(fields):
+        exposed = {k: v for k, v in fields.items() if k not in ('logfire_ai_gateway', 'pydantic_ai_gateway')}
+        return exposed or None
+    return fields
 
 
 def _parse_s3_source(url: str) -> DocumentSourceTypeDef:
@@ -801,6 +842,13 @@ class BedrockModelSettings(ModelSettings, total=False):
 
     bedrock_additional_model_response_fields_paths: list[str]
     """JSON paths to extract additional fields from model responses.
+
+    Bedrock returns the extracted values in `additionalModelResponseFields`, which is stored as received under
+    `additional_model_response_fields` in [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details]
+    on both the `Converse` and `ConverseStream` paths — for example, requesting `/stop_sequence` with
+    [`stop_sequences`][pydantic_ai.settings.ModelSettings.stop_sequences] makes the stop sequence that fired available as
+    `provider_details['additional_model_response_fields']['stop_sequence']`. The Pydantic AI Gateway's own cost blocks in
+    that dict are not included.
 
     See more about it on <https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html>.
     """
@@ -1227,9 +1275,12 @@ class BedrockConverseModel(Model[BaseClient]):
             )
 
     def _unsupported_settings(self) -> frozenset[str]:
-        if self.profile.get('bedrock_supports_stop_sequences', True):
-            return self.unsupported_settings
-        return self.unsupported_settings | {'stop_sequences'}
+        unsupported = self.unsupported_settings
+        if not self.profile.get('bedrock_supports_stop_sequences', True):
+            unsupported |= {'stop_sequences'}
+        if not self.profile.get('bedrock_supports_citations', False):
+            unsupported |= {'citations'}
+        return unsupported
 
     def _drop_unsupported_sampling_settings(self, model_settings: ModelSettings) -> None:
         """Drop the sampling settings a flagged model rejects, warning like `AnthropicModel` does.
@@ -1480,6 +1531,10 @@ class BedrockConverseModel(Model[BaseClient]):
         provider_details: dict[str, Any] = {'finish_reason': raw_finish_reason}
         if 'trace' in response:
             provider_details['trace'] = response['trace']
+        if (
+            fields := _exposed_additional_model_response_fields(response.get('additionalModelResponseFields'))
+        ) is not None:
+            provider_details['additional_model_response_fields'] = fields
         finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
 
         model_response = ModelResponse(
@@ -1840,8 +1895,9 @@ class BedrockConverseModel(Model[BaseClient]):
         # system prompt/instructions) always needs a synthetic user turn. Beyond that, most model
         # families also reject a conversation that starts with an assistant turn (e.g. a
         # `message_history` that begins with a `ModelResponse`) with "A conversation must start with
-        # a user message...", so we synthesize a leading user turn for them too. Anthropic and Qwen
-        # accept a leading assistant turn, so we leave their history untouched.
+        # a user message...", so we synthesize a leading user turn for them too. Models with
+        # `bedrock_supports_leading_assistant_message` (e.g. Anthropic and Qwen) accept a leading
+        # assistant turn, so we leave their history untouched.
         # Note: several models reject whitespace-only text, so we use a period.
         if not processed_messages or (
             processed_messages[0]['role'] != 'user'
@@ -1881,6 +1937,24 @@ class BedrockConverseModel(Model[BaseClient]):
                 raise _unconverted_speech_part_error()
             else:
                 assert_never(part)
+
+    def _tool_files_named_by_identifier(self, part: ToolReturnPart) -> Sequence[MultiModalContent]:
+        """The files `_map_tool_return_file` can't put in a `toolResult`, judged by the kind of block each maps to."""
+        supported = self.profile.get('bedrock_supported_media_kinds_in_tool_returns', frozenset({'image'}))
+        named: list[MultiModalContent] = []
+        for file in part.files:
+            match file:
+                case ImageUrl() | BinaryContent(is_image=True):
+                    kind = 'image'
+                case DocumentUrl() | BinaryContent(is_document=True):
+                    kind = 'document'
+                case VideoUrl() | BinaryContent(is_video=True):
+                    kind = 'video'
+                case _:
+                    continue
+            if kind not in supported:
+                named.append(file)
+        return named
 
     async def _map_tool_return(self, part: ToolReturnPart, ctx: _MapMessagesContext) -> None:
         assert part.tool_call_id is not None
@@ -1928,18 +2002,38 @@ class BedrockConverseModel(Model[BaseClient]):
                         self._map_uploaded_file(item, ctx.document_count, include_citations=ctx.include_citations)
                     )
                 case AudioUrl():
-                    raise NotImplementedError('AudioUrl is not supported in Bedrock tool returns')
+                    raise _FeatureUnsupportedNotImplementedError(
+                        self.model_name, 'audio_input', 'AudioUrl is not supported in Bedrock tool returns'
+                    )
                 case ImageUrl() | DocumentUrl() | VideoUrl() | BinaryContent():
                     tool_result_content.append(
                         await self._map_tool_return_file(item, part, ctx, colocated_media_content)
                     )
                 case _:
-                    tool_result_content.append({'text': item} if isinstance(item, str) else {'json': item})
+                    tool_result_content.append(
+                        {'text': item} if isinstance(item, str) else self._tool_result_json_block(item)
+                    )
         if not tool_result_content:
             tool_result_content.append(
-                {'text': str(part.content)} if ctx.tool_result_content_mode == 'str' else {'json': part.content}
+                {'text': str(part.content)}
+                if ctx.tool_result_content_mode == 'str'
+                else self._tool_result_json_block(part.content)
             )
         return tool_result_content
+
+    @staticmethod
+    def _tool_result_json_block(value: Any) -> dict[str, Any]:
+        """A `toolResult` `json` content block holding `value`.
+
+        The API reference types the field as a "JSON value"
+        (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolResultContentBlock.html).
+        A probe on `mistral.mistral-large-3-675b-instruct` returned 200 for an object and `null`, and a 400
+        `ValidationException` ("Provide a json object for the field") for an array, an empty array, a number, a
+        string and a bool. So a non-object is wrapped as `ToolReturnPart.model_response_object` does. Only Mistral
+        models send `json` blocks, and the wrap is safe for any family, as an object is never rejected. The cassettes
+        of `test_bedrock_mistral_tool_returning_list` and `test_bedrock_mistral_output_validation_retry` record the fix.
+        """
+        return {'json': value if value is None or _utils.is_str_dict(value) else {RETURN_VALUE_KEY: value}}
 
     async def _map_tool_return_file(
         self,
@@ -1960,7 +2054,7 @@ class BedrockConverseModel(Model[BaseClient]):
         Media that this model does allow alongside a `toolResult` stays co-located in the same turn.
         """
         file_block = await self._map_file_to_content_block(
-            item, ctx.document_count, include_citations=ctx.include_citations
+            item, ctx.document_count, include_citations=ctx.include_citations, model_name=self.model_name
         )
         kind = next((k for k in ('image', 'document', 'video') if k in file_block), None)
         if kind in self.profile.get('bedrock_supported_media_kinds_in_tool_returns', frozenset({'image'})):
@@ -2227,6 +2321,7 @@ class BedrockConverseModel(Model[BaseClient]):
         document_count: Iterator[int],
         *,
         include_citations: bool = False,
+        model_name: str,
     ) -> ContentBlockUnionTypeDef:
         """Map a multimodal file directly to a Bedrock content block."""
         source: DocumentSourceTypeDef
@@ -2244,12 +2339,16 @@ class BedrockConverseModel(Model[BaseClient]):
             elif file.is_video:
                 return _make_video_block(file.format, {'bytes': file.data})
             else:
-                raise NotImplementedError(f'Unsupported binary content type for Bedrock: {file.media_type}')
+                raise _FeatureUnsupportedNotImplementedError(
+                    model_name,
+                    file_input_feature(file),
+                    f'Unsupported binary content type for Bedrock: {file.media_type}',
+                )
 
         if file.url.startswith('s3://'):
             source = _parse_s3_source(file.url)
         else:
-            downloaded = await download_item(file, data_format='bytes', type_format='extension')
+            downloaded = await _download_item(file, data_format='bytes', type_format='extension')
             source = (
                 _make_document_source(downloaded['data'], file.media_type, include_citations=include_citations)
                 if isinstance(file, DocumentUrl)
@@ -2258,7 +2357,7 @@ class BedrockConverseModel(Model[BaseClient]):
 
         try:
             format = file.format
-        except (KeyError, ValueError):
+        except ValueError:
             format = file.media_type.split('/', 1)[1]
 
         if isinstance(file, ImageUrl):
@@ -2292,11 +2391,13 @@ class BedrockConverseModel(Model[BaseClient]):
                     case BinaryContent() | ImageUrl() | DocumentUrl() | VideoUrl():
                         content.append(
                             await BedrockConverseModel._map_file_to_content_block(
-                                item, document_count, include_citations=include_citations
+                                item, document_count, include_citations=include_citations, model_name=self.model_name
                             )
                         )
                     case AudioUrl():
-                        raise NotImplementedError('AudioUrl is not supported in Bedrock user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'audio_input', 'AudioUrl is not supported in Bedrock user prompts'
+                        )
                     case UploadedFile():
                         content.append(
                             self._map_uploaded_file(item, document_count, include_citations=include_citations)
@@ -2457,8 +2558,8 @@ def _merge_consecutive_user_messages(
     """Merge together sequential user messages.
 
     Some models reject a user message that co-locates a `toolResult` block with other content: Anthropic rejects
-    documents and video next to it, while Llama and Mistral reject anything sharing the turn (the `toolResult` must be
-    alone). When the combined content isn't co-locatable (per `colocatable_content`), split the turns instead of
+    documents and video next to it, while Llama and Pixtral Large reject anything sharing the turn (the `toolResult`
+    must be alone). When the combined content isn't co-locatable (per `colocatable_content`), split the turns instead of
     merging. See https://github.com/pydantic/pydantic-ai/issues/6081 and `bedrock_tool_result_colocatable_content`.
     `cachePoint` blocks are cache markers, not content, so they never force a split.
     """
@@ -2580,6 +2681,11 @@ class BedrockStreamedResponse(StreamedResponse):
                 response_fields = message_stop.get('additionalModelResponseFields')
                 if (cost := gateway_reported_cost({'usage': response_fields})) is not None:
                     self._usage.cost = cost
+                if (fields := _exposed_additional_model_response_fields(response_fields)) is not None:
+                    self.provider_details = {
+                        **(self.provider_details or {}),
+                        'additional_model_response_fields': fields,
+                    }
             case {'metadata': metadata}:
                 if 'usage' in metadata:  # pragma: no branch
                     self._add_usage(
@@ -2994,10 +3100,9 @@ def _thinking_rejects_tool_forcing(
     """Whether this request's thinking rejects the forced tool choice Tool Output relies on.
 
     Extended thinking and thinking on the non-Anthropic variants do, except two. xAI Grok always reasons, and Converse
-    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6 and
-    GPT-6 accept output tools while they think, offered without a forced `toolChoice` as their profile doesn't enable
-    forcing. Z.AI GLM is not exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in
-    text instead.
+    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6, GPT-6,
+    GPT-6.1 and GPT-6.2 accept output tools while they think, forced where their profile enables forcing. Z.AI GLM is
+    not exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in text instead.
     """
     return thinking_type == 'enabled' and profile.get('bedrock_thinking_variant') not in ('xai', 'openai_responses')
 

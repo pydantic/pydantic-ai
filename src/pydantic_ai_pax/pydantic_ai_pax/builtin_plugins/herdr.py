@@ -3,8 +3,9 @@
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -20,11 +21,10 @@ from pydantic_ai.capabilities import (
     on_event,
 )
 from pydantic_ai.messages import ToolCallPart
-from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
 from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
-from pydantic_ai_pax.builtin_plugins.herdr_client import SOURCE, HerdrClient
-from pydantic_ai_pax.cli.install import command_name
-from pydantic_ai_pax.paths import config_dir
+from pydantic_ai_pax.builtin_plugins.herdr_client import SOURCE, HerdrClient, Lane
+from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapability
+from pydantic_ai_pax.cli.install import resume_argv
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     NoSettings,
@@ -50,34 +50,58 @@ def _resume_argv(conversation_id: str, settings_database: Path | None, *, saved:
     """
     if settings_database is None:
         return None
-    argv = [command_name(), '--resume' if saved else '--session-id', conversation_id]
-    if settings_database.resolve() != (config_dir() / 'config.db').resolve():
-        argv += ['--database', str(settings_database.resolve())]
+    argv = resume_argv(conversation_id, database=settings_database, saved=saved)
     if any(_UNSAFE_ARGUMENT.search(argument) for argument in argv):
         return None
     return list[JsonValue](argv)
 
 
 class _Reporter:
-    def __init__(self, *, host: PluginHost[None], client: HerdrClient) -> None:
+    def __init__(self, *, host: PluginHost[None], connect: Callable[[], HerdrClient]) -> None:
         self.host = host
-        self.client = client
+        self.connect = connect
+        self.client: HerdrClient | None = None
+        self.closed = False
         self.depth = 0
-        self.waiting: set[str] = set()
+        self.waits = RunWaits(on_change=self.report)
         self.last_state: tuple[str, str] | None = None
         self.last_session: tuple[str, Path, bool] | None = None
         self.last_metadata: dict[str, JsonValue] | None = None
         self.last_title: str | None = None
         self.context: str | None = None
 
+    def shown(self) -> bool:
+        """Whether this session may report: the terminal shows it. Hidden, it forgets what it reported, to send all again."""
+        # The pane shows one session; another in this process, such as one the browser opened, would report over it.
+        if self.closed:
+            return False
+        if self.host.console.is_terminal:
+            return True
+        self.last_state = self.last_session = self.last_metadata = self.last_title = None
+        return False
+
+    def submit(self, lane: Lane, method: str, params: dict[str, JsonValue]) -> None:
+        """Send to herdr, starting the client the first time."""
+        if self.client is None:
+            self.client = self.connect()
+        self.client.submit(lane, method, params)
+
     def report(self, message: str = 'thinking') -> None:
-        state = 'blocked' if self.waiting else 'working' if self.depth else 'idle'
-        message = 'awaiting input' if self.waiting else message if self.depth else 'ready'
-        current = (state, message)
+        if not self.shown():
+            return
+        if self.waits.has_approvals:
+            current = ('blocked', 'awaiting approval')
+        elif self.waits.has_questions:
+            current = ('blocked', 'awaiting input')
+        elif self.depth:
+            current = ('working', message)
+        else:
+            current = ('idle', 'ready')
         if current == self.last_state:
             return
+        state, text = current
         lane = 'state' if self.last_state is None or state != self.last_state[0] else 'activity'
-        self.client.submit(lane, 'pane.report_agent', {'state': state, 'message': message})
+        self.submit(lane, 'pane.report_agent', {'state': state, 'message': text})
         self.last_state = current
 
     def title(self) -> str | None:
@@ -100,13 +124,15 @@ class _Reporter:
                 resume_argv = _resume_argv(conversation_id, self.host.settings_database, saved=saved)
                 if resume_argv is not None:
                     params['resume_argv'] = resume_argv
-                self.client.submit('session', 'pane.report_agent_session', params)
+                self.submit('session', 'pane.report_agent_session', params)
                 self.last_session = reference
         return conversation.title
 
     def refresh(self) -> None:
+        if not self.shown():
+            return
         title = self.title()
-        total = session_usage(self.host.conversation.messages).total
+        total = session_usage(self.host.conversation.messages, auxiliary=self.host.conversation.auxiliary_usage).total
         tokens: dict[str, JsonValue] = {
             'model': self.host.status.model,
             'tokens': f'{total.total_tokens:,}',
@@ -122,15 +148,17 @@ class _Reporter:
         else:
             metadata['clear_title'] = True
         if metadata != self.last_metadata:
-            self.client.submit('metadata', 'pane.report_metadata', metadata)
+            self.submit('metadata', 'pane.report_metadata', metadata)
             self.last_metadata = metadata
         if title != self.last_title:
-            self.client.submit('title', 'tab.rename', {'label': title})
+            self.submit('title', 'tab.rename', {'label': title})
             self.last_title = title
 
     async def stop(self, event: SessionEnd) -> None:
-        with anyio.CancelScope(shield=True):
-            await anyio.to_thread.run_sync(self.client.close)
+        self.closed = True
+        if self.client is not None:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(self.client.close)
 
     async def start(self, event: SessionStart) -> None:
         self.report()
@@ -147,8 +175,6 @@ class _Reporter:
             return await handler()
         finally:
             self.depth -= 1
-            if not self.depth:
-                self.waiting.clear()
             self.report()
 
     async def tool(
@@ -166,28 +192,20 @@ class _Reporter:
         finally:
             self.report()
 
-    async def question(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.waiting.add(event.request.id)
-        self.report()
-
-    async def answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.waiting.discard(event.request_id)
-        self.report()
-
     async def usage(self, ctx: RunContext[None], event: ContextUsageMeasuredEvent) -> None:
         self.context = f'{event.fraction:.0%}' if event.resolved else None
         # Mid-turn, so the sidebar's context figure keeps up during a long run.
         self.refresh()
 
     async def finished(self, event: TurnEnd) -> None:
-        self.waiting.clear()
+        self.waits.clear()
         self.report()
         self.refresh()
 
 
 @dataclass
 class _Reporting(AbstractCapability[None]):
-    """Report the run, its tool calls, open questions, and context usage as they happen."""
+    """Report the run, its tool calls, and context usage as they happen."""
 
     reporter: _Reporter
 
@@ -205,14 +223,6 @@ class _Reporting(AbstractCapability[None]):
     ) -> object:
         return await self.reporter.tool(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
 
-    @on_event(AskUserRequestedEvent)
-    async def _question(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        await self.reporter.question(ctx, event)
-
-    @on_event(AskUserAnsweredEvent)
-    async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        await self.reporter.answered(ctx, event)
-
     @on_event(ContextUsageMeasuredEvent)
     async def _usage(self, ctx: RunContext[None], event: ContextUsageMeasuredEvent) -> None:
         await self.reporter.usage(ctx, event)
@@ -225,23 +235,19 @@ class HerdrPlugin(Plugin):
         super().__init__(host, settings)
         socket_path = os.environ.get('HERDR_SOCKET_PATH')
         pane_id = os.environ.get('HERDR_PANE_ID')
-        # The pane shows the session in the terminal; another session in this process, such as one the
-        # browser opened, would report over it.
         self.reporter = (
             None
-            if os.environ.get('HERDR_ENV') != '1'
-            or not socket_path
-            or not pane_id
-            or sys.platform == 'win32'
-            or not host.console.is_terminal
+            if os.environ.get('HERDR_ENV') != '1' or not socket_path or not pane_id or sys.platform == 'win32'
             else _Reporter(
                 host=host,
-                client=HerdrClient(socket_path=socket_path, pane_id=pane_id, tab_id=os.environ.get('HERDR_TAB_ID')),
+                connect=partial(
+                    HerdrClient, socket_path=socket_path, pane_id=pane_id, tab_id=os.environ.get('HERDR_TAB_ID')
+                ),
             )
         )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return () if self.reporter is None else (_Reporting(self.reporter),)
+        return () if self.reporter is None else (RunWaitsCapability(self.reporter.waits), _Reporting(self.reporter))
 
     async def on_session_start(self, event: SessionStart) -> None:
         if self.reporter is not None:

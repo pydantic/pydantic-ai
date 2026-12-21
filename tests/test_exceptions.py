@@ -26,6 +26,7 @@ from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelInvalidResponseError,
     ModelNotFoundError,
@@ -38,9 +39,11 @@ from pydantic_ai.exceptions import (
     ModelServerError,
     ModelTimeoutError,
     ModelUnavailableError,
+    OutputRetriesExceeded,
     OutputTokenLimitExceeded,
     RunCancelled,
     ToolFailedError,
+    ToolRetriesExceeded,
     ToolRetryError,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
@@ -89,6 +92,8 @@ def test_tool_failed_pydantic_schema_accepts_instance() -> None:
         lambda: ModelInvalidResponseError('model', 'test message', body={'choices': None}),
         lambda: IncompleteToolCall('test'),
         lambda: OutputTokenLimitExceeded('test'),
+        lambda: ToolRetriesExceeded('test', tool_name='tool', max_retries=1, last_cause='model_retry'),
+        lambda: OutputRetriesExceeded('test', tool_name=None, max_retries=1, last_cause='no_output'),
         lambda: ToolRetryError(ToolReturnPart(tool_name='test', content='test', outcome='retried')),
     ],
     ids=[
@@ -109,6 +114,8 @@ def test_tool_failed_pydantic_schema_accepts_instance() -> None:
         'ModelInvalidResponseError',
         'IncompleteToolCall',
         'OutputTokenLimitExceeded',
+        'ToolRetriesExceeded',
+        'OutputRetriesExceeded',
         'ToolRetryError',
     ],
 )
@@ -263,12 +270,30 @@ def test_exceptions_hashable(exc_factory: Callable[[], Any]):
         (lambda: IncompleteToolCall('incomplete'), {'message': 'incomplete', 'body': None}),
         (lambda: OutputTokenLimitExceeded('cut off'), {'message': 'cut off', 'body': None}),
         (
+            lambda: ToolRetriesExceeded('too many', tool_name='made_up', max_retries=2, last_cause='unknown_tool'),
+            {'message': 'too many', 'tool_name': 'made_up', 'max_retries': 2, 'last_cause': 'unknown_tool'},
+        ),
+        (
+            lambda: OutputRetriesExceeded('too many', tool_name=None, max_retries=3, last_cause='no_output'),
+            {'message': 'too many', 'tool_name': None, 'max_retries': 3, 'last_cause': 'no_output'},
+        ),
+        (
+            lambda: OutputRetriesExceeded(
+                'too many', tool_name='final_result', max_retries=1, last_cause='model_retry'
+            ),
+            {'message': 'too many', 'tool_name': 'final_result', 'max_retries': 1, 'last_cause': 'model_retry'},
+        ),
+        (
             lambda: ModelEmptyResponseError('gpt-4', 'Streamed response ended without content or tool calls'),
             {'model_name': 'gpt-4', 'message': 'Streamed response ended without content or tool calls', 'body': None},
         ),
         (
             lambda: ModelInvalidResponseError('gpt-4', 'Invalid response', body={'choices': None}),
             {'model_name': 'gpt-4', 'message': 'Invalid response', 'body': {'choices': None}},
+        ),
+        (
+            lambda: ModelFeatureUnsupportedError('gpt-4', 'tool_output', 'Tool output is not supported by this model.'),
+            {'model_name': 'gpt-4', 'feature': 'tool_output', 'message': 'Tool output is not supported by this model.'},
         ),
         (
             lambda: InlinedSchemaTooLargeError("The JSON schema of tool 'x'", 'Leave it out.'),
@@ -304,8 +329,12 @@ def test_exceptions_hashable(exc_factory: Callable[[], Any]):
         'ModelHTTPError-ModelNotFoundError-with-model-suggestion',
         'IncompleteToolCall',
         'OutputTokenLimitExceeded',
+        'ToolRetriesExceeded',
+        'OutputRetriesExceeded-text',
+        'OutputRetriesExceeded-output-tool',
         'ModelEmptyResponseError',
         'ModelInvalidResponseError',
+        'ModelFeatureUnsupportedError',
         'InlinedSchemaTooLargeError',
     ],
 )
@@ -347,6 +376,39 @@ def test_a_failed_runs_conversation_survives_pickling(make_error: Callable[[], A
 
     restored = pickle.loads(pickle.dumps(error))
 
+    assert restored.conversation == conversation
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        pytest.param(
+            ToolRetriesExceeded('too many', tool_name='made_up', max_retries=2, last_cause='unknown_tool'),
+            id='ToolRetriesExceeded',
+        ),
+        pytest.param(
+            OutputRetriesExceeded('too many', tool_name='final_result', max_retries=1, last_cause='no_output'),
+            id='OutputRetriesExceeded',
+        ),
+    ],
+)
+def test_retries_exceeded_keeps_its_fields_and_attached_state_when_pickled(
+    error: ToolRetriesExceeded | OutputRetriesExceeded,
+):
+    """Durable engines pickle a run's error, so the retry fields and the conversation attached to it must survive."""
+    conversation = Conversation(messages=[ModelRequest.user_text_prompt('Hello')])
+    error._pydantic_ai_conversation = conversation  # pyright: ignore[reportPrivateUsage]
+
+    restored = pickle.loads(pickle.dumps(error))
+
+    assert type(restored) is type(error)
+    assert isinstance(restored, UnexpectedModelBehavior)
+    assert (restored.message, restored.tool_name, restored.max_retries, restored.last_cause) == (
+        error.message,
+        error.tool_name,
+        error.max_retries,
+        error.last_cause,
+    )
     assert restored.conversation == conversation
 
 
@@ -1012,3 +1074,11 @@ def test_model_response_errors_are_model_api_errors_and_unexpected_model_behavio
     assert (error.model_name, error.message, error.body) == ('gpt-4', 'Unusable response', '<html>Bad gateway</html>')
     assert str(error) == 'Unusable response'
     assert str(error_type('gpt-4', 'Unusable response')) == 'Unusable response'
+
+
+def test_model_feature_unsupported_error_is_a_user_error_and_a_model_api_error():
+    """An existing `except UserError` keeps catching it, and a default `fallback_on` (`ModelAPIError`) falls back on it."""
+    error = ModelFeatureUnsupportedError('m', 'tool_output', 'Tool output is not supported by this model.')
+    assert isinstance(error, UserError)
+    assert isinstance(error, ModelAPIError)
+    assert repr(error) == "ModelFeatureUnsupportedError('Tool output is not supported by this model.')"

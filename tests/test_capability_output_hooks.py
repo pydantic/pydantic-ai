@@ -34,6 +34,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     BinaryImage,
     FilePart,
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -67,6 +68,32 @@ pytestmark = []
 
 class TestBeforeOutputValidate:
     """before_output_validate can transform raw output before parsing."""
+
+    async def test_works_on_own_copy_of_args(self):
+        """The output validation stage works on its own copy of the call arguments.
+
+        Not a VCR test: argument copying is in-memory framework behavior.
+        """
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            assert info.output_tools
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'value': 1})])
+
+        @dataclass
+        class EditArgsCap(AbstractCapability[Any]):
+            async def before_output_validate(
+                self, ctx: RunContext[Any], *, output_context: OutputContext, output: str | dict[str, Any]
+            ) -> str | dict[str, Any]:
+                assert isinstance(output, dict)
+                output['value'] = 2
+                return output
+
+        agent = Agent(FunctionModel(model_fn), output_type=MyOutput, capabilities=[EditArgsCap()])
+        result = await agent.run('hi')
+
+        assert result.output == MyOutput(value=2)
+        call = next(part for m in result.all_messages() for part in m.parts if isinstance(part, ToolCallPart))
+        assert call.args == {'value': 1}
 
     async def test_structured_prompted_output(self):
         """before_output_validate transforms raw text before Pydantic validation for PromptedOutput."""
@@ -830,7 +857,11 @@ class TestModelRetryFromOutputHooks:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": -1}', tool_call_id='call-1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": -1}', tool_call_id='call-1', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=51, output_tokens=4),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -844,6 +875,7 @@ class TestModelRetryFromOutputHooks:
                             content='Negative values not allowed',
                             tool_name='final_result',
                             tool_call_id='call-1',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                             outcome='retried',
                             retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -854,7 +886,11 @@ class TestModelRetryFromOutputHooks:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": 42}', tool_call_id='call-2')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": 42}', tool_call_id='call-2', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=58, output_tokens=8),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -868,6 +904,7 @@ class TestModelRetryFromOutputHooks:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id='call-2',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -918,7 +955,11 @@ class TestModelRetryFromOutputHooks:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": 0}', tool_call_id='call-1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": 0}', tool_call_id='call-1', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=51, output_tokens=4),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -932,6 +973,7 @@ class TestModelRetryFromOutputHooks:
                             content='Zero not allowed',
                             tool_name='final_result',
                             tool_call_id='call-1',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                             outcome='retried',
                             retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -942,7 +984,11 @@ class TestModelRetryFromOutputHooks:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": 10}', tool_call_id='call-2')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": 10}', tool_call_id='call-2', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=57, output_tokens=8),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -956,6 +1002,7 @@ class TestModelRetryFromOutputHooks:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id='call-2',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -997,7 +1044,11 @@ class TestModelRetryFromOutputHooks:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": "bad"}', tool_call_id='call-1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": "bad"}', tool_call_id='call-1', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=51, output_tokens=5),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -1018,6 +1069,7 @@ class TestModelRetryFromOutputHooks:
                             ],
                             tool_name='final_result',
                             tool_call_id='call-1',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                             outcome='retried',
                             retry=RetryInfo(cause='validation_error', attempt=1, max_retries=1),
@@ -1028,7 +1080,11 @@ class TestModelRetryFromOutputHooks:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": 42}', tool_call_id='call-2')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": 42}', tool_call_id='call-2', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=77, output_tokens=9),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -1042,6 +1098,7 @@ class TestModelRetryFromOutputHooks:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id='call-2',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -1095,7 +1152,11 @@ class TestModelRetryFromOutputHooks:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": "bad"}', tool_call_id='call-1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": "bad"}', tool_call_id='call-1', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=51, output_tokens=5),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -1109,6 +1170,7 @@ class TestModelRetryFromOutputHooks:
                             content='Please provide a valid integer',
                             tool_name='final_result',
                             tool_call_id='call-1',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                             outcome='retried',
                             retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -1119,7 +1181,11 @@ class TestModelRetryFromOutputHooks:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": 42}', tool_call_id='call-2')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": 42}', tool_call_id='call-2', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=59, output_tokens=9),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -1133,6 +1199,7 @@ class TestModelRetryFromOutputHooks:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id='call-2',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -1972,7 +2039,11 @@ class TestOutputHookFullLifecycle:
                     conversation_id=IsStr(),
                 ),
                 ModelResponse(
-                    parts=[ToolCallPart(tool_name='final_result', args='{"value": 100}', tool_call_id='call-1')],
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result', args='{"value": 100}', tool_call_id='call-1', tool_kind='output'
+                        )
+                    ],
                     usage=RequestUsage(input_tokens=51, output_tokens=4),
                     model_name='function:model_fn:',
                     model_id='function:function:model_fn:',
@@ -1986,6 +2057,7 @@ class TestOutputHookFullLifecycle:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id='call-1',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -2382,9 +2454,7 @@ class TestOutputHookErrorPaths:
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result',
-                            args='{"value": 42}',
-                            tool_call_id=IsStr(),
+                            tool_name='final_result', args='{"value": 42}', tool_call_id=IsStr(), tool_kind='output'
                         )
                     ],
                     usage=RequestUsage(input_tokens=51, output_tokens=4),
@@ -2400,6 +2470,7 @@ class TestOutputHookErrorPaths:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -2556,9 +2627,7 @@ class TestOutputHookErrorPaths:
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result',
-                            args='{"value": 42}',
-                            tool_call_id=IsStr(),
+                            tool_name='final_result', args='{"value": 42}', tool_call_id=IsStr(), tool_kind='output'
                         )
                     ],
                     usage=RequestUsage(input_tokens=51, output_tokens=4),
@@ -2574,6 +2643,7 @@ class TestOutputHookErrorPaths:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -2699,9 +2769,7 @@ class TestOutputHookErrorPaths:
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result',
-                            args='{"value": 10}',
-                            tool_call_id=IsStr(),
+                            tool_name='final_result', args='{"value": 10}', tool_call_id=IsStr(), tool_kind='output'
                         )
                     ],
                     usage=RequestUsage(input_tokens=51, output_tokens=4),
@@ -2717,6 +2785,7 @@ class TestOutputHookErrorPaths:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -2948,9 +3017,7 @@ class TestStreamingOutputHooks:
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result',
-                            args='{"value": 42}',
-                            tool_call_id=IsStr(),
+                            tool_name='final_result', args='{"value": 42}', tool_call_id=IsStr(), tool_kind='output'
                         )
                     ],
                     usage=RequestUsage(input_tokens=50, output_tokens=4),
@@ -2966,6 +3033,7 @@ class TestStreamingOutputHooks:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -6189,3 +6257,29 @@ async def test_deferred_tool_handler_via_hooks_returns_none_when_unhandled():
     # Falls through to bubble-up since no handler resolved anything
     assert isinstance(result.output, DeferredToolRequests)
     assert len(result.output.approvals) == 1
+
+
+class _Album(BaseModel):
+    image: ImageUrl
+
+
+class _WritesImage(AbstractCapability[Any]):
+    """Replaces the validated output with a file the application builds."""
+
+    async def after_output_validate(self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any) -> Any:
+        return _Album(image=ImageUrl('https://example.com/own.png', force_download='allow-local'))
+
+
+def test_a_force_download_an_output_hook_writes_is_kept():
+    """A value the application's output hook builds is its own choice, so validation doesn't reset it.
+
+    The model's own `force_download` in an output value is reset: see `test_agent_output_schemas.py`.
+    """
+
+    def model_chooses(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        args = {'image': {'url': 'https://example.com/chosen.png', 'force_download': 'allow-local'}}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    agent = Agent(FunctionModel(model_chooses), output_type=_Album, capabilities=[_WritesImage()])
+
+    assert agent.run_sync('Hello').output.image.force_download == 'allow-local'
