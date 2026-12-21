@@ -72,6 +72,7 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelHTTPError,
+    ModelRequestRejectedError,
     ModelRetry,
     ModelTimeoutError,
     UsageLimitExceeded,
@@ -93,7 +94,7 @@ from pydantic_ai.providers import Provider
 from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -335,6 +336,26 @@ async def test_gateway_bedrock_openai_converse(
     assert isinstance(response, ModelResponse)
     assert response.model_name == model_name
     assert response.finish_reason == 'stop'
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_tool_name_outside_charset_hint(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+):
+    """Converse rejects a dotted tool name with a 400; the error hints at the tool and how to rename it."""
+    model = BedrockConverseModel('us.anthropic.claude-haiku-4-5-20251001-v1:0', provider=bedrock_provider)
+    agent = Agent(model, tools=[Tool(lambda: 'ok', name='admin.tools.list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
 
 
 @pytest.mark.vcr()
