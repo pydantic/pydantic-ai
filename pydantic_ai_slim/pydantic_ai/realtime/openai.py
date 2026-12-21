@@ -1627,7 +1627,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
             # the deferred ones are, when there are any, and none the caller cancelled), and the tool calls
             # whose batches go below.
             lost_inputs: list[InputId] = []
-            if unstarted:
+            if self._response_active and not self._response_started:
                 lost_inputs += self._response_request_answers
             lost_inputs += [input_ for batch in self._tool_call_batches.values() for input_ in batch.inputs]
             replayed = set(replay_answers) if replay_response else set[InputId]()
