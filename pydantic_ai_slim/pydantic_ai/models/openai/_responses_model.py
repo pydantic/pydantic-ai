@@ -3271,7 +3271,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return False
         if not any(is_empty_reasoning_part(part) for part in message.parts if isinstance(part, ThinkingPart)):
             return False
-        completed = _completed_at_datetime(provider_details.get('completed_at'))
+        completed: datetime | None = None
+        raw_completed_at = provider_details.get('completed_at')
+        if isinstance(raw_completed_at, datetime):
+            completed = raw_completed_at
+        elif isinstance(raw_completed_at, str):
+            try:
+                completed = datetime.fromisoformat(raw_completed_at)
+            except ValueError:
+                pass
+        if completed is not None and completed.tzinfo is None:
+            # A naive value (from a store that drops timezones) counts as missing, so the response is
+            # treated as past the limit rather than crashing the request.
+            completed = None
         return completed is None or _now_utc() - completed >= timedelta(minutes=5)
 
     def _map_model_response(
@@ -3296,12 +3308,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 for part in thinking_parts
                 if part.id and (part.signature or (part.provider_details or {}).get('raw_content'))
             }
+        same_endpoint = self._same_endpoint(message)
         response_context = _ResponsesMapModelResponseContext(
             message=message,
-            same_endpoint=self._same_endpoint(message),
+            same_endpoint=same_endpoint,
             response_start=len(context.openai_messages),
             unresolvable_reasoning_ids=unresolvable_reasoning_ids,
-            expired_background_reasoning=self._is_expired_background_response(message) and self._same_endpoint(message),
+            expired_background_reasoning=self._is_expired_background_response(message) and same_endpoint,
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
         if not self.profile.get('openai_responses_supports_interleaved_function_calls', True):
@@ -4192,23 +4205,6 @@ class _ResponsesMapMessagesContext:
     openai_messages: list[responses.ResponseInputItemParam] = field(
         default_factory=list[responses.ResponseInputItemParam]
     )
-
-
-def _completed_at_datetime(value: object) -> datetime | None:
-    """A `completed_at` provider detail as a timezone-aware datetime, or `None`.
-
-    A naive value (from a store that drops timezones) counts as missing, so the response is
-    treated as past the limit rather than crashing the request.
-    """
-    completed: datetime | None = None
-    if isinstance(value, datetime):
-        completed = value
-    elif isinstance(value, str):
-        try:
-            completed = datetime.fromisoformat(value)
-        except ValueError:
-            pass
-    return completed if completed is None or completed.tzinfo is not None else None
 
 
 @dataclass
