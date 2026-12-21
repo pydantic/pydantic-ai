@@ -344,7 +344,7 @@ def reject_acceptance_receipt(task: str, *, has_task_control: bool, owner: Deleg
     if matched * 3 >= total * 2:
         receipt_id = matches[0].group('task_id')
         record = owner.records.get(receipt_id) if owner is not None else None
-        resumable = record is not None and record.resumable
+        resumable = record is not None and record.resumable and not record.user_stopped
         actions = [f'Wait for task {receipt_id!r} to report']
         if has_task_control:
             actions.append('inspect it with `check_task`')

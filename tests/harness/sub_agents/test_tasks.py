@@ -2556,6 +2556,7 @@ async def test_delete_waits_for_a_save_already_writing(tmp_path: Path, monkeypat
     assert list(tmp_path.glob('*.json')) == []
 
 
+@pytest.mark.parametrize('user_stopped', [False, True])
 @pytest.mark.parametrize('task_control', [False, True])
 @pytest.mark.parametrize(
     'prompt_template',
@@ -2567,7 +2568,7 @@ async def test_delete_waits_for_a_save_already_writing(tmp_path: Path, monkeypat
     ],
 )
 async def test_delegating_an_acceptance_receipt_is_refused_without_starting_or_charging_budget(
-    task_control: bool, prompt_template: str
+    task_control: bool, prompt_template: str, user_stopped: bool
 ) -> None:
     """Passing a background task acceptance receipt as a delegate prompt returns a retry error and keeps `max_calls`.
 
@@ -2612,6 +2613,7 @@ async def test_delegating_an_acceptance_receipt_is_refused_without_starting_or_c
             conversation_id='parent',
             background=True,
             status='running',
+            user_stopped=user_stopped,
         )
         with owner.bind():
             agent: Agent[object, str] = Agent(FunctionModel(parent_fn), capabilities=[capability])
@@ -2624,19 +2626,28 @@ async def test_delegating_an_acceptance_receipt_is_refused_without_starting_or_c
         if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
     ]
     expected = {
-        False: snapshot(
+        (False, False): snapshot(
             "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
             "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
             "or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` and new instructions once it settles."
         ),
-        True: snapshot(
+        (True, False): snapshot(
             "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
             "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
             "inspect it with `check_task`, or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` and new "
             'instructions once it settles.'
         ),
+        (False, True): snapshot(
+            "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+            "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report."
+        ),
+        (True, True): snapshot(
+            "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+            "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
+            'or inspect it with `check_task`.'
+        ),
     }
-    assert retries == [expected[task_control]]
+    assert retries == [expected[task_control, user_stopped]]
     assert child_calls == 1
     assert len(owner.records) == 2
     assert any(record.prompt == 'Inspect the module.' for record in owner.records.values())
