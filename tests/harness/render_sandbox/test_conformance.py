@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 import pytest
 
 from ...conftest import try_import
+from .._startup_spans import StartupSpanCases
 
 with try_import() as imports_successful:
     from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -28,7 +29,7 @@ pytestmark = pytest.mark.skipif(not imports_successful(), reason='render not ins
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
 @pytest.mark.subprocess(reason='Commands run under the shipped supervisor in a child interpreter, as on Render')
-class TestFakeRenderSandboxBackend(WorkspaceBackendSuite):
+class TestFakeRenderSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     # Isolated roots give each fake sandbox its own directory, which termination deletes.
     @pytest.fixture
     def backend(self, isolated_workspace_harness: WorkspaceHarness) -> RenderSandboxBackend:

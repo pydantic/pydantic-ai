@@ -96,16 +96,18 @@ The house pattern (`ctx.instrumentation.open_span`, `ctx.instrumentation.record_
 
 ## Framing tags
 
-A capability that tells the model something mid-conversation, such as `<memory>`, `<judge_feedback>` or
-`<task_output>`, defines a `DataCapabilityPart` kind with a declared `tag`. The framework renders it and never
-escapes its body, so don't escape it yourself: text in it that looks like its tag or a framework frame gets a
-note naming its author. See <https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts>.
+A capability that tells the model something mid-conversation, such as a memory, judge feedback or a sub-agent's
+task output, defines a `DataCapabilityPart` kind with a `namespace` and `name`, not a tag of its own. The framework
+renders every kind in one `<pyai:data kind="namespace.name" ...>` frame, with the kind's declared `attributes`, and
+never escapes its body, so don't escape it yourself: text in it that looks like a framework frame, `<pyai:data>`
+included, gets a note naming its author. See <https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts>.
 
 Only text that isn't a capability part, such as a transcript flattened for a second model, writes a tag into
 prompt text. It registers the tag once at module level with `pydantic_ai.framing.register_tag()` and renders
 it with `pydantic_ai.framing.wrap()`. Registering is what makes core's own data frames, such as a
 `<pyai:tool_result>`, neutralize the tag, so a tool result can't close the capability's frame. Use
-`neutralize_tags()` for untrusted text placed inside a frame some other way. Do not hand-roll an escaper:
+`neutralize_tags()` for untrusted text placed inside a frame some other way, and run the second model inside
+`pydantic_ai.framing.second_model_prompt()`. Do not hand-roll an escaper:
 escaping only a frame's own closing tag leaves its opener and the `<system>` voice tag free to forge
 structure. Tag names are lowercase snake_case. See
 <https://pydantic.dev/docs/ai/capabilities/custom/#framing-data-in-prompt-text>.
@@ -191,9 +193,9 @@ definitions the Harness durable engines (`absurd`, `aws_lambda`, `azure_durable_
 harness-only PRs run `tests/durable_exec/test_durable_exec_contract_manifest.py`, which fails when
 an engine change leaves it stale: see
 [Core changes that engines depend on](../../pydantic_ai_slim/pydantic_ai/durable_exec/AGENTS.md#core-changes-that-engines-depend-on).
-`.github/CODEOWNERS` gives each of these engine directories to the durable runtime owners, so a new
-Harness durable engine's directory needs an entry there too. `Protect .github` accepts that edit
-only from an author with write access; any other author asks a maintainer to add the entry.
+A new Harness durable engine needs no `.github/CODEOWNERS` entry. Add its directory to the
+`durable-exec` path floor in `.github/scripts/review_areas.py` instead, so a change there always
+gets the `area-review:durable-exec` label (see "Code owners" in `.github/workflows/AGENTS.md`).
 
 ### Workspace and Python versions
 

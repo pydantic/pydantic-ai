@@ -22,12 +22,12 @@ from typing import Generic, Literal, Protocol, TypeVar
 
 import anyio
 import anyio.to_thread
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceError
 from pydantic_ai_harness._private_dir import check_private_dir
-from pydantic_ai_harness._workspace import METADATA_DIR, metadata_dir, secondary_workspace
+from pydantic_ai_harness._workspace import METADATA_DIR, metadata_dir, restrict_metadata_dir, secondary_workspace
 
 WORK_LOG_DIR = 'work-log'
 """The directory under `.pydantic-ai-harness` in the working directory that `WorkspaceWorkLogStore` writes to."""
@@ -283,6 +283,29 @@ class _LogDirectory:
     """`path` with symlinks resolved, to check entry paths against."""
     seqs: dict[str, int] | None = None
     """`seq` by key digest, listed from the directory on the first append."""
+    unverified: set[str] = field(default_factory=set[str])
+    """Digests of the listed entries this store hasn't read since: a crash may have cut their write short."""
+
+
+def _parse_entry(content: bytes) -> WorkLogEntry | None:
+    """The entry `content` holds, `None` if it isn't complete JSON, as a crash during its write leaves it."""
+    try:
+        return _ENTRY.validate_json(content)
+    except ValidationError as error:
+        if [detail['type'] for detail in error.errors()] == ['json_invalid']:
+            return None
+        raise
+
+
+async def _cut_short(workspace: Workspace, path: str) -> bool:
+    """Whether the entry file at `path` isn't complete JSON.
+
+    Complete JSON of the wrong shape counts as written here, as it did before, and only `read` refuses it.
+    """
+    try:
+        return _parse_entry(await workspace.read_bytes(path)) is None
+    except ValidationError:
+        return False
 
 
 @dataclass
@@ -291,8 +314,13 @@ class WorkspaceWorkLogStore:
 
     Entries are files under `.pydantic-ai-harness/work-log/<log>/` in the working directory, which
     holds a `.gitignore` so they stay out of version control. The agent's own file and shell tools
-    can read them there too. The `Workspace` protocol has no append, so each entry is its own file,
-    named after its `seq` and its key's digest: idempotency is checked from file names alone.
+    can read them there too. With a `LocalWorkspaceBackend`, `.pydantic-ai-harness` is made owner-only (`0700`) and
+    each entry file is created `0600`, and a `.pydantic-ai-harness` owned by another user is refused, with
+    `PermissionError` or, when `work-log` or `.gitignore` cannot be created in it, `WorkspaceError`. The store also
+    refuses it when reading. The `Workspace` protocol has no append, so each entry is its own file, named after its
+    `seq` and its key's digest: idempotency is checked from file names. An entry file a crash left empty or cut
+    short counts as not written: `read` skips it, and the next append of its key writes it again under the same
+    `seq`, so the first append of a key already on disk reads its entry once.
 
     The store caches only file names and keys, never entries, for the 256 most recently used logs
     per workspace: `read` loads the files it returns, so a search reads every entry file, one round
@@ -360,17 +388,20 @@ class WorkspaceWorkLogStore:
                     for entry in await workspace.list_dir(directory.path)
                     if (match := _ENTRY_FILE.fullmatch(entry.name)) is not None
                 }
-            if (seq := seqs.get(digest)) is None:
+                directory.unverified = set(seqs)
+            seq = seqs.get(digest)
+            if seq is not None and digest not in directory.unverified:
+                return seq
+            if seq is None:
                 seq = len(seqs) + 1
-                name = f'{seq:08d}-{digest}.json'
-                path = posixpath.join(directory.path, name)
-                # A symlink planted under the name would carry the write out of the store directory.
-                if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
-                    raise WorkspaceError(
-                        f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.'
-                    )
+            name = f'{seq:08d}-{digest}.json'
+            path = await self._entry_path(workspace, directory, log_id, name)
+            # An entry listed before this store wrote it may have been cut short by a crash, so it's read once.
+            if digest not in seqs or await _cut_short(workspace, path):
+                await restrict_metadata_dir(workspace, file=(WORK_LOG_DIR, file_name(log_id), name))
                 await workspace.write_bytes(path, _ENTRY.dump_json(WorkLogEntry(**record, seq=seq)))
                 seqs[digest] = seq
+            directory.unverified.discard(digest)
             return seq
 
     async def read(
@@ -391,25 +422,41 @@ class WorkspaceWorkLogStore:
         ]
         paths = sorted((seq, path) for seq, path in listed if start <= seq and (stop is None or seq < stop))
         entries: list[WorkLogEntry] = []
-        for _, path in paths:
-            # `read_bytes` follows a symlink planted under an entry's name, which could carry another log's entry.
-            name = posixpath.basename(path)
-            if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
-                raise WorkspaceError(f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.')
-            entries.append(_ENTRY.validate_json(await workspace.read_bytes(path)))
+        for _, listed_path in paths:
+            path = await self._entry_path(workspace, directory, log_id, posixpath.basename(listed_path))
+            # An entry a crash cut short was never fully written.
+            if (entry := _parse_entry(await workspace.read_bytes(path))) is not None:
+                entries.append(entry)
         return entries
 
+    async def _entry_path(self, workspace: Workspace, directory: _LogDirectory, log_id: str, name: str) -> str:
+        """The path of the entry file `name`, refused if it's a symlink.
+
+        A symlink planted under an entry's name could carry a write out of the store directory, or a read to another
+        log's entry.
+        """
+        path = posixpath.join(directory.path, name)
+        if await workspace.realpath(path) != posixpath.join(directory.real_path, name):
+            raise WorkspaceError(f'`{self.locate(log_id)}{name}` in the workspace is a symlink, so it is not used.')
+        return path
+
     async def _directory(self, workspace: Workspace, log_id: str) -> _LogDirectory:
-        """The log's directory in `workspace`, created and checked on first use, then cached."""
+        """The log's directory in `workspace`, created and checked on first use, then cached.
+
+        The metadata directory is restricted again on every access.
+        """
         directories = self._directories.setdefault(workspace, _RecentLogs())
         if (directory := directories.get(log_id)) is None:
             base = await metadata_dir(workspace, WORK_LOG_DIR)
+            await restrict_metadata_dir(workspace)
             path = posixpath.join(base, file_name(log_id))
             await workspace.make_dir(path)
             real_path = await workspace.realpath(path)
             if real_path != posixpath.join(await workspace.realpath(base), file_name(log_id)):
                 raise WorkspaceError(f'`{self.locate(log_id)}` in the workspace is a symlink, so it is not used.')
             directory = directories[log_id] = _LogDirectory(path, real_path)
+        else:
+            await restrict_metadata_dir(workspace)
         return directory
 
 

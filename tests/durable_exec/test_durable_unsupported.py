@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import (
     AgentCapability,
     CombinedCapability,
     DynamicCapability,
+    ModelFromCredentials,
     PrefixTools,
     WrapperCapability,
 )
@@ -246,3 +247,14 @@ async def test_a_run_outside_the_container_takes_what_it_adds(case: str) -> None
     capabilities: list[AgentCapability[Any]] = [RUN_CAPABILITY_CASES[case]()]
     result = await agent.run('hi', capabilities=capabilities)
     assert result.output == 'success (no tool calls)'
+
+
+def test_model_from_credentials_is_refused() -> None:
+    """Its candidates are read from the environment in workflow code, which a replay on another worker can change."""
+    with pytest.raises(UserError) as exc_info:
+        Agent(name='refused', capabilities=[ModelFromCredentials(TestModel()), JournalDurability()])
+    assert str(exc_info.value) == snapshot(
+        '`ModelFromCredentials` does not support durable execution with Journal: which models are usable is read '
+        'from the worker environment, which can differ on step replay. Use it on an agent that runs outside the '
+        'journal.'
+    )

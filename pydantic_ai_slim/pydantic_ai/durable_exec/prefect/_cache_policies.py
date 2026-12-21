@@ -11,6 +11,7 @@ from prefect.utilities.importtools import to_qualified_name
 from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
+from pydantic_ai._run_context import permission_layers
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
@@ -18,17 +19,21 @@ from pydantic_ai.messages import (
     BaseToolCallPart,
     BaseToolReturnPart,
     CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
     InstructionDeltaPart,
     ModelRequestAttempt,
     ModelResponse,
     RunInstructionSource,
+    ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolsetInstructionSource,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
+
+from ._request_settings import dispatched_request_settings
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -193,11 +198,46 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # the same `timeout=` has the same deadline and still hits. Projected only when set, so the
         # keys of runs without a deadline are unchanged.
         **({'deadline': value.deadline} if value.deadline is not None else {}),
+        # A tool reads `tool_access='copy'` capability state from a copy of these values, and its recorded result
+        # carries its change against them, so a task that started from other values must not replay it. The values list
+        # each set's items sorted, so a retry on a worker that iterates a set in another order still hits. Projected
+        # only when there are any, so other keys are unchanged.
+        **(
+            {'_capability_state': capability_state}
+            if (run_state := value._run_state) is not None  # pyright: ignore[reportPrivateUsage]
+            and (capability_state := run_state.snapshot())
+            else {}
+        ),
+        # A tool reading `user_id` must not replay a result computed for another user. Projected only
+        # when set, so the keys of runs without one are unchanged.
+        **({'user_id': value.user_id} if value.user_id is not None else {}),
+        # A delegation run under a different managed permission layer can end differently, so it must not replay
+        # another's result. Projected only when set, so the keys of runs without one are unchanged.
+        **({'_permission_layers': layers} if (layers := permission_layers(value)) is not None else {}),
+        # A durable `process_history` reads the parameters of the request it processes the history for (its tools,
+        # output schema, instructions), so two requests that differ only in them must not replay each other's
+        # processed history. Hashed like a model-request task's own parameters, with their sets sorted for a
+        # deterministic key. Projected only when set, which is only while `process_history` runs, so the keys of
+        # tool and other tasks are unchanged.
+        **(
+            {'model_request_parameters': _sorted_sets(_strip_cache_excluded_fields(params))}
+            if (params := value.model_request_parameters) is not None
+            else {}
+        ),
     }
 
 
+def _sorted_sets(value: Any) -> Any:
+    """`value` with every set in it replaced by a sorted list, as sets have no stable iteration order."""
+    if isinstance(value, set | frozenset):
+        return sorted(value, key=repr)  # pyright: ignore[reportUnknownArgumentType,reportUnknownVariableType]
+    if _is_container(value):
+        return _map_container(value, _sorted_sets)
+    return value
+
+
 _CACHE_EXCLUDED_FIELDS = frozenset({'timestamp', 'run_id', 'conversation_id'})
-"""Framework dataclass fields excluded from cache key computation as they vary per-run."""
+"""Message dataclass fields excluded from cache key computation as they vary per-run."""
 
 _CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
 """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s per-record fields, which never reach the model.
@@ -221,8 +261,8 @@ _INSTRUCTION_SOURCE_TYPES = (
     RunInstructionSource,
 )
 
-_OPERATOR_AUTHORITY_EXCLUDED_FIELDS = frozenset({'authority'})
-"""An instruction change's `authority` at its default, left out so the keys of changes recorded before it was added hold."""
+_OPERATOR_SOURCE_EXCLUDED_FIELDS = frozenset({'source'})
+"""An instruction change's `source` at its default, the operator's, left out so the keys of operator changes hold."""
 
 _SYNTHETIC_CAPABILITY_ID = re.compile(r'<[a-z0-9_]+:[0-9a-f]{6}>')
 """The key a run gives a capability with no `id`, which differs every run (`_synthetic_capability_id`)."""
@@ -233,24 +273,28 @@ def _is_framework_class(cls: type) -> bool:
     return module == 'pydantic_ai' or module.startswith('pydantic_ai.')
 
 
-def _framework_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
-    """The dataclass fields of `cls` that a `pydantic_ai` class introduces.
+_MESSAGES_MODULE = 'pydantic_ai.messages'
+"""The module of the message and part classes whose per-run fields stay out of keys."""
 
-    All of them for a `pydantic_ai` class. For a class defined elsewhere, those it inherits unchanged from a message
-    dataclass, like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds or redeclares
-    itself: a dataclass reuses the field objects it inherits, so a redeclared one is a different object. Only message
-    bases count: an application's subclass of another `pydantic_ai` class, such as a `Conversation` passed as `deps`,
-    keeps its identifiers in the key, since a tool may load data by them.
+
+def _message_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
+    """The dataclass fields of `cls` that a message or part class in `pydantic_ai.messages` introduces.
+
+    All of them for a class defined there. For a class defined elsewhere, those it inherits unchanged from one,
+    like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds or redeclares itself: a
+    dataclass reuses the field objects it inherits, so a redeclared one is a different object. Only messages vary
+    these fields per run: another `pydantic_ai` class, such as a `Conversation` passed as `deps`, or a subclass of
+    one, keeps its identifiers in the key, since a tool may load data by them.
     """
-    if _is_framework_class(cls):
+    if cls.__module__ == _MESSAGES_MODULE:
         return frozenset(f.name for f in fields(cls))
     cls_fields = fields(cls)
-    framework_names: set[str] = set()
+    message_names: set[str] = set()
     for base in cls.__mro__:
-        if base.__module__ == 'pydantic_ai.messages':
+        if base.__module__ == _MESSAGES_MODULE:
             base_fields = base.__dict__.get('__dataclass_fields__', {})
-            framework_names.update(f.name for f in cls_fields if base_fields.get(f.name) is f)
-    return frozenset(framework_names)
+            message_names.update(f.name for f in cls_fields if base_fields.get(f.name) is f)
+    return frozenset(message_names)
 
 
 def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework: bool) -> Any:
@@ -270,9 +314,24 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
-def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozenset[str]:
+def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart) -> set[str]:
+    """The fields of a load or reveal left out of its key while empty or unset, so a key stays what it was before they were added."""
+    if isinstance(obj, CapabilityLoadDeltaPart):
+        return {
+            name
+            for name, unset in (
+                ('unloaded', not obj.unloaded),
+                ('reloadable', obj.reloadable is None),
+                ('_prepared_tools', obj._prepared_tools is None),  # pyright: ignore[reportPrivateUsage]
+            )
+            if unset
+        }
+    return set() if obj.tools_removed else {'tools_removed'}
+
+
+def _excluded_fields(obj: object, *, message_fields: frozenset[str]) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
-    excluded_fields = _CACHE_EXCLUDED_FIELDS & framework_fields
+    excluded_fields = _CACHE_EXCLUDED_FIELDS & message_fields
     if isinstance(obj, CapabilityPart):
         excluded_fields |= _CAPABILITY_PART_EXCLUDED_FIELDS
     elif isinstance(obj, ModelResponse):
@@ -282,8 +341,12 @@ def _excluded_fields(obj: object, *, framework_fields: frozenset[str]) -> frozen
     elif isinstance(obj, _INSTRUCTION_SOURCE_TYPES):
         excluded_fields |= _INSTRUCTION_SOURCE_EXCLUDED_FIELDS
     elif isinstance(obj, InstructionDeltaPart) and obj.authority == 'operator':
-        # A lowered authority changes how the block is rendered, so it stays in the key.
-        excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
+        # A lowered source changes how the block is rendered, so it stays in the key.
+        excluded_fields |= _OPERATOR_SOURCE_EXCLUDED_FIELDS
+    elif isinstance(obj, ModelRequestParameters):
+        # Derived from `deferred_capability_ids`, which stays in the key: a run that gains a deferred capability still
+        # forks it. Left out so the keys of runs that already had one stay what they were before the field was added.
+        excluded_fields |= {'may_add_deferred_tools'}
     return excluded_fields | _unset_newer_fields(obj)
 
 
@@ -299,16 +362,32 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, ModelRequestParameters) and not obj._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
         # A run that unforced the tool choice sends a different request.
         unset.add('_unforced_tool_choice')
+    if isinstance(obj, CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart):
+        unset |= _unset_delta_fields(obj)
     if isinstance(obj, WorkspaceCall) and not obj.destination:
         # Only `move` and `copy` set it.
         unset.add('destination')
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         unset.add('pricing_provider')
-    if isinstance(obj, ToolDefinition) and obj.annotations is None:
-        unset.add('annotations')
+    if isinstance(obj, ToolDefinition):
+        unset |= _unset_newer_tool_definition_fields(obj)
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         unset.add('answered_by')
+    if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
+        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
+        unset.add('compaction_survival')
     return frozenset(unset)
+
+
+def _unset_newer_tool_definition_fields(tool: ToolDefinition) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a tool definition has."""
+    unset: set[str] = set()
+    if tool.annotations is None:
+        unset.add('annotations')
+    if tool.description_authority == 'operator':
+        # A lowered one stays in the key.
+        unset.add('description_authority')
+    return unset
 
 
 def _strip_cache_excluded_fields(
@@ -316,9 +395,9 @@ def _strip_cache_excluded_fields(
 ) -> Any:
     """Recursively convert dataclasses to dicts, excluding cache-irrelevant fields.
 
-    Only fields a framework (`pydantic_ai.*`) dataclass introduces are excluded, including those a class
-    defined elsewhere inherits from one. Fields a user-provided dataclass adds and plain dict keys are
-    meaningful input data and must fork the key even when they share a name with a per-run framework field.
+    Only fields a message or part class (`pydantic_ai.messages`) introduces are excluded, including those a class
+    defined elsewhere inherits from one. Fields of other dataclasses, framework or user-provided, and plain dict
+    keys are meaningful input data and must fork the key even when they share a name with a per-run message field.
     """
     if is_dataclass(obj) and not isinstance(obj, type):
         return _strip_dataclass_fields(obj)
@@ -332,10 +411,10 @@ def _strip_cache_excluded_fields(
 
 
 def _strip_dataclass_fields(obj: 'DataclassInstance') -> dict[str, Any]:
-    """A dataclass instance's fields, each stripped, without those a framework class varies per run."""
+    """A dataclass instance's fields, each stripped, without those a message class varies per run."""
     result: dict[str, Any] = {}
     is_framework = _is_framework_class(type(obj))
-    excluded_fields = _excluded_fields(obj, framework_fields=_framework_field_names(type(obj)))
+    excluded_fields = _excluded_fields(obj, message_fields=_message_field_names(type(obj)))
     for f in fields(obj):
         if f.name not in excluded_fields:
             value = _normalized_field_value(obj, f.name, getattr(obj, f.name), is_framework=is_framework)
@@ -455,6 +534,12 @@ class PrefectAgentInputs(CachePolicy):
         inputs_without_toolset_tools = _replace_toolset_tools(inputs)
         inputs_with_hashable_context = _replace_run_context(inputs_without_toolset_tools)
         filtered_inputs = _strip_cache_excluded_fields(inputs_with_hashable_context)
+        if (dispatched := dispatched_request_settings()) is not None and dispatched.digest is not None:
+            # A model request whose capabilities added settings with `resolve_model_settings`, like a tenant's
+            # credential, must not share a cache entry with one that got different ones: the inputs alone can be
+            # the same for two tenants' nested runs in one flow. Only the digest is keyed, and only when there are
+            # settings, so the keys of requests without them are what they were before.
+            filtered_inputs = {**filtered_inputs, '_resolved_settings_digest': dispatched.digest}
 
         return INPUTS.compute_key(task_ctx, filtered_inputs, flow_parameters, **kwargs)
 

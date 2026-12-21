@@ -188,21 +188,23 @@ Earlier releases declared no default `id`, so two always failed on the tool name
 
 ## Telemetry
 
-Each search opens a `smart search` span under its tool call, on the run's tracer. The span has these
+Each search opens a `smart search` span under its tool call. The span has these
 attributes:
 
-- `smart_search.judge_model`: the judge model.
-- `smart_search.files`, `.skipped_files`, `.snippets` and `.evaluated`: the coverage figures.
-- `smart_search.indexed_files`: how many files the search chunked and indexed. With `cache_index`, only
+- `pydantic_ai.smart_search.judge_model`: the judge model.
+- `pydantic_ai.smart_search.files`, `.skipped_files`, `.snippets` and `.evaluated`: the coverage figures.
+- `pydantic_ai.smart_search.indexed_files`: how many files the search chunked and indexed. With `cache_index`, only
   new and changed files are, so this shows how much the cache saved.
-- `smart_search.selection_complete`: whether the coverage was complete.
-- `smart_search.matches` and `.omitted_matches`: how many matches were returned and cut.
-- `smart_search.query`: the query, only when the run includes content in traces.
+- `pydantic_ai.smart_search.selection_complete`: whether the coverage was complete.
+- `pydantic_ai.smart_search.matches` and `.omitted_matches`: how many matches were returned and cut.
+- `pydantic_ai.smart_search.query`: the query, only when the run includes content in traces.
 
-A failed search records no exception on this span; the enclosing tool span reports it, redacted by the run's
-`include_content`. The judge runs themselves are not instrumented. Their prompts carry source snippets, so global
-instrumentation must not export them past the host agent's own `instrument` or `include_content` settings. Their
-usage is still added to the run's.
+A failed search marks the span as an error with `error.type`; the exception's message, which can quote the
+arguments, is recorded only when the run includes content in traces. The judge runs are traced under the host run's instrumentation and `include_content` setting, so
+their prompts, which carry source snippets, are exported only as far as the host agent's own settings allow, and not
+at all when the host run isn't instrumented. Inside a durable engine worker, such as a Temporal activity, the run's
+capabilities are not available, so the judge runs follow the worker's own instrumentation, recording content only if
+the run allowed it. Their usage is added to the run's.
 
 ## Agent spec (YAML/JSON)
 

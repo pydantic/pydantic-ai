@@ -13,6 +13,7 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch
+from pydantic_ai_harness.freehand import Freehand
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
@@ -32,8 +33,8 @@ HISTORY_COMPACTION: tuple[type[object], ...] = (
 )
 """Harness strategies that rewrite history the way the `compaction` plugin's chain does.
 
-`ClearToolResults`, which `Coder` binds, is not one: it only empties old tool results and works
-before the chain, so `coder` and `compaction` run together.
+`ClearToolResults`, which `Coder` binds, is not one: it only empties old tool results and answers
+after the chain, so `coder` and `compaction` run together.
 """
 
 COMPACTION_FACTORY = 'pydantic_ai_pax.builtin_plugins.compaction'
@@ -49,6 +50,11 @@ INCLUDED: Mapping[str, Mapping[str, Binds]] = {
     },
     # `web` answers questions in the browser and the terminal at once while its `ask_user` setting is on.
     'pydantic_ai_pax.builtin_plugins.web': {'pydantic_ai_pax.builtin_plugins.ask_user_menu': AskUser},
+    # `freehand` replaces `coder` (same `shell` tool, minimal prompt) and `compaction` (self-managed `transcript.json`).
+    'pydantic_ai_pax.builtin_plugins.freehand': {
+        'pydantic_ai_pax.builtin_plugins.coder': Freehand,
+        COMPACTION_FACTORY: Freehand,
+    },
 }
 """Factory of a plugin, to the factories of the plugins it already provides.
 
@@ -72,7 +78,7 @@ YIELDS: Mapping[str, Binds] = {
 """Factory of a plugin, to the capability classes it drops when another loaded plugin factory already binds them.
 
 Used when two plugins still run together and only one optional capability overlaps (for example,
-`compaction`'s `search_history` yields to `coder`'s `session_recall` `ConversationSearch`).
+`compaction`'s `search_history` yields to `coder`'s `conversation_search` `ConversationSearch`).
 """
 
 

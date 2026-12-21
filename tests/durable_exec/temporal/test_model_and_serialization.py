@@ -8,9 +8,9 @@ import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
@@ -49,6 +49,8 @@ from pydantic_ai import (
     WebSearchTool,
     WebSearchUserLocation,
 )
+from pydantic_ai._capability_state import CapabilityStateValues
+from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
@@ -57,7 +59,9 @@ from pydantic_ai._run_context import get_current_run_context, with_tool_name_lay
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     Capability,
+    CapabilityState,
     DynamicCapability,
     Instrumentation,
     ModelFallback,
@@ -95,6 +99,7 @@ from pydantic_ai.messages import (
     AgentInstructionSource,
     CapabilityEvent,
     CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
     CompactionEndEvent,
     CompactionPart,
     CompactionRecord,
@@ -123,7 +128,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
 from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import SpanReference, ToolDefinition
 
 from ..._inline_snapshot import snapshot
 from ...model_lifecycle_utils import LifecycleTrackingModel
@@ -333,6 +338,8 @@ class ConstructModelInWorkflow:
         # Positive coverage of the `google.auth` (+`certifi`) passthrough: `google-genai` lazily
         # imports `google.auth` during construction, which the sandbox flags without it.
         pytest.param('gateway/google-cloud:gemini-2.5-pro', 'GoogleModel', id='gateway-google'),
+        # `gateway/doubleword:` imports its own provider class lazily while inferring the model's profile.
+        pytest.param('gateway/doubleword:deepseek-ai/DeepSeek-V4.1-Flash', 'OpenAIChatModel', id='gateway-doubleword'),
     ],
 )
 async def test_model_construction_in_workflow_passes_sandbox(
@@ -1003,7 +1010,7 @@ async def test_oversized_model_response_payload(client: Client):
         workflows=[OversizedModelResponseWorkflow],
         plugins=[AgentPlugin(oversized_model_response_agent)],
     ):
-        message = f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(0)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads"
+        message = f"The response from model 'function:oversized-response-model' is too large for Temporal. {payload_limit_detail(0)}. Binary content like an image is base64-encoded into the activity payload, so if that is the cause, the raw-byte budget is about three quarters of the limit — roughly 1.5MB at the 2MB default. A generated image is the usual cause, so ask the model for a smaller one through the model settings. To keep large payloads out of the workflow history without changing what your tools or models return, configure Temporal external storage (or a claim-check `payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers every payload in both directions. See https://pydantic.dev/docs/ai/harness/temporal/#large-payloads"
         # The payload carries the response's measured `request_timestamp` and `duration`, whose encoded length varies
         # by a few bytes between runs, so the size an older `temporalio` reports isn't pinned.
         pattern = re.escape(message).replace(re.escape('Size: 0 bytes'), r'Size: \d+ bytes')
@@ -1207,6 +1214,39 @@ async def test_web_search_agent_run_in_workflow(allow_model_requests: None, clie
         )
 
 
+async def test_tool_refusal_cannot_be_lost_before_temporal_dispatch():
+    """A custom `run_context_type` that drops `_tool_refusal` is rejected at dispatch.
+
+    A unit test, not a recorded one: it pins the dispatch-time serialization guard, which no provider exchange sees.
+    """
+    from pydantic_ai.durable_exec._operation import ToolsetCallToolParams
+    from pydantic_ai.durable_exec.temporal._transports import TemporalParameterTransports
+
+    class DroppingContext(TemporalRunContext[None]):
+        @classmethod
+        def serialize_run_context(cls, ctx: RunContext[Any]) -> dict[str, Any]:
+            data = super().serialize_run_context(ctx)
+            data.pop('_tool_refusal', None)
+            return data
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    def delegate() -> str:
+        raise AssertionError('must not dispatch')  # pragma: no cover
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['delegate']
+    params = ToolsetCallToolParams('delegate', tool_args={}, ctx=ctx, tool=tool)
+    durability = TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG, run_context_type=DroppingContext)
+    transport = TemporalParameterTransports(durability).function_call(toolset)
+    payload, _ = transport.dump(params)
+    assert '_tool_refusal' not in payload.serialized_run_context
+    refused = replace(params, ctx=replace(ctx, _tool_refusal='budget exhausted'))
+    with pytest.raises(UserError, match='must preserve `_tool_refusal`'):
+        transport.dump(refused)
+
+
 def test_temporal_run_context_serialization_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Temporal serialization.
 
@@ -1228,10 +1268,14 @@ def test_temporal_run_context_serialization_is_exhaustive():
         'root_capability',  # live capability chain, not serializable; reattached from the bound agent by deserialize_run_context
         'pending_messages',  # live run queue, meaningless outside the running agent; replaced by an EnqueueGuard
         '_compaction_requests',  # live run state; `request_compaction` raises inside an activity
+        # Run-local cache of history-derived state; a durable unit's context starts its own, seeded with the
+        # `_code_unloaded_capability_ids` snapshot when there is one
+        '_code_unloaded_cache',
         'messages',  # full history would be duplicated into every activity payload, against Temporal's 2MB limit
         'prompt',  # multi-modal BinaryContent would ride in every payload, against Temporal's 2MB limit; text-only subclasses can opt in
         'validation_context',  # arbitrary user object with no serialization contract
         'model_settings',  # only set for model requests, which receive it as their own typed activity param
+        'model_request_parameters',  # only set while `process_history` runs; documented to raise in a durable one
         '_mcp_tool_defs_cache',  # run-local cache read/written in workflow code; never needed inside an activity
         '_appended_messages',  # run-local record of the history appended to in workflow code; never needed inside an activity
         '_event_stream_buffer',  # live run event buffer, unreachable from an activity (`emit` raises there)
@@ -1243,15 +1287,30 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_in_flight',  # runtime-only registry holding live tasks; `ctx.in_flight` raises inside an activity
         '_durable_operations',  # workflow-side callables cannot cross the activity boundary; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker agent instead
+        '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side only
+        '_capability_resolutions',  # what binding and `for_run` replaced, read only by the workflow-side run span
         '_output_submitter',  # live view of the workflow's graph state; output can only be submitted from workflow code
         'workspace',  # live facade cannot cross the activity boundary; only a concrete ref is optionally carried
         # Live toolsets the run holds entered; an activity may run in another process, so it enters its own
         '_run_held_toolsets',
         '_dispatched_tool_name',  # names a tool in the workflow-side `tool_manager`, which an activity doesn't have
+        '_dispatched_capability',  # the workflow-side capability that owned that tool
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
+        '_enclosing_runs',  # live contexts of the runs this one was started in; a run in an activity starts afresh
+        '_tool_call',  # read only where the workflow dispatches the call, as `args_as_sent`
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
+        'user_id',  # serialized only when the run has one; defaults to `None` otherwise
+        '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
+        '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
+        '_tool_refusal',  # only a new dispatch on a legacy run carries the workflow's refusal
+        '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
+    }
+    carried_via_derived_key = {
+        # Serialized as `_capability_state`, the `tool_access='copy'` values an activity starts from, and only when
+        # there are any; other state stays workflow-side and is refused inside an activity.
+        '_run_state',
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     serialized = set(TemporalRunContext.serialize_run_context(ctx))
@@ -1260,11 +1319,22 @@ def test_temporal_run_context_serialization_is_exhaustive():
     overlap = serialized & intentionally_unserialized
     assert not overlap, f'Fields both serialized and excluded: {overlap}'
 
-    uncategorized = all_fields - (serialized | intentionally_unserialized | carried_only_when_set)
+    uncategorized = all_fields - (
+        serialized | intentionally_unserialized | carried_only_when_set | carried_via_derived_key
+    )
     assert not uncategorized, (
         f'Uncategorized `RunContext` fields: {uncategorized}. Add each to '
         '`TemporalRunContext.serialize_run_context` or to `intentionally_unserialized` (with a reason).'
     )
+
+    run_state = CapabilityStateValues()
+    run_state.set(_Notes(), _Notes.lines, ['noted'])
+    with_state = TemporalRunContext.serialize_run_context(replace(ctx, _run_state=run_state))
+    assert with_state['_capability_state'] == {'_Notes.lines': ['noted']}
+
+
+class _Notes(AbstractCapability[None]):
+    lines: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str], tool_access='copy')
 
 
 async def test_temporal_run_context_carries_tool_name_path():
@@ -1304,6 +1374,64 @@ async def test_temporal_run_context_carries_tool_name_path():
 
     assert seen == [1, 0]
     assert '_tool_name_path' not in TemporalRunContext.serialize_run_context(ctx)
+
+
+def test_temporal_run_context_carries_code_unloads():
+    """A unit reads the capabilities unloaded from code without the history they're recorded in.
+
+    A deferred capability's toolset listed in an activity asks which capabilities were unloaded from code, to offer
+    their tools as the model was last given them. The answer crosses as a snapshot, only when there is one, so a
+    payload without it, from a run without an unload or a custom `serialize_run_context` that omits it, reads none,
+    unless it carries `messages` to read them from.
+
+    A unit test, not a workflow test: a workflow run shows the tools offered, not the payload that crossed the
+    activity boundary or how a payload without the snapshot loads.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False)])
+    ]
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), messages=messages)
+
+    wire = to_jsonable_python(TemporalRunContext.serialize_run_context(ctx))
+    assert wire['_code_unloaded_capability_ids'] == {'refunds': False}
+    older_wire: dict[str, object] = {
+        key: value for key, value in wire.items() if key != '_code_unloaded_capability_ids'
+    }
+
+    assert [
+        context_code_unloaded_capability_ids(TemporalRunContext.deserialize_run_context(payload, deps=None))
+        for payload in (wire, older_wire, {**older_wire, 'messages': messages})
+    ] == [{'refunds': False}, {}, {'refunds': False}]
+    empty = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert '_code_unloaded_capability_ids' not in TemporalRunContext.serialize_run_context(empty)
+
+
+def test_temporal_run_context_carries_span_references():
+    """A unit parents and links its spans to the run's and the tool call's, which ran in another process.
+
+    The references cross as JSON and come back as `SpanReference`s. An untraced run's payload doesn't grow, and a
+    payload without them, from a worker that predates them, loads with none.
+
+    A unit test, not a workflow test: a workflow run shows the spans, not the payload that crossed the boundary or
+    whether an older payload still loads.
+    """
+    run_span = SpanReference(trace_id='a' * 32, span_id='b' * 16, trace_flags=1, trace_state='vendor=state')
+    tool_call_span = SpanReference(trace_id='a' * 32, span_id='c' * 16, trace_flags=1)
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='call-1', tool_name='lookup')
+    traced = replace(ctx, _run_span=run_span, _tool_call_span=tool_call_span)
+
+    wire = to_jsonable_python(TemporalRunContext.serialize_run_context(traced))
+    assert (wire['_run_span'], wire['_tool_call_span']) == (
+        {'trace_id': 'a' * 32, 'span_id': 'b' * 16, 'trace_flags': 1, 'trace_state': 'vendor=state'},
+        {'trace_id': 'a' * 32, 'span_id': 'c' * 16, 'trace_flags': 1, 'trace_state': ''},
+    )
+    restored = TemporalRunContext.deserialize_run_context(wire, deps=None)
+    assert (restored.instrumentation.run_span, restored.instrumentation.tool_call_span) == (run_span, tool_call_span)
+
+    older_wire = {key: value for key, value in wire.items() if key not in ('_run_span', '_tool_call_span')}
+    older = TemporalRunContext.deserialize_run_context(older_wire, deps=None)
+    assert (older.instrumentation.run_span, older.instrumentation.tool_call_span) == (None, None)
+    assert TemporalRunContext.serialize_run_context(ctx).keys() == older_wire.keys()
 
 
 @dataclass
@@ -2773,6 +2901,42 @@ async def test_temporal_model_cancel_suspended_response_outside_workflow():
     response = ModelResponse(parts=[TextPart('paused')], state='suspended')
     await temporal_model.cancel_suspended_response(response)
     assert cancelled == [response]
+
+
+async def test_temporal_cancel_activity_cancels_as_the_runs_user():
+    """The cancel activity binds the serialized run's `user_id`, as the request activities do, so a cancel sent
+    through the Gateway carries the end user; a payload without a run context has no user."""
+    seen: list[str | None] = []
+    recorder: Agent[object, str] = Agent(TestModel(), name='recorder')
+
+    @recorder.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    class RecordingModel(TestModel):
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            # A run started while cancelling inherits the user the activity bound.
+            await recorder.run('while cancelling')
+
+    temporal_model = TemporalModel(
+        RecordingModel(),
+        activity_name_prefix='test__cancel_user_id',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=type(None),
+    )
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), run_id='cancel-user', user_id='u-1')
+    response = ModelResponse(parts=[TextPart('paused')], state='suspended')
+
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity,
+        _ModelCancelParams(response=response, serialized_run_context=TemporalRunContext.serialize_run_context(ctx)),
+    )
+    await ActivityEnvironment().run(
+        temporal_model.cancel_suspended_response_activity, _ModelCancelParams(response=response)
+    )
+
+    assert seen == ['u-1', None]
 
 
 @dataclass
@@ -4623,24 +4787,30 @@ def test_an_activity_failure_without_an_application_error_is_raised_unchanged():
 
 
 def test_payload_converter_decodes_journal_entries_written_before_records():
-    """A tool-call result an earlier worker journaled has no file record, and still decodes with every file.
+    """A tool-call result an earlier worker journaled has no file record, and decodes like other such history.
 
-    The application's own worker wrote it, so a workflow in flight across an upgrade keeps its tool results.
+    Only an HTTP(S) URL is rebuilt as a file, with `force_download` reset. A provider file URL or an
+    uploaded file comes back as the mapping it was journaled as.
     """
     files: list[DocumentUrl | ImageUrl | UploadedFile] = [
         UploadedFile('file-1', 'openai'),
         DocumentUrl('s3://bucket/report.pdf'),
         ImageUrl('https://example.com/chart.png', force_download=True),
     ]
-    result = _ToolReturn(result=files)
-    journaled = TypeAdapter[Any](CallToolResult).dump_python(result, mode='json')
+    journaled = TypeAdapter[Any](CallToolResult).dump_python(_ToolReturn(result=files), mode='json')
     del journaled['content_file_digests']
     payload = temporalio.api.common.v1.Payload(
         metadata={'encoding': b'json/plain'}, data=json.dumps(journaled).encode()
     )
 
     converter = temporal_payload_converter.PydanticAIJSONPlainPayloadConverter()
-    assert converter.from_payload(payload, cast(type, CallToolResult)) == result
+    loaded = converter.from_payload(payload, cast(type, CallToolResult)).result
+    assert loaded == [
+        journaled['result'][0],
+        journaled['result'][1],
+        ImageUrl('https://example.com/chart.png', identifier=files[2].identifier),
+    ]
+    assert loaded[2].force_download is False
 
 
 def test_payload_converter_leaves_out_what_a_compaction_replaced():

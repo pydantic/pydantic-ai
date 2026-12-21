@@ -45,7 +45,13 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectRecord,
 )
 from tests.harness._mongo_handshake import HARNESS_DRIVER, handshake_server
-from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    growing_histories,
+    history_with_unordered_keys,
+    record_less_json,
+    tool_files_history,
+)
 
 
 def _mock_client() -> AsyncMongoClient[dict[str, object]]:
@@ -587,6 +593,27 @@ class TestMongoStepStoreStoresEachMessageOnce:
             assert snap is not None
             assert snap.messages == history
             assert [s.messages for s in await store.list_snapshots(run_id=run_id)] == [history]
+
+    async def test_document_saved_before_file_records_loads_tool_files_by_the_default_rules(self) -> None:
+        client = _mock_client()
+        store = MongoStepStore(client=client, database='t', media_store=None)
+        # A document a version before v2.66.0 wrote: its history inline, without the tool results' file records.
+        await client['t']['snapshots'].insert_one(
+            {
+                'run_id': 'r1',
+                'step_index': 0,
+                'timestamp': '2026-01-01T00:00:00+00:00',
+                'state': 'complete',
+                'messages': record_less_json(tool_files_history()),
+                'seq': 100,
+            }
+        )
+
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert_record_less_tool_files_loaded(snap.messages)
+        [listed] = await store.list_snapshots(run_id='r1')
+        assert_record_less_tool_files_loaded(listed.messages)
 
     async def test_missing_message_raises_on_latest_and_is_skipped_by_list(
         self, caplog: pytest.LogCaptureFixture

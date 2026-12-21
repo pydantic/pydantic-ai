@@ -68,7 +68,7 @@ result = agent.run_sync('Run the test suite and fix the first failure.')
 
 - Commands can write only to the working directory. They see the host's other files read-only, a private `/tmp` and an empty `/run`.
 - The file tools of [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/) and [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) run in the wrapper too, so they can't write outside the working directory either, even through a swapped-in symlink.
-- There is no network, not even loopback or Unix sockets. A test suite that starts a local server needs `network=True`. See [Network](#network).
+- There is no network, not even loopback or Unix sockets. A test suite that starts a local server needs `allow_internet_access=True`. See [Network](#network).
 - Background jobs keep running after the call and the run that started them, until something stops them. Commands share the host's process list.
 - The run's ref and `backend` are the wrapped workspace's, so continuing a run works as it does for that workspace.
 
@@ -97,9 +97,11 @@ By default, a seccomp filter, a kernel-level list of blocked system calls, stops
 
 Stream socket pairs still work, which language runtimes use between their own processes.
 
-Python's `multiprocessing` listens on a socket with its `forkserver` start method, the default on Linux since Python 3.14. Use `multiprocessing.get_context('spawn')` or `'fork'`, or pass `network=True`.
+Python's `multiprocessing` listens on a socket with its `forkserver` start method, the default on Linux since Python 3.14. Use `multiprocessing.get_context('spawn')` or `'fork'`, or pass `allow_internet_access=True`.
 
-`network=True` shares the host's network: commands can reach anything the host can, including services on its loopback, and listen on its ports. There is no seccomp filter then.
+`allow_internet_access=True` shares the host's network: commands can reach anything the host can, including services on its loopback, and listen on its ports. There is no seccomp filter then.
+
+`network` is the deprecated name of `allow_internet_access` and still works, with a warning.
 
 ### What it doesn't stop
 
@@ -146,7 +148,7 @@ The wrapped workspace must run commands without a controlling terminal. Otherwis
 
 ## Telemetry
 
-`BubblewrappedWorkspace` emits no spans of its own. The run's workspace is the wrapped one's, so core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records its `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each wrapped command runs inside its tool call's span.
+In an instrumented run, each workspace call is one [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span: the calls `BubblewrapWorkspace` makes to run a command in the sandbox add none. With content on, a `workspace run` span records the command the tool gave, never the `bwrap` command line or the `--setenv` values that carry `env`. The run's workspace is the wrapped one's, so core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records its `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span and on each workspace span.
 
 ## API reference
 
