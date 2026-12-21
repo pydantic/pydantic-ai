@@ -8908,14 +8908,19 @@ def _without_reserved_metadata(message: ModelMessage, stripped: list[ModelMessag
     return {key: value for key, value in metadata.items() if key != _PYDANTIC_AI_METADATA_KEY} or None
 
 
+_FRAMEWORK_MARK_KEYS = frozenset(
+    {_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY, _AFTER_MODEL_REQUEST_SKIPPED_KEY}
+)
+"""The reserved-namespace marks the framework sets itself, which a client sending its history back may echo."""
+
+
 def _holds_only_framework_marks(namespace: object) -> bool:
     """Whether a reserved namespace holds nothing but the marks `sanitize_messages` and paused runs set."""
     return (
         _utils.is_str_dict(namespace)
         and bool(namespace)
         and all(
-            key in (_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY, _AFTER_MODEL_REQUEST_SKIPPED_KEY)
-            and value is True
+            key in _FRAMEWORK_MARK_KEYS and value is True
             for key, value in namespace.items()
         )
     )
