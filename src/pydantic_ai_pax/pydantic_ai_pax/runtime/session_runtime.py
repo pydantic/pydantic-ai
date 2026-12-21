@@ -1242,8 +1242,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """
     _wakes_held_by_interrupt: bool = field(default=False, init=False, repr=False)
     """Whether automated wake-ups wait for the user after an interrupted turn."""
-    _held_wake: bool = field(default=False, init=False, repr=False)
-    """Whether a plugin wake-up was held while `_wakes_held_by_interrupt` was active."""
+    _held_wake: str | None = field(default=None, init=False, repr=False)
+    """The conversation a plugin wake-up was held for while `_wakes_held_by_interrupt` was active."""
     _held_notice: str = field(default='', init=False, repr=False)
     """The held-wake line last printed without an editor, so a later wake does not repeat it."""
     turning: bool = field(default=False, init=False)
@@ -2321,8 +2321,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if not (self._wakes_held_by_interrupt and self._waiting_wake_summary() and self._enter_continues()):
             return False
         self._wakes_held_by_interrupt = False
-        if self._held_wake or self.session.peer_input.pending:
-            self._held_wake = False
+        if self._held_wake == self.session.summary.id or self.session.peer_input.pending:
+            self._held_wake = None
             self._wake_requested = True
             self._peer_wake_requested = bool(self.session.peer_input.pending)
         return True
@@ -2330,7 +2330,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _waiting_wake_summary(self) -> str:
         cid = self.session.summary.id
         parts: list[str] = []
-        if self._held_wake:
+        if self._held_wake == cid:
             parts.append('automated wake-up')
         if self.tasks.waiting(cid):
             parts.append('background task results')
@@ -2374,7 +2374,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._peer_wake_requested = False
         if self._wakes_held_by_interrupt:
             if wake_requested and not peer_wake_requested:
-                self._held_wake = True
+                self._held_wake = self.session.summary.id
             self._show_held_wakes()
             return None
         # A new peer message is new input, which may not fail the same way; its sender was told it started.
@@ -2563,7 +2563,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             return False
         self._wakes_held_by_interrupt = False
-        self._held_wake = False
+        self._held_wake = None
         try:
             async with self.forks.busy():
                 return await self._turn(resolved_text, images, batch=batch and self.prompt is None)

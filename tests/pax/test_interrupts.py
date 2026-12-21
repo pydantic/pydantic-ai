@@ -664,3 +664,73 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
         if isinstance(part, PeerMessagePart)
     ]
     assert peers == [('bob', 'peer hello')]
+
+
+async def test_held_wake_stays_with_its_conversation_after_new(tmp_path: Path) -> None:
+    """A wake-up held after Esc belongs to its conversation: after `/new`, empty Enter starts no turn.
+
+    Not a VCR test: drives local `FunctionModel` turns and shell/editor events with no provider request.
+    """
+    streaming = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'working '
+        streaming.set()
+        await anyio.sleep_forever()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                shell.wake()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while 'automated wake-up' not in live.notice:
+                        await anyio.lowlevel.checkpoint()
+                held_for = shell.session.summary.id
+                live.buffer.replace('/new')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while shell.session.summary.id == held_for:  # pragma: lax no cover
+                        await anyio.lowlevel.checkpoint()
+                    await _wait_until_idle(shell)
+                assert 'automated wake-up' not in live.notice
+                turns: list[bool] = []
+                unsubscribe = shell.process.live.subscribe(lambda: turns.append(shell.turning))
+                live.feed('enter')
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                unsubscribe()
+                assert not any(turns) and calls == 1
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
