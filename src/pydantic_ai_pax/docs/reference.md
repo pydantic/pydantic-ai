@@ -1515,8 +1515,8 @@ Core owns inference and its telemetry; Pax adds no login-specific spans.
 
 ### Claude Code subscriptions
 
-In Pax, run `/login claude-agent` (the earlier `claude-code` still works). It
-runs the Claude Code executable's own `claude auth login` — the one bundled with
+In Pax, run `/login claude-agent`. It runs the Claude Code executable's own
+`claude auth login` — the one bundled with
 the `claude-agent` extra, else the `claude` installed for you — shows the link
 it prints, and takes the code Claude Code asks for when the browser cannot reach
 this machine. Pax never reads, stores, or forwards Claude credentials, and

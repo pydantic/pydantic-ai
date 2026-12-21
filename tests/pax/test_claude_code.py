@@ -119,15 +119,14 @@ async def test_a_rejected_code_fails_the_login(tmp_path: Path, monkeypatch: pyte
     assert not (await to_thread.run_sync(claude_code.status)).loggedIn
 
 
-@pytest.mark.parametrize('name', ['claude-agent', 'claude-code'])
 async def test_login_command_records_and_saves_the_claude_code_models(
-    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted(['good-code']))
     store = SettingsStore(tmp_path / 'config.db')
     auth = CodexAuth(Console(file=io.StringIO()))
-    message = await login_command([name], codex=auth, store=store)
+    message = await login_command(['claude-agent'], codex=auth, store=store)
     assert message == (
         'Claude Code connected (user@example.com max). Use claude-agent:MODEL. Added 7 Claude Code models.'
     )

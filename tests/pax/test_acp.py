@@ -538,7 +538,7 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
             'id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
             'description': (
-                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'Runs pax --login to sign in to openai-codex, github-copilot, or claude-agent, then exits. For an API key '
                 'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
             'args': ['--login'],
@@ -2687,7 +2687,7 @@ async def test_v2_terminal_auth_is_offered_through_open_acp_router(
             'method_id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
             'description': (
-                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'Runs pax --login to sign in to openai-codex, github-copilot, or claude-agent, then exits. For an API key '
                 'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
             'args': ['--login'],

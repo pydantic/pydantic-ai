@@ -1552,8 +1552,7 @@ and asks you to remove them before saving a native effort value.
 
 `/login NAME` signs in to a subscription: `openai-codex`, `github-copilot`, and
 `claude-agent` ship with Pax, named after the model prefix each one unlocks (the
-earlier `codex`, `copilot`, and `claude-code` still work), and bare `/login` asks
-which one to run. A plugin whose
+earlier `codex` and `copilot` still work), and bare `/login` asks which one to run. A plugin whose
 models need a sign-in adds its own name next to them, ideally its model prefix:
 
 ```python

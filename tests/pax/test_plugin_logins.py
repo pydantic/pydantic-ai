@@ -90,7 +90,7 @@ def test_rejects_a_malformed_login_name(name: str) -> None:
         PluginLogin(name=name, handler=signed_in)
 
 
-@pytest.mark.parametrize('name', ['codex', 'copilot', 'openai-codex', 'github-copilot', 'claude-agent', 'claude-code'])
+@pytest.mark.parametrize('name', ['codex', 'copilot', 'openai-codex', 'github-copilot', 'claude-agent'])
 def test_rejects_a_login_clai_already_has(name: str) -> None:
     with pytest.raises(ValueError, match='sign-in Pax already has'):
         PluginLogin(name=name, handler=signed_in)
