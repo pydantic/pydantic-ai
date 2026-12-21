@@ -4978,11 +4978,7 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
                 return ModelResponse(parts=[ToolCallPart('run_code', {'code': code})])
             return ModelResponse(parts=[TextPart('done')])
 
-        agent: Agent[None, str] = Agent(FunctionModel(model), capabilities=[CodeMode()])
-
-        @agent.tool_plain
-        def add(a: int, b: int) -> int:
-            return a + b
+        agent: Agent[None, str] = Agent(FunctionModel(model), tools=[add], capabilities=[CodeMode()])
 
         result = await agent.run('go')
         returns = [p.content for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
