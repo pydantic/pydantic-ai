@@ -98,15 +98,18 @@ class HistoryMatches(list[HistoryMatch]):
     """The matches of a search that may have left messages out, such as one bounded to the newest messages.
 
     `SearchableHistorySource.search` can return one in place of a plain list. When `searched_messages` is below
-    `total_messages`, the tool result says that older messages were not searched.
+    `total_messages`, or `total_messages` is `None`, the tool result says that older messages were not searched.
     """
 
-    def __init__(self, matches: Iterable[HistoryMatch] = (), *, searched_messages: int, total_messages: int) -> None:
+    def __init__(
+        self, matches: Iterable[HistoryMatch] = (), *, searched_messages: int, total_messages: int | None
+    ) -> None:
         super().__init__(matches)
         self.searched_messages = searched_messages
         """How many of the newest in-scope messages the search covered."""
         self.total_messages = total_messages
-        """How many messages are in scope."""
+        """How many messages are in scope, or `None` when the search stopped before it reached them all, as one
+        bounded in time does."""
 
 
 @runtime_checkable
