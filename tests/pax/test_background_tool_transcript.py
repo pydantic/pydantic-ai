@@ -44,6 +44,12 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.live_tools import live_tools
 
 
+def _surface_console() -> tuple[PromptSurface, Console]:
+    """A transcript surface and its console; under 3 rows tall, the bare-screen footer paints nothing into it."""
+    surface = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+    return surface, Console(file=surface, force_terminal=True, color_system='truecolor', width=100, height=2)
+
+
 def _plain_rows(surface: PromptSurface, *, width: int = 100) -> list[str]:
     lines = [Text.from_ansi(row).plain for row in surface.transcript.frame(width=width, height=200).rows]
     return [line for line in lines if line.strip()]
@@ -106,8 +112,7 @@ async def test_backgrounded_shell_call_is_distinct_and_reports_completion(
 
     agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[FakeShell()])
 
-    surface = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    console = Console(file=surface, force_terminal=True, color_system='truecolor', width=100)
+    surface, console = _surface_console()
     runtime = create_shell(
         agent,
         deps=None,
@@ -231,8 +236,7 @@ async def test_background_completion_reports_failed_and_cancelled_outcomes(
         await release.wait()
         raise ModelRetry('check failed: 2 errors')
 
-    surface = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    console = Console(file=surface, force_terminal=True, color_system='truecolor', width=100)
+    surface, console = _surface_console()
     runtime = create_shell(
         agent,
         deps=None,
@@ -283,8 +287,7 @@ async def test_background_completion_reports_failed_and_cancelled_outcomes(
 
 async def test_compact_partial_background_group_non_shell_expand_and_detailed_grep_and_grouped_handoff() -> None:
     """Partial background groups, evicted-call handoffs, detailed grep, and grouped mode all render handoffs cleanly."""
-    surface = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    console = Console(file=surface, force_terminal=True, color_system='truecolor', width=100)
+    surface, console = _surface_console()
     handoffs = {'c2', 'c3', 'evicted'}
 
     def consume(call_id: str) -> bool:
@@ -364,8 +367,7 @@ async def test_compact_partial_background_group_non_shell_expand_and_detailed_gr
 
 async def test_background_completion_handles_multimodal_content_and_fallback_metadata() -> None:
     """Completion rows handle sequence content, empty content, error/denied outcomes, and untracked fallback parts."""
-    surface = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
-    console = Console(file=surface, force_terminal=True, color_system='truecolor', width=100)
+    surface, console = _surface_console()
     infos = {
         'enq-err': BackgroundCompletionInfo(tool_name='run_job', preview='build', outcome='error', elapsed=12.0),
         'enq-denied': BackgroundCompletionInfo(tool_name='guard_tool', preview='deploy', outcome='ok', elapsed=3.0),
