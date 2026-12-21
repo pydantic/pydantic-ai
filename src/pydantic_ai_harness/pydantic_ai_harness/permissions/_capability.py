@@ -821,7 +821,10 @@ def _with_defaults(sent: dict[str, Any], tool_def: ToolDefinition, args: dict[st
     execution or an MCP tool, so `args` lacks the defaults filled in when the tool runs. An ask or deny rule has to
     match the value the tool runs with. An allow rule reads only `args`, so a default never makes one match.
     """
-    properties: dict[str, Any] = tool_def.parameters_json_schema.get('properties', {})
+    properties = tool_def.parameters_json_schema.get('properties')
+    # An external schema, such as an MCP server's, may hold anything here.
+    if not is_str_keyed_dict(properties):
+        return sent
     defaults: dict[str, Any] = {
         name: schema['default']
         for name, schema in properties.items()

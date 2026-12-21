@@ -1638,6 +1638,24 @@ class TestPermissionRules:
 
         assert _outcome(output) == expected
 
+    async def test_a_schema_whose_properties_isnt_an_object_runs(self) -> None:
+        """A tool from an external schema, such as an MCP server's, whose `properties` isn't an object has no defaults."""
+
+        def odd() -> str:
+            return 'ran'
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('odd', {})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool.from_schema(odd, 'odd', None, {'type': 'object', 'properties': None})],
+            capabilities=[Permissions('full')],
+        )
+
+        output = (await agent.run('go')).output
+
+        assert _outcome(output) == 'ran'
+
     async def test_shared_schema_definitions_are_followed_once(self) -> None:
         """Each definition refers to the next twice, which would take 2**40 steps if every reference were followed."""
 
