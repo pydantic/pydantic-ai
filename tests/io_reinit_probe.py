@@ -17,9 +17,11 @@ records to a directory the controller creates, and the controller lists them.
 from __future__ import annotations as _annotations
 
 import os
+import shutil
 import sys
 import tempfile
 import traceback
+from contextlib import suppress
 from itertools import count
 from pathlib import Path
 from types import ModuleType
@@ -49,7 +51,9 @@ def _install(directory: str) -> None:  # pragma: lax no cover
 
     def recording_create_builtin(spec: Any, /) -> ModuleType:
         if getattr(spec, 'name', None) == '_io':
-            _record(directory)
+            # A probe that can't write its record must not fail the import it observes.
+            with suppress(Exception):
+                _record(directory)
         return create_builtin(spec)
 
     _imp.create_builtin = recording_create_builtin
@@ -62,6 +66,13 @@ def pytest_configure(config: pytest.Config) -> None:
     if directory is None:  # pragma: lax no cover
         directory = os.environ[_RECORDS_ENV] = tempfile.mkdtemp(prefix='pydantic-ai-io-reinit-')
     _install(directory)  # pragma: lax no cover
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    directory = os.environ.get(_RECORDS_ENV)
+    if hasattr(config, 'workerinput') or directory is None:
+        return
+    shutil.rmtree(directory, ignore_errors=True)  # pragma: lax no cover
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
