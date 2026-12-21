@@ -751,6 +751,15 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI should; for another server that accepts the item, pass
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
 
+    openai_hosted_tool_search_replay_key: Literal['paths', 'queries']
+    """The argument key a server-executed `tool_search_call` is replayed under. Default: `'paths'`.
+
+    Stored history keeps the searched names canonically as `queries`; the OpenAI Responses hosted
+    tool search contract takes them back under `paths`
+    (https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search).
+    A backend recorded accepting only `queries` sets `'queries'` instead, as `OpenAICodexModel` does.
+    """
+
     openai_supports_input_token_counting: bool
     """Whether the provider exposes server-side input-token counting (`responses/input_tokens`). Default: `True`.
 

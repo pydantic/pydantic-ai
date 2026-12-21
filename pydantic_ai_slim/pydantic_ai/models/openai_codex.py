@@ -58,9 +58,16 @@ class OpenAICodexModel(OpenAIResponsesModel):
     def profile(self) -> OpenAIModelProfile:
         # The session headers depend on each conversation, while a socket sends its headers once, at the handshake,
         # so `profile=` can't turn the socket on.
+        # The Codex backend accepts hosted tool search replayed under `queries` (recorded in
+        # `test_codex_deferred_tool_search`); `paths` is unverified there.
         return cast(
             OpenAIModelProfile,
-            merge_profile(super().profile, OpenAIModelProfile(openai_responses_supports_websocket=False)),
+            merge_profile(
+                super().profile,
+                OpenAIModelProfile(
+                    openai_responses_supports_websocket=False, openai_hosted_tool_search_replay_key='queries'
+                ),
+            ),
         )
 
     @property
