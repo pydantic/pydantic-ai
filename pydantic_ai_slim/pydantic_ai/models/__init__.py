@@ -159,6 +159,7 @@ from ..messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
+    DataCapabilityPart,
     DocumentUrl,
     FilePart,
     FileUrl,
@@ -186,6 +187,7 @@ from ..messages import (
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
     StatePart,
+    StructuredContent,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -6399,16 +6401,18 @@ def _replace_unsupported_tool_return_files(messages: list[ModelMessage], profile
     changes: the file stays on the `ToolReturnPart` in history, so the same history sent to a model that
     reads that kind of file carries it as before.
 
+    The same goes for a file in a `DataCapabilityPart` from a source with no authority, such as a background
+    tool's result or the content a capability at `'none'` authority sent: nobody who could choose to send it
+    did. The note replaces the file inside the part, which is rendered after this, so it stays in that part's
+    frame. A data part the user or the operator attached is left for the adapter, as a user prompt is.
+
     Returns the original list when nothing changed.
     """
     new_messages: list[ModelMessage] = []
     changed = False
     for message in messages:
         if isinstance(message, ModelRequest):
-            parts = [
-                _without_unsupported_files(part, profile) if isinstance(part, ToolReturnPart) else part
-                for part in message.parts
-            ]
+            parts = [_without_unsupported_files(part, profile) for part in message.parts]
             if any(new is not old for new, old in zip(parts, message.parts)):
                 message = replace(message, parts=parts)
                 changed = True
@@ -6416,14 +6420,31 @@ def _replace_unsupported_tool_return_files(messages: list[ModelMessage], profile
     return new_messages if changed else messages
 
 
-def _without_unsupported_files(part: ToolReturnPart, profile: ModelProfile) -> ToolReturnPart:
-    if not part.files:
-        return part
-    items = part.content_items()
+def _without_unsupported_files(part: ModelRequestPart, profile: ModelProfile) -> ModelRequestPart:
+    items = _tool_sourced_file_content(part)
     new_items = [_note_if_unsupported(item, profile) for item in items]
     if all(new is old for new, old in zip(new_items, items)):
         return part
-    return replace(part, content=new_items if isinstance(part.content, (list, tuple)) else new_items[0])
+    if isinstance(part, ToolReturnPart):
+        return replace(part, content=new_items if isinstance(part.content, (list, tuple)) else new_items[0])
+    return replace(part, content=new_items)
+
+
+def _tool_sourced_file_content(part: ModelRequestPart) -> Sequence[object]:
+    """The items of `part` that can hold a file nobody chose to send, or none.
+
+    That's a tool result that carries files, and a `DataCapabilityPart` whose source has no authority and whose
+    content is a sequence of user content. A data kind that overrides `model_content` is skipped: the model reads what
+    that method derives from `content`, so replacing items in `content` could duplicate, drop or re-wrap what it sees.
+    """
+    if isinstance(part, ToolReturnPart):
+        return part.content_items() if part.files else ()
+    # Checked before narrowing, since a narrowed `DataCapabilityPart` has an unknown content type parameter.
+    keeps_base_model_content = getattr(type(part), 'model_content', None) is DataCapabilityPart.model_content
+    if not (isinstance(part, DataCapabilityPart) and keeps_base_model_content and part.source.authority == 'none'):
+        return ()
+    content = part.model_content()
+    return () if isinstance(content, str | StructuredContent) else content
 
 
 def _narrowed_media_types(listed: frozenset[str] | None, adapter_media_types: frozenset[str]) -> frozenset[str]:
