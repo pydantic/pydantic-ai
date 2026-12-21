@@ -97,6 +97,22 @@ def with_profile(model: str, profile: str | None) -> str:
     return f'{prefix}@{profile}:{name}'
 
 
+def pooled(model: str) -> bool:
+    """Whether `model` names every profile of its provider (`@*`); a malformed profile is not pooled."""
+    try:
+        return split_profile(model.partition(':')[0])[1] == ALL
+    except ValueError:
+        return False
+
+
+def has_profile(model: str) -> bool:
+    """Whether `model` carries a profile part; a malformed profile counts as carrying one."""
+    try:
+        return split_profile(model.partition(':')[0])[1] is not None
+    except ValueError:
+        return True
+
+
 def connection_candidates(model: str) -> dict[Literal['base_url', 'api_key'], tuple[str, ...]]:
     """Saved connection lookup order for a model, shared by resolution and identity edits."""
     plain = base_model(model)

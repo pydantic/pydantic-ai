@@ -32,7 +32,7 @@ from pydantic_ai_pax.models.model_settings import (
     model_defaults,
     with_codex_speed,
 )
-from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, parse_model, provider_of
+from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, has_profile, parse_model, provider_of
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.accounts_menu import account_options, choose_account
 from pydantic_ai_pax.ui.menus.custom_model_menu import create_custom_model
@@ -258,7 +258,7 @@ class ModelMenu:
         self._context = context
         self._provider = provider
         self._discovered = tuple(discovered)
-        saved: list[str] = [name for name in context.store.models() if '@' not in name.partition(':')[0]]
+        saved: list[str] = [name for name in context.store.models() if not has_profile(name)]
         self.models = [
             model
             for model in catalog(

@@ -378,7 +378,7 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
     from pydantic_ai_pax.ui.menus.model_menu import edit_model_settings
 
     def problem(text: str) -> str | None:
-        return new_model_id_problem(context.store, text, validate=partial(context.validate, 'model'))
+        return new_model_id_problem(context.store, text, validate=partial(context.validate, _MODEL))
 
     name = await TerminalDialogs(runners).text(
         title=f'Duplicate model - {request.name}',

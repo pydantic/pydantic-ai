@@ -17,7 +17,14 @@ from pydantic_ai_pax.config.input_bindings import InputBindings, canonical_key
 from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES, MODEL_REFERENCES, model_references
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
 from pydantic_ai_pax.config.private_files import read_regular_file
-from pydantic_ai_pax.models.profiles import ALL, DEFAULT, base_model, connection_candidates, parse_model, with_profile
+from pydantic_ai_pax.models.profiles import (
+    DEFAULT,
+    base_model,
+    connection_candidates,
+    parse_model,
+    pooled,
+    with_profile,
+)
 
 # Re-exported: plugins imported them from here before `paths` existed.
 from pydantic_ai_pax.paths import (
@@ -856,11 +863,7 @@ def _model_connections(
             models.update(_CHAIN.validate_json(raw))
         except ValidationError:
             continue
-    models.update(
-        with_profile(base_model(model), DEFAULT)
-        for model in models - {source, name}
-        if model.partition(':')[0].endswith(f'@{ALL}')
-    )
+    models.update(with_profile(base_model(model), DEFAULT) for model in models - {source, name} if pooled(model))
     connections: dict[str, dict[str, str]] = {}
     for model in models - {source, name}:
         if base_model(model) not in (base_model(source), base_model(name)):

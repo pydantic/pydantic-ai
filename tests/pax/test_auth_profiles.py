@@ -43,7 +43,15 @@ from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.model_catalog import check_installed
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm
-from pydantic_ai_pax.models.profiles import ModelRef, base_model, parse_model, provider_of, with_profile
+from pydantic_ai_pax.models.profiles import (
+    ModelRef,
+    base_model,
+    has_profile,
+    parse_model,
+    pooled,
+    provider_of,
+    with_profile,
+)
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginLogin
 from pydantic_ai_pax.runtime.session import Session
@@ -72,6 +80,10 @@ def test_model_names_split_into_provider_profile_and_name() -> None:
         provider='google-vertex', profile=None, name='claude@20240620'
     )
     assert parse_model('test') == ModelRef(provider='', profile=None, name='test')
+    assert pooled('openai@*:gpt-5') and pooled('openai@*')
+    assert not pooled('openai@work:gpt-5') and not pooled('openai:gpt@5') and not pooled('openai@:gpt-5')
+    assert has_profile('openai@work:gpt-5') and has_profile('openai@Bogus:gpt-5')
+    assert not has_profile('openai:gpt-5') and not has_profile('google-vertex:claude@20240620')
     assert provider_of('openai-codex@work:gpt-6') == 'openai-codex'
     assert base_model('openai-codex@work:gpt-6') == 'openai-codex:gpt-6'
     assert base_model('test') == 'test'
