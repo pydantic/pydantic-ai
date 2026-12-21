@@ -913,9 +913,9 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         except BaseException:
             # The caller gave up on the request while it was going out (a cancelled `send()`), and was told its input
             # was withdrawn. The frame may still reach the server, so the request stays active (asking for another
-            # would race it), but a reconnect doesn't ask for it again on the caller's behalf.
-            if self._ws is ws and input_indexes:
-                self._withdrawn_request = tuple(input_indexes)
+            # would race it), but a reconnect doesn't ask for it again on the caller's behalf. Recorded even if the link
+            # was replaced meanwhile: the request is then no longer active, so the record matches nothing.
+            self._withdrawn_request = tuple(input_indexes)
             raise
 
     async def _request_response(
