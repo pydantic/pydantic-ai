@@ -782,8 +782,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
         compaction. Azure clients lose the text form of a cut-off reasoning item and the background-item expiry
-        replay. Azure clients and every provider
-        class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the
+        replay. Azure clients and every provider class except `OpenAIProvider` and `BedrockMantleProvider` lose
+        the native `ComputerTool`. The check is on the
         provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
@@ -2350,13 +2350,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         include: list[responses.ResponseIncludable] = []
         if profile.get('openai_supports_encrypted_reasoning_content', False) and not is_retrieve:
             # OpenAI rejects `reasoning.encrypted_content` on any retrieve of a background
-            # response ('Encrypted content cannot be requested for persisted responses'),
-            # so only request it on create: a polled (non-streamed) retrieve never carries
-            # encrypted content, while a streamed retrieve does, even when the stream was
-            # dropped and resumed (checked live, 2026-12-21). Its reasoning item is instead
-            # kept with its ID and sent back
-            # by ID (see `map_reasoning_item`) while the stored response is young; replay
-            # drops item IDs once it may be gone.
+            # response ('Encrypted content cannot be requested for persisted responses'), so
+            # only request it on create. A polled (non-streamed) retrieve never carries
+            # encrypted content, so its reasoning item is kept with its ID and sent back by ID
+            # (see `map_reasoning_item`) while the stored response is young; replay drops item
+            # IDs once it may be gone. A streamed retrieve does carry it, even when the stream
+            # was dropped and resumed (checked live, 2026-12-21).
             include.append('reasoning.encrypted_content')
         if model_settings.get('openai_include_code_execution_outputs'):
             include.append('code_interpreter_call.outputs')
@@ -3254,8 +3253,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Whether a background response's stored items may be gone, so it must replay without item IDs.
 
         Only where `openai_responses_background_items_expire` is on, for this provider's
-        own background responses holding an empty reasoning item.
-        OpenAI
+        own background responses holding an empty reasoning item. OpenAI
         [documents](https://developers.openai.com/api/docs/guides/your-data) roughly
         10 minutes of storage for background responses unless `store=true` was set explicitly,
         which the adapter leaves out by default and a saved history does not record, so the

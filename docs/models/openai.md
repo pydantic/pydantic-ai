@@ -658,10 +658,9 @@ A background response that Pydantic AI polls for carries no encrypted reasoning 
 - A code interpreter call is sent as a function call with its code and status, but not its output.
 - File search, image generation, and MCP calls are left out, because Pydantic AI can only send them back by ID.
 
-The limit is the same with [`openai_store=True`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], because the message history doesn't record that setting. All of this applies to models that use `OpenAIProvider`, not to Azure. For another server behind `OpenAIProvider(base_url=...)` that keeps background responses, turn it off with `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`.
+The limit is the same with [`openai_store=True`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], because the message history doesn't record that setting. All of this applies to models that use `OpenAIProvider`, not to Azure. To turn it off for another server behind `OpenAIProvider(base_url=...)`, pass `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`. The empty reasoning item is then dropped and the response's other items always go back by their IDs, which OpenAI rejects, so only do this for a server that accepts it.
 
 If all of a polled response's reasoning has a summary, the reasoning always goes back by its ID, so resuming the conversation after OpenAI has dropped the response fails with a 404. To send every response without item IDs instead, set [`openai_send_reasoning_ids=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids].
-
 
 To end the run instead of waiting, add [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse] to the agent's `output_type`: the run then ends with a `PendingModelResponse` as soon as the background response is queued (when streaming, the response streams until it's finished, unless the stream drops before then), and running the agent again with the run's message history checks on the same background response. See [Ending a run while it waits](../batch.md#ending-a-run-while-it-waits).
 
