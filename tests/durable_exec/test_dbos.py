@@ -1260,20 +1260,34 @@ async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_outside_a_w
 async def test_dbos_gate_runs_a_withdrawn_catalog_tool_only_behind_its_patch(
     allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, recorded_before: bool
 ) -> None:
-    """Only a workflow with the gate catalog patch runs a gated tool history records as withdrawn.
+    """A workflow recorded with the gate catalog patch answered False recovers with the refusal it recorded.
 
-    `flip` leaves while native, then comes back below `'operator'` behind the gate. A workflow recorded
-    before the patch refused the gated call and scheduled no tool unit for it, so recovering it under this
-    code must refuse it too; faking `DBOS.patch_async` for just this patch stands in for that recording.
-    A new workflow takes the patch and runs the tool. Steps are derived from message history, so replay
-    makes the same choices.
+    `flip` leaves while native, then comes back below `'operator'` behind the gate. Recorded before the
+    patch, the gated call was refused and no tool unit was recorded for it, so recovery under this code
+    must find the next model request at the patch marker's position, answer False, and refuse it again.
+    Recorded with the patch, recovery finds the marker and runs the tool. Faking `DBOS.patch_async` for
+    just this patch while recording stands in for the code before the upgrade, which never asked it.
 
-    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
     """
     from pydantic_ai.durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH
 
     agent = gate_withdrawn_agent('gate_withdrawn_agent', DBOSDurability())
-    workflow_id = str(uuid.uuid4())
+    crash_armed = threading.Event()
+    workflow_id = f'gate-withdrawn-{uuid.uuid4()}'
+
+    @DBOS.workflow()
+    async def gate_withdrawn_workflow() -> list[str]:
+        returns = await gate_returns(agent)
+        if crash_armed.is_set():
+            crash_armed.clear()
+            raise _ProcessCrash
+        return returns
+
+    async def recorded_steps() -> list[str]:
+        steps = await dbos.list_workflow_steps_async(workflow_id)
+        return [step['function_name'] for step in steps]
+
     if recorded_before:
         original_patch_async = DBOS.patch_async
 
@@ -1286,21 +1300,24 @@ async def test_dbos_gate_runs_a_withdrawn_catalog_tool_only_behind_its_patch(
 
         monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
 
-    @DBOS.workflow()
-    async def gate_withdrawn_workflow() -> list[str]:
-        return await gate_returns(agent)
+    crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await gate_withdrawn_workflow()
+    monkeypatch.undo()
+    steps_before = await recorded_steps()
 
-    with SetWorkflowID(workflow_id):
-        returns = await gate_withdrawn_workflow()
+    await asyncio.sleep(0.01)  # real-wait: let DBOS mark the crashed workflow pending before resuming it
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    returns = await handle.get_result()
 
-    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
     marker = f'DBOS.patch-{GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH}'
+    assert await recorded_steps() == steps_before
     if recorded_before:
         assert returns == ['flip ran', 'ok', 'ok', 'ok', "Tool 'flip' is no longer available, so it wasn't run."]
-        assert marker not in steps
+        assert marker not in steps_before
     else:
         assert returns == ['flip ran', 'ok', 'ok', 'ok', 'flip ran']
-        assert marker in steps
+        assert marker in steps_before
 
 
 def _relay_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

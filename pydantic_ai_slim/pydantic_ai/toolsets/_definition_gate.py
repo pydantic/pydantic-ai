@@ -254,6 +254,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         if self._groups and self._catalog_tools_not_withdrawn is None:
             # Asked here, at the first step that offers gated tools and before its model request, so a durable
             # run recorded before this behaviour keeps refusing a catalog tool history records as withdrawn.
+            # Imported here, as in `agent/__init__`: the durable package loads with the agent, which loads this toolset.
             from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
 
             self._catalog_tools_not_withdrawn = await replay_patched(ctx, GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH)
