@@ -41,7 +41,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import close_tag, open_tag, register_tag
 from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     Authority,
@@ -153,7 +153,9 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationSnapshot,
     DelegationTask,
     DelegationTasks,
+    dispatched_from,
     preview,
+    reject_acceptance_receipt,
     run_owned,
 )
 
@@ -1126,6 +1128,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         self._check_child_workflow(ctx)
         owner = DelegationTasks.current()
+        reject_acceptance_receipt(task, has_task_control=self._task_control is not None, owner=owner)
         if owner is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         elif background or resume is not None:
@@ -1175,20 +1178,21 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
-            return await owner.delegate(
-                agent_name=agent_name,
-                prompt=task,
-                conversation_id=ctx.conversation_id or ctx.run_id or '',
-                model=key,
-                background=background,
-                resume=resume,
-                run=run,
-                backgroundable=_backgroundable(workspace),
-                resumable=sub_agent.resumable,
-                working_directory=directory,
-                in_flight=in_flight,
-                task_authority=sub_agent.task_authority,
-            )
+            with dispatched_from(ctx):
+                return await owner.delegate(
+                    agent_name=agent_name,
+                    prompt=task,
+                    conversation_id=ctx.conversation_id or ctx.run_id or '',
+                    model=key,
+                    background=background,
+                    resume=resume,
+                    run=run,
+                    backgroundable=_backgroundable(workspace),
+                    resumable=sub_agent.resumable,
+                    working_directory=directory,
+                    in_flight=in_flight,
+                    task_authority=sub_agent.task_authority,
+                )
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
@@ -1453,21 +1457,22 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if after is not None and not background and backgroundable:
                 group.start_soon(self._background_after, ctx, owner, task_id, after)
             try:
-                output = await owner.delegate(
-                    agent_name=agent_name,
-                    prompt=start.prompt,
-                    conversation_id=conversation_id,
-                    model=key,
-                    background=background,
-                    resume=resume,
-                    run=run,
-                    backgroundable=backgroundable,
-                    task_id=task_id,
-                    resumable=resumable,
-                    working_directory=directory,
-                    in_flight=in_flight,
-                    task_authority=start.steering_authority,
-                )
+                with dispatched_from(ctx):
+                    output = await owner.delegate(
+                        agent_name=agent_name,
+                        prompt=start.prompt,
+                        conversation_id=conversation_id,
+                        model=key,
+                        background=background,
+                        resume=resume,
+                        run=run,
+                        backgroundable=backgroundable,
+                        task_id=task_id,
+                        resumable=resumable,
+                        working_directory=directory,
+                        in_flight=in_flight,
+                        task_authority=start.steering_authority,
+                    )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
                 backgrounded = background and owner.records[task_id].status == 'running'
@@ -2294,7 +2299,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """For a child stopped by its timeout or own usage budget: the steering message, plus its last text when kept."""
         output = self._steer(sub_agent.on_failure, f'{reason} {_RECOVERABLE}')
         if sub_agent.keep_partial_output and (text := _last_text(messages, output_tools)):
-            output = f'{output}\n\n{wrap(_PARTIAL_OUTPUT_TAG, text)}'
+            # The child's text as it wrote it: a frame-like tag in it isn't escaped, and core notes text in a tool
+            # return that looks like one of its frames.
+            output = f'{output}\n\n{open_tag(_PARTIAL_OUTPUT_TAG)}{text}{close_tag(_PARTIAL_OUTPUT_TAG)}'
         return _Ended(outcome=outcome, output=output)
 
     @staticmethod
@@ -2487,7 +2494,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
 
     - the lowest level the parent gives any path at or under `directory`, as
       [`lowest_authority_under`][pydantic_ai.workspaces.lowest_authority_under] finds it: a directory outside the
-      parent's working directory is at `'none'`, as the parent gives it, unless a `path_authority` entry contains it;
+      parent's working directory is at `'none'`, as the parent gives it, unless an `authority` mapping entry contains it;
     - the parent's own level, which a capability reading above the delegate's directory, such as `RepoContext`'s
       walk-up, gives the ancestors the parent doesn't list.
 
@@ -2498,7 +2505,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
         # A parent without a workspace has no files whose levels the delegate could raise.
         return workspace
     levels = {await lowest_authority_under(parent, directory), parent.authority}
-    # Both are needed: a `path_authority` entry can give `directory` more than the workspace's own level. The order
+    # Both are needed: an `authority` mapping entry can give `directory` more than the workspace's own level. The order
     # is core's (`'none'` < `'user'` < `'operator'`, as `lowest_authority` in
     # `pydantic_ai.workspaces._authority_paths` keeps it).
     lowest: Authority = 'none' if 'none' in levels else 'user' if 'user' in levels else 'operator'

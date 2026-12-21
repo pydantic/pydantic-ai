@@ -24,6 +24,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
+from pydantic_ai_harness._workspace import confines_commands
 from pydantic_ai_harness.dynamic_output._codegen import OutputModelError, normalize_schema_name
 from pydantic_ai_harness.dynamic_output._store import (
     AuthoredOutputModel,
@@ -385,13 +386,18 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
                 raise UserError(
                     f"`DynamicOutput` executes Python modules in its {label} as the operator's, but "
                     f"{path!r} has `'{authority}'` authority in the workspace. Point `directory` at a "
-                    "location controlled by the operator and give it `'operator'` authority with "
-                    "`path_authority`, which a directory outside the workspace's working directory needs too."
+                    "location controlled by the operator and give it `'operator'` in the workspace's "
+                    "`authority` mapping, which a directory outside the workspace's working directory needs too."
                 )
 
     async def _check_workspace(self, workspace: Workspace) -> None:
-        """Raise unless the workspace is local, writable, and grants `'operator'` authority to `directory`."""
-        if workspace.ref is None or workspace.ref.provider != 'local' or workspace.read_only:
+        """Raise unless the workspace is local, unsandboxed, writable, and gives `directory` `'operator'` authority."""
+        if (
+            workspace.ref is None
+            or workspace.ref.provider != 'local'
+            or workspace.read_only
+            or confines_commands(workspace)
+        ):
             raise UserError(
                 '`DynamicOutput` imports generated and hand-edited Python modules into the agent process, '
                 'so it only runs when the workspace is this machine and writable. Use a writable '

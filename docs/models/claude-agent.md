@@ -17,7 +17,7 @@ To use the Claude Agent provider, install `pydantic-ai-slim` with the `claude-ag
 pip/uv-add "pydantic-ai-slim[claude-agent]"
 ```
 
-This installs the [`claude-agent-sdk`](https://pypi.org/project/claude-agent-sdk) package, which includes a Claude Code executable for your platform (about 170 MB).
+This installs the [`claude-agent-sdk`](https://pypi.org/project/claude-agent-sdk) package, which includes a Claude Code executable for your platform (about 170 MB). When the installed package bundles none, as with an install from source or on a platform without a prebuilt wheel, the SDK runs the first `claude` it finds on `PATH` or in Claude Code's usual install locations, unless you pass `cli_path`.
 
 ## Usage
 
@@ -33,7 +33,7 @@ print(result.output)
 
 This resolves to [`ClaudeAgentModel`][pydantic_ai.models.claude_agent.ClaudeAgentModel] backed by [`ClaudeAgentProvider`][pydantic_ai.providers.claude_agent.ClaudeAgentProvider]. Model names are Claude model IDs, or one of Claude Code's aliases, such as `sonnet`.
 
-Use [`ClaudeAgentProvider`][pydantic_ai.providers.claude_agent.ClaudeAgentProvider] to pick the `claude` executable (`cli_path`, the bundled one by default) or the working directory Claude Code runs in (`cwd`, the current one by default):
+Use [`ClaudeAgentProvider`][pydantic_ai.providers.claude_agent.ClaudeAgentProvider] to pick the `claude` executable (`cli_path`, the one bundled with the SDK by default, else the `claude` on `PATH` or in Claude Code's usual install locations) or the working directory Claude Code runs in (`cwd`, the current one by default):
 
 ```python {title="claude_agent_provider.py" test="skip - requires a Claude Code sign-in"}
 from pydantic_ai import Agent
@@ -47,7 +47,7 @@ agent = Agent(ClaudeAgentModel('{{ anthropic:medium.name }}', provider=provider)
 `cwd` is where the Claude Code process runs, and the working directory it tells the model about (see [what Claude Code adds](#what-claude-code-adds-to-the-request)). It isn't your agent's workspace: Claude Code's own tools are turned off, so your agent's tools run in your Pydantic AI process, as with any other model, and capabilities that work with files, such as [`FileSystem`](../harness/filesystem.md) and [`Shell`](../harness/shell.md), use the directory you give them.
 
 !!! warning "Use Claude Code 2.1.248 or later"
-    Older versions of Claude Code ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, an `@path` mention in a prompt or tool result puts that local file's contents in the request, and a leading `/command` runs a slash command. Claude Code only logs a warning.
+    Older versions of Claude Code may ignore the setting that keeps the text they're sent verbatim. With one of them as `cli_path`, or found on `PATH` or in Claude Code's usual install locations when the SDK bundles none, an `@path` mention in a prompt or tool result may put that local file's contents in the request, and a leading `/command` may run a slash command. Claude Code only logs a warning.
 
 ## How it works
 
@@ -162,5 +162,6 @@ The schema is fixed when Claude Code starts, so a run with a different output ty
 - Anthropic's server-side tools other than [web search](#web-search), such as code execution, aren't available, and neither are uploaded files, batches, on-demand compaction, fast mode or [token counting](../agent.md#usage-limits) ahead of a request.
 - Documents and images in a user prompt reach the model, and so does [`citations`][pydantic_ai.settings.ModelSettings.citations] for documents. The live MCP bridge carries text and image data. If a tool returns supported document bytes, the adapter sends the files from that result after the tool results in the same user turn, labelled with the tool name, call ID and file identifier. The live session can't accept these documents, so Pydantic AI starts a new Claude Code session. You keep the conversation, but [by default](#how-it-works) the new session replays the whole history without reusing the prompt cache. [#18322](https://github.com/pydantic/pydantic-ai/issues/18322) tracks sending them beside the result in the same process. Document URLs and unsupported formats become notes. Image URLs are downloaded only with [`force_download`][pydantic_ai.messages.FileUrl.force_download].
 - Claude Code runs a conversation's tool calls one at a time, after the model's response ends.
+- In [instrumentation](../logfire.md) spans, the server is `claude-agent.invalid`, since requests go to the Claude Code process, not over the network. Spans carry no cost, since a plan's usage isn't priced per request. [HTTPX instrumentation](../logfire.md#monitoring-http-requests) doesn't see these requests.
 - Function tools reach Claude Code over MCP, which has no [strict mode](../tools-advanced.md#strict-mode), so a tool's `strict=True` isn't sent, as on other models without it: Pydantic AI still validates the arguments and asks the model to retry invalid ones.
 - Errors Claude Code reports before it responds come as the [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] the Anthropic API would have raised: a [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError] when Claude Code isn't signed in, and a status of 429 when you've reached your plan's limit, with a `Retry-After` header when Claude Code says when it resets. When Claude Code fails to start, or exits before it responds, the error has a status of 500. A failure after the response has started raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], as a broken API stream would: a [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError] when the plan's limit stops the request Claude Code makes after running [its own tools](#your-own-mcp-servers-and-connectors). Claude Code's stderr is logged at `DEBUG` to the `pydantic_ai` logger, each line prefixed with `Claude Code:`, which helps when it fails to start.

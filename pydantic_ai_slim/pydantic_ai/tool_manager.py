@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from . import _run_user, _usage_attribution, _usage_reservations, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
@@ -54,12 +55,13 @@ from .messages import (
     _shape_name,  # pyright: ignore[reportPrivateUsage]
 )
 from .tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
-from .toolsets._mcp_bridge import bridge_tool_of, check_early_folds, fold_bridged_tools, recording_bridged_tools
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .usage import RunUsage
 
 if TYPE_CHECKING:
+    from ._cancel import RunCancellation
     from .capabilities.abstract import AbstractCapability
+
 
 ParallelExecutionMode = Literal['parallel', 'sequential', 'parallel_ordered_events']
 """How tool calls from a single model response are executed — see
@@ -457,8 +459,12 @@ class _UnknownTool(ModelRetry):
         self.may_be_unloaded = may_be_unloaded
 
 
+_TOOL_WITHDRAWN_REFUSAL = "Tool {name!r} is no longer available, so it wasn't run."
+"""What a call to a tool that history records as withdrawn gets back, in place of the tool's result."""
+
+
 class _ToolUnavailable(ModelRetry):
-    """A `ModelRetry` refusing a call because the tool is not available yet.
+    """A `ModelRetry` refusing a call because the tool is not available yet, or no longer.
 
     A distinct type only so `_make_validation_failure` can recognise it and the retried result can
     record `cause='unavailable_tool'`. It reaches the model as an ordinary retry, exactly like the
@@ -466,12 +472,21 @@ class _ToolUnavailable(ModelRetry):
 
     Carries the tool it refused: the refusal is raised while resolving, before the caller has
     bound the resolved tool, and the budget this failure is charged against is the tool's own
-    `max_retries` — not the manager's default, which is all an unresolved name could offer.
+    `max_retries` — not the manager's default, which is all an unresolved name could offer. A
+    withdrawn tool that has left the run's tools carries `None`, and is charged against the default.
     """
 
-    def __init__(self, message: str, tool: ToolsetTool[Any]):
+    def __init__(self, message: str, tool: ToolsetTool[Any] | None):
         super().__init__(message)
         self.tool = tool
+
+
+class _ToolWithdrawn(_ToolUnavailable):
+    """A `_ToolUnavailable` refusing a call to a tool that history records as withdrawn.
+
+    Distinct so `validate_tool_call` can let a durable engine run the call as it recorded it before the refusal existed,
+    when the tool is still defined (`AbstractCapability._refuses_calls_to_withdrawn_tools`).
+    """
 
 
 def _retry_cause(error: Exception) -> _messages.ToolRetryCause:
@@ -504,16 +519,18 @@ class _ValidationDeferral(Exception):
         super().__init__()
 
 
-def _refuse_bridge_override(executed: ValidatedToolCall[Any]) -> None:
-    """Refuse `override_args` for a bridge call, as an approval the graph resumes with does.
+def _refuse_gate_override(executed: ValidatedToolCall[Any]) -> None:
+    """Refuse `override_args` for a gate call, as an approval the graph resumes with does.
 
-    The handler was asked about the server call, so its arguments can't rewrite the bridge call, which names the
-    server tool too.
+    The handler was asked about the gated call, so its arguments can't rewrite the gate call, which names the gated
+    tool too.
     """
-    if executed.tool is not None and bridge_tool_of(executed.tool) is not None:
+    from .toolsets._definition_gate import gate_group_of  # the gate builds tool managers
+
+    if executed.tool is not None and gate_group_of(executed.tool) is not None:
         raise UserError(
-            "`override_args` isn't supported for a call to an MCP server lowered to `'none'` authority: "
-            'approve or deny the call as the model made it.'
+            "`override_args` isn't supported for a call through a gate tool: approve or deny the call as the model "
+            'made it.'
         )
 
 
@@ -583,6 +600,8 @@ class ToolManager(Generic[AgentDepsT]):
         default_factory=dict[str, dict[str, Any]], init=False, repr=False
     )
     """The validated arguments of a call deferred inside a gate or bridge call this step, by that call's ID."""
+    _withdrawn_tool_names: frozenset[str] | None = field(default=None, init=False, repr=False)
+    """The tools history records as withdrawn, worked out once for the step: see `_withdrawn`."""
 
     @classmethod
     @contextmanager
@@ -641,14 +660,9 @@ class ToolManager(Generic[AgentDepsT]):
         # only re-run `get_tools`, which is what re-runs `prepare_tools`.
         toolset = self.toolset if same_step else await self.toolset.for_run_step(ctx)
 
-        with recording_bridged_tools():
-            tools = await toolset.get_tools(ctx)
-            _check_tool_kinds(tools)
-            # A lowered MCP server's tools are folded into its bridge only now, once every `prepare_tools` hook and
-            # wrapper toolset has seen them as the server's own, so they're gated like any other tool.
-            tools = _drop_superseded_tools(tools, await _unloaded_tool_kinds(toolset, ctx))
-            check_early_folds(toolset, tools)
-            tools = fold_bridged_tools(tools)
+        tools = await toolset.get_tools(ctx)
+        _check_tool_kinds(tools)
+        tools = _drop_superseded_tools(tools, await _unloaded_tool_kinds(toolset, ctx))
         new_tm = self.__class__(
             toolset=toolset,
             root_capability=self.root_capability,
@@ -851,9 +865,11 @@ class ToolManager(Generic[AgentDepsT]):
                 _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
             )
 
-        # An approval hook may defer the bridge before dispatch. Only ask about a valid server call.
-        if not allow_partial and (bridge := bridge_tool_of(tool)) is not None:
-            bridge.parse_call(args_dict)
+        # An approval hook may defer a gate tool call before dispatch. Only ask about a valid gated call.
+        from .toolsets._definition_gate import gate_group_of  # the gate builds tool managers
+
+        if not allow_partial and (group := gate_group_of(tool)) is not None:
+            group.parse_call(args_dict)
 
         if tool.args_validator_func is not None:
             try:
@@ -980,6 +996,10 @@ class ToolManager(Generic[AgentDepsT]):
         args = _copy_args(validated.validated_args)
 
         async def do_execute(args: dict[str, Any]) -> Any:
+            # Read via `__dict__`, like `RunContext.cancel()`: the controller never crosses a durable boundary.
+            cancellation: RunCancellation | None = ctx.__dict__.get('_cancellation')
+            if cancellation is not None:
+                await cancellation.deliver_requested()
             # Execute with potentially modified args
             modified_validated = replace(validated, validated_args=args)
             return await self._raw_execute(
@@ -1069,6 +1089,9 @@ class ToolManager(Generic[AgentDepsT]):
 
         name = call.tool_name
         tool = self.tools.get(name)
+        if tool is not None and (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
+            raise _ToolUnavailable(unavailable, tool)
+        self._refuse_if_withdrawn(name, tool)
         if tool is None:
             # Name only what the model can call this turn, the same `is_tool_available` gate the unavailable-tool
             # check applies, so a name that tool search or `load_capability` has yet to reveal stays out of
@@ -1084,9 +1107,51 @@ class ToolManager(Generic[AgentDepsT]):
             if unloaded:
                 msg += _UNLOADED_HINT.format(ids=', '.join(f'{capability_id!r}' for capability_id in unloaded))
             raise _UnknownTool(f'Unknown tool name: {name!r}. {msg}', may_be_unloaded=bool(unloaded))
-        if (unavailable := self._unavailable_reason(tool.tool_def)) is not None:
-            raise _ToolUnavailable(unavailable, tool)
         return name, tool
+
+    async def _resolve_called_tool(self, call: ToolCallPart) -> tuple[str, ToolsetTool[AgentDepsT]]:
+        """`_resolve_tool`, except that a still-defined withdrawn tool resolves where the root capability says the run recorded calling it."""
+        try:
+            return self._resolve_tool(call)
+        except _ToolWithdrawn as e:
+            # Asked only for a tool that's still defined, so a durable engine probes its patch marker only where the
+            # refusal is new: a call to a tool that's gone was never run.
+            if e.tool is None or self.root_capability is None or self.ctx is None:
+                raise
+            if await self.root_capability._refuses_calls_to_withdrawn_tools(self.ctx):  # pyright: ignore[reportPrivateUsage]
+                raise
+            return call.tool_name, e.tool
+
+    def _refuse_if_withdrawn(self, name: str, tool: ToolsetTool[AgentDepsT] | None) -> None:
+        """Raise `_ToolWithdrawn` if history records `name` as withdrawn.
+
+        Checked whether or not the tool is still defined: the model was told it was withdrawn, so a call to it is
+        refused even where a `before_model_request` hook only left it out of the request. An output tool is never
+        recorded as withdrawn, so it isn't checked.
+        """
+        if name not in self._withdrawn():
+            return
+        if tool is not None and (isinstance(tool.toolset, OutputToolset) or self._relocates_tools()):
+            return
+        raise _ToolWithdrawn(_TOOL_WITHDRAWN_REFUSAL.format(name=name), tool)
+
+    def _relocates_tools(self) -> bool:
+        """Whether the run's capabilities move its tools behind their own: see `_relocates_tools`."""
+        # Imported here: `capabilities.abstract` imports this module.
+        from .capabilities.abstract import _relocates_tools  # pyright: ignore[reportPrivateUsage]
+
+        root = self.root_capability
+        return root is not None and _relocates_tools(root)
+
+    def _withdrawn(self) -> frozenset[str]:
+        """The tools history records as withdrawn, worked out once per step: what history holds of them only changes between steps."""
+        if self._withdrawn_tool_names is None:
+            assert self.ctx is not None
+            # Imported here: `_tool_search` imports the toolsets that import this module.
+            from .toolsets._tool_search import removed_tool_names
+
+            self._withdrawn_tool_names = frozenset(removed_tool_names(self.ctx.messages))
+        return self._withdrawn_tool_names
 
     def _unloaded_capability_ids(self) -> list[str]:
         """The deferred capabilities that aren't loaded yet. Their tools aren't listed, so an unknown name may be theirs."""
@@ -1120,6 +1185,11 @@ class ToolManager(Generic[AgentDepsT]):
         if (capability_id := tool_def.capability_id) is not None and (
             capability_id not in self.ctx.active_capability_ids
         ):
+            if context_code_unloaded_capability_ids(self.ctx).get(capability_id) is False:
+                return (
+                    f'Tool {tool_def.name!r} is not available: its capability {capability_id!r} was unloaded '
+                    'and is no longer available.'
+                )
             return (
                 f'Tool {tool_def.name!r} is not available yet: it belongs to capability '
                 f'{capability_id!r}. Call `load_capability` for it first, then call the tool again '
@@ -1251,7 +1321,7 @@ class ToolManager(Generic[AgentDepsT]):
         call = self._with_tool_kind_and_visibility(call, approved=approved)
 
         try:
-            _name, tool = self._resolve_tool(call)
+            _name, tool = await self._resolve_called_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
             # The tool call's own context, so the validate hooks, the tool's `args_validator` and code they call
             # without a `RunContext` find the call they belong to, as in the execute phase.
@@ -1320,12 +1390,15 @@ class ToolManager(Generic[AgentDepsT]):
         deferred = replace(
             self._make_validation_success(call, tool, ctx, deferral.validated_args), deferral=deferral.deferral
         )
-        if approved or (bridge := bridge_tool_of(tool)) is None:
+        from .toolsets._definition_gate import validate_gated_call  # the gate builds tool managers
+
+        if (
+            approved
+            or (server_args_call := validate_gated_call(tool, deferral.validated_args, ctx, call.tool_call_id)) is None
+        ):
             return deferred
         try:
-            server_args = await bridge.bridge.validate_server_call(
-                deferral.validated_args, ctx, tool, self.toolset, call.tool_call_id
-            )
+            server_args = await server_args_call
         except (ValidationError, ModelRetry) as e:
             if not wrap_validation_errors:
                 raise
@@ -1394,14 +1467,17 @@ class ToolManager(Generic[AgentDepsT]):
             tool is None
             or validated.ctx.tool_call_approved
             or call.tool_call_id in self._deferred_inner_args
-            or (bridge := bridge_tool_of(tool)) is None
+            or validated.validated_args is None
         ):
             return
-        assert validated.validated_args is not None
+        from .toolsets._definition_gate import validate_gated_call  # the gate builds tool managers
+
+        if (
+            server_args_call := validate_gated_call(tool, validated.validated_args, validated.ctx, call.tool_call_id)
+        ) is None:
+            return
         try:
-            server_args = await bridge.bridge.validate_server_call(
-                validated.validated_args, validated.ctx, tool, self.toolset, call.tool_call_id
-            )
+            server_args = await server_args_call
         except (ValidationError, ModelRetry) as e:
             if not wrap_validation_errors:
                 raise
@@ -1758,19 +1834,12 @@ class ToolManager(Generic[AgentDepsT]):
                 _run_user.bind_user_id(validated.ctx.user_id),
                 tool_function_scope(),
             ):
-                if (bridge_tool := bridge_tool_of(validated.tool)) is not None:
-                    # No toolset lists the bridge tool, so its bridge runs it, sending the server call through this
-                    # manager's toolset, as a native call would go.
-                    tool_result = await bridge_tool.bridge.call_bridge(
-                        validated.validated_args, validated.ctx, validated.tool, self.toolset
-                    )
-                else:
-                    tool_result = await self.toolset.call_tool(
-                        name,
-                        validated.validated_args,
-                        validated.ctx,
-                        validated.tool,
-                    )
+                tool_result = await self.toolset.call_tool(
+                    name,
+                    validated.validated_args,
+                    validated.ctx,
+                    validated.tool,
+                )
         except ToolFailed as e:
             if not wrap_validation_errors:
                 raise
@@ -1907,8 +1976,8 @@ class ToolManager(Generic[AgentDepsT]):
 
         Args:
             requests: The deferred tool requests to resolve.
-            bridged_calls: The calls of MCP bridge tools that `requests` asks about as the server calls they make. The
-                handler's context resolves those server tools by name, as it resolves any other tool asked about.
+            bridged_calls: The calls of gate tools that `requests` asks about as the calls they make. The handler's
+                context resolves those gated tools by name, as it resolves any other tool asked about.
 
         Returns:
             `DeferredToolResults` with results for some or all calls, or `None` if
@@ -1926,20 +1995,20 @@ class ToolManager(Generic[AgentDepsT]):
         return filter_deferred_results(requests, results) if results is not None else None
 
     def _resolving_context(self, bridged_calls: Sequence[ToolCallPart]) -> RunContext[AgentDepsT]:
-        """The run context a deferred-call handler gets, whose tool manager also lists the bridged server tools.
+        """The run context a deferred-call handler gets, whose tool manager also lists the gated tools.
 
-        A handler that selects tools by name, such as `ApprovalReviewer`, then resolves a server tool it's asked about
-        as it would natively. Server tool names don't clash with other tools': listing the tools rejects that.
+        A handler that selects tools by name, such as `ApprovalReviewer`, then resolves a gated tool it's asked about
+        as it would natively. Gated tool names don't clash with other tools': listing the tools rejects that.
         """
         assert self.ctx is not None
         if not bridged_calls or self.tools is None:
             return self.ctx
-        from .toolsets._mcp_bridge import bridged_server_tool  # the bridge builds tool managers
+        from .toolsets._definition_gate import gated_tool  # the gate builds tool managers
 
         server_tools: dict[str, ToolsetTool[AgentDepsT]] = {}
         for call in bridged_calls:
             tool = self.tools.get(call.tool_name)
-            if tool is not None and (named := bridged_server_tool(call, tool)) is not None:
+            if tool is not None and (named := gated_tool(call, tool)) is not None:
                 server_tools[named[0]] = named[1]
         if not server_tools:
             return self.ctx
@@ -1953,11 +2022,11 @@ class ToolManager(Generic[AgentDepsT]):
     ) -> DeferredToolRequests:
         """`requests` for a deferred bridge call asked about as the server call it makes, as the graph asks about it."""
         call, tool = executed.call, executed.tool
-        if tool is None or bridge_tool_of(tool) is None:
-            return requests
-        from .toolsets._mcp_bridge import project_bridge_call  # the bridge builds tool managers
+        from .toolsets._definition_gate import gate_group_of, project_gated_call  # the gate builds tool managers
 
-        projected, server_args = project_bridge_call(call, tool, self._deferred_inner_args.get(call.tool_call_id))
+        if tool is None or gate_group_of(tool) is None:
+            return requests
+        projected, server_args = project_gated_call(call, tool, self._deferred_inner_args.get(call.tool_call_id))
         return replace(
             requests,
             approvals=[projected] if requests.approvals else [],
@@ -2054,7 +2123,7 @@ class ToolManager(Generic[AgentDepsT]):
         if isinstance(tool_call_result, ToolApproved):
             validate_call = call
             if tool_call_result.override_args is not None:
-                _refuse_bridge_override(executed)
+                _refuse_gate_override(executed)
                 validate_call = replace(call, args=tool_call_result.override_args)
             call_metadata = deferred_results.metadata.get(call.tool_call_id)
             validated = await self.validate_tool_call(

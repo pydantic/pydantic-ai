@@ -31,7 +31,8 @@ from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
 from . import _output, exceptions, messages as _messages, result
-from ._deferred import MCP_BRIDGE_KEY, MCP_INVOCATION_KEY, MCP_SERVER_KEY, jsonable_validated_args
+from ._cancel import claim_run_work_task
+from ._deferred import GATE_NAMESPACE_KEY, GATE_TOOL_KEY, GATED_INVOCATION_KEY, jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import run_queue, within_ceiling
 from ._tool_status import (
@@ -55,7 +56,7 @@ from .tools import (
     ToolDefinitionKind,
     ToolDenied,
 )
-from .toolsets._mcp_bridge import bridge_tool_of, project_bridge_call
+from .toolsets._definition_gate import gate_group_of, project_gated_call
 
 if TYPE_CHECKING:
     from ._agent_graph import GraphAgentDeps, GraphAgentState
@@ -199,11 +200,7 @@ class NestedCallSegment:
 
     capability_id: str | None
     content: str | Sequence[_messages.UserContent]
-    """The called tool's `ToolReturn.content`.
-
-    A called tool that runs other tools in turn returns its own `NestedCallContent` here, which `owned_segments`
-    recurses into.
-    """
+    """The called tool's `ToolReturn.content`."""
 
 
 class NestedCallContent(list[_messages.UserContent]):
@@ -230,29 +227,20 @@ class NestedCallContent(list[_messages.UserContent]):
         return self == NestedCallContent(self.segments)
 
     def owned_segments(self) -> Iterator[tuple[tuple[str | None, ...], str | Sequence[_messages.UserContent]]]:
-        """Each called tool's content, after the run ids of the capabilities it passed through, innermost first.
+        """Each called tool's content, after the run id of the capability that contributed the tool, if any.
 
         Content edited in place is one segment, after the run id of every capability that contributed to it, in the
         order the content came, so the edit is held to each of them. Only a capability at `'none'` frames the content
         as data, so the note on the result names the first of them at `'none'`.
         """
         if not self.matches_segments():
-            unedited = NestedCallContent(self.segments).owned_segments()
             contributors = dict.fromkeys(
-                capability_id
-                for capability_ids, _ in unedited
-                for capability_id in capability_ids
-                if capability_id is not None
+                segment.capability_id for segment in self.segments if segment.capability_id is not None
             )
             yield tuple(contributors), list(self)
             return
         for segment in self.segments:
-            capability_id, content = segment.capability_id, segment.content
-            if isinstance(content, NestedCallContent):
-                for capability_ids, nested_content in content.owned_segments():
-                    yield (*capability_ids, capability_id), nested_content
-            else:
-                yield (capability_id,), content
+            yield (segment.capability_id,), segment.content
 
 
 def tool_user_parts(
@@ -271,8 +259,7 @@ def tool_user_parts(
     parts: list[_messages.ModelRequestPart] = []
     for run in _nested_content_runs(tool_manager, content):
         if isinstance(run, list):
-            # A lone segment keeps the shape its tool returned, such as a bridged tool's `str`; several join a list.
-            joined = run[0] if len(run) == 1 else list(chain.from_iterable(_user_content_items(each) for each in run))
+            joined = list(chain.from_iterable(_user_content_items(each) for each in run))
             run = _messages.UserPromptPart(content=joined)
         parts.append(_within_capability_ceiling(tool_manager, run, capability_id))
     return parts
@@ -607,7 +594,7 @@ def _reject_unloaded_capability_reveals(
 
 
 def _prune_duplicate_tool_reveals(
-    parts_by_index: dict[int, _FunctionCallParts], discovered_tool_names: set[str]
+    parts_by_index: dict[int, _FunctionCallParts], discovered_tool_names: set[str], removed_tool_names: set[str]
 ) -> None:
     """Keep only the first emitted-history reveal of each tool name across a step's tool calls.
 
@@ -617,16 +604,21 @@ def _prune_duplicate_tool_reveals(
     (index) order — the first call to name a tool in history owns its reveal, later duplicates
     are dropped, and already-discovered names from earlier steps are removed the same way.
     `discovered_tool_names` is updated here so the durable set always matches the emitted deltas
-    deterministically. Must run exactly once per executor pass: it is not idempotent (a second
-    pass would see every name as already discovered and drop the deltas it just kept).
+    deterministically. A tool a capability's unload recorded as removed isn't already discovered: a reveal of it, from
+    the capability's reload, is recorded again, and `removed_tool_names` (which this updates) forgets it. Must run
+    exactly once per executor pass: it is not idempotent (a second pass would see every name as already discovered
+    and drop the deltas it just kept).
     """
     for index in sorted(parts_by_index):
         parts = parts_by_index[index]
         for i, part in enumerate(parts):
             if not isinstance(part, _messages.ToolAvailabilityDeltaPart):
                 continue
-            newly_discovered = [name for name in part.tools_added if name not in discovered_tool_names]
+            newly_discovered = [
+                name for name in part.tools_added if name not in discovered_tool_names or name in removed_tool_names
+            ]
             discovered_tool_names.update(newly_discovered)
+            removed_tool_names.difference_update(newly_discovered)
             if not newly_discovered:
                 del parts[i]
             elif newly_discovered != part.tools_added:
@@ -929,7 +921,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         """Raise if running `calls` would exceed `tool_calls_limit`, before any of them runs, else reserve them.
 
         The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
-        this one) have reserved but not finished.
+        this one) have reserved but not finished. A gate call counts as two, as it does once it has run.
         """
         if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
             return
@@ -939,9 +931,15 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.tool_call_reservation.release_calls(calls)
         projected_usage = deepcopy(usage)
         # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
-        projected_usage.tool_calls += reserved_tool_calls(usage) + len(calls)
+        projected_usage.tool_calls += reserved_tool_calls(usage) + sum(self._limit_weight(call) for call in calls)
         self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        # Only the calls themselves are held: a gate call's gated call is reserved once it starts.
         self.tool_call_reservation.hold(calls)
+
+    def _limit_weight(self, call: _messages.ToolCallPart) -> int:
+        """How many calls `call` counts as against `tool_calls_limit`: a gate call also runs the call it names."""
+        tool = (self.tool_manager.tools or {}).get(call.tool_name)
+        return 2 if tool is not None and gate_group_of(tool) is not None else 1
 
     async def run(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Run the configured strategy, then apply retry-wins and resolve deferred calls."""
@@ -1251,18 +1249,18 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
-    def _bridge_binding(self, call: _messages.ToolCallPart) -> str | None:
+    def _gate_binding(self, call: _messages.ToolCallPart) -> str | None:
         tool = (self.tool_manager.tools or {}).get(call.tool_name)
-        if tool is None or (bridge := bridge_tool_of(tool)) is None:
+        if tool is None or (group := gate_group_of(tool)) is None:
             return None
         history = self.ctx.state.message_history
         index = last_response_index(history)
         assert index is not None
         response = history[index]
         assert isinstance(response, _messages.ModelResponse)
-        # A shared tool prefix can give distinct servers the same bridge name.
+        # Distinct capabilities or toolsets can be offered through gate tools of the same name.
         invocation = (
-            bridge.bridge.server,
+            group.namespace,
             response.run_id,
             response.timestamp.isoformat(),
             call.tool_call_id,
@@ -1272,26 +1270,26 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         return hashlib.sha256(json.dumps(invocation, sort_keys=True).encode()).hexdigest()
 
     async def _present_requests(self, requests: DeferredToolRequests) -> DeferredToolRequests:
-        # Keep the original bridge calls in the execution queue and history. Only project the request sent to the app.
+        # Keep the original gate calls in the execution queue and history. Only project the request sent to the app.
         metadata = requests.metadata.copy()
         validated = requests.validated_args.copy()
 
         async def present(call: _messages.ToolCallPart, *, approval: bool) -> _messages.ToolCallPart:
-            binding = self._bridge_binding(call)
+            binding = self._gate_binding(call)
             if binding is None:
                 return call
             assert self.tool_manager.tools is not None and self.tool_manager.ctx is not None
             tool = self.tool_manager.tools[call.tool_name]
-            bridge = bridge_tool_of(tool)
-            assert bridge is not None
+            group = gate_group_of(tool)
+            assert group is not None
             if approval:
                 metadata[call.tool_call_id] = {
                     **metadata.get(call.tool_call_id, {}),
-                    MCP_INVOCATION_KEY: binding,
-                    MCP_BRIDGE_KEY: call.tool_name,
-                    MCP_SERVER_KEY: bridge.bridge.server,
+                    GATED_INVOCATION_KEY: binding,
+                    GATE_TOOL_KEY: call.tool_name,
+                    GATE_NAMESPACE_KEY: group.namespace,
                 }
-            projected, server_args = project_bridge_call(
+            projected, server_args = project_gated_call(
                 call,
                 tool,
                 self.tool_manager._deferred_inner_args.get(call.tool_call_id),  # pyright: ignore[reportPrivateUsage]
@@ -1319,19 +1317,19 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
         Shared by the upfront function-call validation and the inline deferred-resolution path.
         """
-        binding = self._bridge_binding(call)
-        supplied = (metadata or {}).get(MCP_INVOCATION_KEY)
+        binding = self._gate_binding(call)
+        supplied = (metadata or {}).get(GATED_INVOCATION_KEY)
         # An approval built from the request carries its binding, which must match: it can't move to a changed call
-        # or another server. One built by ID alone is the application's, as it is for any tool.
+        # or another capability or toolset. One built by ID alone is the application's, as it is for any tool.
         if supplied is not None and supplied != binding:
             raise exceptions.UserError(
-                'The approval was built for a different MCP call: the call in the history, or the server it reaches, '
-                'changed since the request was built.'
+                'The approval was built for a different gated call: the call in the history, or the capability or '
+                'toolset it reaches, changed since the request was built.'
             )
         if binding is not None and approved.override_args is not None:
             raise exceptions.UserError(
-                "`override_args` isn't supported for a call to an MCP server lowered to `'none'` authority: "
-                'approve or deny the call as the model made it.'
+                "`override_args` isn't supported for a call through a gate tool: approve or deny the call as the "
+                'model made it.'
             )
         validate_call = call
         if approved.override_args is not None:
@@ -1399,6 +1397,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         *,
         tool_call_result: DeferredToolResult | None,
     ) -> _FunctionCallResult:
+        claim_run_work_task()
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call
@@ -1520,7 +1519,19 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     def _prune_reveals(self, results: _CallResults) -> None:
         """Drop the duplicate reveals in `results`, unless that was already done."""
         if not results.reveals_pruned:
-            _prune_duplicate_tool_reveals(results.function_parts, self.ctx.deps.discovered_tool_names)
+            # Imported here: the toolsets package imports this module's dependencies.
+            from .toolsets._tool_search import removed_tool_names
+
+            revealing = any(
+                isinstance(part, _messages.ToolAvailabilityDeltaPart)
+                for parts in results.function_parts.values()
+                for part in parts
+            )
+            _prune_duplicate_tool_reveals(
+                results.function_parts,
+                self.ctx.deps.discovered_tool_names,
+                removed_tool_names(self.ctx.state.message_history) if revealing else set(),
+            )
             results.reveals_pruned = True
 
     async def _call_tools(
@@ -1574,7 +1585,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 except BaseException as e:
                     # Cancel any still-running sibling tasks so they don't become orphaned asyncio tasks
                     # when cancellation or an exception (e.g. RuntimeError) propagates out of `_settle_call`.
-                    await cancel_and_drain(*tasks_by_index.values(), msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks_by_index.values(),
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_calls(tasks_by_index, tool_calls, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks_by_index.clear()
@@ -2250,7 +2265,11 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                         elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
                             yield event
                 except BaseException as e:
-                    await cancel_and_drain(*tasks, msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks,
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_results(tasks, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks.clear()

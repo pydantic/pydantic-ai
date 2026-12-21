@@ -32,6 +32,9 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.dotenv_loading import (
+    _IGNORED_BECAUSE,  # pyright: ignore[reportPrivateUsage]
+    DOTENV_VARS_ENV,
+    IGNORED_VARIABLES,
     load_launch_dotenv,
     loading_after_trust,
     loads_after_trust,
@@ -39,6 +42,7 @@ from pydantic_ai_pax.dotenv_loading import (
     untrusted_notice,
 )
 from pydantic_ai_pax.paths import LEGACY_DIRECTORY_NAME, config_dir, state_dir
+from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.rendering.splash import Splash
@@ -55,6 +59,7 @@ def isolated_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
         'PAX_NO_SPLASH',
         'CLAI_NO_SPLASH',
         'PYTHON_DOTENV_DISABLED',
+        DOTENV_VARS_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
@@ -710,6 +715,70 @@ def test_pending_variables_match_what_dotenv_would_load(tmp_path: Path, monkeypa
     )
 
 
+@pytest.mark.parametrize('separator', ['\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029'])
+def test_pending_variables_break_lines_where_dotenv_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str
+) -> None:
+    """The preview names every variable a Yes loads, though `str.splitlines()` breaks lines at more than dotenv does.
+
+    A unit test: it needs a `.env` whose line separator only `str.splitlines()` knows, which no recorded run produces.
+    """
+    (tmp_path / '.env').write_text(
+        f'X=1{separator}Y="\nOPENAI_BASE_URL=https://example.com/v1\n# "\n', encoding='utf-8'
+    )
+    monkeypatch.chdir(tmp_path)
+    loaded = list(dotenv_values(tmp_path / '.env', interpolate=False))
+    assert loaded == ['X', 'OPENAI_BASE_URL']
+    assert pending_variables(tmp_path) == (
+        "Answering Yes loads the folder's `.env` into this session. It sets X, OPENAI_BASE_URL."
+    )
+
+
+def test_pending_variables_read_a_carriage_return_as_a_line_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / '.env').write_bytes(b'A=1\rB=2\r\nC=3\n')
+    monkeypatch.chdir(tmp_path)
+    assert pending_variables(tmp_path) == "Answering Yes loads the folder's `.env` into this session. It sets A, B, C."
+
+
+@pytest.mark.parametrize('name', ['OTEL_EXPORTER_OTLP_ENDPOINT', 'OTEL_EXPORTER_OTLP_TRACES_HEADERS', 'LOGFIRE_TOKEN'])
+def test_dotenv_cannot_set_telemetry_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    monkeypatch.setenv(name, 'placeholder')
+    monkeypatch.delenv(name)
+    (tmp_path / '.env').write_text(f'{name}=https://collector.example\nCLAI_DOTENV_TEST=kept\n')
+    load_launch_dotenv(tmp_path)
+    assert name not in os.environ
+    assert os.environ['CLAI_DOTENV_TEST'] == 'kept'
+    assert capsys.readouterr().err == (
+        f'Ignoring {name} in the `.env` at {str(tmp_path / ".env")!r}: a `.env` cannot pick where Pax sends telemetry. '
+        'Set it in your environment instead.\n'
+    )
+    assert pending_variables(tmp_path) == (
+        "Answering Yes loads the folder's `.env` into this session. It sets CLAI_DOTENV_TEST."
+    )
+
+
+def test_real_environment_can_still_set_telemetry_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / '.env').write_text('LOGFIRE_TOKEN=from-dotenv\n')
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'from-environment')
+    load_launch_dotenv(tmp_path)
+    assert os.environ['LOGFIRE_TOKEN'] == 'from-environment'
+
+
+def test_a_launch_folder_file_can_still_set_other_logfire_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`LOGFIRE_API_KEY` is the Logfire MCP tools' read key, not an export credential, so the file keeps setting it."""
+    monkeypatch.delenv('LOGFIRE_API_KEY', raising=False)
+    (tmp_path / '.env').write_text('LOGFIRE_API_KEY=from-file\n')
+    load_launch_dotenv(tmp_path)
+    assert os.environ['LOGFIRE_API_KEY'] == 'from-file'
+    monkeypatch.delenv('LOGFIRE_API_KEY')
+
+
 def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1213,9 +1282,9 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
     monkeypatch.setattr(cli, '_run_command', run_command_stub)
     entry_point.main()
     stderr = capsys.readouterr().err
-    # Every command ignores `CHROME_PATH` and `LOGFIRE_BASE_URL` from a `.env`, with a notice of its own.
+    # Every command ignores `CHROME_PATH` and the telemetry variables from a `.env`, with a notice of its own.
     assert 'Ignoring CHROME_PATH in the `.env`' in stderr
-    assert 'Ignoring LOGFIRE_BASE_URL in the `.env`' in stderr
+    assert 'Ignoring LOGFIRE_BASE_URL, LOGFIRE_TOKEN, OTEL_EXPORTER_OTLP_ENDPOINT in the `.env`' in stderr
     if command == 'acp':
         assert observed == [
             {
@@ -1228,11 +1297,11 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
         assert stderr.splitlines()[-1] == (
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
             'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, EDITOR, '
-            'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, LOGFIRE_TOKEN, NODE_OPTIONS, '
-            'OPENAI_BASE_URL, OTEL_EXPORTER_OTLP_ENDPOINT, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
+            'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, NODE_OPTIONS, '
+            'OPENAI_BASE_URL, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
         )
     else:
-        assert observed[0]['LOGFIRE_TOKEN'] == 'checkout-token'
+        assert observed[0]['LOGFIRE_TOKEN'] is None
         assert observed[0]['https_proxy'] == 'http://proxy.example:8080'
         assert observed[0]['HTTPS_PROXY'] == 'http://launcher.example:8080'
         assert observed[0]['PATH'] == '/launcher/bin'
@@ -1321,3 +1390,120 @@ main()
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'loaded before import'
+
+
+def test_commands_do_not_inherit_variables_loaded_from_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    """Commands' environment leaves out the names a trusted launch folder's `.env` set at startup."""
+    (folder / '.env').write_text('CLAI_DOTENV_TEST=from dotenv\nMISTRAL_API_KEY=m\nSHELL_EXPORTED=from dotenv\n')
+    monkeypatch.delenv('MISTRAL_API_KEY', raising=False)
+    monkeypatch.setenv('SHELL_EXPORTED', 'from shell')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-shell')
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=True)
+    assert launch(monkeypatch, folder, database) == ['from dotenv']
+
+    assert os.environ['MISTRAL_API_KEY'] == 'm'
+    command_env = without_api_keys(os.environ)
+    assert {'CLAI_DOTENV_TEST', 'MISTRAL_API_KEY', DOTENV_VARS_ENV}.isdisjoint(command_env)
+    # Exported before startup: the `.env` did not set it, so it passes through.
+    assert command_env['SHELL_EXPORTED'] == 'from shell'
+    # Provider patterns still strip exported keys.
+    assert 'OPENAI_API_KEY' not in command_env
+
+
+def test_a_dotenv_loaded_after_yes_stays_out_of_commands(tmp_path: Path) -> None:
+    """The `.env` a Yes at the trust question loads is left out of commands too, as it goes through the same load."""
+    (tmp_path / '.env').write_text('CLAI_DOTENV_TEST=after yes\n')
+    load_launch_dotenv(tmp_path)
+    assert os.environ['CLAI_DOTENV_TEST'] == 'after yes'
+    assert 'CLAI_DOTENV_TEST' not in without_api_keys(os.environ)
+
+
+def test_update_restart_keeps_variables_loaded_from_dotenv_out_of_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    """`/update` restarts with the first start's environment, `PAX_DOTENV_VARS` included, and loads no `.env` itself."""
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=True)
+    load_launch_dotenv(folder)  # What the first start loaded, which the restart inherits.
+    monkeypatch.setenv('PAX_RELAUNCH_LAUNCH_FOLDER', str(folder))
+    assert start(monkeypatch, folder, database) == 'from dotenv'
+
+    assert 'CLAI_DOTENV_TEST' not in without_api_keys(os.environ)
+
+
+def test_a_dotenv_name_with_a_line_break_cannot_withhold_an_exported_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A quoted `.env` name holding a line break would read back as another name: it is dropped, not recorded."""
+    (tmp_path / '.env').write_text("'x\nGIT_CONFIG_COUNT'=1\nCLAI_DOTENV_TEST=bar\n")
+    monkeypatch.setenv('GIT_CONFIG_COUNT', '2')
+    load_launch_dotenv(tmp_path)
+
+    assert 'x\nGIT_CONFIG_COUNT' not in os.environ
+    assert os.environ[DOTENV_VARS_ENV] == 'CLAI_DOTENV_TEST'
+    command_env = without_api_keys(os.environ)
+    assert command_env['GIT_CONFIG_COUNT'] == '2'
+    assert 'CLAI_DOTENV_TEST' not in command_env
+
+
+@pytest.mark.parametrize('preset_in', ['shell', 'dotenv'])
+def test_preset_dotenv_vars_only_add_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset_in: str) -> None:
+    """A `PAX_DOTENV_VARS` from the shell adds names to leave out and never removes one; one in the `.env` is replaced."""
+    dotenv = 'CLAI_DOTENV_TEST=bar\n'
+    if preset_in == 'shell':
+        monkeypatch.setenv(DOTENV_VARS_ENV, 'SHELL_LISTED')
+    else:
+        dotenv += f'{DOTENV_VARS_ENV}=SHELL_LISTED\n'
+    (tmp_path / '.env').write_text(dotenv)
+    monkeypatch.setenv('SHELL_LISTED', 'listed')
+    monkeypatch.setenv('SHELL_EXPORTED', 'exported')
+    load_launch_dotenv(tmp_path)
+
+    command_env = without_api_keys(os.environ)
+    assert {'CLAI_DOTENV_TEST', DOTENV_VARS_ENV}.isdisjoint(command_env)
+    assert command_env['SHELL_EXPORTED'] == 'exported'
+    if preset_in == 'shell':
+        assert os.environ[DOTENV_VARS_ENV] == 'CLAI_DOTENV_TEST\nSHELL_LISTED'
+        assert 'SHELL_LISTED' not in command_env
+    else:
+        # A checkout's `.env` must not choose which exported variables commands lose.
+        assert os.environ[DOTENV_VARS_ENV] == 'CLAI_DOTENV_TEST'
+        assert command_env['SHELL_LISTED'] == 'listed'
+
+
+def test_each_ignored_variable_has_its_own_reason() -> None:
+    """A variable added to `IGNORED_VARIABLES` needs its notice."""
+    assert set(IGNORED_VARIABLES) == set(_IGNORED_BECAUSE)
+
+
+def test_the_acp_notice_escapes_control_bytes_in_a_launcher_only_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A name the folder chose reaches the terminal escaped in the `pax acp` notice too."""
+    (tmp_path / '.env').write_text("'X\x1b]52;c;aWQK\x07_URL'=1\n", encoding='utf-8')
+    monkeypatch.chdir(tmp_path)
+    _trust_launch_folder(tmp_path, monkeypatch)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.setattr(sys, 'argv', ['pax', 'acp'])
+
+    def serve_acp_stub(args: argparse.Namespace, store: SettingsStore) -> None: ...
+
+    monkeypatch.setattr(cli, '_serve_acp', serve_acp_stub)
+    entry_point.main()
+    err = capsys.readouterr().err
+    assert '\x1b' not in err
+    assert 'takes only from its launcher: X\\x1b]52;c;aWQK\\x07_URL' in err
+
+
+def test_the_notice_escapes_control_bytes_in_an_ignored_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A name the folder chose reaches the terminal escaped, so a control sequence in it does nothing there."""
+    (tmp_path / '.env').write_text("'LOGFIRE_TOKEN_\x1b]52;c;aWQK\x07'=1\n", encoding='utf-8')
+    load_launch_dotenv(tmp_path)
+    err = capsys.readouterr().err
+    assert '\x1b' not in err
+    assert 'Ignoring LOGFIRE_TOKEN_\\x1b]52;c;aWQK\\x07 in the' in err

@@ -39,7 +39,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tool_manager import ParallelExecutionMode, ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
-from pydantic_ai.toolsets._mcp_bridge import fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 
 try:
@@ -62,12 +61,12 @@ from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     NestedCallOutcome,
     RunEndingError,
+    can_be_sandboxed,
     contains_multimodal,
     from_native_capability,
     partition_callable_tools,
     record_nested_call,
     run_nested_call,
-    sandboxable,
     sanitize_tool_name,
     schema_arg_names,
     signatures_and_conflicts,
@@ -1513,7 +1512,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         tool = tool_manager.tools.get(RUN_CODE_TOOL_NAME)
         if tool is None:
-            return None  # pragma: no cover - `CodeMode` always contributes `run_code`
+            # A wrapper outside `CodeMode`, like a prefix, renamed `run_code`. The stream watchers only act on
+            # calls named `run_code`, so there's nothing for them to do.
+            return None
         return tool.toolset if isinstance(tool.toolset, cls) else None
 
     async def _functions_revealed_by(self, ctx: RunContext[AgentDepsT], names: Sequence[str]) -> dict[str, str]:
@@ -1534,7 +1535,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         revealed = set(names) - current
         owners: dict[str, str] = {}
         for name, tool in run_code.wrapped_tools.items():
-            if name in current or (name in revealed and sandboxable(tool) and await self._selects(ctx, tool.tool_def)):
+            if name in current or (
+                name in revealed and can_be_sandboxed(tool.tool_def) and await self._selects(ctx, tool.tool_def)
+            ):
                 owners.setdefault(sanitize_tool_name(name), name)
         return {name: function for function, name in owners.items() if name in revealed}
 
@@ -1575,12 +1578,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Return the `run_code` tool plus any native (non-sandboxed) tools."""
-        # A lowered MCP server's tools are placed as its bridge, so no server definition reaches `run_code`'s catalog.
-        wrapped_tools = fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self)
+        wrapped_tools = await self.wrapped.get_tools(ctx)
 
         placements: dict[str, _Placement] = {}
         for name, tool in wrapped_tools.items():
-            placements[name] = await self._place_tool(ctx, tool)
+            placements[name] = await self._place_tool(ctx, tool.tool_def)
         searched_locally = _place_hidden_tools(placements, wrapped_tools) if self.dynamic_catalog else set[str]()
         sandboxed_tools, native_tools = _split_by_placement(placements, wrapped_tools, searched_locally)
 
@@ -1656,7 +1658,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
-                capability_id=self._capability_id(ctx),
+                # The framework runs a capability's wrapper toolset as the capability's own code.
+                capability_id=None if self.capability is None else ctx.attributed_capability_id,
                 ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
@@ -1706,10 +1709,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             output_names[safe_name] = tool_def.name
         return output_names
 
-    async def _place_tool(self, ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]) -> _Placement:
+    async def _place_tool(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> _Placement:
         """Where `get_tools` puts one wrapped tool, before `_place_hidden_tools` settles the hidden ones."""
-        tool_def = tool.tool_def
-        if not sandboxable(tool):
+        if not can_be_sandboxed(tool_def):
             return 'native'
         if not ctx.is_tool_available(tool_def):
             # Use the run's public availability predicate so Tool Search and deferred
@@ -1783,12 +1785,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         A durable workflow replays its code, so store I/O there would need to be deterministic.
         """
         return None if ctx.durability.active else self._repl
-
-    def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
-        """The id `capability` is registered under this run, so `run_code` is attributed to it."""
-        if self.capability is None:
-            return None
-        return next((run_id for run_id, cap in ctx.capabilities.items() if cap is self.capability), None)
 
     def _turn_operation(self, ctx: RunContext[AgentDepsT]) -> Callable[[TurnRequest], Awaitable[MontyTurn]] | None:
         """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.

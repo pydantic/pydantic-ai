@@ -10,7 +10,6 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import ToolDefinition
-from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import ToolSearchFunc, keywords_search
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -21,11 +20,10 @@ from pydantic_ai.exceptions import (
     ToolRetryError,
     UserError,
 )
-from pydantic_ai.messages import ToolCallPart, ToolKind, ToolReturn, ToolReturnPart
+from pydantic_ai.messages import ToolCallPart, ToolKind, ToolReturnPart
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets import WrapperToolset
-from pydantic_ai.toolsets._mcp_bridge import bridge_tool_of, fold_bridged_tools
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai_harness._code_tools import is_code_execution_tool, reserve_nested_call, strictest_ui_visibility
 
@@ -123,13 +121,10 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         """Return the dispatcher tools plus the tools that aren't bridged."""
         native: dict[str, ToolsetTool[AgentDepsT]] = {}
         bridged: dict[str, ToolsetTool[AgentDepsT]] = {}
-        # A lowered MCP server's tools are bridged as its own bridge tool, so `tool_describe` never shows their definitions.
-        for name, tool in fold_bridged_tools(await self.wrapped.get_tools(ctx), folded_by=self).items():
+        for name, tool in (await self.wrapped.get_tools(ctx)).items():
             if name in _DISPATCHERS:
                 raise UserError(f'Tool name {name!r} is reserved for `ToolBridge`. Rename the tool.')
-            # A lowered MCP server's bridge stays native: `tool_call` runs a tool through the toolset this wraps, so a
-            # wrapper outside the bridge (an approval wrapper, say) wouldn't handle the server's tool it runs.
-            if bridge_tool_of(tool) is None and await self._bridges(ctx, tool.tool_def):
+            if await self._bridges(ctx, tool.tool_def):
                 # The bridge discloses its tools itself, so tool search must not hold a deferred one back.
                 bridged[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=False))
             else:
@@ -163,11 +158,14 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
           `read_file`), and tools that step aside for one (`unless_tool_kind`), so the run's filter sees both;
         - local fallbacks for native tools, and tools that need approval or run outside the agent;
         - code-execution tools, whose program would otherwise travel JSON-escaped in `args_json`;
+        - tools whose definition was written below `'operator'` authority, whose text the listing would carry: the
+          agent's gate tool offers them, and states their catalog as data;
         - deferred tools a capability owns, so core's tool search and capability loading reveal them without
           changing the tool definitions already sent.
         """
         return (
             tool_def.kind == 'function'
+            and tool_def.description_authority == 'operator'
             and tool_def.tool_kind is None
             and tool_def.unless_tool_kind is None
             and not tool_def.unless_native
@@ -251,7 +249,7 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         ctx.usage.tool_calls += reserved
         reserved *= 2
         try:
-            result = await manager.handle_call(call)
+            return await manager.handle_call(call)
         except (ApprovalRequired, CallDeferred) as exc:
             raise UserError(
                 f'Tool {name!r} raised `{type(exc).__name__}` behind `ToolBridge`, and no `HandleDeferredToolCalls` '
@@ -268,14 +266,3 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
             raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
         finally:
             ctx.usage.tool_calls -= reserved
-        # Pyright strict reads `isinstance` on the `Any` that `handle_call` can return as `ToolReturn[Unknown]`, so
-        # both returns below, the `ToolReturn` with no content included, carry an unknown-type ignore.
-        capability_id = target.tool_def.capability_id
-        owner = None if capability_id is None else ctx.capabilities.get(capability_id)
-        lowers = owner is not None and owner._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
-        if isinstance(result, ToolReturn) and result.content and lowers:
-            # Held to the bridged tool's capability's authority, as if the model had called the tool itself. Content
-            # from a tool no capability below `'operator'` contributes stays as the tool returned it.
-            content = NestedCallContent([NestedCallSegment(capability_id=capability_id, content=result.content)])
-            return replace(result, content=content)  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
-        return result  # pyright: ignore[reportUnknownVariableType]

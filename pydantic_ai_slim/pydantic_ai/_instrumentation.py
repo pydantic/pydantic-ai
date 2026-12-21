@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import lru_cache, partial
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast
 from urllib.parse import urlparse
 
@@ -565,6 +565,31 @@ def safe_to_json(value: object) -> bytes:
         return to_json(value)
     except PydanticSerializationError:
         return json.dumps(value, separators=(',', ':')).encode()
+
+
+def run_otel_messages(
+    settings: InstrumentationSettings,
+    message_history: list[ModelMessage],
+    new_messages: list[ModelMessage],
+    mcp_url_ids: frozenset[str],
+) -> tuple[str, int]:
+    """The run's history as OTel messages JSON, and the index of the first entry from `new_messages`, which end it.
+
+    The index counts OTel entries, not `ModelMessage`s: a request makes one entry per role.
+    """
+    from pydantic_ai.models.instrumented import (
+        _DEFAULT_MESSAGES_TO_OTEL_MESSAGES,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    convert = settings.messages_to_otel_messages
+    if isinstance(convert, MethodType) and convert.__func__ is _DEFAULT_MESSAGES_TO_OTEL_MESSAGES:
+        # The built-in conversion converts each message on its own, so the history can be converted in two
+        # pieces, converting each message once.
+        old = convert(message_history[: len(message_history) - len(new_messages)], mcp_url_ids=mcp_url_ids)
+        return safe_to_json([*old, *convert(list(new_messages), mcp_url_ids=mcp_url_ids)]).decode(), len(old)
+    otel_messages = convert(list(message_history), mcp_url_ids=mcp_url_ids)
+    all_messages = safe_to_json(otel_messages).decode()
+    return all_messages, len(otel_messages) - len(convert(list(new_messages), mcp_url_ids=mcp_url_ids))
 
 
 def message_json_fragment(
@@ -1191,6 +1216,40 @@ def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: froze
                     # Trace-only masking is conservative; provider history is left intact.
                     ids.add(part.tool_name.removeprefix('mcp_server:'))
     return frozenset(ids)
+
+
+def unowned_state_capability_ids(
+    messages: Iterable[ModelMessage],
+    owned_ids: Iterable[str],
+    *,
+    include_content: bool,
+    content_ids: Iterable[str] = (),
+) -> frozenset[str]:
+    """The `capability_id`s of `StatePart`s in `messages` a trace withholds.
+
+    A statement stays in history after the capability that made it is gone, and so does its id, which may be
+    URL-derived, as an `MCP` capability takes its server's hostname. With the capability gone, nothing says whether it
+    is, so the trace withholds an id no capability in `owned_ids` produced, as `withhold_unowned_toolset_ids` does for
+    toolset instruction ids. Framework ids starting with `:` or `<` can include a class name or a state key. As with
+    `recorded_capability_ids`, the trace keeps them only with `include_content`. The same goes for an owned id in
+    `content_ids`, which a capability derived from content.
+    """
+    from pydantic_ai.messages import ModelRequest, StatePart
+
+    owned, content = set(owned_ids), set(content_ids)
+
+    def withheld(capability_id: str) -> bool:
+        if capability_id.startswith((':', '<')) or capability_id in content:
+            return not include_content
+        return capability_id not in owned
+
+    return frozenset(
+        part.capability_id
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart) and part.capability_id is not None and withheld(part.capability_id)
+    )
 
 
 def _redact_model_request_parameters(serialized_parameters: Any) -> dict[str, Any] | None:
