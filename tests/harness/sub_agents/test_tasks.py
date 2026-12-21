@@ -1074,6 +1074,29 @@ async def test_reconcile_settles_orphaned_running_tasks_after_open(tmp_path: Pat
         assert finished_id not in owner.records
 
 
+async def test_reconcile_settles_a_finished_task_resumed_and_orphaned_by_another_process(tmp_path: Path) -> None:
+    """A task this owner holds as finished is settled again once another process resumes it and dies.
+
+    Not a VCR test: exercises task-store persistence and dead-PID reconciliation without model calls.
+    """
+    task_id = 'a' * 32
+    path = write_task(tmp_path, replace(settled_task(task_id), conversation_id='target', background=True))
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        assert owner.records[task_id].status == 'finished'
+        resumed = replace(settled_task(task_id), conversation_id='target', background=True, status='running')
+        path.write_text(
+            json.dumps(
+                json.loads(TASK.dump_json(replace(resumed, outcome=None, run_id='e' * 32)))
+                | {'owner_pid': 2**22 + 12345}
+            )
+        )
+        settled = await owner.reconcile(conversation_id='target')
+        assert [(record.id, record.run_id, record.outcome) for record in settled] == [(task_id, 'e' * 32, 'cancelled')]
+        on_disk = TASK.validate_json(path.read_bytes())
+        assert (on_disk.status, on_disk.outcome, on_disk.run_id) == ('finished', 'cancelled', 'e' * 32)
+        assert [record.id for record in owner.reports(conversation_id='target')] == [task_id]
+
+
 TASK = TypeAdapter(DelegationTask)
 
 

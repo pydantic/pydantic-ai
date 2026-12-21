@@ -462,6 +462,7 @@ class _ReconcileProbe:
     """Minimal task header read during `reconcile` so histories are parsed only for dead-owner orphans."""
 
     id: str
+    run_id: str | None = None
     status: Literal['running', 'finished']
     conversation_id: str
     owner_pid: int | None = None
@@ -728,11 +729,7 @@ class DelegationTasks:
     ) -> DelegationTask | None:
         """Read `path` in full only if it is a dead-owner `running` task matching `conversation_id`."""
         task_id = path.stem
-        if (
-            task_id in self._deleted
-            or ((worker := self._workers.get(task_id)) is not None and not worker.done())
-            or ((existing := self.records.get(task_id)) is not None and existing.status == 'finished')
-        ):
+        if task_id in self._deleted or ((worker := self._workers.get(task_id)) is not None and not worker.done()):
             return None
         try:
             stat = await path.stat()
@@ -741,10 +738,13 @@ class DelegationTasks:
             probe = _PROBE_ADAPTER.validate_json(await path.read_bytes())
             if probe.status != 'running' or (conversation_id is not None and probe.conversation_id != conversation_id):
                 return None
+            existing = self.records.get(task_id)
+            if existing is not None and existing.status == 'finished' and existing.run_id == probe.run_id:
+                return None
             if await _running_elsewhere(probe):
                 return None
             return await _read(path)
-        except (OSError, ValidationError, ValueError):
+        except (OSError, ValueError):
             return None
 
     async def reconcile(self, *, conversation_id: str | None = None) -> list[DelegationTask]:
