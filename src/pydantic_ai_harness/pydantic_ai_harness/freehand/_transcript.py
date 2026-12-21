@@ -901,8 +901,8 @@ def _parse_edited_messages(
 class _EditableTranscript(AbstractCapability[AgentDepsT]):
     """Mirror conversation history to `transcript.json` in `ctx.workspace` and adopt model edits.
 
-    Writes the current Pydantic AI message array before each request (when changed) and after a
-    final response without tool calls. If the model modifies the file during a `shell` call, the
+    Writes the current Pydantic AI message array before each request (when changed) and when a run
+    ends, unless it ends on deferred tools or the file was edited since the last write. If the model modifies the file during a `shell` call, the
     edited array is parsed via `ModelMessagesTypeAdapter`, checked for structural/tool-pair
     validity, sanitized as untrusted history, and adopted with any current-turn messages appended
     after it. Invalid edits keep the previous history and explain why; API 400/422 rejections of
@@ -1254,9 +1254,16 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         *,
         result: AgentRunResult[Any],
     ) -> AgentRunResult[Any]:
-        """Write the finished turn; a deferred-tool ending stays unwritten until its results resume the run."""
-        if not isinstance(result.output, DeferredToolRequests):
-            await self._persist_transcript(ctx, self._state(ctx), result.all_messages())
+        """Write the finished turn, leaving a deferred-tool ending or an unadopted edit for the next run."""
+        state = self._state(ctx)
+        if isinstance(result.output, DeferredToolRequests):
+            return result
+        if state.saved_sha is not None and state.workspace_path is not None:
+            max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, state.saved_bytes)
+            read = await self._read_transcript_op(ctx, state.workspace_path, max_bytes, state.saved_sha)
+            if read.status in ('ok', 'oversized'):
+                return result
+        await self._persist_transcript(ctx, state, result.all_messages())
         return result
 
     async def before_tool_execute(

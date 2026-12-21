@@ -937,6 +937,42 @@ class TestFreehandEditableTranscript:
         assert [m.kind for m in on_disk] == ['request', 'response', 'request']
         assert isinstance(on_disk[-1].parts[0], ToolReturnPart)
 
+    @pytest.mark.moves_cache_prefix(reason='The next run adopts the edit.')
+    async def test_edit_in_the_final_turn_is_kept_for_the_next_run(self, tmp_path: Path) -> None:
+        transcript_file = tmp_path / 'transcript.json'
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                data = json.loads(transcript_file.read_text(encoding='utf-8'))
+                data[0]['parts'][0]['content'] = 'EDITED'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                [output_tool] = info.output_tools
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(output_tool.name, {'response': 1}),
+                        ToolCallPart('shell', {'command': 'echo x'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            output_type=[int, str],
+            end_strategy='exhaustive',
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        first = await agent.run('original')
+        assert first.output == 1
+        assert 'EDITED' in transcript_file.read_text(encoding='utf-8')
+
+        second = await agent.run('next', message_history=first.all_messages())
+        assert second.output == 'done'
+        edited = [p for m in second.all_messages() for p in m.parts if isinstance(p, FreehandEditedTranscriptPart)]
+        assert [p.content for p in edited] == ['EDITED']
+
     async def test_empty_conversation_id_uses_the_shared_default_path(self, tmp_path: Path) -> None:
         agent = Agent(
             FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
@@ -2840,7 +2876,7 @@ class TestFreehandEditableTranscript:
         read_results = [
             payload for name, payload in durability.results if name.endswith('freehand_transcript.read_transcript')
         ]
-        assert len(read_results) == 2
+        assert len(read_results) == 3
         for payload in read_results:
             serialized = to_json(payload).decode()
             assert large_marker not in serialized
