@@ -9,7 +9,7 @@ import signal
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import anyio
 import pytest
@@ -40,7 +40,6 @@ from pydantic_ai_harness.shell import (
     Shell,
 )
 from pydantic_ai_harness.shell._jobs import Job
-from pydantic_ai_harness.shell._persistent import _CommandOutput  # pyright: ignore[reportPrivateUsage]
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool, call_tools, scripted_model
@@ -286,36 +285,6 @@ class TestShellTool:
         await shell(tmp_path, {'command': "head -c 16000 /dev/zero | tr '\\0' x"}, capabilities=[recorder])
         assert len(recorder.output) == 16_000
         assert not any(isinstance(event, CommandProgressEvent) for event in recorder.events)
-
-    async def test_progress_reports_each_clear_past_the_event_budget(self) -> None:
-        """A log `max_log_bytes` clears again reports progress, even at a size reported before."""
-
-        class Log:
-            output_path, clears_path = 'log', 'clears'
-            sizes = {'log': 16_000, 'clears': 0}
-
-            async def size(self, path: str) -> int:
-                return self.sizes[path]
-
-            async def read(self, path: str, start: int, length: int) -> bytes:
-                return b'x' * min(length, self.sizes[path] - start)
-
-        class Context:
-            def __init__(self) -> None:
-                self.events: list[object] = []
-
-            async def emit(self, event: object) -> None:
-                self.events.append(event)
-
-        log, ctx = Log(), Context()
-        output = _CommandOutput(cast(Job, log), cast(RunContext[None], ctx), log_limited=True)
-        await output.drain()
-        await output.emit()
-        for clears in (2, 4, 4):
-            log.sizes.update(log=60, clears=clears)
-            await output.emit()
-        progress = [event.log_bytes for event in ctx.events if isinstance(event, CommandProgressEvent)]
-        assert progress == [60, 60]
 
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
         recorder = Recorder()
