@@ -10,6 +10,7 @@ import subprocess
 import sys
 import textwrap
 import warnings
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
@@ -92,6 +93,7 @@ from pydantic_ai import (
     _media_types,
 )
 from pydantic_ai._parts_manager import ModelResponsePartsManager
+from pydantic_ai.conversation import Conversation, ConversationTypeAdapter
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     _FILE_ITEM_KEYS,  # pyright: ignore[reportPrivateUsage]
@@ -5205,6 +5207,60 @@ def test_tool_return_timedelta_content_keeps_outer_adapter_spelling():
     assert dumped_dict[0]['parts'][0]['content'] == {'wait_time': 90.0}
 
 
+def test_conversation_json_round_trip_preserves_alias_text():
+    """A `Conversation` JSON dump stores aliased tool-return content under serialization
+    aliases and reloads with the original alias text, dump-stable.
+    """
+
+    class Order(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        order_id: int
+        customer_name: str
+
+    conversation = Conversation(
+        messages=[
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='get_order', content=Order(order_id=1, customer_name='Ann'), tool_call_id='c1'
+                    )
+                ]
+            )
+        ]
+    )
+    dumped = ConversationTypeAdapter.dump_json(conversation)
+    reloaded = ConversationTypeAdapter.validate_json(dumped)
+    part = reloaded.messages[0].parts[0]
+    assert isinstance(part, ToolReturnPart)
+    assert part.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
+    assert ConversationTypeAdapter.dump_json(reloaded) == dumped
+
+    if tuple(int(part_) for part_ in pydantic.VERSION.split('.')[:2]) >= (2, 13):
+
+        class Animal(BaseModel):
+            name: str
+
+        class Pet(Animal):
+            lives: int
+
+        class Holder(BaseModel):
+            pet: Animal
+
+        polymorphic = Conversation(
+            messages=[
+                ModelRequest(
+                    parts=[
+                        ToolReturnPart(
+                            tool_name='get_pet', content=Holder(pet=Pet(name='Tom', lives=9)), tool_call_id='c2'
+                        )
+                    ]
+                )
+            ]
+        )
+        dumped_polymorphic = ConversationTypeAdapter.dump_json(polymorphic, polymorphic_serialization=True)
+        assert b'"lives":9' in dumped_polymorphic
+
+
 def test_forward_selection_converter_leaves():
     """Unit test of the private selection converter: mixed int/str selections at one level are
     not reachable through the typed public `dump_python` include signatures, so the converter's
@@ -5246,6 +5302,16 @@ def test_needs_handler_form_edge_shapes():
     bad.__dict__ = BadValues()
     assert _needs_handler_form(bad) is True
 
+    assert _needs_handler_form(deque([timedelta(seconds=90)])) is True
+
+    class SlotAndDict:
+        __slots__ = ('blob', '__dict__')
+
+        def __init__(self) -> None:
+            self.blob = b'x'
+            self.other = 1
+
+    assert _needs_handler_form(SlotAndDict()) is True
     assert _needs_handler_form({'wait': timedelta(seconds=90)}) is True
     assert _needs_handler_form({'value': float('inf')}) is True
     assert _needs_handler_form({'value': 1.5}) is False
