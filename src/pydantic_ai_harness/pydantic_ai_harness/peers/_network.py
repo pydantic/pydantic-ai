@@ -19,6 +19,7 @@ from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
     DeliveryStatus,
+    PeerConnection,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -82,6 +83,19 @@ class _InMemoryEndpoint:
 
     async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
         await self.network._release(self.address, run_id, claim_token=claim_token)  # pyright: ignore[reportPrivateUsage]
+
+
+@dataclass(kw_only=True)
+class _LegacyJoinedConnection:
+    """Deprecated `PeerConnection` view returned by `InMemoryPeerNetwork.join()`."""
+
+    endpoint: PeerEndpoint
+
+    async def peers(self) -> Sequence[PeerInfo]:
+        return await self.endpoint.peers()
+
+    async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
+        return await self.endpoint.send(recipient, text, key=key, reply_to=reply_to)
 
 
 class InMemoryPeerNetwork:
@@ -270,9 +284,11 @@ class InMemoryPeerNetwork:
         inbox: LocalPeerInbox | None = None,
         workspace: str = '',
         title: str = '',
-    ) -> PeerEndpoint:
+    ) -> PeerConnection:  # pyright: ignore[reportDeprecated]
         """Deprecated: use `Peers(network, address=...)` or `network.register()` / `network.endpoint()` instead."""
-        return self._join_internal(handle=handle, inbox=inbox, workspace=workspace, title=title)
+        return _LegacyJoinedConnection(
+            endpoint=self._join_internal(handle=handle, inbox=inbox, workspace=workspace, title=title)
+        )
 
     def _join_internal(
         self, *, handle: str, inbox: LocalPeerInbox | None = None, workspace: str = '', title: str = ''

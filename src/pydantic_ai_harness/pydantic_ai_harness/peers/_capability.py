@@ -144,8 +144,8 @@ class Peers(AbstractCapability[AgentDepsT]):
     starts an idle recipient's run is the host's policy, not this capability's.
     """
 
-    network: PeerNetwork | Callable[[RunContext[AgentDepsT]], PeerEndpoint] | PeerConnection
-    """Shared `PeerNetwork`, per-run endpoint factory `ctx -> PeerEndpoint`, or deprecated `PeerConnection`."""
+    network: PeerNetwork | PeerEndpoint | Callable[[RunContext[AgentDepsT]], PeerEndpoint] | PeerConnection
+    """Shared `PeerNetwork`, bound `PeerEndpoint`, per-run endpoint factory, or deprecated `PeerConnection`."""
     _: KW_ONLY
     address: str | Callable[[RunContext[AgentDepsT]], str] | None = None
     """Static address string, per-run `ctx -> str` resolver, or `None` to use the agent's `name`."""
@@ -181,6 +181,21 @@ class Peers(AbstractCapability[AgentDepsT]):
             network: PeerNetwork,
             *,
             address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
+            tools: bool = True,
+            max_messages_per_request: int | None = None,
+            max_messages_per_run: int = 10,
+            max_message_bytes: int = MAX_MESSAGE_BYTES,
+            max_listed: int = 30,
+            id: str | None = 'peers',
+            description: str | None = None,
+            defer_loading: bool = False,
+        ) -> None: ...
+
+        @overload
+        def __init__(
+            self,
+            network: PeerEndpoint,
+            *,
             tools: bool = True,
             max_messages_per_request: int | None = None,
             max_messages_per_run: int = 10,
@@ -251,7 +266,7 @@ class Peers(AbstractCapability[AgentDepsT]):
 
         def __init__(
             self,
-            network: PeerNetwork | Callable[[RunContext[AgentDepsT]], PeerEndpoint] | PeerConnection,
+            network: PeerNetwork | PeerEndpoint | Callable[[RunContext[AgentDepsT]], PeerEndpoint] | PeerConnection,
             *,
             address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
             tools: bool = True,
@@ -276,12 +291,27 @@ class Peers(AbstractCapability[AgentDepsT]):
             raise UserError('Pass `address=...`, not both `address=` and deprecated `handle=`.')
 
         is_network = isinstance(self.network, PeerNetwork) and not hasattr(self.network, 'peers')
-        if callable(self.network) and not is_network:
+        is_endpoint = isinstance(self.network, PeerEndpoint)
+        if callable(self.network) and not is_network and not is_endpoint:
             self._init_factory()
+        elif is_endpoint:
+            self._init_endpoint()
         elif is_network:
             self._init_network()
         else:
             self._init_legacy()
+
+    def _init_endpoint(self) -> None:
+        if self.address is not None or self.handle is not None or self.inbox is not None:
+            raise UserError(
+                'A `PeerEndpoint` is already bound to an address and inbox; '
+                'do not also pass `address=`, `handle=`, or `inbox=`.'
+            )
+        endpoint = self.network
+        assert isinstance(endpoint, PeerEndpoint)
+        self._endpoint_factory = lambda _ctx: endpoint
+        self._resolved_network = None
+        self._legacy_connection = False
 
     def _init_factory(self) -> None:
         if self.address is not None or self.handle is not None or self.inbox is not None:
@@ -381,18 +411,32 @@ class Peers(AbstractCapability[AgentDepsT]):
         copied._bound_static_address = self._bound_static_address
         return copied
 
+    def _check_existing_membership(
+        self,
+        network: InMemoryPeerNetwork,
+        memberships: dict[str, tuple[ReferenceType[object], PeerEndpoint, LocalPeerInbox]],
+        address: str,
+        agent: AbstractAgent[AgentDepsT, object],
+    ) -> bool:
+        member = memberships.get(address)
+        net_member = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
+        if member is not None and (net_member is None or not net_member.registered):
+            memberships.pop(address, None)
+            member = None
+        if member is None:
+            return False
+        if member[0]() is not agent:
+            raise UserError(f'Peer handle {address!r} is already in use.')
+        if self.inbox is not None and self.inbox is not member[2]:
+            raise UserError(f'The agent already joined as {address!r} with another inbox; pass that inbox.')
+        return True
+
     def _register_in_memory(
         self, network: InMemoryPeerNetwork, address: str, agent: AbstractAgent[AgentDepsT, object]
     ) -> None:
         memberships = _memberships.setdefault(network, {})
-        member = memberships.get(address)
-        if member is not None:
-            if member[0]() is agent:
-                _, _, existing_inbox = member
-                if self.inbox is not None and self.inbox is not existing_inbox:
-                    raise UserError(f'The agent already joined as {address!r} with another inbox; pass that inbox.')
-                return
-            raise UserError(f'Peer handle {address!r} is already in use.')
+        if self._check_existing_membership(network, memberships, address, agent):
+            return
         existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
         if existing is not None:
             if self.inbox is not None and self.inbox is not existing.inbox:
@@ -490,6 +534,14 @@ class Peers(AbstractCapability[AgentDepsT]):
             state.pending_ack.clear()
             await self._acknowledge_batch(ctx, address, ctx.run_id, to_ack, state.claim_token)
 
+    async def _best_effort_release(
+        self, ctx: RunContext[AgentDepsT], address: str, run_id: str, claim_token: str | None
+    ) -> None:
+        try:
+            await self._get_endpoint(ctx, address).release(run_id, claim_token=claim_token)
+        except BaseException:
+            pass
+
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         run_exc: BaseException | None = None
         try:
@@ -510,10 +562,12 @@ class Peers(AbstractCapability[AgentDepsT]):
                         await self._release_inbox(ctx, address, ctx.run_id, state.claim_token)
                     except BaseException:
                         # On normal completion, surface release failures (including replay nondeterminism).
-                        # When another exception (such as orchestration teardown or cancellation) is
-                        # already propagating, never mask it with a secondary cleanup failure.
+                        # When another exception (such as orchestration teardown or durable workflow cancellation)
+                        # is already propagating, attempt a direct best-effort release in case the durable engine
+                        # refused to start a new step on a cancelled workflow, without masking the original error.
                         if run_exc is None:
                             raise
+                        await self._best_effort_release(ctx, address, ctx.run_id, state.claim_token)
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext

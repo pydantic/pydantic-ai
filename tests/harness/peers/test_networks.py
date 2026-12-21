@@ -829,7 +829,7 @@ async def test_ambiguous_handle_tokenless_endpoint_and_cancel_safety() -> None:
         ) -> None:  # pragma: no cover
             pass
 
-        async def release(self, run_id: str, *, claim_token: str | None = None) -> None:  # pragma: no cover
+        async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
             pass
 
     calls = {'n': 0}
@@ -913,3 +913,40 @@ async def test_tokenless_endpoint_and_cancel_safety(monkeypatch: pytest.MonkeyPa
     with pytest.raises(asyncio.CancelledError):
         await cancel_net.endpoint('bob').take('R-cancel', key='1')
     assert member.owner_run_id is None
+
+    # Passing a PeerEndpoint directly to Peers(endpoint) receives messages and rejects extra address/inbox args
+    direct_net = InMemoryPeerNetwork()
+    bob_ep = await direct_net.register('bob')
+    with pytest.raises(UserError, match='already bound to an address'):
+        Peers(bob_ep, address='bob')  # type: ignore[call-overload]
+    await direct_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='direct-ep', key='k1')
+    direct_agent = Agent(
+        FunctionModel(
+            lambda m, i: ModelResponse(parts=[TextPart('ok')]),
+            stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
+        ),
+        capabilities=[Peers(bob_ep, tools=False)],
+    )
+    direct_res = await direct_agent.run('hi')
+    assert _peer_texts(direct_res.all_messages()) == ['a:direct-ep']
+    assert await direct_net.pending('bob') == []
+
+    # Unregistering an address on InMemoryPeerNetwork allows a new Agent instance to reuse it
+    reuse_net = InMemoryPeerNetwork()
+    Agent(
+        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
+        name='reusable',
+        capabilities=[Peers(reuse_net)],
+    )
+    await reuse_net.unregister('reusable')
+    reused = Agent(
+        FunctionModel(
+            lambda m, i: ModelResponse(parts=[TextPart('ok')]),
+            stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
+        ),
+        name='reusable',
+        capabilities=[Peers(reuse_net)],
+    )
+    await reuse_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='reusable', text='after-unreg', key='k1')
+    reuse_res = await reused.run('hi')
+    assert _peer_texts(reuse_res.all_messages()) == ['a:after-unreg']

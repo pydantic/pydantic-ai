@@ -168,7 +168,9 @@ async def test_hatchet_eviction_cancelled_error_preserves_claim() -> None:
     assert net._members['bob'].owner_run_id == 'run-evicted'  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_but_nondeterminism_surfaces() -> None:
+async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_but_nondeterminism_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Mirrors Azure Durable Task teardown: `release` raising `UserError` during cancellation must not mask it."""
 
     class _AbandonedReleaseEndpoint:
@@ -229,6 +231,29 @@ async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_
     )
     with pytest.raises(_FakeNondeterminismError, match='diverged'):
         await nd_agent.run('go')
+
+    # If a durable engine refuses to start the durable `release` step on a cancelled workflow (e.g. DBOS cancel),
+    # `wrap_run` falls back to a direct best-effort `endpoint.release()` so the inbox claim is not stranded.
+    fallback_net = InMemoryPeerNetwork()
+    await fallback_net.deliver(sender=PeerSender(id='s', handle='s'), recipient='bob', text='msg', key='k1')
+    fallback_cap = Peers(fallback_net, address='bob', tools=False)
+
+    async def _refuse_durable_release(
+        self: object, ctx: object, address: str, run_id: str, claim_token: str | None
+    ) -> None:
+        raise RuntimeError('workflow already cancelled')
+
+    monkeypatch.setattr(Peers, '_release_inbox', _refuse_durable_release)
+    fallback_agent = Agent(
+        FunctionModel(cancel_model, stream_function=_stream_fn(cancel_model)),
+        name='bob',
+        capabilities=[fallback_cap, RecordingDurability()],
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await fallback_agent.run('go', run_id='run-cancelled-wf')
+    # Inbox claim was released by the fallback so the next run takes the message immediately.
+    next_batch = await fallback_net.endpoint('bob').take('run-next', key='1')
+    assert [m.text for m in next_batch.messages] == ['msg']
 
 
 def test_run_durability_control_flow_error_types(monkeypatch: pytest.MonkeyPatch) -> None:
