@@ -81,6 +81,8 @@ Check these rules when reviewing harness storage changes. Each README describes 
 
 `Conversation` and `StepPersistence` meet only through shared code: both externalize media with the same walker and key messages by SHA-256, and `step_persistence` has the importer from sessions to a `ConversationStore` (`tests/harness/step_persistence/test_conversation_store_migration.py`). Neither reads the other's tables at run time. The harness backends and step stores use distinct table names so they can share a database. Pax keeps its session and step stores in `sessions.db`.
 
+**Capability state** (#10141 `CapabilityStorage`, `StatePart` #15797) belongs to message history ([message-history-and-caching.md](message-history-and-caching.md)), not this area. The boundary:
+
 | | Stores | Where | Keyed by |
 | --- | --- | --- | --- |
 | `ConversationStore` | The conversation: messages, usage, deferred requests, title, metadata, branches | A database the application picks | `conversation_id` plus `scope` |
