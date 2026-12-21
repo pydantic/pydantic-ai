@@ -3271,10 +3271,12 @@ the prompt cache, and replaces it with an opaque compaction, keeping only the tu
 with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
-window by default). While automatic compaction runs, the status row shows `compacting` and the
-transcript prints `○ Compacting history (<reason>)...`, then updates in place to a collapsed marker
-(`● Compacted history (summary)`, `(native, <provider>)`, or `(truncated)`), matching what
-`/resume`, `/fork`, and the web UI show from each saved `CompactionPart`. Press Ctrl+O in the
+window by default). While automatic compaction runs, the status row shows `compacting` and both the
+terminal and web UI show `Compacting history (<reason>)...`, then update in place to a collapsed
+marker with the message count, handler, and reason (`Compacted N messages down to M (<handler>,
+<reason>)`). On `/resume`, `/fork`, and web reload, each saved `CompactionPart` renders the shorter
+part-only marker (`Compacted history (summary)`, `(native, <provider>)`, or `(truncated)`), because
+the saved part does not store the live message counts or trigger reason. Press Ctrl+O in the
 interactive prompt (or click the row in the web UI) to expand and read a compaction's summary. To
 change when automatic compaction runs, run `/auto-compact`, or `/plugins configure compaction`: both
 open the compaction settings, with **Compact at** first.

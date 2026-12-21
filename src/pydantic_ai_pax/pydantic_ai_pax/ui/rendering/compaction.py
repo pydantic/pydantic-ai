@@ -10,7 +10,7 @@ from typing import Protocol
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai.messages import CompactionPart, CompactionStartEvent
+from pydantic_ai.messages import CompactionEndEvent, CompactionPart, CompactionStartEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
@@ -21,6 +21,15 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
     render_to_ansi,
     terminal_text,
 )
+
+_HANDLER_LABELS: dict[str, str] = {
+    'summarizing': 'summary',
+    'in_context': 'summary',
+    'prune_tool_results': 'tool results pruned',
+    'clear_tool_results': 'tool results cleared',
+    'deduplicate_file_reads': 'file reads deduplicated',
+    'clamp_oversized_messages': 'oversized messages clamped',
+}
 
 _MIN_HINT_WIDTH = len(EXPAND_HINT) + 20
 
@@ -39,10 +48,27 @@ def compaction_reason_label(reason: str) -> str:
     return terminal_text(reason.replace('_', ' '), keep='')
 
 
+def compaction_handler_label(handler: str) -> str:
+    """Human-readable label for a `CompactionRecord.handler`."""
+    return _HANDLER_LABELS.get(handler) or terminal_text(handler.replace('_', ' '), keep='')
+
+
 def compaction_start_label(event: CompactionStartEvent) -> str:
     """One-line notice shown while automatic compaction is running."""
     reason = compaction_reason_label(event.reason)
     return f'Compacting history ({reason})...' if reason else 'Compacting history...'
+
+
+def compaction_end_label(event: CompactionEndEvent) -> str:
+    """One-line marker shown live on both terminal and web UI once automatic compaction finishes."""
+    record = event.record
+    details = ', '.join(
+        detail
+        for detail in (compaction_handler_label(record.handler), compaction_reason_label(record.reason))
+        if detail
+    )
+    base = f'Compacted {record.messages_before} messages down to {record.messages_after}'
+    return f'{base} ({details})' if details else base
 
 
 def compaction_part_label(part: CompactionPart) -> str:

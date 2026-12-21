@@ -71,6 +71,7 @@ from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.write_diffs import WriteDiff
 from pydantic_ai_pax.ui.prompt.prompt_queue import InputKind, input_kind
 from pydantic_ai_pax.ui.rendering.compaction import (
+    compaction_end_label,
     compaction_part_label,
     compaction_start_label,
     compaction_summary,
@@ -1489,7 +1490,7 @@ class EventTranslator:
             ]
         if isinstance(event, CompactionEndEvent):
             return self._finish_compaction(
-                label=compaction_part_label(event.record.part), summary=compaction_summary(event.record.part)
+                label=compaction_end_label(event), summary=compaction_summary(event.record.part)
             )
         if isinstance(event, PartEndEvent) and isinstance(event.part, CompactionPart):
             if not is_effective_compaction(event.part):

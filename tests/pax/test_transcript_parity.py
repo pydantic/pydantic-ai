@@ -226,6 +226,8 @@ def compared(entry: Item | TurnSummary) -> Item | TurnSummary:
         changed.setdefault(diff.path, []).extend(lines)
     shown: dict[str, object] = {
         'id': entry.id if entry.kind == 'tool' else '',
+        # A live `CompactionEndEvent` carries counts, handler, and reason not stored on a saved `CompactionPart`.
+        'name': '' if entry.kind == 'compaction' else entry.name,
         'diffs': [Diff(path=path, diff='\n'.join(lines)) for path, lines in changed.items()],
     }
     unset = Item(id='', kind='tool')
@@ -336,6 +338,12 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
     )
     live = live_transcript(messages)
     reload = snapshot.items
+    live_compactions = [entry for entry in live if isinstance(entry, Item) and entry.kind == 'compaction']
+    reload_compactions = [entry for entry in reload if isinstance(entry, Item) and entry.kind == 'compaction']
+    assert len(live_compactions) == 1
+    assert live_compactions[0].name.startswith('Compacted ')
+    assert live_compactions[0].name.endswith('(summary, threshold)')
+    assert [entry.name for entry in reload_compactions] == ['Compacted history (summary)']
     assert any(isinstance(entry, Item) and entry.name == 'web_search (test)' for entry in reload)
     missing_kinds = set(get_args(ItemKind)) - {entry.kind for entry in reload if isinstance(entry, Item)}
     assert not missing_kinds, f'the reload shows no {sorted(missing_kinds)} item: make `turns` produce one'

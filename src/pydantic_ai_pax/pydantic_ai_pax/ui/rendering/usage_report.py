@@ -19,7 +19,6 @@ from pydantic_ai.messages import (
     CapabilityPart,
     CompactionPart,
     InstructionBaselinePart,
-    InstructionCapabilityPart,
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
@@ -48,29 +47,31 @@ class SessionUsage:
 
 
 _CONTINUATION_PARTS = (ToolReturnPart, RetryFeedbackPart)
-_METADATA_ONLY_PARTS = (
+_COMPACTION_BOOKKEEPING_PARTS = (
     CompactionPart,
     CapabilityLoadDeltaPart,
     ToolAvailabilityDeltaPart,
     ModelSettingsDeltaPart,
     InstructionDeltaPart,
     InstructionBaselinePart,
-    InstructionCapabilityPart,
-    SystemPromptPart,
 )
 
 
-def _is_metadata_only_part(part: ModelRequestPart) -> bool:
-    return isinstance(part, _METADATA_ONLY_PARTS) or (
+def _is_compaction_bookkeeping(part: ModelRequestPart) -> bool:
+    return isinstance(part, _COMPACTION_BOOKKEEPING_PARTS) or (
         isinstance(part, CapabilityPart) and part.compaction_survival is not None
     )
 
 
 def starts_turn(request: ModelRequest) -> bool:
-    """Whether `request` starts a turn: no tool return or retry, and not solely compaction or capability metadata."""
-    return not any(isinstance(part, _CONTINUATION_PARTS) for part in request.parts) and any(
-        not _is_metadata_only_part(part) for part in request.parts
-    )
+    """Whether `request` starts a turn: no tool return or retry, and not purely compaction/core bookkeeping."""
+    if any(isinstance(part, _CONTINUATION_PARTS) for part in request.parts):
+        return False
+    if any(_is_compaction_bookkeeping(part) for part in request.parts) and all(
+        isinstance(part, SystemPromptPart) or _is_compaction_bookkeeping(part) for part in request.parts
+    ):
+        return False
+    return True
 
 
 def session_usage(
