@@ -201,6 +201,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         default_factory=dict[str, GateGroup[AgentDepsT]], init=False, repr=False, compare=False
     )
     _groups_step: int | None = field(default=None, init=False, repr=False, compare=False)
+    _catalog_tools_not_withdrawn: bool | None = field(default=None, init=False, repr=False, compare=False)
+    """Whether this run takes the gate catalog patch: asked once, at the first step that offers gated tools."""
 
     def _group(
         self, ctx: RunContext[AgentDepsT], tools: dict[str, ToolsetTool[AgentDepsT]]
@@ -249,6 +251,12 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         # leaves it out, so it's dropped before the gate takes the rest.
         kept = _drop_superseded_tools(tools, await _unloaded_tool_kinds(self.wrapped, ctx))
         self._groups, self._groups_step = self._group(ctx, kept), ctx.run_step
+        if self._groups and self._catalog_tools_not_withdrawn is None:
+            # Asked here, at the first step that offers gated tools and before its model request, so a durable
+            # run recorded before this behaviour keeps refusing a catalog tool history records as withdrawn.
+            from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
+
+            self._catalog_tools_not_withdrawn = await replay_patched(ctx, GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH)
         # Below-operator definitions are never offered as they are, loaded or not: a hidden one is left out too, so its
         # text isn't sent as a deferred tool definition either.
         offered = {name: tool for name, tool in kept.items() if tool.tool_def.description_authority == 'operator'}
@@ -323,8 +331,10 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             failed_tools=parent.failed_tools,
             succeeded_tools=parent.succeeded_tools,
         )
-        # A tool in the group's catalog isn't refused as withdrawn: the gate offers it this step.
-        manager._exclude_withdrawn(group.tools)  # pyright: ignore[reportPrivateUsage]
+        # A tool in the group's catalog isn't refused as withdrawn: the gate offers it this step. A run
+        # recorded before that behaviour keeps the refusal.
+        if self._catalog_tools_not_withdrawn:
+            manager._unwithdraw(group.tools)  # pyright: ignore[reportPrivateUsage]
         # A deferred-call handler gets this context, so it must resolve the real tool, not the local one that shares its name.
         manager.ctx = replace(ctx, tool_manager=manager)
         return parent, manager

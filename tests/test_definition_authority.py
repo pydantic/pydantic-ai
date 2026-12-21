@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Annotated, TypeGuard, TypeVar
 
 import pytest
 from dirty_equals import IsStr
+from inline_snapshot import snapshot
 from pydantic import AfterValidator
 
 from pydantic_ai import Agent, RunContext, Tool, ToolKind, ToolOutput
@@ -1457,13 +1458,15 @@ async def test_a_tool_back_behind_the_gate_after_leaving_natively_runs() -> None
     result = await agent.run('Hi')
 
     assert result.output == 'done'
-    assert [part.content for part in tool_returns(result.all_messages())] == [
-        'flip ran',
-        'ok',
-        'ok',
-        'ok',
-        'flip ran',
-    ]
+    assert [part.content for part in tool_returns(result.all_messages())] == snapshot(
+        [
+            'flip ran',
+            'ok',
+            'ok',
+            'ok',
+            'flip ran',
+        ]
+    )
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

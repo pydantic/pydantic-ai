@@ -253,7 +253,7 @@ from .queued_output import (
     submission_outcomes,
 )
 from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
-from .withdrawn_tool import spent_returns, withdrawn_tool_agent
+from .withdrawn_tool import gate_returns, gate_withdrawn_agent, spent_returns, withdrawn_tool_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
 # These tests exercise the wrapper-agent path on purpose; suppress the warning here
@@ -1253,6 +1253,54 @@ async def test_dbos_refuses_a_call_to_a_withdrawn_still_defined_tool_outside_a_w
         'used up',
         "Tool 'spent' is no longer available, so it wasn't run.",
     ]
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize('recorded_before', [False, True])
+async def test_dbos_gate_runs_a_withdrawn_catalog_tool_only_behind_its_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, recorded_before: bool
+) -> None:
+    """Only a workflow with the gate catalog patch runs a gated tool history records as withdrawn.
+
+    `flip` leaves while native, then comes back below `'operator'` behind the gate. A workflow recorded
+    before the patch refused the gated call and scheduled no tool unit for it, so recovering it under this
+    code must refuse it too; faking `DBOS.patch_async` for just this patch stands in for that recording.
+    A new workflow takes the patch and runs the tool. Steps are derived from message history, so replay
+    makes the same choices.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    from pydantic_ai.durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH
+
+    agent = gate_withdrawn_agent('gate_withdrawn_agent', DBOSDurability())
+    workflow_id = str(uuid.uuid4())
+    if recorded_before:
+        original_patch_async = DBOS.patch_async
+
+        async def before_the_patch(patch_name: str) -> bool:
+            return (
+                False
+                if patch_name == GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH
+                else await original_patch_async(patch_name)
+            )
+
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+
+    @DBOS.workflow()
+    async def gate_withdrawn_workflow() -> list[str]:
+        return await gate_returns(agent)
+
+    with SetWorkflowID(workflow_id):
+        returns = await gate_withdrawn_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    marker = f'DBOS.patch-{GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH}'
+    if recorded_before:
+        assert returns == ['flip ran', 'ok', 'ok', 'ok', "Tool 'flip' is no longer available, so it wasn't run."]
+        assert marker not in steps
+    else:
+        assert returns == ['flip ran', 'ok', 'ok', 'ok', 'flip ran']
+        assert marker in steps
 
 
 def _relay_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

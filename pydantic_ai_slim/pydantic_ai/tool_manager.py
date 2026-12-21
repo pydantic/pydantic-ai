@@ -604,7 +604,7 @@ class ToolManager(Generic[AgentDepsT]):
     """The tools history records as withdrawn, worked out once for the step: see `_withdrawn`.
 
     A definition gate's nested manager holds this set less the tools its gate offers this step: see
-    `_exclude_withdrawn`.
+    `_unwithdraw`.
     """
 
     @classmethod
@@ -1159,7 +1159,7 @@ class ToolManager(Generic[AgentDepsT]):
             self._withdrawn_tool_names = frozenset(removed_tool_names(self.ctx.messages))
         return self._withdrawn_tool_names
 
-    def _exclude_withdrawn(self, offered: Iterable[str]) -> None:
+    def _unwithdraw(self, offered: Iterable[str]) -> None:
         """Drop `offered` from this manager's withdrawn set, keeping every other withdrawn tool refused.
 
         For a definition gate's nested manager: a tool in the gate's catalog is offered this step, so leaving

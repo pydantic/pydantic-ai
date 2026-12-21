@@ -7,6 +7,7 @@ before ran the call, so it replays that way.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 
 from pydantic_ai import (
@@ -22,6 +23,10 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets._definition_authority import GateWording
+from pydantic_ai.toolsets._definition_gate import gate_tool_name
 
 
 def _spent_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
@@ -67,6 +72,70 @@ def withdrawn_tool_agent(name: str, durability: AbstractCapability[None]) -> Age
         tools=[spent],
         capabilities=[HideSpentOnceUsed(), durability],
     )
+
+
+def _gate_responses_seen(messages: Sequence[ModelMessage]) -> int:
+    return sum(isinstance(message, ModelResponse) for message in messages)
+
+
+def flip() -> str:
+    return 'flip ran'
+
+
+def ok_tool() -> str:
+    return 'ok'
+
+
+def _gate_prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    seen = _gate_responses_seen(ctx.messages)
+    prepared: list[ToolDefinition] = []
+    for tool_def in tool_defs:
+        if tool_def.name == 'flip':
+            if seen in (2, 3):
+                continue
+            if seen >= 4:
+                tool_def = replace(tool_def, description_authority='none')
+        prepared.append(tool_def)
+    return prepared
+
+
+def _gate_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    step = _gate_responses_seen(messages)
+    if step == 0:
+        return ModelResponse(parts=[ToolCallPart('flip', {}, tool_call_id='c0')])
+    if step in (1, 2, 3):
+        return ModelResponse(parts=[ToolCallPart('ok_tool', {}, tool_call_id=f'c{step}')])
+    if step == 4:
+        gate = gate_tool_name('ext', GateWording())
+        return ModelResponse(parts=[ToolCallPart(gate, {'tool_name': 'flip', 'args_json': '{}'}, tool_call_id='c4')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def gate_withdrawn_agent(name: str, durability: AbstractCapability[None]) -> Agent[None, str]:
+    """An agent whose `flip` tool leaves while native, then comes back below `'operator'` behind its gate."""
+    toolset = FunctionToolset[None](id='ext')
+    toolset.add_function(flip)
+    toolset.add_function(ok_tool)
+    return Agent(
+        FunctionModel(_gate_respond),
+        name=name,
+        deps_type=type(None),
+        toolsets=[toolset.prepared(_gate_prepare)],
+        capabilities=[durability],
+    )
+
+
+async def gate_returns(agent: Agent[None, str]) -> list[str]:
+    """What each tool call got back, in order, from a `gate_withdrawn_agent` run."""
+    result = await agent.run('go')
+    assert result.output == 'done'
+    return [
+        str(part.content)
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
 
 
 async def spent_returns(agent: Agent[None, str]) -> list[str]:

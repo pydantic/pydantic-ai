@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .._run_context import RunContext
 
-__all__ = ('WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH', 'default_sleep_records_timer', 'replay_patched')
+__all__ = (
+    'GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH',
+    'WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH',
+    'default_sleep_records_timer',
+    'replay_patched',
+)
 
 WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH = 'pydantic_ai:wrapper_relays_lowered_instructions'
 """Patch ID marking durable histories in which a wrapper states the lowered capabilities inside what it wraps.
@@ -22,6 +27,15 @@ out those of the lowered capabilities it wraps, such as a lowered container's ch
 wrapper over a deferred container, stated none of them, even once loaded. Resolving those blocks runs
 their toolsets' `get_instructions`, such as an MCP server's, in durable units a history recorded before doesn't have,
 so a run recorded before replays without them: see `replay_patched`. Asked only when a wrapper would relay them.
+"""
+
+
+GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH = 'pydantic_ai:gate_catalog_tools_not_withdrawn'
+"""Patch ID marking durable histories in which a gated catalog tool history records as withdrawn runs when called.
+
+A history recorded before ran no tool unit for such a call: the definition gate's nested manager refused it as
+withdrawn, so its next recorded unit is the following model request's. A run recorded before replays with the
+refusal: see `replay_patched`. Asked at the first step that offers gated tools, before that step's model request.
 """
 
 
