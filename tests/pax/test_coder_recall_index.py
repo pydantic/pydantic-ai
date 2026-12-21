@@ -255,8 +255,8 @@ async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> 
     await off_plugin.on_session_end(SessionEnd(reason='exit'))
 
 
-async def test_compaction_search_history_builds_the_index_while_the_session_runs(tmp_path: Path) -> None:
-    """`search_history` starts the build itself, as it binds only while `coder`'s `conversation_search` is off."""
+async def test_compaction_search_history_leaves_the_full_build_to_coder(tmp_path: Path) -> None:
+    """`search_history` asks the index for its conversation alone, so it starts no build of every conversation."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     index = search_index(steps)
@@ -272,9 +272,10 @@ async def test_compaction_search_history_builds_the_index_while_the_session_runs
         )
         plugin = CompactionPlugin.from_host(host)
         await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+        # Nothing to wait for: a started build would finish here on the empty database and mark the index ready.
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await index.wait()
-        assert index.ready is search_history
+        assert not index.ready
         await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
