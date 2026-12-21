@@ -4057,6 +4057,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._refuses_output_while_pending"
       ]
     },
+    "AbstractCapability._run_start_replay_patches": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._run_start_replay_patches"
+      ]
+    },
     "AbstractCapability._telemetry_internal": {
       "engines": [
         "durable_exec",
