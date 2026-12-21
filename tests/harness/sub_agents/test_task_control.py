@@ -7,8 +7,10 @@ history.
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
@@ -38,6 +40,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import (
+    CAPABILITY_EVENT_TYPES,
     CapabilityEvent,
     FinalResultEvent,
     ModelMessage,
@@ -73,6 +76,7 @@ from pydantic_ai_harness.sub_agents import (
     DynamicAgents,
     DynamicAgentSpec,
     InMemoryTransport,
+    ParentMessageEvent,
     RemoteSubAgent,
     SubAgent,
     SubAgentMessageEvent,
@@ -315,6 +319,75 @@ class TestSubAgentsTaskControl:
         assert 'slow result' in report
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
+
+    async def test_background_reports_from_one_step_arrive_in_call_order(self) -> None:
+        """A task that finishes first still reports after one the model called before it in the same response."""
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        fast = Agent(TestModel(call_tools=[], custom_output_text='fast result'))
+
+        async def after_fast_finishes(messages: list[ModelMessage]) -> ModelResponse:
+            owner = DelegationTasks.current()
+            assert owner is not None
+            while not any(r.agent_name == 'fast' and r.status == 'finished' for r in owner.records.values()):
+                await anyio.lowlevel.checkpoint()
+            gate.opened.set()
+            return text('Waiting for the reports.')
+
+        parent = Agent(
+            scripted(
+                ModelResponse(
+                    parts=[
+                        ToolCallPart('delegate_task', {'agent_name': 'slow', 'task': 'Slow.', 'background': True}),
+                        ToolCallPart('delegate_task', {'agent_name': 'fast', 'task': 'Fast.', 'background': True}),
+                    ]
+                ),
+                after_fast_finishes,
+                text('Done.'),
+            ),
+            capabilities=[controlled(SubAgent(slow, name='slow'), SubAgent(fast, name='fast'))],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        reports = task_texts(result.all_messages())
+        assert [('slow result' in report, 'fast result' in report) for report in reports] == [
+            (True, False),
+            (False, True),
+        ]
+
+    async def test_resuming_a_task_whose_report_is_held_delivers_that_report_first(self) -> None:
+        """A message to a task whose report waits behind an earlier call resumes it without losing that report."""
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        fast = Agent(TestModel(call_tools=[], custom_output_text='fast result'))
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            responses = sum(isinstance(message, ModelResponse) for message in messages)
+            if responses == 0:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('delegate_task', {'agent_name': 'slow', 'task': 'Slow.', 'background': True}),
+                        ToolCallPart('delegate_task', {'agent_name': 'fast', 'task': 'Fast.', 'background': True}),
+                    ]
+                )
+            if responses == 1:
+                owner = DelegationTasks.current()
+                assert owner is not None
+                while not any(r.agent_name == 'fast' and r.status == 'finished' for r in owner.records.values()):
+                    await anyio.lowlevel.checkpoint()
+                return call('message_task', task_id=task_id_in(tool_returns(messages)[1]), message='Again.')
+            gate.opened.set()
+            return text('Done.' if len(task_texts(messages)) == 3 else 'Waiting.')
+
+        parent = Agent(
+            FunctionModel(respond),
+            capabilities=[controlled(SubAgent(slow, name='slow'), SubAgent(fast, name='fast'))],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output == 'Done.'
+        reports = task_texts(result.all_messages())
+        assert sorted('slow result' in report for report in reports) == [False, False, True]
 
     async def test_each_run_gets_its_own_tasks_when_two_runs_are_advanced_from_one_task(self) -> None:
         """Two runs opened with `agent.iter()` in one task and advanced in turn: each step of each run applies the
@@ -3159,6 +3232,44 @@ class TestSubAgentMessages:
         assert both.mailbox == 'agent:a'
         assert deserialize_message(serialize_message(both)) == both
         assert messages[6].mailbox == 'task:t:parent'
+
+    def test_a_message_kind_registered_later_round_trips_and_drops_the_old_adapter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not a VCR test: it checks adapter lifetime in local JSON serialization, with no provider request."""
+        built: list[weakref.ref[TypeAdapter[CapabilityEvent]]] = []
+
+        def build(type_hint: type[CapabilityEvent]) -> TypeAdapter[CapabilityEvent]:
+            adapter = TypeAdapter[CapabilityEvent](type_hint)
+            built.append(weakref.ref(adapter))
+            return adapter
+
+        monkeypatch.setattr('pydantic_ai_harness.sub_agents._transport.TypeAdapter', build)
+
+        @dataclass(kw_only=True)
+        class EarlyMessage(ParentMessageEvent, name='early_message_test'):
+            note: str
+
+        early = EarlyMessage(task_id='t', agent_name='a', note='e')
+        kinds = [early.kind]
+        try:
+            assert deserialize_message(serialize_message(early)) == early
+
+            @dataclass(kw_only=True)
+            class LateMessage(ParentMessageEvent, name='late_message_test'):
+                note: str
+
+            late = LateMessage(task_id='t', agent_name='a', note='n')
+            kinds.append(late.kind)
+            # An adapter built before the class registered would decode it as an unknown event and refuse it.
+            assert deserialize_message(serialize_message(late)) == late
+            assert deserialize_message(serialize_message(early)) == early
+            gc.collect()
+            # One adapter per registry version, and only the newest is kept.
+            assert [ref() is None for ref in built] == [True, False]
+        finally:
+            for kind in kinds:
+                CAPABILITY_EVENT_TYPES.pop(kind, None)
 
     def test_deserialize_message_rejects_other_events(self) -> None:
         event = TaskBackgroundedEvent(task_id='t', agent_name='a', reason='auto')

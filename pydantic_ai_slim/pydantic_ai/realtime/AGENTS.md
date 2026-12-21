@@ -103,6 +103,11 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
   `ToolFailed` send their own text, as in a standard run.
 - No result is sent for a call the provider cancelled. When a usage limit stops a running call, or neither its result
   nor the generic failure can be sent, the session calls the connection's `_tool_call_unanswered` so it stops waiting.
+- A tool that returned keeps its return in history when its result can't reach the provider (a `RealtimeError` from a
+  dropped link, or a `UsageLimitExceeded`, raised by the queued-message drain, the instruction refresh or the send): its
+  `FunctionToolResultEvent` is emitted, no generic failure is sent in its place, the connection is told the call is
+  unanswered, and the error is raised to the application (#17515). A reveal the session refuses, and content a
+  connection refuses on a live link, still fail the call.
 - `ToolCallsAbandoned` (the model moved on, the tool keeps running) and `ToolCallCancelled` (the tool is stopped)
   are different events (#10793).
 - Changed instructions and revealed tools go out ahead of the result that asks for the next response.

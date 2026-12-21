@@ -194,7 +194,7 @@ from pydantic_ai_pax.ui.menus.theme_picker import theme_command
 from pydantic_ai_pax.ui.menus.update_menu import update_menu
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.interrupts import STILL_INTERRUPTING, Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
 from pydantic_ai_pax.ui.prompt.prompt_queue import (
@@ -477,12 +477,14 @@ def create_shell(
         conversations=conversations,
         summary=summary,
         workspace=workspace,
+        search_index=process.search_index,
     )
     session.agent_folder = agent_folder
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
+    session.interrupt_note = settings.interrupt_note
     models = ModelResolver(
         console=console,
         store=store,
@@ -1562,6 +1564,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.session.on_unread_steering = self._report_unread_steering
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
+        self.session.on_cancel_stage = self.interrupts.set_stage
+        self.interrupts.on_change = self._interrupt_changed
         self.refresh_cost()
         plan_database = (
             self.process.store.path.with_name(PLAN_DATABASE) if self.session.conversations is not None else None
@@ -1672,11 +1676,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             usage_limits=self.session.usage_limits,
             conversations=self.session.conversations,
             workspace=Path(self.session.workspace),
+            search_index=self.process.search_index,
         )
         child.model = model or self.session.model
         child.model_chosen = model is not None or self.session.model_chosen
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
+        child.interrupt_note = self.session.interrupt_note
         child.trust = self.session.trust
         child.resolve_trust = self.session.resolve_trust
         child.folder_trust = self.session.folder_trust
@@ -2688,19 +2694,52 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             if editor is not None and self.editor is editor:
                 editor.clear_escape_guard()
 
+    @asynccontextmanager
+    async def _cleanup_when_stopped(
+        self, previous_tasks: set[tuple[str, int]], cleaned: list[bool]
+    ) -> AsyncGenerator[None]:
+        """Clean up a turn the user stopped inside its run, so the rule, status and a repeat Esc say it is stopping.
+
+        Appends to `cleaned` once done; a run cancelled before it began is cleaned up by the caller.
+        """
+        try:
+            yield
+        except get_cancelled_exc_class():
+            if self.interrupts.stopped_by_user:
+                with CancelScope(shield=True):
+                    await self._cleanup_interrupted_turn(previous_tasks)
+                cleaned.append(True)
+            raise
+
     async def _cleanup_interrupted_turn(self, previous_tasks: set[tuple[str, int]]) -> None:
         if self._unsaved_prompts:
+            self.interrupts.set_stage('saving turn')
             await self.session.save_cancelled_prompts(self._unsaved_prompts)
             self._unsaved_prompts.clear()
         # An interrupt is the final answer to a waiting approval or question; closing the session is not.
         await self.session.settle_pending_checkpoint()
-        for record in self.tasks.records():
-            if (
-                (record.id, record.generation) not in previous_tasks
-                and not record.background
-                and record.outcome == 'cancelled'
-            ):
-                await self.tasks.owner.cancel(record.id)
+        stopping = [
+            record.id
+            for record in self.tasks.records()
+            if (record.id, record.generation) not in previous_tasks
+            and not record.background
+            and record.outcome == 'cancelled'
+        ]
+        if stopping:
+            self.interrupts.set_stage('stopping tasks')
+        for task_id in stopping:
+            await self.tasks.owner.cancel(task_id)
+
+    def _interrupt_changed(self) -> None:
+        if self.interrupts.interrupting:
+            self.status.set_interrupting(self.interrupts.stage)
+        elif self.status.interrupting is not None:
+            self.status.set_interrupting(None)
+        self.live_session.changed()
+        if self.editor is not None:
+            if not self.interrupts.interrupting and self.editor.notice.startswith(STILL_INTERRUPTING):
+                self.editor.notice = ''
+            self.editor.paint()
 
     async def _turn(
         self,
@@ -2719,14 +2758,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         ended: TurnEnd | None = None
         self._unsaved_prompts = [(text, images)] if text is not None else []
 
+        previous_tasks = {(record.id, record.generation) for record in self.tasks.records()}
+        cleaned: list[bool] = []
+
         async def run_turn() -> None:
             nonlocal ended
-            ended = await self.run_turn(start, images=images, batch=batch, automated=automated)
+            async with self._cleanup_when_stopped(previous_tasks, cleaned):
+                ended = await self.run_turn(start, images=images, batch=batch, automated=automated)
 
-        previous_tasks = {(record.id, record.generation) for record in self.tasks.records()}
         started = time.monotonic()
         completed = await self._run_interruptible_turn(run_turn, batch=batch)
-        if not completed:
+        if not completed and not cleaned:  # pragma: lax no cover -- a cancel before the run took its first step
             await self._cleanup_interrupted_turn(previous_tasks)
         self._unsaved_prompts.clear()
         self.sessions.namer.submit(self.session.summary.id, client=self.sessions.naming)
@@ -2743,10 +2785,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 style=theme.color(theme.MUTED),
             )
             self.console.print()
-        await self.interrupts.run(self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')))
+        await self.interrupts.run(
+            self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')),
+            visible=False,
+        )
         self._run_ended = False
         self._finish_interrupted(completed=completed)
         return self.interrupts.exit_requested
+
+    def _clear_delivered_wakes(self) -> None:
+        """Clear a wake-up requested after this turn started but before its run took the pending input.
+
+        Called when the run starts: its capabilities have taken what was pending for its first request, so a
+        wake requested before then would start an automated turn with nothing to send. A wake requested after
+        it, even before the first response, still starts its own turn.
+        """
+        self._wake_requested = False
+        self._peer_wake_requested = False
 
     def _finish_interrupted(self, *, completed: bool) -> None:
         interrupted = not completed and not self.interrupts.exit_requested
@@ -3028,6 +3083,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             spinner=self.spinners.active,
                             steering=(steering_send, steering_receive),
                             run_ended=self._end_run,
+                            run_started=self._clear_delivered_wakes,
                             tasks=self.tasks if self.session.delegations is not None else None,
                         )
                     finally:
@@ -3232,11 +3288,13 @@ async def _run_prompt(
     spinner: Callable[[], Spinner],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     run_ended: Callable[[], None],
+    run_started: Callable[[], None],
     images: Sequence[BinaryContent] = (),
     extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
     turn_text: str | None = None,
 ) -> TurnEnd:
+    """Run one interactive prompt; `run_started` is called when its run starts, before its first request."""
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
         console, settings=settings, renderers=[*renderers, tasks.row if tasks is not None else question_row]
@@ -3265,6 +3323,7 @@ async def _run_prompt(
         tasks.render_sink = render_task_output
 
     session.on_stream_event = _run_events(observe, tasks)
+    session.on_run_start = run_started
     # A session the terminal does not show yet prints nowhere: no footer of its own may draw over the editor later.
     status_line = StatusLine(console, status, enabled=screen.editor is None and console.is_terminal, spinner=spinner)
 
@@ -3318,8 +3377,11 @@ async def _run_prompt(
             return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
         finally:
             session.on_stream_event = None
+            session.on_run_start = None
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None
-            status.activity = 'ready'
+            # A cancelled turn is still stopping here: the interrupt resets `activity` once it has.
+            if status.interrupting is None:
+                status.activity = 'ready'
             await renderer.finish()
