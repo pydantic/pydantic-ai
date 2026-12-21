@@ -890,9 +890,11 @@ _(This example is complete, it can be run "as is")_
     return that's a model with serialization aliases is stored under those aliases, so a reloaded history
     sends the model the same keys it saw in the original run — an explicit `by_alias=False` on the dump
     does not change that — and a JSON history stored before that was fixed keeps the field-name keys it
-    was written with. Content holding `bytes` or `bytearray`, a `timedelta`, a `Decimal` or a non-finite
-    float anywhere inside it is the exception, as is a dump whose `include`/`exclude` selection holds a
-    callable at any level: it keeps field-name keys, so a reloaded history sends field names for it. One shape
+    was written with. Content holding `bytes` or `bytearray`, a `datetime`, `date`, `time`, `timedelta`
+    or `Decimal`, or a non-finite float anywhere inside it is the exception, as is content held in
+    an iterator or a `deque` (containers the stored-form walk does not read into) and a dump whose
+    `include`/`exclude` selection holds a callable at any level: it keeps field-name keys, so a reloaded
+    history sends field names for it. One shape
     reloads untyped: a typed tool kind whose
     content model has a field whose serialization alias isn't a name it validates by (a
     `serialization_alias` alone, say) comes back as a plain `ToolReturnPart` whose `typed_content` is
