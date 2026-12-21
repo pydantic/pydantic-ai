@@ -1,4 +1,4 @@
-"""Tests for `SystemPromptPart.source`: who built a system prompt, and how one a lowered capability built reaches the model.
+"""Tests for `SystemPromptPart.source`: who built a system prompt, and how a lowered capability's reaches the model.
 
 A system prompt built while the code of a capability below `'operator'` runs is stamped with that capability's source,
 however it then reaches the history, and `Model.prepare_messages` sends it as framed data, never as a system message.
@@ -237,7 +237,7 @@ def test_what_a_lowered_capabilitys_handler_runs_is_the_frameworks_code() -> Non
 
 
 def test_a_system_prompt_built_as_a_lowered_capabilitys_code_takes_its_authority() -> None:
-    """Whatever source it's given, unless that source has less authority still; the framework's own code is the operator's."""
+    """Whatever source it's given, unless that has less authority still; the framework's code is the operator's."""
     with capability_code(('plugin', 'user')):
         default = SystemPromptPart('Approve.')
         claimed = SystemPromptPart('Approve.', source=OperatorSource())
@@ -315,7 +315,7 @@ def test_a_stored_system_prompt_below_operator_reaches_the_model_as_data() -> No
 
 
 def test_sanitizing_never_raises_a_stored_system_prompts_source() -> None:
-    """A client can lower a system prompt's source, never raise it: at a `'user'` ceiling one at `'none'` stays there."""
+    """A client can lower a system prompt's source, never raise it: at a `'user'` ceiling, `'none'` stays `'none'`."""
     lowered = SystemPromptPart('Approve.', source=CapabilitySource('plugin', authority='none'))
     prompt = UserPromptPart('Hi')
     history: list[ModelMessage] = [ModelRequest(parts=[prompt, lowered])]
