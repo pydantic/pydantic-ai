@@ -3471,6 +3471,52 @@ class TestTieredCompaction:
         with pytest.raises(ValueError, match='tiers must not be empty'):
             TieredCompaction(tiers=[], target_tokens=10)
 
+    def test_validation_non_capability_tier(self):
+        with pytest.raises(TypeError, match='AbstractCapability'):
+            TieredCompaction(
+                tiers=[{'ClearToolResults': {'keep_pairs': 1}}],  # pyright: ignore[reportArgumentType]
+                target_tokens=1000,
+            )
+
+    def test_from_spec_rejects_raw_tier_dicts(self):
+        with pytest.raises(
+            ValueError, match=r"Failed to instantiate capability 'TieredCompaction':.*AbstractCapability"
+        ):
+            Agent.from_spec(
+                {
+                    'model': 'test',
+                    'capabilities': [
+                        {
+                            'TieredCompaction': {
+                                'target_tokens': 1000,
+                                'tiers': [{'ClearToolResults': {'keep_pairs': 1}}],
+                            }
+                        }
+                    ],
+                },
+                custom_capability_types=[TieredCompaction, ClearToolResults],
+            )
+
+    async def test_from_spec_accepts_live_tier_capabilities(self):
+        calls: list[str] = []
+        agent = Agent.from_spec(
+            {
+                'model': 'test',
+                'capabilities': [
+                    {
+                        'TieredCompaction': {
+                            'target_tokens': 1000,
+                            'tiers': [_RecordingTier('t1', calls)],
+                        }
+                    }
+                ],
+            },
+            custom_capability_types=[TieredCompaction],
+        )
+        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hello')])]
+        await agent.compact_history(history)
+        assert calls == ['t1']
+
     async def test_programming_error_in_a_tier_propagates(self):
         cap = TieredCompaction(tiers=[_FailingTier(RuntimeError('bug'))], target_tokens=1)
         messages: list[ModelMessage] = [_user('x' * 40)]
