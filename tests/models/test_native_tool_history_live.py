@@ -16,6 +16,7 @@ Test for https://github.com/pydantic/pydantic-ai/issues/14793
 
 from __future__ import annotations as _annotations
 
+import hashlib
 from dataclasses import replace
 from typing import Any
 
@@ -34,7 +35,7 @@ from pydantic_ai.agent import AgentRunResult
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models import Model
-from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool, WebSearchTool
 
 from .._inline_snapshot import snapshot
 from ..conftest import RequestCapture, try_import
@@ -77,10 +78,10 @@ CONTINUE_PROMPT = (
 
 
 async def searched_history(
-    model: Model, web_search: WebSearchTool, prompt: str = SEARCH_PROMPT, **kwargs: Any
+    model: Model, native_tool: AbstractNativeTool, prompt: str = SEARCH_PROMPT, **kwargs: Any
 ) -> list[ModelMessage]:
-    """A web search on `model`, stored and loaded again, as the history a later run on another model continues."""
-    result = await Agent(model, capabilities=[NativeTool(web_search)], **kwargs).run(prompt)
+    """A run of `native_tool` on `model`, stored and loaded again, as the history a later run on another model takes."""
+    result = await Agent(model, capabilities=[NativeTool(native_tool)], **kwargs).run(prompt)
     history = result.all_messages()
     return ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
 
@@ -144,12 +145,24 @@ def converse_conversation_and_tools(body: dict[str, Any]) -> dict[str, Any]:
     return {key: body[key] for key in keys if key in body}
 
 
-async def continued(model: Model, history: list[ModelMessage]) -> AgentRunResult[str]:
-    """`history` continued on `model`, without tools, checked for a found URL and no call to the history tool."""
-    urls = found_urls(history)
-    assert urls
-    result = await Agent(model).run(CONTINUE_PROMPT, message_history=history)
-    assert any(url in result.output for url in urls), result.output
+async def continued(
+    model: Model,
+    history: list[ModelMessage],
+    *,
+    native_tool: AbstractNativeTool | None = None,
+    prompt: str = CONTINUE_PROMPT,
+    found: list[str] | None = None,
+) -> AgentRunResult[str]:
+    """`history` continued on `model`, checked for something only the history's results had and no function tool call.
+
+    The model gets no function tools, and `native_tool` if given. `found` is what the answer has one of: by default,
+    the URLs of the history's web search results.
+    """
+    found = found_urls(history) if found is None else found
+    assert found
+    capabilities = [NativeTool(native_tool)] if native_tool else []
+    result = await Agent(model, capabilities=capabilities).run(prompt, message_history=history)
+    assert any(item in result.output for item in found), result.output
     assert tool_calls(result.new_messages()) == []
     return result
 
@@ -772,3 +785,60 @@ async def test_openai_web_search_continued_on_nova_on_bedrock_without_tools(
         }
     )
     assert result.output == snapshot('https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja')
+
+
+@needs_openai
+@needs_anthropic
+async def test_openai_web_search_continued_on_claude_with_its_own_web_search(
+    allow_model_requests: None, openai_api_key: str, anthropic_api_key: str, request_capture: RequestCapture
+):
+    """A request with only Claude's own web search enabled sends OpenAI's search under the prefixed name, with no stub.
+
+    The history's `web_search` call takes the name of the native tool the request enables, so it goes as
+    `openai_web_search`, a name the request doesn't declare, which the Messages API has to take as it is.
+    """
+    history = await gpt_searched(openai_api_key, request_capture)
+
+    result = await continued(claude(anthropic_api_key, request_capture), history, native_tool=WebSearchTool())
+
+    sent = request_capture.body('/v1/messages')
+    assert {key: sent.get(key) for key in ('system', 'messages', 'tools', 'tool_choice')} == snapshot()
+    assert result.output == snapshot()
+
+
+CODE_PROMPT = (
+    "Use code execution once to print the SHA-256 hex digest of the string 'pydantic-ai-14793'. Then reply DONE."
+)
+CODE_CONTINUE_PROMPT = (
+    'Without running code, give the first 16 characters of the digest the earlier code printed, and nothing else.'
+)
+CODE_DIGEST = hashlib.sha256(b'pydantic-ai-14793').hexdigest()
+
+
+@needs_openai
+@needs_bedrock
+async def test_openai_code_execution_continued_on_nova_with_its_own_code_interpreter(
+    allow_model_requests: None, openai_api_key: str, bedrock_provider: BedrockProvider, request_capture: RequestCapture
+):
+    """A request with only Nova's own code interpreter enabled sends OpenAI's code execution under the prefixed name.
+
+    Bedrock's only native tool is Nova's code interpreter, so this is the Converse case of a request that enables native
+    tools and declares no function tools: the history's `code_execution` call goes as `openai_code_execution`, which
+    the request's `toolConfig` doesn't declare, and no stub is added.
+    """
+    # Without `openai_include_code_execution_outputs`, the history keeps the code but not what it printed.
+    history = await searched_history(
+        gpt(openai_api_key, request_capture),
+        CodeExecutionTool(),
+        CODE_PROMPT,
+        model_settings=OpenAIResponsesModelSettings(openai_include_code_execution_outputs=True),
+    )
+    model = BedrockConverseModel('global.amazon.nova-2-lite-v1:0', provider=bedrock_provider)
+
+    with capture_bedrock_request_bodies(model) as bodies:
+        result = await continued(
+            model, history, native_tool=CodeExecutionTool(), prompt=CODE_CONTINUE_PROMPT, found=[CODE_DIGEST[:16]]
+        )
+
+    assert converse_conversation_and_tools(bodies[0]) == snapshot()
+    assert result.output == snapshot()
