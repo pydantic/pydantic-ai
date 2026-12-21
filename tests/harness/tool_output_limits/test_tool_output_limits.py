@@ -2208,7 +2208,10 @@ class TestAgentIntegration:
 
 
 class TestActionTypeAdapter:
-    """Exported band and action dataclasses resolve under standalone `TypeAdapter` validation."""
+    """Exported band and action dataclasses resolve under standalone `TypeAdapter` validation.
+
+    Not a VCR test: standalone `TypeAdapter` construction makes no provider request to record.
+    """
 
     def test_validate_actions_and_band(self) -> None:
         assert TypeAdapter(Passthrough).validate_python({}) == Passthrough()
