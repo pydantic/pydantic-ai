@@ -525,6 +525,8 @@ A run that ends with [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequ
 
 That matters because the requests can't be rebuilt from the messages. The history shows which calls are unanswered, but not which need approval and which an external result, or the metadata a tool attached when it deferred. Store the conversation, and those travel with it:
 
+A window loaded with [`limit=`][pydantic_ai.conversation_store.ConversationStore.load] can leave out the response that made the paused calls while still carrying `deferred_tool_requests`; a new prompt on such a window is rejected the same way. Load the full conversation and pass `deferred_tool_results` to resume it.
+
 ```python {title="pausing_a_conversation.py"}
 from pydantic_ai import (
     Agent,

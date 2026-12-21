@@ -2149,7 +2149,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 ctx_messages.used = True
 
         given = ctx.state.message_history
-        cleaned, answered_at_pause = self._history_to_run(given)
+        cleaned, answered_at_pause = self._history_to_run(given, ctx.state.conversation_deferred_tool_requests)
         ctx.state.conversation_merged_tail = _merged_stored_tail(given, cleaned, ctx.state.conversation_unsaved)
         # Replace the `capture_run_messages` list with the message history
         messages[:] = cleaned
@@ -2277,20 +2277,30 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         )
 
     def _history_to_run(
-        self, stored: list[_messages.ModelMessage]
+        self,
+        stored: list[_messages.ModelMessage],
+        conversation_deferred_tool_requests: DeferredToolRequests | None,
     ) -> tuple[list[_messages.ModelMessage], tuple[_ToolCallKey, ...] | None]:
         """The cleaned history to run on, and the calls answered at the deferred pause it ends on, if it ends on one.
 
         A run given `deferred_tool_results` answers the pause instead, so it gets `None`. A new prompt raises:
         answering it would record a response after the paused calls, so their results could never be given. It
-        raises before anything is recorded, as for a history that ends on the paused response.
+        raises before anything is recorded, as for a history that ends on the paused response. So does a new
+        prompt on a conversation that still records waiting calls: a loaded window of it can leave out the
+        paused response, so the visible history alone may show nothing waiting.
         """
         messages = _clean_message_history(stored)
         if self.deferred_tool_results is not None:
             return messages, None
         answered = _answered_at_pause(messages)
-        if answered is not None and self.user_prompt is not None:
+        if self.user_prompt is not None and answered is not None:
             raise _new_prompt_on_unprocessed_calls_error()
+        if self.user_prompt is not None and answered is None and conversation_deferred_tool_requests is not None:
+            raise exceptions.UserError(
+                'Cannot provide a new user prompt when the conversation still has pending deferred tool calls. '
+                'Load the full conversation and pass `deferred_tool_results` to resume it, so the pending calls '
+                'are answered instead of dropped: a window that omits the paused response cannot answer them.'
+            )
         return messages, answered
 
     async def _adopt_resumed_response(
