@@ -157,6 +157,9 @@ async def test_a_summary_whose_kept_tail_is_the_whole_history_falls_back(thresho
     [request] = sent
     if compacts:
         assert messages[0] not in request
+        # The window moves its cut back across the tool return to keep the call it answers.
+        assert messages[3] in request
+        assert messages[4] in request
         assert messages[-1] in request
         assert len(result.compactions) == 1
     else:
