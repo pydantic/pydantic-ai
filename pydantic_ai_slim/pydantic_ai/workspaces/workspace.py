@@ -755,11 +755,9 @@ class Workspace(WorkspaceBackend):
                 'Pass an absolute path.'
             )
         root = await self.working_dir()
-        # Naming the roots at `'operator'` in an outermost layer puts them in the workspace without raising any level.
-        extra: list[AuthorityLayer] = (
-            [('operator', dict.fromkeys(configured_roots, 'operator'))] if configured_roots else []
-        )
-        layers = await self._resolved_authority_layers(root, extra)
+        layers = await self._resolved_authority_layers(root)
+        if configured_roots:
+            layers.append(('operator', await self._configured_roots_layer(configured_roots, root, layers)))
         written = await self.resolve(path)
         target = await self.realpath(written)
         return await self._authority_at(written, target, root, layers)
@@ -826,11 +824,28 @@ class Workspace(WorkspaceBackend):
             )
         return LoadedText(text=await self.read_text(path, encoding=encoding), source=source)
 
-    async def _resolved_authority_layers(self, root: str, extra: Sequence[AuthorityLayer] = ()) -> list[AuthorityLayer]:
+    async def _resolved_authority_layers(self, root: str) -> list[AuthorityLayer]:
         layers: list[AuthorityLayer] = []
-        for level, path_authority in [*self._authority_layers(), *extra]:
+        for level, path_authority in self._authority_layers():
             layers.append((level, await self._resolve_path_authority(path_authority, level, root)))
         return layers
+
+    async def _configured_roots_layer(
+        self, configured_roots: Sequence[str], root: str, layers: Sequence[AuthorityLayer]
+    ) -> dict[str, Authority]:
+        """An outermost layer that puts each configured root in the workspace, where it's written and where it leads.
+
+        Each gets the level `layers` give where it's written, so naming a root never raises a level: a root that is a
+        link inside a lowered path doesn't lift its target to `'operator'`, also when the target is read by its own path.
+        """
+        entries: list[tuple[str, Authority]] = []
+        for configured_root in configured_roots:
+            written = await self.resolve(configured_root, base=root)
+            level = lowest_authority(layer_authority(written, layer, sep=self.paths.sep) for layer in layers)
+            entries.append((written, level))
+            if (target := await self.realpath(written)) != written:
+                entries.append((target, level))
+        return merge_path_authority(entries)
 
     async def _authority_at(self, written: str, target: str, root: str, layers: list[AuthorityLayer]) -> Authority:
         """The level of a path resolved to `written`, which leads to `target`; see `authority_of`."""
