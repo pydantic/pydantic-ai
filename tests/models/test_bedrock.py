@@ -6832,6 +6832,7 @@ async def test_bedrock_ergo_cache_unified_setting(
     assert [block for block in sent['system'] if 'cachePoint' in block] == [{'cachePoint': {'type': 'default'}}]
     assert sent['toolConfig']['tools']
     assert all('cachePoint' not in tool for tool in sent['toolConfig']['tools'])
+    assert all('cachePoint' not in block for message in sent['messages'] for block in message['content'])
 
 
 async def test_bedrock_ergo_cache_messages_and_markers_stay_inert(

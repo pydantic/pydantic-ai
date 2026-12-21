@@ -115,7 +115,7 @@ See [Anthropic prompt caching](../models/anthropic.md#prompt-caching) for detail
 
 ### Bedrock
 
-The Bedrock Converse API caches explicitly on Claude, Nova and Ergo models, at a 5-minute default TTL, with a 1-hour TTL on the Claude models AWS grants it to. Nova doesn't cache tool definitions. Ergo caches instructions only, without an explicit `ttl` from the unified `cache` setting. Content below the model's minimum token threshold isn't cached, and a request carries at most four cache points.
+The Bedrock Converse API caches explicitly on Claude and Nova models, at a 5-minute default TTL, with a 1-hour TTL on the Claude models AWS grants it to. Nova doesn't cache tool definitions. Ergo caches instructions only, at its 30-minute provider default and without an explicit `ttl` from the unified `cache` setting. Content below the model's minimum token threshold isn't cached, and a request carries at most four cache points.
 
 [`bedrock_cache_instructions`][pydantic_ai.models.bedrock.BedrockModelSettings.bedrock_cache_instructions], [`bedrock_cache_tool_definitions`][pydantic_ai.models.bedrock.BedrockModelSettings.bedrock_cache_tool_definitions] and [`bedrock_cache_messages`][pydantic_ai.models.bedrock.BedrockModelSettings.bedrock_cache_messages] place cache points, and a [`CachePoint`][pydantic_ai.messages.CachePoint] marks one explicitly. A cache point only finds the previous request's cache entry within about 20 content blocks, so after a turn that adds more than that, `bedrock_cache_messages` also marks the end of the previous request.
 
