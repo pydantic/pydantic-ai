@@ -72,6 +72,7 @@ def _restrictive_models() -> Iterator[tuple[str, Model]]:
 
 @pytest.mark.parametrize('family,model', list(_restrictive_models()))
 def test_invalid_tool_name_raises_naming_tool_and_toolset(family: str, model: Model) -> None:
+    """A unit test, not a VCR one: the guard raises before any request is sent, so no exchange exists to record."""
     params = ModelRequestParameters(
         function_tools=[ToolDefinition(name='github.com (work)_admin.tools.list', toolset_id='my-server')]
     )
@@ -89,6 +90,7 @@ def test_invalid_tool_name_raises_naming_tool_and_toolset(family: str, model: Mo
 
 @pytest.mark.parametrize('family,model', list(_restrictive_models()))
 def test_invalid_tool_name_raises_without_toolset_id(family: str, model: Model) -> None:
+    """A unit test, not a VCR one: the guard raises before any request is sent, so no exchange exists to record."""
     params = ModelRequestParameters(function_tools=[ToolDefinition(name=DOTTED)])
 
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
@@ -101,6 +103,7 @@ def test_invalid_tool_name_raises_without_toolset_id(family: str, model: Model) 
 
 @pytest.mark.parametrize('family,model', list(_restrictive_models()))
 def test_valid_tool_name_passes(family: str, model: Model) -> None:
+    """A unit test, not a VCR one: it only prepares the request, so no exchange exists to record."""
     params = ModelRequestParameters(function_tools=[ToolDefinition(name='admin_tools-list_1')])
 
     _, prepared = model.prepare_request(None, params)
@@ -108,12 +111,14 @@ def test_valid_tool_name_passes(family: str, model: Model) -> None:
 
 
 def test_openai_provider_profile_restricts() -> None:
+    """A unit test, not a VCR one: it pins the resolved profile, which a recording can't distinguish from the shared defaults."""
     profile = OpenAIProvider.model_profile('gpt-5-mini')
     assert profile is not None
     assert profile.get('restricts_tool_name_characters') is True
 
 
 def test_bedrock_provider_profile_restricts_for_every_family() -> None:
+    """A unit test, not a VCR one: it pins the resolved profile, which a recording can't distinguish from the shared defaults."""
     # `ai21.…` is outside the provider table: the Converse `ToolName` limit covers it anyway.
     for model_name in ('us.amazon.nova-lite-v1:0', 'us.anthropic.claude-haiku-4-5-20251001-v1:0', 'ai21.jamba-v1:0'):
         profile = BedrockProvider.model_profile(model_name)
@@ -122,6 +127,7 @@ def test_bedrock_provider_profile_restricts_for_every_family() -> None:
 
 
 def test_anthropic_profile_restricts_only_for_plain_client() -> None:
+    """A unit test, not a VCR one: it pins the resolved profile, which a recording can't distinguish from the shared defaults."""
     plain = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(api_key='sk-test'))
     assert plain.profile.get('restricts_tool_name_characters') is True
 
@@ -133,6 +139,7 @@ def test_anthropic_profile_restricts_only_for_plain_client() -> None:
 
 
 def test_anthropic_profile_opt_in_raises() -> None:
+    """A unit test, not a VCR one: the guard raises before any request is sent, so no exchange exists to record."""
     model = AnthropicModel(
         'claude-haiku-4-5',
         provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')),
@@ -143,7 +150,10 @@ def test_anthropic_profile_opt_in_raises() -> None:
 
 
 def test_anthropic_provider_profile_wins_over_client_default() -> None:
-    """A provider profile that already sets the flag wins over the plain-client default."""
+    """A provider profile that already sets the flag wins over the plain-client default.
+
+    A unit test, not a VCR one: it pins the resolved profile, which a recording can't distinguish from the shared defaults.
+    """
 
     class KeepsToolNamesProvider(AnthropicProvider):
         @staticmethod
@@ -155,6 +165,7 @@ def test_anthropic_provider_profile_wins_over_client_default() -> None:
 
 
 def test_google_dotted_name_still_maps_unchanged() -> None:
+    """A unit test, not a VCR one: it checks what `prepare_request` and the Google mapper pass through, without sending a request."""
     model = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test'))
     assert model.profile.get('restricts_tool_name_characters', False) is False
 
@@ -164,11 +175,13 @@ def test_google_dotted_name_still_maps_unchanged() -> None:
 
 
 def test_gateway_doubleword_route_unaffected() -> None:
+    """A unit test, not a VCR one: it pins the resolved profile, which a recording can't distinguish from the shared defaults."""
     # Doubleword is a third-party upstream the live evidence does not cover, so OpenAI's flag does not carry over.
     assert doubleword_model_profile('deepseek-ai/DeepSeek-V4.1-Flash').get('restricts_tool_name_characters') is False
 
 
 def test_openai_compatible_provider_unaffected() -> None:
+    """A unit test, not a VCR one: it only prepares the request, so no exchange exists to record."""
     model = OpenAIChatModel(
         'some-model',
         provider=OpenAICompatibleProvider('test-gateway', base_url='https://example.com/v1', api_key='x'),
