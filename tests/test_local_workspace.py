@@ -12,7 +12,8 @@ import signal
 import stat
 import threading
 from asyncio import base_subprocess
-from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ import anyio.abc
 import pytest
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._utils import abandon_threads_on_cancel
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.workspaces import (
@@ -758,6 +760,91 @@ async def test_parallel_access_to_one_file_waits_for_an_in_progress_write(
     else:
         assert read == [b'first']
     assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize('first_outcome', ['writes', 'fails'])
+@pytest.mark.parametrize('second', ['write', 'read'])
+@pytest.mark.parametrize('abandoned_by', ['timeout', 'executor'])
+async def test_a_file_stays_locked_until_an_abandoned_write_thread_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abandoned_by: str, second: str, first_outcome: str
+):
+    """A cancelled write returns at once, but its thread runs on: the next call on the file waits for that thread."""
+    target = tmp_path / 'file.txt'
+    target.write_bytes(b'old')
+    backend = LocalWorkspaceBackend(tmp_path)
+    entered: list[bytes] = []
+    first_entered = threading.Event()
+    release = threading.Event()
+    real_write_bytes = Path.write_bytes
+
+    def blocking_write_bytes(self: Path, data: bytes) -> int:
+        entered.append(data)
+        if len(entered) == 1:
+            first_entered.set()
+            release.wait(READINESS_WAIT_TIMEOUT)
+            if first_outcome == 'fails':
+                raise OSError('disk full')
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, 'write_bytes', blocking_write_bytes)
+    waiting = anyio.Event()
+    real_wait_for = host_module._wait_for  # pyright: ignore[reportPrivateUsage]
+
+    async def observed_wait_for(event: threading.Event) -> None:
+        waiting.set()
+        await real_wait_for(event)
+
+    monkeypatch.setattr(host_module, '_wait_for', observed_wait_for)
+    read: list[bytes] = []
+
+    async def second_access() -> None:
+        if second == 'write':
+            await backend.write_bytes(str(target), b'second')
+        else:
+            read.append(await backend.read_bytes(str(target)))
+
+    with ExitStack() as stack:
+        if abandoned_by == 'timeout':
+            # What tool and hook timeouts set around the call.
+            stack.enter_context(abandon_threads_on_cancel())
+        else:
+            stack.enter_context(Agent.using_thread_executor(stack.enter_context(ThreadPoolExecutor())))
+        # Unblocks the first write before the pool shuts down, should the test fail before it does.
+        stack.callback(release.set)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(backend.write_bytes, str(target), b'first')
+                await anyio.to_thread.run_sync(first_entered.wait)
+                tg.cancel_scope.cancel()
+            # The cancelled call returned while its thread is still blocked, and the file's lock entry outlives it.
+            assert not release.is_set()
+            [lock] = backend._file_locks.values()  # pyright: ignore[reportPrivateUsage]
+            assert lock.unfinished is not None and not lock.unfinished.is_set()
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(second_access)
+                await waiting.wait()
+                # The second call holds the lock and waits for the first thread, without touching the file.
+                assert entered == [b'first']
+                assert read == []
+                release.set()
+
+    first_content = b'first' if first_outcome == 'writes' else b'old'
+    if second == 'write':
+        assert entered == [b'first', b'second']
+        assert target.read_bytes() == b'second'
+    else:
+        assert read == [first_content]
+    assert backend._file_locks == {}  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_file_operation_abandoned_before_its_thread_starts_never_runs() -> None:
+    """A caller can give up between the thread picking the operation up and running it; the operation is then skipped."""
+    ran: list[bool] = []
+    operation = host_module._FileOperation(lambda: ran.append(True))  # pyright: ignore[reportPrivateUsage]
+    assert not operation.abandon()
+    with pytest.raises(RuntimeError, match='abandoned before it started'):
+        operation()
+    assert ran == []
 
 
 def _tree(root: Path) -> dict[str, str | None]:
