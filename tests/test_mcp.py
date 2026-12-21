@@ -23,7 +23,7 @@ import traceback
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import partial
@@ -31,7 +31,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, Literal, Self, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import httpx
@@ -1727,7 +1727,6 @@ class TestMCPToolsetIntegration:
     ):
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_refused')
 
@@ -1755,7 +1754,6 @@ class TestMCPToolsetIntegration:
         """With warnings as errors, the refused-listen UserWarning chains no server error text to it."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_refused_chaining')
 
@@ -1781,9 +1779,6 @@ class TestMCPToolsetIntegration:
         """A listen request the server never answers times out and falls back to caching as today."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
-
-        from pydantic_ai import mcp as mcp_module
 
         server: FastMCP[None] = FastMCP('listen_unanswered')
 
@@ -1811,7 +1806,6 @@ class TestMCPToolsetIntegration:
         """A successful `listen()` starts a background watcher that disables caching when the stream ends."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_ok')
 
@@ -1861,7 +1855,6 @@ class TestMCPToolsetIntegration:
         """A listen ack that declines the requested tools notification leaves tools uncached for the session."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_partial')
 
@@ -1899,7 +1892,6 @@ class TestMCPToolsetIntegration:
         """A legacy (handshake-era) session never opens `subscriptions/listen` and never warns about it."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from unittest.mock import Mock
 
         server: FastMCP[None] = FastMCP('listen_legacy')
 
@@ -1919,7 +1911,6 @@ class TestMCPToolsetIntegration:
         """A pre-built `fastmcp.Client` gets no listen stream: its events would not reach the toolset's caches."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from unittest.mock import Mock
 
         server: FastMCP[None] = FastMCP('listen_prebuilt')
 
@@ -1941,7 +1932,6 @@ class TestMCPToolsetIntegration:
         """A listen stream that raises ends the watcher with a type-only warning and stops caching that list."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_watcher_raises')
 
@@ -1984,7 +1974,6 @@ class TestMCPToolsetIntegration:
         """An ack honoring only tools leaves resources and prompts uncached for the session."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_narrow')
 
@@ -2017,7 +2006,6 @@ class TestMCPToolsetIntegration:
         """When the listen stream ends, cached prompts are dropped and prompts stop being cached."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_prompts_end')
 
@@ -2103,7 +2091,6 @@ class TestMCPToolsetIntegration:
         """A tools= toolset reconnects after its exit warning is raised as an error."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_exit_kept')
 
@@ -2148,7 +2135,6 @@ class TestMCPToolsetIntegration:
         """A plain toolset drops its cached resources when the exit listener warning is raised as an error."""
         if not MCP_SDK_V2:
             pytest.skip('`subscriptions/listen` needs MCP SDK v2')
-        from contextlib import asynccontextmanager
 
         server: FastMCP[None] = FastMCP('listen_exit_plain')
 
