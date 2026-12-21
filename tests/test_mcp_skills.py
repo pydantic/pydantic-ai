@@ -432,35 +432,23 @@ async def test_skill_md_against_its_listing(
     assert skill_instructions(result.all_messages()) == [expected]
 
 
-async def test_dynamic_and_misnamed_skills_are_left_out(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
-    """A skill whose files are "dynamic" has no digests to check them against, so it isn't in the catalog.
+def with_listing(capability: MCP, extra: Callable[[list[Skill]], list[Skill]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the server's listing the one `extra` returns from what it lists.
 
-    Neither is one whose URI breaks the spec's naming, which would make a capability id core refuses, like one with a
-    `:`, or one whose last part isn't the skill's name.
-
-    A unit-level patch: a FastMCP server leaves these out of its listing itself, so only other servers send them.
+    A unit-level patch: a FastMCP server lists its skills' files with digests, and builds their URIs from folder
+    names, so only other servers list "dynamic" skills or URIs like these.
     """
-    capability = MCP(local=server, id='docs', include_skills=True)
     toolset = capability.local
     assert isinstance(toolset, MCPToolset)
     list_skills = toolset.client.list_skills
 
-    async def list_other_skills() -> list[Skill]:
-        entries = await list_skills()
-        csv = next(entry for entry in entries if entry.frontmatter.name == 'csv-tools')
-        misnamed = [
-            'skill://example.com:8443/csv-tools/SKILL.md',
-            'skill://csv%3Atools/SKILL.md',
-            'skill://SKILL.md',
-            'skill://other-name/SKILL.md',
-        ]
-        return [
-            *entries,
-            csv.model_copy(update={'uri': 'skill://live/csv-tools/SKILL.md', 'resources': 'dynamic'}),
-            *(csv.model_copy(update={'uri': uri}) for uri in misnamed),
-        ]
+    async def listing() -> list[Skill]:
+        return extra(await list_skills())
 
-    monkeypatch.setattr(toolset.client, 'list_skills', list_other_skills)
+    monkeypatch.setattr(toolset.client, 'list_skills', listing)
+
+
+async def catalog_ids(capability: MCP) -> list[str]:
     seen: list[str | None] = []
 
     def record(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -468,9 +456,69 @@ async def test_dynamic_and_misnamed_skills_are_left_out(server: FastMCP, monkeyp
         return ModelResponse(parts=[TextPart('done')])
 
     await Agent(FunctionModel(record), capabilities=[capability]).run('Hi')
-    assert re.findall(r'^- (docs/\S*):', seen[0] or '', re.MULTILINE) == snapshot(
-        ['docs/csv-tools', 'docs/pdf-processing']
+    return re.findall(r'^- (docs/\S*):', seen[0] or '', re.MULTILINE)
+
+
+async def test_skill_ids_follow_the_uri_and_dynamic_skills_wait_for_opt_in(
+    server: FastMCP, monkeypatch: pytest.MonkeyPatch
+):
+    """Every skill the spec allows gets an id from its URI, a `:` written `%3A` since an id can't have one.
+
+    The spec constrains only a skill path's last part, its name, so the parts before it can be anything a URI allows.
+    A "dynamic" skill isn't offered without `include_dynamic_skills`.
+    """
+
+    def extra(entries: list[Skill]) -> list[Skill]:
+        csv = next(entry for entry in entries if entry.frontmatter.name == 'csv-tools')
+        uris = ['skill://example.com:8443/csv-tools/SKILL.md', 'skill://Acme_Corp/v1:beta/csv-tools/SKILL.md']
+        return [
+            *entries,
+            *(csv.model_copy(update={'uri': uri}) for uri in uris),
+            csv.model_copy(update={'uri': 'skill://live/csv-tools/SKILL.md', 'resources': 'dynamic'}),
+        ]
+
+    capability = MCP(local=server, id='docs', include_skills=True)
+    with_listing(capability, extra, monkeypatch)
+    assert await catalog_ids(capability) == snapshot(
+        [
+            'docs/Acme_Corp/v1%3Abeta/csv-tools',
+            'docs/csv-tools',
+            'docs/example.com%3A8443/csv-tools',
+            'docs/pdf-processing',
+        ]
     )
+
+
+async def test_dynamic_skill_files_are_read_from_its_folder(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
+    """With `include_dynamic_skills`, a skill that lists no files is offered, and its files are read by path.
+
+    The listing has no sizes or digests to check them against, so only the frontmatter of `SKILL.md` is checked, and
+    a file the server doesn't have is the server's error.
+    """
+
+    def dynamic(entries: list[Skill]) -> list[Skill]:
+        return [entry.model_copy(update={'resources': 'dynamic'}) for entry in entries]
+
+    capability = MCP(local=server, id='docs', include_skills=True, include_dynamic_skills=True)
+    with_listing(capability, dynamic, monkeypatch)
+    toolset = capability.local
+    assert isinstance(toolset, MCPToolset)
+    original = toolset.client.read_resource
+
+    async def read_resource(uri: str) -> list[BlobResourceContents | TextResourceContents]:
+        return [] if uri.endswith('empty.txt') else await original(uri)
+
+    monkeypatch.setattr(toolset.client, 'read_resource', read_resource)
+    reads = [read(path) for path in ('references/FORMS.md', 'logo.png', 'MISSING.md', 'empty.txt')]
+    agent = Agent(FunctionModel(calls_then_text(load(), *reads)), capabilities=[capability], retries=5)
+    result = await agent.run('Fill in the form.')
+    assert skill_instructions(result.all_messages()) == [SKILL_MD.removesuffix('\n')]
+    assert read_results(result.all_messages()) == [
+        FORMS_MD,
+        BinaryContent(LOGO, media_type='image/png'),
+        IsStr(regex='The server returned an error: .+'),
+        "The server sent the file 'empty.txt' as something other than one text or binary item.",
+    ]
 
 
 async def test_prefixed_tool_and_no_tool_without_skills(server: FastMCP):
@@ -508,6 +556,7 @@ def test_include_skills_refusals(server: FastMCP):
             MCP(local=MCPToolset(server), id='docs', include_skills=True),
             'reads skills through the local toolset it builds',
         ),
+        (MCP(local=server, id='docs', include_dynamic_skills=True), 'needs `include_skills=True` too'),
     ]
     for capability, message in refused:
         with pytest.raises(UserError, match=message):

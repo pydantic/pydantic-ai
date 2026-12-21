@@ -114,6 +114,14 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     non-toolset `local=` input. Not with `defer_loading`, or under durable execution.
     """
 
+    include_dynamic_skills: bool = False
+    """Whether to also offer the skills whose files the server lists as `"dynamic"`, with `include_skills`.
+
+    Off by default. The server lists no sizes or digests for such a skill, so its files can't be checked against the
+    listing before the model sees them: only its `SKILL.md` frontmatter is. See
+    [Server skills](../capabilities/mcp.md#dynamic-skills).
+    """
+
     _telemetry_url_derived_id: str | None = field(init=False, repr=False, compare=False, default=None)
     """Whether the final configured ID came from the URL (retained by capability merges)."""
 
@@ -138,6 +146,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         description: str | None = None,
         include_instructions: bool = True,
         include_skills: bool = False,
+        include_dynamic_skills: bool = False,
         defer_loading: bool = False,
     ) -> None:
         if tool_prefix == '':
@@ -210,6 +219,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         self.description = description
         self.include_instructions = include_instructions
         self.include_skills = include_skills
+        self.include_dynamic_skills = include_dynamic_skills
         self.defer_loading = defer_loading
         self.__post_init__()
 
@@ -378,6 +388,8 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         """Check, with `include_skills`, that the skills can be named and read."""
         bound = super().for_agent(agent)
         if not self.include_skills:
+            if self.include_dynamic_skills:
+                raise UserError('MCP(include_dynamic_skills=True) needs `include_skills=True` too.')
             return bound
         from pydantic_ai._mcp_skills import is_skills_toolset
 
@@ -410,7 +422,11 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         tools = _utils.replace_no_init(run_capability, local=toolset, include_skills=False)
         prefix = self.id if self.tool_prefix is True else self.tool_prefix or None
         skills = await skill_capabilities(
-            toolset, server_id=self.id, tool_prefix=prefix, authority=self._effective_authority
+            toolset,
+            server_id=self.id,
+            tool_prefix=prefix,
+            authority=self._effective_authority,
+            include_dynamic=self.include_dynamic_skills,
         )
         return CombinedCapability([tools, *skills])
 

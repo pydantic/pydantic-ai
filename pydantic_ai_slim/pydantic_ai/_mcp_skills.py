@@ -19,7 +19,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastmcp.exceptions import McpError
 from mcp import types as mcp_types
@@ -83,26 +83,24 @@ def is_skills_toolset(toolset: object) -> TypeIs[SkillsMCPToolset[Any]]:
     return isinstance(toolset, SkillsMCPToolset)
 
 
-_SKILL_NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
-
-
-def _well_named(skill: Skill) -> bool:
-    """Whether each part of the skill's path is a skill name, as the spec requires, the last being the skill's own."""
-    parts = skill_key(skill.uri).split('/')
-    return all(_SKILL_NAME.fullmatch(part) for part in parts) and parts[-1] == skill.frontmatter.name
-
-
 def skill_key(uri: str) -> str:
-    """A skill's name: its `SKILL.md` URI without the scheme and the file name.
+    """A skill's path: its `SKILL.md` URI without the scheme and the file name, as the URI spells it.
 
-    The spec makes the last part equal the skill's `name`, so `skill://pdf-processing/SKILL.md` is `pdf-processing`.
+    The spec makes the last part equal the skill's `name`, so `skill://pdf-processing/SKILL.md` is `pdf-processing`,
+    and leaves the parts before it to the server. A `:`, which a URI allows there but a capability id doesn't, is
+    written `%3A`, so every skill gets an id and two URIs never share one.
     """
     parts = urlsplit(uri)
-    return unquote(parts.netloc + parts.path).removesuffix('SKILL.md').strip('/')
+    return (parts.netloc + parts.path).removesuffix('SKILL.md').strip('/').replace(':', '%3A')
 
 
 async def skill_capabilities(
-    toolset: MCPToolset[Any], *, server_id: str, tool_prefix: str | None, authority: Authority
+    toolset: MCPToolset[Any],
+    *,
+    server_id: str,
+    tool_prefix: str | None,
+    authority: Authority,
+    include_dynamic: bool,
 ) -> list[AbstractCapability[Any]]:
     """The skills one MCP server lists for a run, each a deferred capability, and the tool that reads their files.
 
@@ -111,11 +109,10 @@ async def skill_capabilities(
     async with toolset:
         published = SKILLS_EXTENSION_ID in (toolset.capabilities.extensions or {})
         listed = await toolset.client.list_skills() if published else []
-    # A skill whose files are "dynamic" can't be checked against digests, and the spec lets clients decline it. So is
-    # one whose URI breaks the spec's naming, since its key becomes the skill's capability id.
+    # A skill whose files are "dynamic" can't be checked against digests, so it's offered only when the caller asks.
     # Sorted, so the catalog doesn't change when the server lists the same skills in another order.
     skills = sorted(
-        (s for s in listed if isinstance(s.resources, list) and _well_named(s)), key=lambda s: skill_key(s.uri)
+        (s for s in listed if include_dynamic or isinstance(s.resources, list)), key=lambda s: skill_key(s.uri)
     )
     if not skills:
         return []
@@ -139,25 +136,30 @@ class _Server:
     async def read(self, capability_id: str, path: str) -> str | messages.BinaryContent:
         """A file of a listed skill, checked against the skill's listing.
 
+        A "dynamic" skill lists no files, so its files are read from its folder unchecked, except for the frontmatter.
+
         Raises:
             _Unreadable: If the skill has no such file, the file doesn't match its listing, or the server returns an
                 error.
         """
         skill = self.skills[capability_id]
-        resource = _listed_file(skill, path)
+        resource = None if skill.resources == 'dynamic' else _listed_file(skill, path)
+        uri = resource.uri if resource else skill.uri.removesuffix('SKILL.md') + quote(path)
         try:
             # Joins the session the run holds for its tools, so a read doesn't connect again.
             async with self.toolset:
-                contents = await self.toolset.client.read_resource(resource.uri)
+                contents = await self.toolset.client.read_resource(uri)
         except McpError as e:
             raise _Unreadable(f'The server returned an error: {e}') from e
         text, data = _decoded(contents)
-        if (
+        if resource is not None and (
             data is None
             or len(data) != resource.size
             or f'sha256:{hashlib.sha256(data).hexdigest()}' != resource.digest
         ):
             raise _Unreadable(f'The file {path!r} does not match its listing on the server: the skill changed.')
+        if data is None:
+            raise _Unreadable(f'The server sent the file {path!r} as something other than one text or binary item.')
         if path == 'SKILL.md' and (text is None or _frontmatter(text) != skill.frontmatter.root):
             raise _Unreadable('Its `SKILL.md` does not match its listing on the server.')
         if text is not None:
@@ -249,7 +251,7 @@ class _SkillFiles(AbstractCapability[Any]):
 
 def _listed_file(skill: Skill, path: str) -> SkillResource:
     """The skill's listing of `path`, with the size and digest the file must have."""
-    assert isinstance(skill.resources, list)  # `skill_capabilities` leaves out "dynamic" skills.
+    assert isinstance(skill.resources, list)  # `_Server.read` asks only for a skill that lists its files.
     root = skill.uri.removesuffix('SKILL.md')
     # Only files inside the skill's folder, so a listing can't point a read at another of the server's resources.
     files = {unquote(r.uri.removeprefix(root)): r for r in skill.resources if r.uri.startswith(root)}

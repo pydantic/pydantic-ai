@@ -127,13 +127,13 @@ agent = Agent(
 )
 ```
 
-Each skill becomes a [deferred capability](on-demand.md) with the id `<capability id>/<skill name>`, such as `docs/pdf-processing`. The model sees each skill's id and description in the `load_capability` catalog, and loading one adds its `SKILL.md` to the instructions. The model reads the skill's other files, such as `references/FORMS.md`, with a `read_mcp_skill_file` tool, and only after it loaded the skill. Files are fetched only when the model asks for them. Like any loaded capability, a skill stays loaded for the rest of the conversation, and a run that continues the message history shows its `SKILL.md` again.
+Each skill becomes a [deferred capability](on-demand.md) with the id `<capability id>/<skill path>`, such as `docs/pdf-processing` for `skill://pdf-processing/SKILL.md`, or `docs/acme/billing/refunds` for `skill://acme/billing/refunds/SKILL.md`. A `:` in the path is written `%3A`, since an id can't contain one. The model sees each skill's id and description in the `load_capability` catalog, and loading one adds its `SKILL.md` to the instructions. The model reads the skill's other files, such as `references/FORMS.md`, with a `read_mcp_skill_file` tool, and only after it loaded the skill. Files are fetched only when the model asks for them. Like any loaded capability, a skill stays loaded for the rest of the conversation, and a run that continues the message history shows its `SKILL.md` again.
 
 The skills are listed at the start of each run. Pydantic AI checks each file before showing it:
 
 - A file is read only if the run's listing of the skill names it, and only when its size and SHA-256 digest match that listing. If the skill changed on the server since, the file isn't shown.
 - The frontmatter of `SKILL.md` must match the one the server listed.
-- A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered.
+- A skill whose files the server lists as `"dynamic"` can't be checked this way, so it isn't offered unless you turn on [dynamic skills](#dynamic-skills).
 
 These checks confirm a file is the one the server listed, not that following it is safe. A skill's `allowed-tools` field is ignored. The skills' instructions carry the capability's authority, so for a server you don't trust, [lower the capability](#lowering-an-untrusted-server): below `'operator'`, the catalog entries and each `SKILL.md` go out as framed data rather than in the system prompt, and `read_mcp_skill_file` is offered through the gate tool, like the server's tools.
 
@@ -146,6 +146,22 @@ These checks confirm a file is the one the server listed, not that following it 
 - The local toolset the capability builds, from `url=` or from a client, transport or server passed as `local=`. A toolset you build yourself, or native MCP alone, raises a `UserError`, since that toolset's client has to declare the Skills extension.
 - A capability that isn't deferred, since a deferred capability can't hold others: leave `defer_loading` off.
 - FastMCP 4.1.2 or later, a server on MCP protocol revision `2026-07-28` or later, and PyYAML, all installed by the `mcp-skills` optional group: `pip install "pydantic-ai-slim[mcp-skills]"`.
+
+### Dynamic skills
+
+A server that generates a skill's files when they're read lists the skill with `"resources": "dynamic"` instead of its files, sizes and digests. Pydantic AI leaves these skills out unless you pass `include_dynamic_skills=True`:
+
+```python {title="mcp_capability_dynamic_skills.py" test="skip - the docs tests replace the MCP toolset with a fake one, which has no Skills extension"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import MCP
+
+agent = Agent(
+    '{{ openai:medium }}',
+    capabilities=[MCP(url='http://localhost:8000/mcp', id='docs', include_skills=True, include_dynamic_skills=True)],
+)
+```
+
+A dynamic skill is offered and loaded like any other, with one difference: its files can't be checked. The model reads any path inside the skill's folder, and the file it gets is whatever the server sends at that moment. Only the frontmatter of `SKILL.md` is still compared with the listing. Turn this on only for a server you trust to send the files you expect.
 
 Give each server with skills a [`tool_prefix`](#tool-names) when an agent uses more than one, so their `read_mcp_skill_file` tools get different names. Server skills don't run under [durable execution](../durable_execution/overview.md) yet: an agent with them raises a `UserError` there.
 
