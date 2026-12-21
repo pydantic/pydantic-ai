@@ -184,9 +184,9 @@ class SessionInstrumentation:
         Attaches the session's own usage, run context, and the conversation to the span, mirroring the
         classic agent-run span's end-of-run contract. No-op (returning `None`) when instrumentation
         is disabled or no span was started. `capability_ids` are the session's capabilities, whose state
-        statements keep their ids (see `unowned_state_capability_ids`). `new_message_index` is in
-        `ModelMessage` units — the realtime run result's unit — and is converted to converted-entry units
-        to match `pydantic_ai.all_messages`.
+        statements keep their ids (see `unowned_state_capability_ids`). `new_message_index` counts
+        `ModelMessage`s (the realtime run result's unit); the span attribute counts `pydantic_ai.all_messages`
+        entries instead.
         """
         settings = self.settings
         span = self.session_span
@@ -217,16 +217,19 @@ class SessionInstrumentation:
         # deserializes and renders it as a conversation rather than as a string.
         if messages:
             withheld_ids = self._withheld_ids(messages, capability_ids)
-            otel_messages = settings.messages_to_otel_messages(messages, mcp_url_ids=withheld_ids)
-            attributes['pydantic_ai.all_messages'] = safe_to_json(otel_messages).decode()
-            # `new_message_index` arrives in `ModelMessage` units (the realtime run result's unit),
-            # but `pydantic_ai.all_messages` is in converted OTEL entries: one entry per role group,
-            # so a seeded request with several role groups becomes several entries. Convert the same
-            # seeded prefix with the same settings so the index marks this session's first entry.
-            if new_message_index is not None:
-                attributes['pydantic_ai.new_message_index'] = len(
-                    settings.messages_to_otel_messages(messages[:new_message_index], mcp_url_ids=withheld_ids)
+            if new_message_index is None:
+                attributes['pydantic_ai.all_messages'] = safe_to_json(
+                    settings.messages_to_otel_messages(messages, mcp_url_ids=withheld_ids)
+                ).decode()
+            else:
+                # A seeded request with several role groups becomes several entries, so the index is worked out as
+                # the classic run span works out its own, which also holds for a custom conversion.
+                from ..capabilities.instrumentation import _run_otel_messages  # pyright: ignore[reportPrivateUsage]
+
+                all_messages, attributes['pydantic_ai.new_message_index'] = _run_otel_messages(
+                    settings, messages, messages[new_message_index:], withheld_ids
                 )
+                attributes['pydantic_ai.all_messages'] = all_messages
             schema_properties['pydantic_ai.all_messages'] = {'type': 'array'}
         if self.metadata is not None:
             # Redact binary payloads under `include_binary_content=False`, matching the classic
