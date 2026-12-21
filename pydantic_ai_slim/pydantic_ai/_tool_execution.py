@@ -825,6 +825,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     # `submission_exhausted`: the first `RunContext.submit_output` (by emission order) that ran out of
     # output retries, raised once the strategy has run if no output became the final result.
     submission_exhausted: exceptions.UnexpectedModelBehavior | None = dataclasses.field(default=None, init=False)
+    # `submission_took_valid_output`: a `submit_output` in this step was accepted and its call returned
+    # successfully, so an exhausted sibling submission does not end the run.
+    submission_took_valid_output: bool = dataclasses.field(default=False, init=False)
     # `refused_for`: the work an output was refused for in this step with nothing queued, for the registry's hold
     # (`InFlightRegistry._record_refusal`); `None` if no output was refused, or one was for queued content.
     refused_for: frozenset[str] | None = dataclasses.field(default=None, init=False)
@@ -963,11 +966,13 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             self._commit_output_retry_increments()
             if (
                 self.submission_exhausted is not None
+                and not self.submission_took_valid_output
                 and self.final_result is not None
                 and isinstance(self.final_result.output, DeferredToolRequests)
             ):
                 # A pause for the calls still deferred is not a winning output: an exhausted
-                # submission from a handler-approved call ends the run instead of pausing.
+                # submission from a handler-approved call ends the run instead of pausing, unless
+                # a sibling submission was valid, which wins over the exhaustion and keeps the pause.
                 raise self.submission_exhausted
             self._raise_if_submission_exhausted()
             # After the deferred calls are resolved, so a tool a handler approved inline that submitted is covered.
@@ -1180,14 +1185,25 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return
         if submission.status != 'accepted':
             return
+        self._settle_accepted_submission(call, part, submission)
+
+    def _settle_accepted_submission(
+        self,
+        call: _messages.ToolCallPart,
+        part: _messages.ToolReturnPart | _messages.ToolAvailabilityDeltaPart,
+        submission: _output.OutputSubmission,
+    ) -> None:
+        """Make an accepted submission the final result when its call returned successfully and no output won yet."""
         if not (isinstance(part, _messages.ToolReturnPart) and part.outcome == 'success'):
             # The call didn't return successfully, so its submission is void. Dropped, so a call in a later batch of
             # a `'graceful'` response that reuses its `tool_call_id` can't take it.
             del self.ctx.deps.output_submissions[call.tool_call_id]
-        elif self.final_result is None:
-            self.final_result = result.FinalResult(submission.output, call.tool_name, call.tool_call_id)
-            # Tracked like an output tool's status part, so retry-wins can replace it.
-            self.winning_output_part = part
+        else:
+            self.submission_took_valid_output = True
+            if self.final_result is None:
+                self.final_result = result.FinalResult(submission.output, call.tool_name, call.tool_call_id)
+                # Tracked like an output tool's status part, so retry-wins can replace it.
+                self.winning_output_part = part
 
     def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
         """Raise `IncompleteToolCall` for a function tool call whose arguments the token limit cut off.
