@@ -27,9 +27,10 @@ from typing_extensions import TypeIs
 
 from . import exceptions, messages
 from .capabilities.abstract import AbstractCapability
+from .capabilities.toolset import Toolset
 from .mcp import MCPToolset
 from .tools import AgentDepsT, RunContext, Tool
-from .toolsets import AbstractToolset, FunctionToolset
+from .toolsets import FunctionToolset
 
 if TYPE_CHECKING:
     import yaml
@@ -40,14 +41,12 @@ if TYPE_CHECKING:
 
 SKILLS_EXTENSION_ID = 'io.modelcontextprotocol/skills'
 READ_FILE_TOOL_NAME = 'read_mcp_skill_file'
+_READ_FILE_DESCRIPTION = (
+    'Read a file of an MCP server skill you loaded with `load_capability`, such as one its instructions mention. '
+    "Give the skill's id and the file's path relative to the skill, such as 'references/GUIDE.md'."
+)
 
 _FRONTMATTER = re.compile(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)', re.DOTALL)
-# YAML 1.2's booleans and integers. PyYAML follows YAML 1.1, which also reads `yes`, `off`, `0755` and `1:30` as a
-# boolean or a number, so a server whose parser follows YAML 1.2 would render them as other values than PyYAML's.
-_YAML_12_SCALARS = {
-    'tag:yaml.org,2002:bool': re.compile(r'^(?:true|True|TRUE|false|False|FALSE)$'),
-    'tag:yaml.org,2002:int': re.compile(r'^[-+]?(?:0|[1-9][0-9]*)$'),
-}
 
 
 def skills_client_extensions() -> list[SkillsClientExtension]:
@@ -80,6 +79,7 @@ class SkillsMCPToolset(MCPToolset[AgentDepsT]):
 
 
 def is_skills_toolset(toolset: object) -> TypeIs[SkillsMCPToolset[Any]]:
+    """`isinstance`, typed so the toolset's deps type is known rather than left unknown."""
     return isinstance(toolset, SkillsMCPToolset)
 
 
@@ -118,8 +118,14 @@ async def skill_capabilities(
         return []
     server = _Server(server_id, toolset, {f'{server_id}/{skill_key(skill.uri)}': skill for skill in skills})
     name = f'{tool_prefix}_{READ_FILE_TOOL_NAME}' if tool_prefix else READ_FILE_TOOL_NAME
+    # A stable id, so a restarted run names the tool's capability as the original run did. A skill's id has a `/`
+    # after the server's, so this one can't be a skill's.
+    files = Toolset(
+        FunctionToolset([Tool(server.read_file, name=name, description=_READ_FILE_DESCRIPTION)]),
+        id=f'{server_id}.skill_files',
+    )
     children: list[AbstractCapability[Any]] = [
-        _SkillFiles(server, server_id=server_id, tool_name=name),
+        files,
         *(_MCPSkill(server, capability_id) for capability_id in server.skills),
     ]
     # New objects, so they're lowered here to the authority of the `MCP` capability they come from.
@@ -168,6 +174,26 @@ class _Server:
             return text
         return messages.BinaryContent(data, media_type=contents[0].mime_type or 'application/octet-stream')
 
+    async def read_file(self, ctx: RunContext[Any], skill: str, path: str) -> str | messages.BinaryContent:
+        """Read a file of a loaded skill.
+
+        Args:
+            ctx: The run context.
+            skill: The id of the skill, as loaded with `load_capability`.
+            path: The file's path relative to the skill.
+        """
+        if skill not in self.skills:
+            raise exceptions.ModelRetry(f'There is no MCP skill `{skill}`. The skills are: {", ".join(self.skills)}.')
+        if skill not in ctx.loaded_capability_ids:
+            raise exceptions.ModelRetry(f'Load the skill `{skill}` with `load_capability` before reading its files.')
+        path = posixpath.normpath(path)
+        if path.startswith(('/', '../')) or path in ('.', '..'):
+            raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
+        try:
+            return await self.read(skill, path)
+        except _Unreadable as e:
+            raise exceptions.ModelRetry(str(e)) from e
+
 
 class _Unreadable(Exception):
     """A skill file the client won't give the model, with the reason, which is for the model to read."""
@@ -204,54 +230,6 @@ class _MCPSkill(AbstractCapability[Any]):
         return lambda: self.instructions
 
 
-class _SkillFiles(AbstractCapability[Any]):
-    """The tool that reads the other files of a loaded skill."""
-
-    def __init__(self, server: _Server, *, server_id: str, tool_name: str) -> None:
-        self.server = server
-        # A stable id, so a restarted run names the tool's capability as the original run did. A skill's id has a
-        # `/` after the server's, so this one can't be a skill's.
-        self.id = f'{server_id}.skill_files'
-        self._toolset = FunctionToolset[Any](
-            [
-                Tool(
-                    self._read_file,
-                    name=tool_name,
-                    description=(
-                        'Read a file of an MCP server skill you loaded with `load_capability`, such as one its '
-                        "instructions mention. Give the skill's id and the file's path relative to the skill, "
-                        "such as 'references/GUIDE.md'."
-                    ),
-                )
-            ]
-        )
-
-    def get_toolset(self) -> AbstractToolset[Any]:
-        return self._toolset
-
-    async def _read_file(self, ctx: RunContext[Any], skill: str, path: str) -> str | messages.BinaryContent:
-        """Read a file of a loaded skill.
-
-        Args:
-            ctx: The run context.
-            skill: The id of the skill, as loaded with `load_capability`.
-            path: The file's path relative to the skill.
-        """
-        if skill not in self.server.skills:
-            raise exceptions.ModelRetry(
-                f'There is no MCP skill `{skill}`. The skills are: {", ".join(self.server.skills)}.'
-            )
-        if skill not in ctx.loaded_capability_ids:
-            raise exceptions.ModelRetry(f'Load the skill `{skill}` with `load_capability` before reading its files.')
-        path = posixpath.normpath(path)
-        if path.startswith(('/', '../')) or path in ('.', '..'):
-            raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
-        try:
-            return await self.server.read(skill, path)
-        except _Unreadable as e:
-            raise exceptions.ModelRetry(str(e)) from e
-
-
 def _listed_file(skill: Skill, path: str) -> SkillResource:
     """The skill's listing of `path`, with the size and digest the file must have."""
     assert isinstance(skill.resources, list)  # `_Server.read` asks only for a skill that lists its files.
@@ -281,29 +259,18 @@ def _decoded(
 
 @cache
 def _frontmatter_loader() -> type[yaml.SafeLoader]:
-    """PyYAML's safe loader, reading booleans and integers as YAML 1.2 does and leaving dates as strings.
+    """PyYAML's safe loader, which reads values as FastMCP's servers do when they list a skill, without aliases.
 
-    A listing's frontmatter is the YAML rendered as JSON, which has no dates, so a server sends `2026-01-15` as a
-    string.
+    A listing's frontmatter is JSON, which has no aliases, and expanding them can take memory exponential in the
+    frontmatter's length.
     """
     import yaml
 
     class Loader(yaml.SafeLoader):
         def compose_node(self, parent: yaml.Node | None, index: object) -> yaml.Node | None:
-            # A listing's frontmatter is JSON, which has no aliases, and expanding them can take memory exponential in
-            # the frontmatter's length.
             if self.check_event(yaml.AliasEvent):  # pyright: ignore[reportUnknownMemberType]
                 raise yaml.YAMLError('aliases are not allowed')
             return super().compose_node(parent, index)  # pyright: ignore[reportArgumentType]
-
-        yaml_implicit_resolvers = {
-            first: [
-                (tag, _YAML_12_SCALARS.get(tag, regexp))
-                for tag, regexp in resolvers
-                if tag != 'tag:yaml.org,2002:timestamp'
-            ]
-            for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-        }
 
     return Loader
 

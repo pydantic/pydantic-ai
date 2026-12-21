@@ -346,10 +346,6 @@ async def test_reads_a_fastmcp_server_does_not_send(
     assert read_results(result.all_messages()) == [expected]
 
 
-DATED_SKILL_MD = SKILL_MD.replace('description:', 'updated: 2026-01-15\ndescription:')
-YAML_11_SKILL_MD = SKILL_MD.replace(
-    'description:', 'retries: 3\nmetadata:\n  internal: yes\n  build: 0755\n  runtime: 1:30\ndescription:'
-)
 UNREADABLE = (
     "The skill `docs/pdf-processing` couldn't be read from the MCP server. "
     'Its `SKILL.md` does not match its listing on the server.'
@@ -372,23 +368,6 @@ UNREADABLE = (
             UNREADABLE,
             id='other-frontmatter',
         ),
-        pytest.param(
-            DATED_SKILL_MD,
-            {'name': 'pdf-processing', 'description': 'Fill in PDF forms.', 'updated': '2026-01-15'},
-            ORIGIN + DATED_SKILL_MD.removesuffix('\n'),
-            id='date-as-string',
-        ),
-        pytest.param(
-            YAML_11_SKILL_MD,
-            {
-                'name': 'pdf-processing',
-                'description': 'Fill in PDF forms.',
-                'retries': 3,
-                'metadata': {'internal': 'yes', 'build': '0755', 'runtime': '1:30'},
-            },
-            ORIGIN + YAML_11_SKILL_MD.removesuffix('\n'),
-            id='yaml-1.2-scalars',
-        ),
     ],
 )
 async def test_skill_md_against_its_listing(
@@ -398,10 +377,7 @@ async def test_skill_md_against_its_listing(
     frontmatter: dict[str, Any] | None,
     expected: str,
 ):
-    """A `SKILL.md` whose frontmatter doesn't match its listing isn't shown; scalars are read as YAML 1.2 renders them.
-
-    An unquoted date stays a string, and `yes`, `0755` and `1:30`, which YAML 1.1 reads as a boolean and numbers,
-    stay strings too, while `3` is still a number.
+    """A `SKILL.md` whose frontmatter doesn't parse, uses an alias or differs from its listing isn't shown.
 
     A unit-level patch: a FastMCP server lists a skill with the frontmatter of its own file, so only other servers
     send these.
@@ -436,6 +412,17 @@ async def test_skill_md_against_its_listing(
     monkeypatch.setattr(toolset.client, 'read_resource', read_other_skill_md)
     result = await Agent(FunctionModel(calls_then_text(load())), capabilities=[capability]).run('Go.')
     assert skill_instructions(result.all_messages()) == [expected]
+
+
+async def test_frontmatter_is_read_as_a_fastmcp_server_lists_it(tmp_path: Path):
+    """YAML 1.1 values, such as `yes` and `0755`, are read as the FastMCP server reads them when it lists the skill."""
+    skill_md = SKILL_MD.replace('description:', 'internal: yes\nbuild: 0755\ndescription:')
+    (tmp_path / 'pdf-processing').mkdir()
+    (tmp_path / 'pdf-processing' / 'SKILL.md').write_text(skill_md)
+    server = skills_server(SkillsDirectoryProvider(roots=tmp_path, experimental_skills=True))
+    capability = MCP(local=server, id='docs', include_skills=True)
+    result = await Agent(FunctionModel(calls_then_text(load())), capabilities=[capability]).run('Go.')
+    assert skill_instructions(result.all_messages()) == [ORIGIN + skill_md.removesuffix('\n')]
 
 
 def with_listing(capability: MCP, extra: Callable[[list[Skill]], list[Skill]], monkeypatch: pytest.MonkeyPatch) -> None:
