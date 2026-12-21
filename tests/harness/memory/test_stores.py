@@ -71,18 +71,6 @@ def test_unknown_memory_attribute_raises() -> None:
         memory.MissingStore
 
 
-@pytest.fixture(scope='module')
-def pixeltable_catalog() -> None:
-    """Start Pixeltable's catalog, an embedded Postgres server, once per process before the tests that use it.
-
-    The first Pixeltable call in a process starts it, which takes seconds and more on a loaded runner. Started here, it
-    isn't charged to whichever test happens to run first against the per-test time budget.
-    """
-    import pixeltable as pxt
-
-    pxt.list_tables()  # Its first call in a process starts the catalog.
-
-
 _PIXELTABLE_INDEX = 3  # `_local_store` gives this index the Pixeltable store.
 
 

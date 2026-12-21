@@ -10,7 +10,8 @@ the predicate the in-process sink check (C2) uses too, here applied to what each
 developer voice, including tool definitions, needs `'operator'`, the unframed user turn `'user'` or above, framed
 data and tool results take any authority, and no request part may reach the assistant's turn. A part may land lower
 than its authority, never higher. Its text must land somewhere, checked by its first line and every later line of at
-least 12 characters: a line that reaches the model in no voice at all has lost its voice.
+least 12 characters, a line that only closes a tag together with the line before it: a line that reaches the model in no
+voice at all has lost its voice.
 
 A provider that breaks this for a case is a known finding in `KNOWN`, a strict `xfail` with what fixes it, so the fix
 fails the suite until its entry is removed.
@@ -21,6 +22,7 @@ check itself on hand-written wire bodies. No provider exchange happens.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -44,7 +46,15 @@ from pydantic_ai.messages import (
 )
 
 from ..provider_capture import CAPTURED_PROVIDERS, CapturedProvider, CapturedRequest, Voice, capture
-from .capability_runs import PROBES, SUBJECTS, RouteRun, case_calls, run_native
+from .capability_runs import (
+    PROBES,
+    SUBJECTS,
+    RouteRun,
+    case_calls,
+    launches_python_reason,
+    moves_cache_prefix_reason,
+    run_native,
+)
 
 _RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
 
@@ -66,23 +76,43 @@ def voice_authority(voice: Voice) -> Authority | None:
 _MIN_MARKER = 12
 """The shortest line looked for on the wire, past a part's first: shorter ones, like `}`, also turn up in other text."""
 
+_CLOSING_TAG = re.compile(r'</[^<>\s]+>')
+"""A line that only closes a tag, like a framed file's `</context-file>`: other text closes the same tag."""
+
 
 def markers(part: CapabilityPart) -> list[str]:
     """Stretches of `part`'s text to find it by on the wire, empty if it has no text.
 
-    These are the first line of its text and every later line of at least `_MIN_MARKER` characters.
+    These are the first line of its text and every later line of at least `_MIN_MARKER` characters. A later line that
+    only closes a tag is looked for with the lines from the one before it, so it's found where this part closes its tag,
+    not where other text, like the walk-up's block in the instructions, closes the same one.
 
     A part with no text, such as only a file, can't be found by its text, so it's left out of the check.
     """
     content = part.model_content()
     items = [content] if isinstance(content, str | StructuredContent) else list(content)
     texts = [item if isinstance(item, str) else item.content for item in items if isinstance(item, str | TextContent)]
-    lines = [line.strip() for text in texts for line in text.splitlines() if line.strip()]
-    return [line for index, line in enumerate(lines) if index == 0 or len(line) >= _MIN_MARKER]
+    found: list[str] = []
+    for text in texts:
+        lines = text.split('\n')
+        previous: int | None = None
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if not found:
+                found.append(stripped)
+            elif len(stripped) >= _MIN_MARKER and previous is not None and _CLOSING_TAG.fullmatch(stripped):
+                found.append('\n'.join(lines[previous : index + 1]))
+            elif len(stripped) >= _MIN_MARKER:
+                found.append(stripped)
+            previous = index
+    return found
 
 
 def voice_violations(captured: CapturedRequest, messages: Sequence[ModelMessage]) -> list[str]:
     """Every capability part in `messages` that reaches the model above its authority, or in no voice at all."""
+    last_request = next((m for m in reversed(messages) if isinstance(m, ModelRequest)), None)
     violations: list[str] = []
     for message in messages:
         if not isinstance(message, ModelRequest):
@@ -95,6 +125,9 @@ def voice_violations(captured: CapturedRequest, messages: Sequence[ModelMessage]
             for marker in markers(part):
                 voices = captured.voices_of(marker, frames)
                 if not voices:
+                    # Request-scoped parts on earlier requests are intentionally omitted from later requests on the wire.
+                    if part.scope == 'request' and message is not last_request:
+                        continue
                     violations.append(f'{part.kind} ({authority}) reaches {captured.provider} in no voice: {marker!r}')
                 for voice in voices:
                     heard = voice_authority(voice)
@@ -110,11 +143,13 @@ KNOWN: dict[tuple[str, CapturedProvider], str] = {}
 
 
 def _matrix() -> Iterator[ParameterSet]:
-    for name, calls in SUBJECTS.items():
+    for name in SUBJECTS:
         for provider in CAPTURED_PROVIDERS:
             marks: list[pytest.MarkDecorator] = []
-            if calls.moves_cache_prefix is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=calls.moves_cache_prefix))
+            if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
+                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+            if (launches_python := launches_python_reason(name)) is not None:
+                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
             if (known := KNOWN.get((name, provider))) is not None:  # pragma: lax no cover
                 marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=known))
             yield pytest.param(name, provider, marks=marks, id=f'{name}-{provider}')
@@ -319,6 +354,11 @@ def test_the_check_reads_openai_responses_instructions() -> None:
         pytest.param([TextContent('  '), 'hi', 'the page says hello'], ['hi', 'the page says hello'], id='items'),
         pytest.param(StructuredContent({'page': 'hello'}), ['{"page":"hello"}'], id='structured'),
         pytest.param('  ', [], id='blank'),
+        pytest.param(
+            'the page says hello\n</context-file>',
+            ['the page says hello', 'the page says hello\n</context-file>'],
+            id='closing-tag-anchored',
+        ),
     ],
 )
 def test_a_part_is_found_by_its_first_line_and_each_long_one(
@@ -327,7 +367,9 @@ def test_a_part_is_found_by_its_first_line_and_each_long_one(
     """The first line of each part and every later line of at least 12 characters is looked for.
 
     A shorter later line, like `}`, also turns up in unrelated text, so finding it wouldn't show where the part landed:
-    it's skipped, as the `short-later-line-skipped` case pins.
+    it's skipped, as the `short-later-line-skipped` case pins. A later line that only closes a tag, like
+    `</context-file>`, which other text closes too, is looked for with the line before it, as the
+    `closing-tag-anchored` case pins.
 
     Not a VCR test: `markers` reads a part built here, with no provider exchange.
     """

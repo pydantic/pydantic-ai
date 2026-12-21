@@ -7,7 +7,9 @@ import httpx2
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, AudioUrl, DocumentUrl, ImageUrl, VideoUrl
+import pydantic_ai.models
+from pydantic_ai import Agent, AudioUrl, DocumentUrl, ImageUrl, ModelResponse, TextPart, VideoUrl
+from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.images.base import ImageGenerationInput, ImageGenerationModel
 from pydantic_ai.images.result import ImageGenerationResult
 from pydantic_ai.images.settings import ImageGenerationSettings
@@ -21,6 +23,8 @@ from pydantic_ai.models import (
     download_item,
 )
 from pydantic_ai.models.batch import BatchRequest
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from ..conftest import IsInstance, IsStr, try_import
 from .conftest import mock_downloads, serve_images
@@ -207,6 +211,38 @@ async def test_each_model_request_has_its_own_download_total(
 
     assert result.output == 'Done.'
     assert len(downloaded) == 4
+
+
+async def test_each_model_a_fallback_model_tries_has_its_own_download_total(monkeypatch: pytest.MonkeyPatch):
+    """A `FallbackModel` gives each model it tries a total of its own.
+
+    Each model downloads two 1 KiB images, which fit in a total of 2560 bytes only once.
+
+    Not a VCR test: the files are served locally, and each model downloads them as such a model would.
+    """
+    images = serve_images(monkeypatch)[:2]
+    monkeypatch.setattr('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560)
+
+    async def download_all(messages: list[ModelMessage]) -> None:
+        part = messages[-1].parts[-1]
+        assert isinstance(part, UserPromptPart)
+        for item in part.content:
+            assert isinstance(item, ImageUrl)
+            await download_item(item, data_format='bytes')
+
+    async def download_then_fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await download_all(messages)
+        raise ModelAPIError('primary', 'Unavailable.')
+
+    async def download_and_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await download_all(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FallbackModel(FunctionModel(download_then_fail), FunctionModel(download_and_answer)))
+
+    result = await agent.run(images)
+
+    assert result.output == 'ok'
 
 
 @pytest.mark.skipif(not anthropic_imports_successful(), reason='anthropic not installed')
@@ -485,3 +521,29 @@ async def test_download_item_no_content_type(disable_ssrf_protection_for_vcr: No
     )
     assert downloaded_item['data_type'] == 'text/markdown'
     assert downloaded_item['data'] == IsStr()
+
+
+async def test_a_file_url_download_refuses_local_urls_unless_opted_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `FileUrl` reaches `safe_download` with `allow_local=False` unless its `force_download` asks for local."""
+    allow_local_calls: list[bool] = []
+
+    async def record(url: str, **kwargs: object) -> httpx2.Response:
+        allow_local_calls.append(kwargs['allow_local'] is True)
+        return httpx2.Response(
+            200,
+            content=b'downloaded',
+            headers={'content-type': 'text/plain'},
+            request=httpx2.Request('GET', url),
+        )
+
+    monkeypatch.setattr(pydantic_ai.models, 'safe_download', record)
+
+    with _open_request_download_budget():
+        await download_item(ImageUrl(url='http://example.com/a.txt', media_type='text/plain'), data_format='text')
+    with _open_request_download_budget():
+        await download_item(
+            ImageUrl(url='http://example.com/a.txt', media_type='text/plain', force_download='allow-local'),
+            data_format='text',
+        )
+
+    assert allow_local_calls == [False, True]

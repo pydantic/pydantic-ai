@@ -71,7 +71,7 @@ class ProjectNotes(AbstractCapability):
 ## Wrapping a workspace {#wrapping-a-workspace}
 
 Subclass [`WrapperWorkspace`][pydantic_ai.workspaces.WrapperWorkspace], override the operations you want to
-change, and call `self.wrapped` for the rest. This one refuses writes outside the working directory,
+change, and call `self.wrapped` for the rest. This one refuses changes outside the working directory,
 following symlinks, and refuses commands:
 
 ```python
@@ -81,12 +81,23 @@ from pydantic_ai.workspaces import WorkspaceReadOnlyError, WrapperWorkspace
 
 
 class RootedWrites(WrapperWorkspace):
-    async def write_bytes(self, path: str, data: bytes) -> None:
+    async def _check(self, path: str) -> None:
         root = await self.wrapped.realpath(await self.working_dir())
         target = await self.wrapped.realpath(await self.resolve(path))
         if posixpath.commonpath((root, target)) != root:
             raise WorkspaceReadOnlyError('outside the allowed root')
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await self._check(path)
         await self.wrapped.write_bytes(path, data)
+
+    async def make_dir(self, path: str) -> None:
+        await self._check(path)
+        await self.wrapped.make_dir(path)
+
+    async def remove(self, path: str) -> None:
+        await self._check(path)
+        await self.wrapped.remove(path)
 
     async def run(self, command, **kwargs):
         raise WorkspaceReadOnlyError('commands bypass file policy')
@@ -94,9 +105,18 @@ class RootedWrites(WrapperWorkspace):
 
 - `run()` bypasses file-method policies, and so do shell and grep tools built on it, unless the wrapper
   refuses or rewrites commands too. A `run()` override takes and forwards `cwd`.
+- A wrapper that overrides `read_bytes`, `write_bytes`, `make_dir`, `remove` or `resolve` gets
+  [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] built
+  from its own file methods, so `RootedWrites` also checks every path a move or copy writes, creates or
+  removes. A symlink at `dst` then raises `FileExistsError` rather than being removed before a write that
+  might be refused. Override `move` and `copy` too to keep the backend's own, which can be atomic. If a
+  wrapper inside it puts its policy only in its own `move` or `copy`, the outer `move` or `copy` raises
+  `UserError` instead of bypassing that policy.
 - The check and the write are separate calls, so a symlink swapped in between is not caught. Use a sandbox
   for untrusted commands, not path checks.
 - `ctx.workspace.backend` reaches the provider's own API and bypasses every wrapper, `read_only` included.
+- In an instrumented run, a call to an operation the wrapper overrides is one
+  [workspace span](logfire.md#workspace-spans), and the calls the override makes add none.
 
 ## Marking who wrote the files {#workspace-authority}
 
@@ -140,8 +160,8 @@ comes from `path`.
   [`SubAgents`](harness/subagents.md) skips such disk definitions.
 - Harness workspaces such as [`E2BSandbox`](harness/e2b-sandbox.md),
   [`DockerContainer`](harness/docker-container.md) and [`SSHWorkspace`](harness/ssh-workspace.md) take the
-  same `authority` and `path_authority`. Their paths are on the sandbox, container or host, so `~` isn't
-  expanded.
+  same `authority`, a level or a mapping of paths to levels. Their paths are on the sandbox, container or host,
+  so `~` isn't expanded.
 - Authority doesn't limit what the agent can do. Use
   [tool approval](deferred-tools.md#human-in-the-loop-tool-approval) or a sandbox for that.
 - It's checked when a file is read. Text already in a conversation keeps its level, so start a new
@@ -152,8 +172,9 @@ comes from `path`.
 
 ### Authority by path {#path-authority}
 
-`path_authority` gives directories and files their own level, for a workspace with several authors, such as
-the operator's instruction files next to a cloned third-party repository:
+`authority` can also map paths to levels, for a workspace with several authors, such as the operator's instruction
+files next to a cloned third-party repository. `'.'` is the working directory; left out, it's `'operator'`, so
+`authority='none'` is short for `authority={'.': 'none'}`:
 
 ```python
 from pydantic_ai import Agent
@@ -164,25 +185,31 @@ agent = Agent(
     capabilities=[
         LocalWorkspace(
             './checkout',
-            authority='none',
-            path_authority={'~/.config/my-app': 'operator', 'docs/upload': 'user'},
+            authority={'.': 'none', '~/.config/my-app': 'operator', 'docs/upload': 'user'},
         )
     ],
 )
 ```
 
-- The longest matching path wins.
+- The most specific path wins, so a file beats its directory: `{'vendor': 'none', 'vendor/AGENTS.md': 'operator'}`
+  keeps one file of a vendored tree at `'operator'`.
+- A path above its directory trusts whatever is at that path. In a directory someone else controls, such as a
+  cloned repository, they choose that file's contents: name a file there only if you check what it holds.
 - Relative paths resolve against the working directory.
 - `LocalWorkspace` expands `~`. `AuthorityWorkspace` refuses paths starting with `~`.
-- A file outside the working directory is at `'none'`, unless a `path_authority` entry contains it.
+- A file outside the working directory is at `'none'`, unless a mapping entry contains it. Naming a directory
+  outside it brings it into the workspace, such as
+  `AuthorityWorkspace(workspace, authority={'/var/lib/my-app/authored': 'operator'})` for one of your own.
+- With several wrappers, each entry is a ceiling: a file gets the lowest level any wrapper gives it, and a path an
+  outer wrapper brings in gets no more than an inner wrapper's `'.'`.
 - A symlinked file gets the lower of the levels where its path is written and where it leads.
 - Paths also match ignoring case, keeping the lower level, so `Vendor/` can't escape a lower `vendor/`.
 
 [`lowest_authority_under(workspace, directory)`][pydantic_ai.workspaces.lowest_authority_under] gives the lowest
 level of any path at or under a directory, for a capability that reads a whole directory at one level, such as a
-delegate rooted there. It's the directory's own level, lowered by every `path_authority` entry at or under it. Links
-under the directory that no entry names aren't followed, so name a linked tree in `path_authority`, or don't rely on
-this for one.
+delegate rooted there. It's the directory's own level, lowered by every mapping entry at or under it. Links under
+the directory that no entry names aren't followed, so name a linked tree in the mapping, or don't rely on this for
+one.
 
 ## Writing a backend
 
@@ -199,7 +226,7 @@ and `working_dir`, plus [`SupportsCommands`][pydantic_ai.workspaces.SupportsComm
 
 A backend for a cloud sandbox has this shape (`sandbox_sdk` stands in for the provider's SDK):
 
-```python {title="my_sandbox.py" test="skip" lint="skip"}
+```python {title="my_sandbox.py" test="skip - fragment: sandbox_sdk stands for your sandbox provider SDK" lint="skip"}
 from collections.abc import Mapping
 
 import anyio
@@ -273,6 +300,11 @@ Supply it from a capability's [`get_workspace`](#supplying-a-workspace-from-a-ca
 A backend whose shell and paths aren't POSIX says so with
 [`SupportsPlatform`][pydantic_ai.workspaces.SupportsPlatform].
 
+A backend whose provider can move or copy files itself can also implement
+[`SupportsMove`][pydantic_ai.workspaces.SupportsMove] and [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy].
+Both are optional: without them, `Workspace.move` and `Workspace.copy` read, write and remove files through the
+backend's file methods. `Workspace` checks the paths before calling either, so a backend only moves or copies.
+
 ### Resolving symlinks
 
 A path check, such as "only under `/app`", needs to know where a path really leads: with a link
@@ -281,7 +313,9 @@ A path check, such as "only under `/app`", needs to know where a path really lea
 [`resolve(path)`][pydantic_ai.workspaces.Workspace.resolve], which collapses `..` as text, so check
 `realpath(await ws.resolve(path))`, as [`RootedWrites`](#wrapping-a-workspace) does.
 
-- `LocalWorkspaceBackend` uses `os.path.realpath`.
+- `LocalWorkspaceBackend` and `WindowsWorkspaceBackend` use
+  [`host_realpath`][pydantic_ai.workspaces.host_realpath], which on Windows stops at a link to a network share
+  rather than connect to it. Code resolving host paths synchronously can call it too.
 - A backend with commands but no [`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath] follows links
   with `readlink`. If the image has no `readlink`, it raises `WorkspaceError`.
 - A backend with neither only normalizes the text. That is exact for storage without symlinks, such as an
@@ -292,7 +326,7 @@ A path check, such as "only under `/app`", needs to know where a path really lea
 Subclass [`WorkspaceBackendSuite`][pydantic_ai.workspaces.conformance.WorkspaceBackendSuite] in your pytest
 suite and provide its `backend` fixture. Each test checks one rule of the contract above:
 
-```python {test="skip" lint="skip"}
+```python {lint="skip"}
 import pytest
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite

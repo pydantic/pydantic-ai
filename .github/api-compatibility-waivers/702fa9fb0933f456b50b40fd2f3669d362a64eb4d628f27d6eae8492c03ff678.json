@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "`DEFAULT_ASK_COMMANDS` patterns now also match Windows spellings of a program name, such as `git.exe push`, `rm.exe -rf` and a quoted `\"C:\\\\...\\\\git.exe\" push`, so these commands ask like their plain forms (#17471). Code that searches the defaults with `re.search` itself now matches these spellings too; a list that extends the defaults needs no change.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/17504"
+}

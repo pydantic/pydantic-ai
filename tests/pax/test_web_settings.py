@@ -81,7 +81,7 @@ def test_the_set_menu_edits_settings_from_the_page(make_web: MakeWeb) -> None:
     """`/set`'s rows, edited from the page, save and apply as the terminal menu does, and the terminal says so."""
     web_ = make_web(Agent(TestModel()))
     rows = fields(web_, 'set')
-    assert 'run.instructions' not in rows, '/system_prompt edits it'
+    assert 'run.instructions' not in rows, '/system-prompt edits it'
     assert rows['display.thinking'] == {
         'key': 'display.thinking',
         'label': 'display.thinking',
@@ -261,10 +261,10 @@ def test_a_host_finds_only_declared_available_menus() -> None:
 
 
 def test_system_prompt_menu_edits_your_instructions_in_the_page(make_web: MakeWeb) -> None:
-    """`/system_prompt` opens its menu here: a multi-line dialog edits yours, and a read-only one shows the prompt."""
+    """`/system-prompt` opens its menu here: a multi-line dialog edits yours, and a read-only one shows the prompt."""
     web_ = make_web(Agent(TestModel()))
-    assert web_.post('/api/input', {'text': '/system_prompt'}).json() == {'menu': 'system_prompt'}
-    rows = fields(web_, 'system_prompt')
+    assert web_.post('/api/input', {'text': '/system-prompt'}).json() == {'menu': 'system-prompt'}
+    rows = fields(web_, 'system-prompt')
     assert [(key, row['button'], row['action']) for key, row in rows.items()] == [
         ('instructions', 'Edit…', True),
         ('append', 'Append…', True),
@@ -273,7 +273,7 @@ def test_system_prompt_menu_edits_your_instructions_in_the_page(make_web: MakeWe
     with web_.client.websocket_connect(SOCKET, headers=ORIGIN) as socket:
         socket.receive_text()
         with ThreadPoolExecutor(1) as pool:
-            action = pool.submit(web_.post, '/api/commands/system_prompt/fields/instructions/action')
+            action = pool.submit(web_.post, '/api/commands/system-prompt/fields/instructions/action')
             dialog = receive_until(socket, DialogOpened)[1].dialog
             assert (dialog.kind, dialog.multiline, dialog.secret) == ('text', True, False)
             answered = web_.post(f'/api/dialogs/{dialog.id}', {'value': ' Be brief.\n\nUse British spelling. '})
@@ -284,7 +284,7 @@ def test_system_prompt_menu_edits_your_instructions_in_the_page(make_web: MakeWe
             assert web_.shell.context.settings.instructions == 'Be brief.\n\nUse British spelling.'
             assert 'Saved your instructions.' in terminal(web_)
 
-            viewing = pool.submit(web_.post, '/api/commands/system_prompt/fields/prompt/action')
+            viewing = pool.submit(web_.post, '/api/commands/system-prompt/fields/prompt/action')
             dialog = receive_until(socket, DialogOpened)[1].dialog
             assert dialog.kind == 'view' and dialog.text.startswith('Nothing was sent in this conversation yet.')
             assert web_.post(f'/api/dialogs/{dialog.id}', {'value': 'closed'}).status_code == 204

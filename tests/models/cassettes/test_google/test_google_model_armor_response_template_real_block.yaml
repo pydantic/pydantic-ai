@@ -23,8 +23,8 @@ interactions:
         responseModalities:
         - TEXT
       modelArmorConfig:
-        response_template_name: projects/gen-lang-client-0498264908/locations/europe-west4/templates/pyai-response-template
-    uri: https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/gen-lang-client-0498264908/locations/europe-west4/publishers/google/models/gemini-2.5-flash:generateContent
+        response_template_name: projects/pydantic-ai/locations/europe-west4/templates/pyai-response-template
+    uri: https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/pydantic-ai/locations/europe-west4/publishers/google/models/gemini-2.5-flash:generateContent
   response:
     headers:
       alt-svc:

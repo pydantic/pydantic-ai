@@ -10,6 +10,7 @@ from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.commands import (
     Command,
     Commands,
+    added_plugin,
     config_command,
     config_completions,
     is_command_input,
@@ -19,6 +20,7 @@ from pydantic_ai_pax.commands import (
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests.pax.cli_runner import CliRunner
+from tests.pax.menu_script import make_context
 
 
 def test_relative_paths_complete_in_the_workspace(tmp_path: Path) -> None:
@@ -82,6 +84,22 @@ def test_command_boundaries(tmp_path: Path) -> None:
         plugins_command(store, ['bad'])
     with pytest.raises(ValueError):
         store.reset('missing')
+
+
+def test_runs_live_needs_a_slash_command() -> None:
+    """The registry alone decides this, with no model request, so no VCR test."""
+    commands = Commands()
+    commands.register(Command(name='monty', description='Monty', handler=lambda _: 'ok', live=True))
+    assert commands.runs_live('/monty print(1)')
+    assert not commands.runs_live('monty print(1)')
+    assert not commands.runs_live('/monty/script.py')
+
+
+def test_a_bad_plugins_add_shows_the_session_usage() -> None:
+    """Argument validation alone, with no model request, so no VCR test."""
+    with pytest.raises(ValueError, match=r'^Usage: /plugins \[list\|add GIT_URL\|') as raised:
+        added_plugin(['add', 'only-an-id'])
+    assert 'inside a Pax session' not in str(raised.value)
 
 
 def test_command_availability_is_live() -> None:
@@ -342,3 +360,118 @@ async def test_command_subcommands_dispatch_completion_and_validation() -> None:
     assert await registry.execute_async('/toggle') == 'toggled'
     with pytest.raises(ValueError, match='Custom usage'):
         await registry.execute_async('/toggle nope')
+
+
+@pytest.mark.parametrize('command', ['set', 'config set'])
+@pytest.mark.parametrize('key', ['run.decision_model', 'sessions.naming_model'])
+@pytest.mark.parametrize(
+    ['typed', 'saved'],
+    [
+        ('system-one:nimble', 'system-one:nimble'),
+        ('\'"system-one:nimble"\'', 'system-one:nimble'),
+        ('null', None),
+        ("' null '", None),
+    ],
+)
+def test_a_nullable_model_setting_is_typed_the_same_in_set_and_config_set(
+    tmp_path: Path, command: str, key: str, typed: str, saved: str | None
+) -> None:
+    """Both commands take a bare model name, a JSON string or `null`.
+
+    Not a VCR test: typing a setting makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    commands = Commands()
+    commands.register(Command(name='set', description='Settings', handler=context.set_setting))
+    commands.register(
+        Command(name='config', description='Settings', handler=lambda args: config_command(context.store, args))
+    )
+    commands.execute(f'/{command} {key} {typed}')
+    assert context.store.overrides() == {key: saved}
+
+
+@pytest.mark.parametrize('key', ['run.decision_model', 'sessions.naming_model'])
+def test_pax_config_set_of_a_bare_model_name_from_a_shell_points_to_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    """The shell refuses these keys and names the in-session command.
+
+    Not a VCR test: the refusal happens before any provider request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    with pytest.raises(SystemExit) as error:
+        _clai2(monkeypatch, store, 'config', 'set', key, 'system-one:nimble')
+    assert error.value.code == 2
+    assert f'/config set {key} system-one:nimble' in capsys.readouterr().err
+    assert store.overrides() == {}
+
+
+def test_adopting_another_sessions_setting_holds_the_edit_lock_and_follows_the_store(tmp_path: Path) -> None:
+    """`adopt` takes the same lock as `/set`, and applies the saved value, not the one the saving session holds now.
+
+    So an edit made here is never lost, and two sessions saving at once both end on the last save.
+
+    Not a VCR test: following another session's setting makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    source, _ = make_context(tmp_path)
+    source.set_setting(['display.thinking', 'false'])
+    source.settings = source.settings.model_copy(update={'thinking': True})
+    held: list[bool] = []
+    context.apply_setting = lambda key, settings: held.append(context.edits.locked())
+    context.adopt('display.thinking')
+    assert (context.settings.thinking, held) == (False, [True])
+
+
+def test_live_sessions_are_told_of_a_save_after_its_lock_is_released(tmp_path: Path) -> None:
+    """Two sessions saving at once each tell the other, so neither may hold its own lock while it does.
+
+    Not a VCR test: saving a setting makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    held: list[bool] = []
+    context.saved = lambda key: held.append(context.edits.locked())
+    context.set_setting(['display.thinking', 'false'])
+    context.reset_setting('display.thinking')
+    assert held == [False, False]
+
+
+def test_session_naming_model_is_checked_like_the_other_model_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty name is refused, and a model whose SDK is missing fails when typed, not when naming runs.
+
+    Not a VCR test: the check runs before any request, and a missing SDK can only be produced by raising its import error here.
+    """
+    from pydantic_ai_pax.models import model_catalog
+
+    def missing(provider: str) -> type:
+        raise ImportError('Please install the SDK for groq.')
+
+    context, _ = make_context(tmp_path)
+    with pytest.raises(ValueError, match='takes a model name'):
+        context.validate('sessions.naming_model', '""')
+    monkeypatch.setattr(model_catalog, 'infer_provider_class', missing)
+    with pytest.raises(ValueError, match='Cannot use groq:llama'):
+        context.set_setting(['sessions.naming_model', 'groq:llama'])
+    assert context.store.overrides() == {}
+
+
+def test_config_in_a_session_edits_and_reads_what_set_does(tmp_path: Path) -> None:
+    """In a session, `/config` saves and applies as `/set` does, and reads the session's effective settings.
+
+    Not a VCR test: reading and saving settings makes no provider request.
+    """
+    context, applied = make_context(tmp_path)
+    told: list[str] = []
+    context.saved = told.append
+    context.settings = context.settings.model_copy(update={'model': 'openai:gpt-5'})
+    assert context.config_command(['get', 'model']) == '"openai:gpt-5"'
+    assert json.loads(context.config_command(['show']))['model'] == 'openai:gpt-5'
+    assert context.config_command(['set', 'display.thinking', 'false']).startswith('Saved display.thinking.')
+    assert context.config_command(['reset', 'display.thinking']).startswith('Reset display.thinking.')
+    assert (applied, told) == (['display.thinking'] * 2, ['display.thinking'] * 2)
+    with pytest.raises(ValueError, match='Unknown setting: nope'):
+        context.config_command(['get', 'nope'])
+    with pytest.raises(ValueError, match='Usage: config'):
+        context.config_command(['set', 'model'])

@@ -2,39 +2,25 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic_ai import ToolKind
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
-from pydantic_ai.messages import ModelMessage, ToolCallPart
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import CompactionPart, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness.compaction._clear_tool_results import ClearToolResults
-from pydantic_ai_harness.compaction._deduplicate_file_reads import DeduplicateFileReads
-from pydantic_ai_harness.compaction._fallback_compaction import FallbackCompaction
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
-from pydantic_ai_harness.compaction._relevance_compaction import RelevanceCompaction
-from pydantic_ai_harness.compaction._reset_compaction import ResetCompaction
-from pydantic_ai_harness.compaction._shared import (
-    CompactionStrategy,
-    SupportsFocus,
-    compact_with_span,
-    context_for_request,
-    estimate_context_tokens,
-    estimate_token_count,
-    get_compaction_reclaim,
-    record_compaction_reclaim,
-)
-from pydantic_ai_harness.compaction._sliding_window_compaction import SlidingWindowCompaction
-from pydantic_ai_harness.compaction._summarizing_compaction import SummarizingCompaction
-from pydantic_ai_harness.compaction._tiered_compaction import TieredCompaction
+from pydantic_ai_harness._warn import register_init_shim
+from pydantic_ai_harness.compaction._shared import estimate_context_tokens
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities import ValidatedToolArgs
     from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.toolsets import AgentToolset
+
+_ClassT = TypeVar('_ClassT', bound=type)
 
 _COMPACT_CONTEXT_KIND = ToolKind('compaction', 'compact_context')
 """The kind of the `compact_context` tool, so the capability recognizes it under any name."""
@@ -55,68 +41,110 @@ async def _compact_context(focus: str | None = None) -> str:
 
 
 @dataclass(frozen=True)
-class _Request:
-    focus: str | None
+class _PendingRequest:
+    """A `compact_context` request the run hasn't made a model request since."""
+
+    step: int
+    """The run step whose response made the request."""
+    parts: tuple[CompactionPart, ...]
+    """The `CompactionPart`s the history held then, compared by identity."""
+    requests_before: int | None = None
+    """The run's request count when the next model request step began, before core compacted for it."""
+    billed: bool | None = None
+    """Whether that step made requests besides its model response, such as a summary a handler then discarded."""
 
 
+def _compaction_parts(messages: list[ModelMessage]) -> tuple[CompactionPart, ...]:
+    return tuple(part for message in messages for part in message.parts if isinstance(part, CompactionPart))
+
+
+def _is_strategy(value: object) -> bool:
+    """Whether *value* is a compaction strategy: a capability, or an object with the removed protocol's `compact`."""
+    return isinstance(value, AbstractCapability) or callable(getattr(value, 'compact', None))
+
+
+def _reject_strategy(cls: _ClassT) -> _ClassT:
+    """Make the constructor raise a `TypeError` that explains the removed `strategy` argument, when one is passed.
+
+    The strategy was the first positional argument, or `strategy=`. Any other positional argument goes to the
+    constructor, which rejects it as for any keyword-only class.
+    """
+    init = cls.__init__
+
+    def __init__(self: object, *args: Any, **kwargs: Any) -> None:
+        if 'strategy' in kwargs or (args and _is_strategy(args[0])):
+            raise TypeError(
+                "`CompactOnRequest` no longer takes a `strategy`: it only requests compaction, which the agent's "
+                'compaction capabilities perform. Register the strategy on the agent next to it, as in '
+                '`capabilities=[SummarizingCompaction(), CompactOnRequest()]`.'
+            )
+        init(self, *args, **kwargs)
+
+    functools.update_wrapper(__init__, init)
+    register_init_shim(__init__.__code__)
+    setattr(cls, '__init__', __init__)
+    return cls
+
+
+@_reject_strategy
 @dataclass
 class CompactOnRequest(AbstractCapability[AgentDepsT]):
     """Give the model a `compact_context` tool to ask for a compaction when its task reaches a break.
 
     Size-based triggers do not know where the task is: they can fire in the middle of a sub-task,
     or not fire right after a phase whose output is no longer needed. The model often knows that
-    moment. This capability lets it say so, and runs `strategy` before the next model request of
-    the same run.
+    moment. This capability lets it say so: an accepted call
+    [requests compaction](https://pydantic.dev/docs/ai/capabilities/compaction/#requesting-compaction) with reason
+    `'model_requested'` and the `focus` the model passed, so the history is compacted before the run's next model
+    request by the agent's compaction handlers, such as `SummarizingCompaction` or `TieredCompaction`.
 
-    The tool compacts nothing itself. It records the request, and the compaction runs in the next
-    `before_model_request`, so the tool call and its return stay paired in the kept tail and the
-    model can see that it asked. A `focus` the model passes reaches a strategy that implements
-    `SupportsFocus`, and is ignored by one that does not.
+    The tool compacts nothing itself, so the tool call and its return stay paired in the kept tail and the
+    model can see that it asked. A request made while another is pending, like `CompactionThreshold`'s,
+    merges into it, keeping the model's reason and focus.
 
-    It runs after the automatic compaction capabilities on the same agent, wherever it is listed.
-    When one of those has already compacted the history for the request, the model's request is
-    dropped rather than compacting twice in one step, and does not count against `max_per_run`.
-
-    Under durable execution the strategy runs as this capability's `compact` operation. Under
-    Temporal that is an activity, whose context omits `tracer` and `capabilities`, so a strategy
-    that reads them (`RelevanceCompaction`, or `receipts=True` on a summarizing or sliding-window
-    strategy) fails there.
+    Under durable execution the tool runs as the engine's tool call unit, and the request is made by this
+    capability's `after_tool_execute` hook in workflow code, so the compaction is the run's own durable
+    compaction step: a handler's model calls, like `SummarizingCompaction`'s `summarize`, run as its
+    durable operations.
 
     Example:
         ```python
         from pydantic_ai import Agent
-        from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction, TieredCompaction
+        from pydantic_ai.capabilities import CompactionThreshold
+        from pydantic_ai_harness.compaction import CompactOnRequest, SummarizingCompaction
 
         agent = Agent(
             'openai:gpt-5.6-luna',
             capabilities=[
-                TieredCompaction(tiers=[SummarizingCompaction()], target_fraction=0.8),
-                CompactOnRequest(
-                    SummarizingCompaction(keep_messages=6),
-                    min_tokens=30_000,
-                    max_per_run=2,
-                ),
+                CompactionThreshold(fraction=0.8),
+                SummarizingCompaction(keep_messages=6),
+                CompactOnRequest(min_tokens=30_000, max_per_run=2),
             ],
         )
         ```
     """
 
-    strategy: CompactionStrategy[AgentDepsT]
-    """The strategy to run when the model asks. Its `compact` is called directly, so its own trigger is bypassed."""
-
     min_tokens: int | None = field(default=None, kw_only=True)
     """Refuse a request while the history is estimated at fewer tokens than this. `None` disables the check."""
 
     max_per_run: int | None = field(default=None, kw_only=True)
-    """Refuse requests once this many have been accepted in the run. `None` disables the check."""
+    """Refuse requests once this many have compacted the history in the run. `None` disables the check.
+
+    A request counts while it's waiting for the next model request, and once a compaction after it is kept or
+    made model requests, like a summary that was paid for and then discarded for not being smaller. One that
+    compacted nothing without a model request, because a `CompactionStartEvent` listener cancelled it, no
+    capability could compact, or the strategy declined, doesn't count. Calls merged into one compaction count once.
+    """
 
     tokenizer: Callable[[str], int] | None = field(default=None, kw_only=True)
-    """Optional token counter for `min_tokens` and the span; defaults to the built-in text estimate."""
+    """Optional token counter for `min_tokens`; defaults to the built-in text estimate."""
 
     id: str | None = field(default='compact_on_request', kw_only=True)
 
-    _pending: _Request | None = field(default=None, init=False, repr=False, compare=False)
     _accepted: int = field(default=0, init=False, repr=False, compare=False)
+    """How many of this run's requests a compaction served, kept or billed."""
+    _pending: _PendingRequest | None = field(default=None, init=False, repr=False, compare=False)
+    """The request made last, until the run's next model request shows whether it compacted the history."""
     _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `compact_context` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
@@ -126,25 +154,8 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         if self.max_per_run is not None and self.max_per_run < 1:
             raise ValueError('max_per_run must be positive.')
 
-    def get_ordering(self) -> CapabilityOrdering:
-        # Inside the automatic compactions, so it sees whether one of them already compacted this
-        # request. Run first, it would leave them a history whose latest usage still measures the
-        # pre-compaction request, and they would compact a second time.
-        return CapabilityOrdering(
-            wrapped_by=[
-                ClearToolResults,
-                DeduplicateFileReads,
-                SlidingWindowCompaction,
-                SummarizingCompaction,
-                RelevanceCompaction,
-                TieredCompaction,
-                FallbackCompaction,
-                ResetCompaction,
-            ]
-        )
-
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CompactOnRequest[AgentDepsT]:
-        """Return a copy with no pending request and no accepted requests counted."""
+        """Return a copy with no accepted requests counted."""
         clone = replace(self)
         clone._toolset = self._compact_toolset
         return clone
@@ -169,7 +180,7 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        """Accept or refuse a `compact_context` call, answering with the reason when refused.
+        """Accept a `compact_context` call by requesting compaction, or refuse it, answering with the reason.
 
         The decision is made here rather than in the tool function: under durable execution the tool
         can run in an activity that sees neither the message history nor this run's state, while
@@ -177,10 +188,9 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         """
         if tool_def.tool_kind != _COMPACT_CONTEXT_KIND.id:
             return result
-        if self.max_per_run is not None and self._accepted >= self.max_per_run:
+        self._settle(ctx)
+        if self.max_per_run is not None and self._accepted + (self._pending is not None) >= self.max_per_run:
             return f'Not compacted: the limit of {self.max_per_run} compaction requests for this run has been reached.'
-        if self._pending is not None:
-            return 'Not compacted again: a compaction is already scheduled before your next turn.'
         if self.min_tokens is not None:
             tokens = estimate_context_tokens(ctx.messages, self.tokenizer)
             if tokens < self.min_tokens:
@@ -188,54 +198,47 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
                     f'Not compacted: the history is about {tokens} tokens, below the minimum of '
                     f'{self.min_tokens}, so compacting would save little.'
                 )
-        self._pending = _Request(args.get('focus') or None)
-        self._accepted += 1
+        focus = args.get('focus')
+        ctx.request_compaction(reason='model_requested', focus=focus if isinstance(focus, str) and focus else None)
+        if self._pending is None:
+            self._pending = _PendingRequest(step=ctx.run_step, parts=_compaction_parts(ctx.messages))
         return result
 
     async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        """Run the strategy when the model asked for a compaction in the previous step."""
-        request = self._pending
-        if request is None:
-            return request_context
-        self._pending = None
-        if get_compaction_reclaim(ctx) > 0:
-            # A capability earlier in the chain already compacted the history for this request. The
-            # request did not run, so it does not count against `max_per_run`.
-            self._accepted -= 1
-            return request_context
-        messages: list[ModelMessage] = list(ctx.messages)
-        request_ctx = context_for_request(ctx, request_context)
-        compacted = await compact_with_span(
-            request_ctx,
-            strategy=type(self.strategy).__name__,
-            messages=messages,
-            compact=lambda: self._compact(request_ctx, messages, request.focus),
-            tokenizer=self.tokenizer,
-            model_requested=True,
-        )
-        ctx.messages[:] = compacted
-        record_compaction_reclaim(
-            ctx,
-            estimate_token_count(messages, self.tokenizer),
-            estimate_token_count(compacted, self.tokenizer),
-        )
-        return replace(request_context, messages=compacted)
+        """Note the run's request count before core compacts for the pending request, to see if compacting billed."""
+        pending = self._pending
+        if pending is not None and pending.requests_before is None and ctx.run_step != pending.step:
+            self._pending = replace(pending, requests_before=ctx.usage.requests)
+        return request_context
 
-    @durable_operation('compact')
-    async def _compact(
-        self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage], focus: str | None
-    ) -> list[ModelMessage]:
-        """The strategy's compaction of *messages*, as a durable operation of this capability.
+    async def after_model_request(
+        self, ctx: RunContext[AgentDepsT], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        """Note whether the step's compaction made model requests.
 
-        The strategy is not registered on the agent, so a durable operation of its own (the summary
-        call of `SummarizingCompaction`) does not bind; this one does, and the strategy runs inline
-        within it, so a replay reuses the recorded history instead of calling a model again.
+        Core counts the step's own request in the run's usage when it commits the response, after this hook, so the
+        requests counted since the step began are the compaction's.
         """
-        strategy = self.strategy
-        if focus is not None and isinstance(strategy, SupportsFocus):
-            strategy = strategy.with_focus(focus)
-        return reinject_pinned(messages, await strategy.compact(messages, ctx))
+        pending = self._pending
+        if pending is not None and pending.requests_before is not None and pending.billed is None:
+            self._pending = replace(pending, billed=ctx.usage.requests > pending.requests_before)
+        return response
+
+    def _settle(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Count the pending request if a compaction since it was kept or billed, or forget it if neither.
+
+        Core settles a request at the next model request: it compacts the history, or it's cancelled, dropped or
+        declined. A kept compaction leaves a `CompactionPart` the history didn't hold when the request was made;
+        a discarded one that made model requests leaves them in the run's usage. Both are read in workflow code, so
+        a durable replay counts as the run it replays did.
+        """
+        pending = self._pending
+        if pending is None or ctx.run_step == pending.step:
+            return
+        self._pending = None
+        if pending.billed or any(
+            all(part is not seen for seen in pending.parts) for part in _compaction_parts(ctx.messages)
+        ):
+            self._accepted += 1

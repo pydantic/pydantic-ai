@@ -11,25 +11,42 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.exceptions import ModelQuotaExceededError, ModelRetry, UserError
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace
+from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    WindowsWorkspaceBackend,
+    Workspace,
+)
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
-from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest
+from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest, SubAgents
 from pydantic_ai_pax import open_stock_agent
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.config import Settings
-from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.config import SETTING_FIELDS, Settings, api_keys, credential_store
+from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models.chains import settings_model
-from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
-from pydantic_ai_pax.runtime.tasks import review_workspace
+from pydantic_ai_pax.runtime.session import (
+    ClampOversizedParts,
+    InheritedSelectionFallback,
+    ModelDefaults,
+    Session,
+    SessionModels,
+)
+from pydantic_ai_pax.runtime.tasks import review_workspace, specialists
+from tests.pax.pretend_windows import pretend_windows
 
 
 async def test_review_uses_stock_model_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,7 +136,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         settings=Settings(),
         store=store,
         apply_setting=lambda key, value: None,
-        settings_model=lambda name: settings_model(store, name),
+        settings_model=lambda name: settings_model(store.chains(), name),
     )
     settings: dict[str, JsonValue] = {
         'repo_context': False,
@@ -131,7 +148,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         name='coder',
         console=console,
         settings=settings,
-        workspace=lambda: candidate,
+        directory=lambda: candidate,
         resolve_model=resolver.resolve,
         model_settings=context.model_settings,
     )
@@ -166,8 +183,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
             # instructions in Review.
             workspace = AuthorityWorkspace(
                 Workspace(LocalWorkspaceBackend(candidate)),
-                authority='operator',
-                path_authority={str(policy): 'operator'},
+                authority={str(policy): 'operator'},
             )
             result = await agent.run('PRIVATE_PARENT_PROMPT', workspace=workspace)
         (record,) = owner.records.values()
@@ -208,6 +224,21 @@ async def test_review_rejects_missing_parent_workspace_and_keeps_read_only(tmp_p
     assert await (
         await review_workspace(ctx, DelegationWorkspaceRequest(agent_name='Review', directory='.'))
     ).working_dir() == str(tmp_path)
+
+
+async def test_review_keeps_a_windows_parents_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    picked = tmp_path / 'picked'
+    picked.mkdir()
+    pretend_windows(monkeypatch)
+    ctx = RunContext(
+        deps=object(),
+        model=TestModel(),
+        usage=RunUsage(),
+        workspace=ReadOnlyWorkspace(Workspace(WindowsWorkspaceBackend(tmp_path))),
+    )
+    review = await review_workspace(ctx, DelegationWorkspaceRequest(agent_name='Review', directory=str(picked)))
+    assert isinstance(review.backend, WindowsWorkspaceBackend)
+    assert await review.working_dir() == str(picked)
 
 
 @pytest.mark.parametrize('read_only', [False, True])
@@ -279,16 +310,16 @@ async def test_model_menu_and_review_are_independent(
 def test_delegate_menu_settings_validate_save_and_reset() -> None:
     host = PluginHost[object](name='coder', console=Console(file=io.StringIO()), settings={})
     source = CoderSource(host)
-    row = next(row for row in source.rows() if row.key == 'delegate_models')
+    row = next(row for row in source.rows() if row.key == 'sub_agent_models')
     assert source.current(row) == '{}'
     assert source.problem(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"high"}}}') is None
     source.apply(row, '{"review-light":{"model":"chain:review-light","settings":{"thinking":"high"}}}')
-    assert host.settings(CoderSettings).delegate_models['review-light'].model == 'chain:review-light'
+    assert host.settings(CoderSettings).sub_agent_models['review-light'].model == 'chain:review-light'
     review = next(row for row in source.rows() if row.key == 'review_agent')
     assert source.current(review) == 'false'
     source.apply(review, 'true')
     source.reset(row)
-    assert host.settings(CoderSettings).delegate_models == {}
+    assert host.settings(CoderSettings).sub_agent_models == {}
     assert host.settings(CoderSettings).review_agent is True
     source.reset(review)
     assert host.settings(CoderSettings).review_agent is False
@@ -307,6 +338,18 @@ def test_delegate_menu_settings_validate_save_and_reset() -> None:
     assert 'Set api_key and base_url in /model settings' in (source.problem(row, both) or '')
     with pytest.raises(ValidationError):
         CoderSettings.model_validate({'delegate_models': {'light': {'model': 'fixture:light', 'unexpected': True}}})
+
+
+def test_settings_saved_under_the_old_names_still_load() -> None:
+    """`delegate_models` and `session_recall` load as `sub_agent_models` and `conversation_search`, and save back under
+    the old keys, which older builds read. Local settings validation: no model request, so no VCR."""
+    settings = CoderSettings.model_validate(
+        {'delegate_models': {'light': {'model': 'fixture:light'}}, 'session_recall': False}
+    )
+    assert settings.sub_agent_models['light'].model == 'fixture:light'
+    assert settings.conversation_search is False
+    assert {'sub_agent_models', 'conversation_search'} <= settings.model_fields_set
+    assert settings.model_dump() == {'delegate_models': {'light': {'model': 'fixture:light'}}, 'session_recall': False}
 
 
 async def test_plugin_host_model_defaults_without_session() -> None:
@@ -378,6 +421,8 @@ def _saved_models_host(
     store = SettingsStore(tmp_path / 'config.db')
     for name in saved:
         store.add_model(name=name)
+        if name.startswith('chain:'):
+            store.save_chain(name=name.removeprefix('chain:'), models=['fixture:light', 'fixture:deep'])
     resolved: list[str] = []
 
     async def resolve(name: str) -> Model | str:
@@ -533,3 +578,333 @@ async def test_saved_models_do_not_enable_delegation_when_sub_agents_disabled(tm
 
     agent = await _stock_agent(host, FunctionModel(inspect))
     await agent.run('inspect', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+
+
+@pytest.mark.parametrize('cache_notices', [True, False])
+def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
+    """Not a VCR test: it pins the capabilities delegates share, and no request is sent."""
+    settings: dict[str, JsonValue] = {
+        'repo_context': False,
+        'skill_folders': [],
+        'sub_agents': True,
+        'cache_notices': cache_notices,
+    }
+    host = PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings=settings)
+    capabilities = [cap for cap in CoderPlugin[None].from_host(host).get_capabilities() if not callable(cap)]
+    (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
+    (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
+    assert any(isinstance(cap, ClampOversizedParts) for cap in delegation.shared_capabilities)
+
+
+async def test_delegation_hides_saved_models_for_signed_out_accounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saved models whose subscription, connection, profile, `/keys` entry or chain member lacks credentials are omitted.
+
+    Not a VCR test: exercises local `FunctionModel` tool-schema assembly and saved-model filtering against an
+    isolated settings database and credential store without making provider requests.
+    """
+    monkeypatch.delenv('GITHUB_COPILOT_API_KEY', raising=False)
+    monkeypatch.delenv('GITHUB_COPILOT_API_TOKEN', raising=False)
+    monkeypatch.delenv('COPILOT_GITHUB_TOKEN', raising=False)
+    credential_store.save_credentials(account='openai-codex@signed-in', value='tok')
+    credential_store.save_credentials(account='openai-codex@backup', value='tok')
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='dead', models=['openai-codex:gpt-unavailable', 'github-copilot:claude-sonnet-4'])
+    store.save_chain(name='mixed', models=['openai-codex:gpt-unavailable', 'openai-codex@signed-in:gpt-ok'])
+    store.save_chain(name='live', models=['openai-codex@signed-in:gpt-ok', 'openai-codex@backup:gpt-ok'])
+    api_keys.save_key(name='WORK_KEY', value='work')
+    api_keys.save_key(name='OR_KEY', value='or')
+    store.save_model_settings('openai@work:gpt-keyed', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('openai@work:gpt-stale-key', {'api_key': 'DELETED_KEY'})
+    store.save_model_settings('openrouter:keyed-conn', {'api_key': 'OR_KEY'})
+    store.save_model_settings('openai-compatible:keyed-no-conn', {'api_key': 'OR_KEY'})
+    store.save_model_settings('openai-compatible:keyed-url', {'api_key': 'OR_KEY', 'base_url': 'https://llm.test/v1'})
+    store.save_model_settings('openai-codex@*:gpt-pooled-keyed', {'api_key': 'WORK_KEY'})
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    for name in (
+        'fixture:active',
+        'fixture:other',
+        'bare-alias',
+        'chain:live',
+        'chain:cfg-live',
+        'openai-codex:gpt-unavailable',
+        'openai-codex@signed-out:gpt-nope',
+        'openai-codex@signed-in:gpt-ok',
+        'openai-codex@*:gpt-pooled-ok',
+        'openai-codex@*:gpt-pooled-keyed',
+        'claude-code@work:sonnet',
+        'claude-code@home:sonnet',
+        'github-copilot:claude-sonnet-4',
+        'github-copilot@*:claude-sonnet-4',
+        'openrouter:missing-conn',
+        'openrouter:keyed-conn',
+        'openrouter@default:keyed-conn',
+        'openai-compatible:keyed-no-conn',
+        'openai-compatible:keyed-url',
+        'openai@work:gpt-5',
+        'openai@work:gpt-keyed',
+        'openai@work:gpt-stale-key',
+        'openai@bad profile:gpt-5',
+    ):
+        store.add_model(name=name)
+
+    async def offered_enum(settings_map: dict[str, JsonValue] | None = None) -> list[str]:
+        overrides = settings_map or {}
+
+        def read_setting(key: str) -> JsonValue:
+            assert key in SETTING_FIELDS, f'not a Pax setting: {key}'
+            if key in overrides:
+                return overrides[key]
+            raise KeyError(key)
+
+        host = PluginHost[object](
+            name='coder',
+            console=Console(file=io.StringIO()),
+            settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+            settings_database=store.path,
+            default_model_name=lambda: _async_value('fixture:active'),
+            setting=read_setting,
+        )
+        schemas: list[dict[str, JsonValue]] = []
+
+        def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+            schemas.append(delegation.parameters_json_schema['properties']['model'])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = await _stock_agent(host, FunctionModel(parent))
+        await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+        assert len(schemas) == 1
+        enum = schemas[0]['enum']
+        assert isinstance(enum, list)
+        return [item for item in enum if isinstance(item, str)]
+
+    assert await offered_enum() == [
+        'bare-alias',
+        'chain:live',
+        'claude-code@work:sonnet',
+        'fixture:active',
+        'fixture:other',
+        'openai-codex@*:gpt-pooled-ok',
+        'openai-codex@signed-in:gpt-ok',
+        'openai-compatible:keyed-url',
+        'openai@work:gpt-keyed',
+        'openrouter:keyed-conn',
+        'openrouter@default:keyed-conn',
+    ]
+
+    # With `accounts.pool` enabled and 2+ signed-in named accounts, unprofiled `openai-codex:` becomes runnable,
+    # and a Copilot environment token unlocks the default `github-copilot:` profile.
+    monkeypatch.setenv('GITHUB_COPILOT_API_KEY', 'env-copilot-token')
+    pooled_and_env = await offered_enum({'accounts.pool': True})
+    assert 'openai-codex:gpt-unavailable' in pooled_and_env
+    assert 'github-copilot:claude-sonnet-4' in pooled_and_env
+    assert 'openrouter:missing-conn' not in pooled_and_env
+    assert 'openai@work:gpt-5' not in pooled_and_env
+
+    # With `accounts.pool` + `accounts.list` listing a signed-out account, unprofiled models stay excluded.
+    listed_signed_out = await offered_enum(
+        {'accounts.pool': True, 'accounts.list': [{'account': 'openai-codex@signed-out'}]}
+    )
+    assert 'openai-codex:gpt-unavailable' not in listed_signed_out
+    assert 'openai-codex@*:gpt-pooled-ok' not in listed_signed_out
+
+    # Listing only a signed-in account runs an unprofiled model on it, though the default account is signed out.
+    listed_signed_in = await offered_enum(
+        {'accounts.pool': True, 'accounts.list': [{'account': 'openai-codex@signed-in'}]}
+    )
+    assert 'openai-codex:gpt-unavailable' in listed_signed_in
+
+    # A configured chain replaces a saved one of the same name.
+    configured = await offered_enum(
+        {
+            'models.chains': {
+                'cfg-live': ['fixture:other', 'fixture:active'],
+                'live': ['openai-codex@signed-out:gpt-nope', 'fixture:other'],
+            }
+        }
+    )
+    assert 'chain:cfg-live' in configured
+    assert 'chain:live' not in configured
+
+
+def test_delegate_model_credentials_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A model the resolver refuses before building is not offered, nor is one behind an unreadable key store.
+
+    That is an empty chain, a chain or `@*` name with a saved `api_key` or chain `base_url`, and a key saved
+    for a provider that takes none. Not a VCR test: checks the local credential predicate without provider
+    requests.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_model_settings('openai@work:gpt-keyed', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'openai@work:gpt-keyed')
+    api_keys.save_key(name='WORK_KEY', value='work')
+    assert model_has_credentials(store, 'openai@work:gpt-keyed')
+    assert not model_has_credentials(store, 'chain:empty', chains={'empty': []})
+
+    chains = {'pair': ['fixture:a', 'fixture:b']}
+    assert model_has_credentials(store, 'chain:pair', chains=chains)
+    store.save_model_settings('chain:pair', {'base_url': 'https://llm.test/v1'})
+    assert not model_has_credentials(store, 'chain:pair', chains=chains)
+
+    credential_store.save_credentials(account='openai-codex@one', value='tok')
+    assert model_has_credentials(store, 'openai-codex@*:gpt-x')
+    store.save_model_settings('openai-codex@*:gpt-x', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'openai-codex@*:gpt-x')
+
+    store.save_model_settings('openai-codex@one:gpt-x', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'openai-codex@one:gpt-x')
+
+    def locked() -> dict[str, object]:
+        raise UserError('Cannot lock API keys.')
+
+    monkeypatch.setattr(api_keys, 'load_keys', locked)
+    assert not model_has_credentials(store, 'openai@work:gpt-keyed')
+
+
+def test_delegate_model_credentials_follow_pooling_and_plugin_logins(tmp_path: Path) -> None:
+    """A pooled unprofiled name needs two signed-in accounts, and a plugin `/login` account counts as signed in.
+
+    Not a VCR test: checks the local credential predicate without provider requests.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    credential_store.save_credentials(account='openai-codex@signed-in', value='tok')
+    # With one signed-in account the resolver runs the name on the signed-out default account.
+    assert not model_has_credentials(store, 'openai-codex:gpt-x', pool_accounts=True)
+    credential_store.save_credentials(account='openai-codex@backup', value='tok')
+    assert model_has_credentials(store, 'openai-codex:gpt-x', pool_accounts=True)
+
+    assert not model_has_credentials(store, 'claude-code@work:sonnet')
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    assert model_has_credentials(store, 'claude-code@work:sonnet')
+
+
+async def _async_value(value: str | None) -> str | None:
+    return value
+
+
+@pytest.mark.parametrize(
+    ('agent_name', 'with_options', 'override'),
+    [
+        ('Explore', False, False),
+        ('Explore', True, False),
+        ('self', False, False),
+        ('Explore', False, True),
+        ('self', False, True),
+    ],
+)
+async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_name: str, with_options: bool, override: bool
+) -> None:
+    """When the parent runs on a fallback chain, delegates inheriting its model fall back on quota errors.
+
+    With `override`, the turn runs on another chain than the session's, and the delegate follows the turn's chain.
+
+    Not a VCR test: local `FunctionModel` streams drive the quota failure and fallback chain without provider requests.
+    """
+    primary_calls = 0
+    backup_calls = 0
+    parent_step = 0
+
+    async def primary_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal primary_calls, parent_step
+        primary_calls += 1
+        if messages[0].parts and 'delegate now' in str(messages[0].parts[0]):
+            parent_step += 1
+            if parent_step == 1:
+                yield {
+                    0: DeltaToolCall(name='delegate_task', json_args=f'{{"agent_name":"{agent_name}","task":"check"}}')
+                }
+            else:
+                yield 'parent finished'
+            return
+        raise ModelQuotaExceededError(message='usage limit reached', model_name='fixture:primary')
+
+    async def backup_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal backup_calls
+        backup_calls += 1
+        yield 'explored on backup'
+
+    primary = FunctionModel(stream_function=primary_stream, model_name='fixture:primary')
+    backup = FunctionModel(stream_function=backup_stream, model_name='fixture:backup')
+    # The session chain's other model: the turn's override must keep the delegate off it.
+    other = TestModel(custom_output_text='explored on the session chain')
+    models: dict[str, Model] = {'fixture:primary': primary, 'fixture:backup': backup, 'fixture:other': other}
+    chains = {
+        'chain:primary-then-backup': ['fixture:primary', 'fixture:backup'],
+        'chain:primary-then-other': ['fixture:primary', 'fixture:other'],
+    }
+
+    async def resolve_model(name: str) -> Model | str:
+        return models[name]
+
+    host = PluginHost[None](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={
+            'repo_context': False,
+            'skill_folders': [],
+            'agent_folders': [],
+            **({'sub_agent_models': {'alt': {'model': 'fixture:backup'}}} if with_options else {}),
+        },
+        resolve_model=resolve_model,
+    )
+    plugin = CoderPlugin[None].from_host(host)
+    await plugin.prepare()
+
+    session = Session[None, str](
+        create_stock_agent(None),
+        deps=None,
+        workspace=tmp_path,
+        plugins=plugin.get_capabilities(),
+    )
+    session.model = 'chain:primary-then-other' if override else 'chain:primary-then-backup'
+    session.resolve_model = resolve_model
+    session.expand_model = lambda name: chains.get(name, [name])
+    # The fallbacks that act in the delegated task: only the turn's chain, never the session's beside it.
+    in_child: set[tuple[object, ...]] = set()
+    prepare = ModelFallback.prepare_model_request
+
+    async def record(
+        self: ModelFallback[object], ctx: RunContext[object], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if DelegationTasks.child_id() is not None:
+            in_child.add(tuple(self.models))
+        return await prepare(self, ctx, request_context)
+
+    monkeypatch.setattr(ModelFallback, 'prepare_model_request', record)
+    async with DelegationTasks(agents=specialists()).opened() as owner:
+        session.delegations = owner
+        result = await session.prompt('delegate now', model='chain:primary-then-backup' if override else None)
+    assert in_child == {('fixture:primary', 'fixture:backup')}
+
+    assert result.output == 'parent finished'
+    assert primary_calls == 3
+    assert backup_calls == 1
+    assert any(
+        'explored on backup' in str(part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    )
+
+
+async def test_delegate_without_options_or_fallback_keeps_model_defaults_off(tmp_path: Path) -> None:
+    """Without model options or an active fallback chain, delegates run without `SessionModels` or `ModelDefaults`.
+
+    Not a VCR test: inspects capability wiring on a local `CoderPlugin` with no provider requests.
+    """
+    host = PluginHost[None](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+    )
+    plugin = CoderPlugin[None].from_host(host)
+    await plugin.prepare()
+    capabilities = [cap for cap in plugin.get_capabilities() if not callable(cap)]
+    (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
+    (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
+    assert not any(isinstance(cap, (SessionModels, ModelDefaults)) for cap in delegation.shared_capabilities)
+    assert any(isinstance(cap, InheritedSelectionFallback) for cap in delegation.shared_capabilities)

@@ -10,7 +10,9 @@ reproduces the behaviours this capability depends on:
 - a callback's result suspends the execution until a test resolves the callback, and a resumed
   execution reads the resolution from the journal;
 - a wait suspends the execution until a test elapses it, and a resumed execution then passes it
-  straight away.
+  straight away;
+- the checkpoint at the next position can be looked up without consuming it, as `_peek_next_checkpoint`
+  does on the real one.
 """
 
 from __future__ import annotations
@@ -51,14 +53,24 @@ class Operation:
 
 
 @dataclass
+class Checkpoint:
+    """Stand-in for the SDK's `CheckpointedResult`: the operation recorded at a position, if any."""
+
+    operation: Operation | None
+
+
+@dataclass
 class ExecutionState:
     """Stand-in for the SDK's `ExecutionState`, which names the execution."""
 
     durable_execution_arn: str = _ARN
 
 
+@dataclass
 class StepContext:
     """Stand-in for the `StepContext` the SDK passes to a step body."""
+
+    attempt: int = 1
 
 
 class FakeCallback:
@@ -89,6 +101,8 @@ class FakeDurableContext:
         self.journal: list[Operation] = journal or []
         self.operations: list[Operation] = []
         self.invoked: list[str | None] = []
+        self.step_attempt: int | None = 1
+        """The attempt the next step body is told it's on, or `None` for an SDK whose step context has no attempt."""
         self._cursor = 0
 
     def step(
@@ -105,7 +119,7 @@ class FakeDurableContext:
 
         self.invoked.append(name)
         try:
-            value = func(StepContext())
+            value = func(StepContext(self.step_attempt) if self.step_attempt is not None else object())
             payload = self._dump(value)
         except BaseException as exc:
             self.operations.append(Operation(name=name, status='failed', error=exc, config=config))
@@ -145,6 +159,10 @@ class FakeDurableContext:
         for operation in self.operations:
             if operation.wait_seconds is not None:
                 operation.status = 'succeeded'
+
+    def _peek_next_checkpoint(self) -> Checkpoint:
+        """The operation journaled at the cursor, without consuming it."""
+        return Checkpoint(self.journal[self._cursor] if self._cursor < len(self.journal) else None)
 
     def _replay(self, name: str | None) -> Operation | None:
         """The journaled operation at the cursor, if this context is replaying one, after checking it is the same operation."""
