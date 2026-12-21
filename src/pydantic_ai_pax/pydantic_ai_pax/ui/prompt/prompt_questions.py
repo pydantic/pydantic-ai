@@ -200,10 +200,11 @@ class PromptQuestions:
     def route_key(self, key: str, *, draft: PromptBuffer, queue: Callable[[], None]) -> bool:
         """Explicit answer/follow-up choice. Enter has no default action here.
 
-        A paste closes the choice and reaches the composer, so text that arrives meanwhile is kept, not dropped.
+        A paste, such as a message another tool types in, queues the draft as a follow-up and starts a new draft.
         """
         if key == 'paste':
             self.routing = False
+            queue()
             return False
         if key in ('escape', 'ctrl-c'):
             self.routing = False

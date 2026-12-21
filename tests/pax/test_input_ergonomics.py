@@ -1841,8 +1841,11 @@ async def test_routing_keys_wait_below_six_rows() -> None:
         assert responses[0].cancelled
 
 
-async def test_paste_while_choosing_answer_or_follow_up_reaches_the_draft() -> None:
-    """A paste, such as a message another tool types into the terminal, is kept rather than consumed by the choice."""
+async def test_paste_while_choosing_answer_or_follow_up_queues_the_draft_and_starts_a_new_one() -> None:
+    """A paste, such as a message another tool types into the terminal, queues the draft rather than joining it.
+
+    Not a VCR test: drives the local composer with key events and no model.
+    """
     async with editor() as (live, _, _):
         responses: list[AskUserResponse] = []
 
@@ -1856,9 +1859,11 @@ async def test_paste_while_choosing_answer_or_follow_up_reaches_the_draft() -> N
             live.feed('enter')
             await anyio.lowlevel.checkpoint()
             assert live.questions.routing
-            live.feed('paste', ' second')
+            live.feed('paste', 'second')
             assert not live.questions.routing
-            assert live.buffer.text == 'first second'
+            assert [prompt.text for prompt in live.queued_prompts()] == ['first']
+            assert live.buffer.text == 'second'
+            assert live.questions.menu is not None and not responses
             live.questions.submit(None)
         assert responses[0].cancelled
 
