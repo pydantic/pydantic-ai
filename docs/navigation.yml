@@ -1118,6 +1118,11 @@ navigation:
             slug: "examples/getting-started/weather-agent"
             aliases:
               - "examples/weather-agent"
+          - page: "Timotheia Agent"
+            path: "examples/timotheia-agent.md"
+            slug: "examples/getting-started/timotheia-agent"
+            aliases:
+              - "examples/timotheia-agent"
       - section: "Conversational Agents"
         slug: ""
         contents:
