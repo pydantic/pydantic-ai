@@ -6,6 +6,7 @@ the class `BytesIO` raises for the rest of this worker on Python 3.11, which is 
 
 from __future__ import annotations as _annotations
 
+import _imp
 import os
 from importlib.machinery import ModuleSpec
 from io import StringIO
@@ -35,6 +36,30 @@ def unowned(monkeypatch: pytest.MonkeyPatch) -> None:
     """No records directory set or owned, as at the start of an outer run."""
     monkeypatch.delenv(io_reinit_probe.RECORDS_ENV, raising=False)
     monkeypatch.setattr(io_reinit_probe, '_owner', None)
+
+
+def test_the_suite_runs_with_the_plugin(request: pytest.FixtureRequest) -> None:
+    assert request.config.pluginmanager.has_plugin(io_reinit_probe.PLUGIN_NAME)
+
+
+@pytest.mark.usefixtures('unowned')
+def test_installs_the_wrapper_once_and_the_owner_restores_it(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = pytester.parseconfig()
+    create_builtin = _CreateBuiltin()
+    monkeypatch.setattr(io_reinit_probe, '_original_create_builtin', None)
+    monkeypatch.setattr(_imp, 'create_builtin', create_builtin)
+
+    io_reinit_probe.install(config)
+    io_reinit_probe.install(config)
+    _imp.create_builtin(ModuleSpec('_io', None))
+
+    assert create_builtin.specs == ['_io']
+    # Installed once, so one creation writes one record.
+    assert len(io_reinit_probe.records(config)) == 1
+    io_reinit_probe.pytest_unconfigure(config)
+    assert _imp.create_builtin is create_builtin
 
 
 def test_records_an_io_creation_with_the_running_test(tmp_path: Path) -> None:

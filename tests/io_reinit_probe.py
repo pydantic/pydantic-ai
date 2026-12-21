@@ -40,7 +40,8 @@ _record_numbers = count()
 _owner: tuple[pytest.Config, str] | None = None
 """The run that created the records directory, and the directory: the controller, or a run without `pytest-xdist`."""
 
-_installed = False
+_original_create_builtin: Callable[[ModuleSpec], ModuleType] | None = None
+"""The `_imp.create_builtin` the wrapper replaced, while it's installed."""
 
 
 def recording(
@@ -82,21 +83,34 @@ def records(config: pytest.Config) -> list[str]:
     return [path.read_text(encoding='utf-8') for path in sorted(Path(_owner[1]).glob('*.txt'))]
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    global _installed
-    if sys.version_info >= (3, 12) or _installed:  # pragma: lax no cover
+def install(config: pytest.Config) -> None:
+    """Wrap `_imp.create_builtin` to record `_io` creations for `config`'s run, once per process."""
+    global _original_create_builtin
+    if _original_create_builtin is not None:
         return
-    import _imp  # pragma: lax no cover
+    import _imp
 
-    _installed = True  # pragma: lax no cover
-    _imp.create_builtin = recording(_imp.create_builtin, claim_records_directory(config))  # pragma: lax no cover
+    _original_create_builtin = _imp.create_builtin
+    _imp.create_builtin = recording(_original_create_builtin, claim_records_directory(config))
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if sys.version_info < (3, 12):  # pragma: lax no cover
+        install(config)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    if _owner is not None and _owner[0] is config:
-        shutil.rmtree(_owner[1], ignore_errors=True)
-        # A later run in this interpreter creates a directory of its own.
-        os.environ.pop(RECORDS_ENV, None)
+    global _original_create_builtin
+    if _owner is None or _owner[0] is not config:
+        return
+    shutil.rmtree(_owner[1], ignore_errors=True)
+    # A later run in this interpreter creates a directory of its own, and installs the wrapper again for it.
+    os.environ.pop(RECORDS_ENV, None)
+    if _original_create_builtin is not None:
+        import _imp
+
+        _imp.create_builtin = _original_create_builtin
+        _original_create_builtin = None
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
