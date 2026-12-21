@@ -2162,14 +2162,8 @@ async def _request_hook_held(
     run_hook = capability.prepare_model_request if hook == 'prepare_model_request' else capability.before_model_request
     if held is None or not _overrides_hook(capability, hook):
         return await run_hook(cap_ctx, request_context)
-    snapshot = snapshot_messages(request_context.messages)
-    history = _RunHistory.of(cap_ctx, held, request_context.messages, snapshot)
+    edit = HeldEdit.of(cap_ctx, held, request_context.messages)
     instructions = _InstructionsSaid.of(request_context)
-
-    def hold_added() -> None:
-        hold_added_messages(request_context.messages, snapshot, *held)
-        history.hold_added(request_context.messages)
-
     try:
         request_context = await run_hook(cap_ctx, request_context)
     except SkipModelRequest as e:
@@ -2177,20 +2171,20 @@ async def _request_hook_held(
     except RetryModelRequest:
         # The retry starts from the history the hook edited in place, so what it changed is checked as when it returns:
         # an edited `ModelResponse` can't be carried into the next attempt as the model's own turn.
-        hold_added()
+        edit.commit(request_context.messages)
         _check_instructions_unchanged(held, instructions, request_context)
         raise
     except ModelRetry as e:
         # What it added is already in the history the deprecated mirroring appends to, and the retry keeps it.
-        hold_added()
+        edit.commit(request_context.messages)
         _check_instructions_unchanged(held, instructions, request_context)
         hold_feedback(e, held)
         raise
     except Exception:
         # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
-        hold_added()
+        edit.commit(request_context.messages)
         raise
-    hold_added()
+    edit.commit(request_context.messages)
     _check_instructions_unchanged(held, instructions, request_context)
     return request_context
 

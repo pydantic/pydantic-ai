@@ -27,7 +27,7 @@ from typing import Any, Generic, Literal, LiteralString, TypeVar, cast, get_args
 import pytest
 from pydantic import BaseModel, ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
-from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool, _enqueue, capture_run_messages
+from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool, _enqueue, _held_edit, capture_run_messages
 from pydantic_ai._capability_parts import (
     FramedKinds,
     effective_authority,
@@ -55,7 +55,6 @@ from pydantic_ai.capabilities import (
     PrepareTools,
     ProcessHistory,
     WrapperCapability,
-    combined as combined_capability,
 )
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapNodeRunHandler, WrapRunHandler
 from pydantic_ai.computer_use import ComputerCallPart, ComputerReturnPart
@@ -4346,14 +4345,14 @@ def test_a_request_hook_below_operator_shares_its_snapshot_with_the_same_history
     response was received, not added by the held hook.
     """
     taken = 0
-    take_snapshot = combined_capability.snapshot_messages
+    take_snapshot = _held_edit.snapshot_messages
 
     def counting(messages: Sequence[ModelMessage]) -> _enqueue.MessagesSnapshot:
         nonlocal taken
         taken += 1
         return take_snapshot(messages)
 
-    monkeypatch.setattr(combined_capability, 'snapshot_messages', counting)
+    monkeypatch.setattr(_held_edit, 'snapshot_messages', counting)
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Hi.')]),
         ModelResponse(parts=[TextPart('Hello.')]),
