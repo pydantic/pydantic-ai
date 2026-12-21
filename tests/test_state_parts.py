@@ -4276,7 +4276,9 @@ async def test_saving_a_stated_conversation_after_a_run_creates_no_branch():
 @pytest.mark.parametrize(
     ('before', 'after'),
     [
-        pytest.param({'balance': 0.0, 'owner': 'ada' * 100}, {'balance': -0.0, 'owner': 'ada' * 100}, id='negative zero'),
+        pytest.param(
+            {'balance': 0.0, 'owner': 'ada' * 100}, {'balance': -0.0, 'owner': 'ada' * 100}, id='negative zero'
+        ),
         pytest.param({'owner': 'ada' * 100, 'balance': 1}, {'balance': 1, 'owner': 'ada' * 100}, id='reordered keys'),
     ],
 )
