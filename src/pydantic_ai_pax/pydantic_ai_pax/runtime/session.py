@@ -1118,10 +1118,10 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
 
 
 def command_env() -> dict[str, str]:
-    """The environment Pax's commands get: this process's, minus LLM API keys.
+    """The environment Pax's commands get: this process's, minus LLM API keys and variables a `.env` set.
 
     Pax is a local coding CLI, so the model's commands see the user's shell environment the way
-    the user's own commands would; only provider credentials are held back.
+    the user's own commands would; only provider credentials and Pax's own `.env` configuration are held back.
     """
     return without_api_keys(os.environ)
 
@@ -1178,9 +1178,14 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
 
     Empty when there is no `.gitmodules`. `['.']`, the whole folder, when git can't read it, isn't installed, or it
-    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it.
+    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it. Also
+    `['.']` when `.gitmodules` is a symlink, which is never followed: its target may be anywhere, even a network share.
     """
-    if not (gitmodules := working_dir / '.gitmodules').is_file():
+    gitmodules = working_dir / '.gitmodules'
+    # Checked before `is_file`, `stat` and git, which would all follow the link.
+    if gitmodules.is_symlink():
+        return ['.']
+    if not gitmodules.is_file():
         return []
     try:
         if gitmodules.stat().st_size > _MAX_GITMODULES_BYTES:

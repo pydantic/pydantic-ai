@@ -594,7 +594,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Whether the rules, protected paths, or mode allow, ask about, or deny this call, before approvals and memory."""
         command = shell_command(tool_def, args)
         posix = ctx.workspace.platform != 'windows'
-        sent = call.args_as_dict()
+        sent = _with_defaults(call.args_as_dict(), tool_def, args)
         # A managed deny inside quotes stays a deny: the person it restricts mustn't approve their way past it.
         managed = await _decided(
             ctx, self.managed_rules, tool_def=tool_def, args=args, sent=sent, command=command, posix=posix, strict=True
@@ -812,6 +812,25 @@ async def _decided(
         posix=posix,
         strict=strict,
     )
+
+
+def _with_defaults(sent: dict[str, Any], tool_def: ToolDefinition, args: dict[str, Any]) -> dict[str, Any]:
+    """`sent` plus the schema default of each argument `tool_def` declares that neither `sent` nor `args` holds.
+
+    Some tools get their arguments only parsed, not validated, before they run, such as a dynamic tool under durable
+    execution or an MCP tool, so `args` lacks the defaults filled in when the tool runs. An ask or deny rule has to
+    match the value the tool runs with. An allow rule reads only `args`, so a default never makes one match.
+    """
+    properties = tool_def.parameters_json_schema.get('properties')
+    # An external schema, such as an MCP server's, may hold anything here.
+    if not is_str_keyed_dict(properties):
+        return sent
+    defaults: dict[str, Any] = {
+        name: schema['default']
+        for name, schema in properties.items()
+        if name not in sent and name not in args and is_str_keyed_dict(schema) and 'default' in schema
+    }
+    return {**defaults, **sent}
 
 
 def _declares(tool_def: ToolDefinition, name: str) -> bool:
