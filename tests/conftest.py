@@ -1168,6 +1168,28 @@ def _io_unsupported_operation_type() -> type[BaseException]:  # pragma: no cover
 
 
 _IO_REINIT_REPORTED = False
+_IO_REINIT_STACKS: list[str] = []
+
+
+def _install_io_reinit_tracer() -> None:  # pragma: no cover
+    """DIAGNOSTIC (#19269): record the stack of any later creation of the built-in `_io` module."""
+    import _imp
+    import traceback
+
+    original = _imp.create_builtin
+
+    def create_builtin(spec: Any) -> Any:
+        if getattr(spec, 'name', None) == '_io':
+            stack = ''.join(traceback.format_stack())
+            _IO_REINIT_STACKS.append(stack)
+            sys.__stderr__.write(f'\nIO-REINIT-STACK (pid {os.getpid()}):\n{stack}\n')
+            sys.__stderr__.flush()
+        return original(spec)
+
+    _imp.create_builtin = create_builtin
+
+
+_install_io_reinit_tracer()
 
 
 @pytest.fixture(autouse=True)
@@ -1176,7 +1198,11 @@ def detect_io_reinit(request: pytest.FixtureRequest) -> Iterator[None]:  # pragm
     global _IO_REINIT_REPORTED
     import io as _io_module
 
+    seen = len(_IO_REINIT_STACKS)
     yield
+    if len(_IO_REINIT_STACKS) > seen:
+        stacks = '\n---\n'.join(_IO_REINIT_STACKS[seen:])
+        pytest.fail(f'IO-REINIT-DETECTED: _io was created again during {request.node.nodeid}:\n{stacks}')
     if _IO_REINIT_REPORTED:
         return
     raised = _io_unsupported_operation_type()
