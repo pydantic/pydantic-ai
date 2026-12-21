@@ -657,7 +657,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> ModelSettings | None:
         settings: ModelSettings | None = None
         for capability in self._dispatch:
-            if capability.defer_loading is True:
+            if is_deferred(capability):
                 continue
             settings = merge_request_settings(settings, await capability.resolve_model_settings(ctx, model=model))
         return settings
@@ -721,7 +721,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
-            if capability.defer_loading is True and _gates_deferred_wrappers.get():
+            if is_deferred(capability) and _gates_deferred_wrappers.get():
                 # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that
                 # hides or guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden
                 # until the load, or skips a wrapper that only moves the agent's tools behind its own.
@@ -1744,7 +1744,7 @@ def _wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:
     if isinstance(capability, WrapperCapability):
         return _wraps_toolset_while_deferred(capability.wrapped)
     return isinstance(capability, CombinedCapability) and any(
-        (child.defer_loading is True and child._can_wrap_toolset) or _wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
+        (is_deferred(child) and child._can_wrap_toolset) or _wraps_toolset_while_deferred(child)  # pyright: ignore[reportPrivateUsage]
         for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
     )
 

@@ -15,7 +15,7 @@ from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
-from pydantic_ai._deferred_capabilities import is_deferred
+from pydantic_ai._deferred_capabilities import is_deferred, requires_load_approval
 from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
@@ -1248,7 +1248,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         The gate every other hook of a deferred capability has, so a deferred group's members wait for the group.
         """
-        return self.defer_loading is not True or (
+        return not is_deferred(self) or (
             self.id is not None and ctx._is_deferred_capability_dispatch_active(self.id)  # pyright: ignore[reportPrivateUsage]
         )
 
@@ -2939,9 +2939,16 @@ def _no_less_deferred(
     combined: AbstractCapability[AgentDepsT], merged: Sequence[AbstractCapability[AgentDepsT]]
 ) -> AbstractCapability[AgentDepsT]:
     """`combined`, deferred if any of `merged` is: combining never reveals what one of them kept hidden until loaded."""
-    if combined.defer_loading is True or not any(capability.defer_loading is True for capability in merged):
+    # `'require_approval'` gates more than `True`, so it wins: combining never drops the user's approval either.
+    capabilities = [combined, *merged]
+    defer_loading: DeferLoading = (
+        'require_approval'
+        if any(requires_load_approval(capability) for capability in capabilities)
+        else any(is_deferred(capability) for capability in capabilities)
+    )
+    if not defer_loading or combined.defer_loading == defer_loading:
         return combined
-    return _utils.replace_no_init(combined, defer_loading=True)
+    return _utils.replace_no_init(combined, defer_loading=defer_loading)
 
 
 def _no_more_trusted(

@@ -14737,7 +14737,10 @@ async def test_server_held_history_drops_a_client_return_for_a_load_of_a_capabil
 
 
 async def test_server_held_history_loads_a_capability_the_same_with_or_without_a_client_return_for_its_call() -> None:
-    """Under `manage_message_history='server'`, a client's return for a stored `load_capability` call loads nothing extra."""
+    """Under `manage_message_history='server'`, a client's return for a stored `load_capability` call loads nothing extra.
+
+    The return is dropped with a warning, since only the server's loader completes a load, and the server runs the call.
+    """
     guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[], defer_loading=True)
     agent = Agent(FunctionModel(stream_function=_ok_stream), deps_type=type(None), capabilities=[guardrail])
     stored: list[ModelMessage] = [
@@ -14754,9 +14757,10 @@ async def test_server_held_history_loads_a_capability_the_same_with_or_without_a
         [result] = results
         return parse_loaded_capabilities(result.all_messages())
 
-    with_client_return = await loaded(
-        [*stored, ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='pending')])]
-    )
+    with pytest.warns(UserWarning, match='1 client-submitted tool result'):
+        with_client_return = await loaded(
+            [*stored, ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='pending')])]
+        )
     assert with_client_return == await loaded(stored) == {'guardrail'}
 
 

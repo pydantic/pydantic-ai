@@ -11,6 +11,7 @@ from dataclasses import replace
 
 import anyio
 
+from ._deferred_capabilities import is_deferred
 from ._run_context import AgentDepsT, RunContext
 from .capabilities._deactivation import raise_deactivation_errors
 from .capabilities.abstract import AbstractCapability
@@ -46,7 +47,7 @@ async def activate_capabilities(
 async def deactivate_unloaded(ctx: RunContext[AgentDepsT], unloaded: set[str]) -> None:
     """End only the activations named by this unload, leaving their toolsets entered until run teardown."""
     record = ctx._activated_capabilities  # pyright: ignore[reportPrivateUsage]
-    selected = [cap for cap in record.values() if cap.defer_loading is True and cap.id in unloaded]
+    selected = [cap for cap in record.values() if is_deferred(cap) and cap.id in unloaded]
     raise_deactivation_errors(await roll_back_activation(ctx, selected))
 
 

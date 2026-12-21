@@ -499,7 +499,7 @@ def unload_capability(
             "`ctx.unload_capability()` can't unload a capability while continuing a suspended response; "
             'unload it from the next step.'
         )
-    if ctx.capabilities[capability_id].defer_loading is not True:
+    if not is_deferred(ctx.capabilities[capability_id]):
         raise UserError(_not_deferred_message(ctx, capability_id))
     if capability_id not in ctx.loaded_capability_ids and _model_loads(
         ctx, window, capability_id, in_tool_call=in_tool_call

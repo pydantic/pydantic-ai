@@ -34,6 +34,11 @@ from pydantic_ai.capabilities import (
     DeferLoading,
     DynamicCapability,
     PrefixTools,
+    WebSearch,
+)
+from pydantic_ai.capabilities._ordering import find_capability
+from pydantic_ai.capabilities.abstract import (
+    _combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
@@ -308,6 +313,51 @@ async def test_load_from_code_is_not_gated() -> None:
 
     assert result.output == 'ok'
     assert parse_loaded_capabilities(result.all_messages()) == {'browser'}
+
+
+async def test_unload_from_code_unloads_an_approval_gated_capability() -> None:
+    """`ctx.unload_capability()` takes a `'require_approval'` capability as deferred, as `ctx.load_capability()` does."""
+    hooks = Hooks[object]()
+    unloads: list[bool] = []
+
+    @hooks.on.before_model_request
+    async def load_then_unload(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        if ctx.run_step == 1:
+            ctx.load_capability('browser')
+        else:
+            unloads.append(ctx.unload_capability('browser'))
+        return request_context
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(message, ModelResponse) for message in messages):
+            return ModelResponse(parts=[ToolCallPart('open_page', {'url': 'https://example.com'}, tool_call_id='open')])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FunctionModel(model), capabilities=[_browser(), hooks])
+    result = await agent.run('Browse.')
+
+    assert result.output == 'ok'
+    assert unloads == [True]
+    assert parse_loaded_capabilities(result.all_messages()) == set()
+
+
+@pytest.mark.parametrize('other', [False, True, 'require_approval'])
+@pytest.mark.parametrize('gated_first', [True, False], ids=['gated-first', 'gated-last'])
+def test_combining_keeps_the_approval_of_what_it_merged(other: DeferLoading, gated_first: bool) -> None:
+    """A `'require_approval'` capability merged with a duplicate still needs approval, whichever comes first."""
+    capabilities: list[AbstractCapability[object]] = [
+        WebSearch(defer_loading='require_approval'),
+        WebSearch(defer_loading=other),
+    ]
+    if not gated_first:
+        capabilities.reverse()
+
+    combined = find_capability(
+        [_combine_duplicate_capabilities(CombinedCapability(capabilities), [capabilities])], WebSearch
+    )
+
+    assert combined is not None
+    assert combined.defer_loading == 'require_approval'
 
 
 async def test_catalog_line_says_loading_needs_approval() -> None:

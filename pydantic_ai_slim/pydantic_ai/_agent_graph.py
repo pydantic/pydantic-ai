@@ -2711,7 +2711,7 @@ async def _add_gate_catalogs(
     for group, catalog, authority in await gate_catalogs(ctx.deps.tool_manager.toolset, run_context):
         owner = group.owner
         if (
-            owner is not None and owner.defer_loading is True and owner._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+            owner is not None and is_deferred(owner) and owner._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
         ):
             # Its own block is delivered when it loads, below `'operator'`, and carries its catalog, so the block is
             # stated no higher than the catalog's definitions.
@@ -2720,7 +2720,7 @@ async def _add_gate_catalogs(
             )
             continue
         # A deferred capability's own block key is its loaded block's, so its catalog is named for the gate instead.
-        if owner is not None and owner.defer_loading is not True:
+        if owner is not None and not is_deferred(owner):
             block_id = lowered_block_id(owner)
         else:
             block_id = f':toolset.{group.namespace}'
