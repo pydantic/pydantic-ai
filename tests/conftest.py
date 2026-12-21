@@ -1157,6 +1157,37 @@ async def assert_cancellation_leaks_no_tasks(
     pytest.fail(f'run never completed within {max_ticks} ticks')  # pragma: no cover
 
 
+def _io_unsupported_operation_type() -> type[BaseException]:  # pragma: no cover
+    import io as _io_module
+
+    try:
+        _io_module.BytesIO().fileno()
+    except Exception as error:
+        return type(error)
+    raise AssertionError('BytesIO.fileno() did not raise')
+
+
+_IO_REINIT_REPORTED = False
+
+
+@pytest.fixture(autouse=True)
+def detect_io_reinit(request: pytest.FixtureRequest) -> Iterator[None]:  # pragma: no cover
+    """DIAGNOSTIC (#18967): report the first test after which `_io` was re-initialized."""
+    global _IO_REINIT_REPORTED
+    import io as _io_module
+
+    yield
+    if _IO_REINIT_REPORTED:
+        return
+    raised = _io_unsupported_operation_type()
+    if raised is not _io_module.UnsupportedOperation:
+        _IO_REINIT_REPORTED = True
+        pytest.fail(
+            f'IO-REINIT-DETECTED after {request.node.nodeid}: BytesIO.fileno raised '
+            f'{raised.__module__}.{raised.__qualname__}, not io.UnsupportedOperation'
+        )
+
+
 @pytest.fixture(autouse=True)
 def no_instrumentation_by_default():
     Agent.instrument_all(False)
