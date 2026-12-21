@@ -1719,8 +1719,6 @@ async def test_cancel_during_turn_start_hook_preserves_popped_prompt(tmp_path: P
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await hook_waiting.wait()
                 assert shell.interrupts.cancel(exit_on_repeat=False)
-                for item in list(shell.queue):
-                    shell.remove_queued(item.id)
                 await _turn_settled(shell)
                 live.submit(EOFError())
     finally:
@@ -1737,7 +1735,7 @@ async def test_cancel_during_turn_start_hook_preserves_popped_prompt(tmp_path: P
 
 
 async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: Path) -> None:
-    """Cancelling after a `TurnStart` rewrite (while a second batched entry pauses) saves the rewritten text."""
+    """Cancelling while a later batched entry pauses saves the rewritten head and the follow-up already accepted."""
     first_streaming = anyio.Event()
     hook_waiting = anyio.Event()
     hook_release = anyio.Event()
@@ -1762,9 +1760,9 @@ async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: 
                 settings={'action': 'rewrite', 'target': 'secret-head'},
             ),
             PluginSettings(
-                id='pause-second',
+                id='pause-third',
                 factory=f'{__name__}:{_TurnHookPlugin.__name__}',
-                settings={'action': 'pause', 'target': 'second'},
+                settings={'action': 'pause', 'target': 'third'},
             ),
         ),
         project=ProjectSettings(),
@@ -1779,7 +1777,7 @@ async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: 
                 _queue(live, 'start')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await first_streaming.wait()
-                _queue(live, 'secret-head', 'second')
+                _queue(live, 'secret-head', 'second', 'third')
                 live.feed('escape')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
                     await hook_waiting.wait()
@@ -1792,13 +1790,58 @@ async def test_cancel_after_turn_start_rewrite_saves_rewritten_prompt(tmp_path: 
         _TURN_HOOK_PAUSE.clear()
     await shell.close('eof')
 
-    assert _message_summary(shell.session.messages) == snapshot(
-        [
-            ('request', 'complete', ['start']),
-            ('response', 'interrupted', []),
-            ('request', 'interrupted', ['rewritten secret-head']),
-        ]
-    )
+    expected: list[tuple[str, str | None, list[object]]] = [
+        ('request', 'complete', ['start']),
+        ('response', 'interrupted', []),
+        ('request', 'interrupted', ['rewritten secret-head', 'second']),
+    ]
+    assert _message_summary(shell.session.messages) == expected
+    assert shell.session.conversations is not None
+    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
+    assert _message_summary(reopened.messages) == expected
+
+
+async def test_cancel_while_model_override_resolves_keeps_prompt(tmp_path: Path) -> None:
+    """Cancelling while a `$MODEL` word resolves keeps the popped prompt, also in the reopened store."""
+    first_streaming = anyio.Event()
+    resolving = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        first_streaming.set()
+        await anyio.sleep_forever()
+
+    async def resolve_model(name: str) -> str:
+        resolving.set()
+        await anyio.sleep_forever()
+        raise AssertionError  # pragma: no cover
+
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+    shell.session.resolve_model = resolve_model
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await first_streaming.wait()
+            _queue(live, '$custom:alt hi')
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await resolving.wait()
+            assert shell.interrupts.cancel(exit_on_repeat=False)
+            await _turn_settled(shell)
+            live.submit(EOFError())
+    await shell.close('eof')
+
+    expected: list[tuple[str, str | None, list[object]]] = [
+        ('request', 'complete', ['start']),
+        ('response', 'interrupted', []),
+        ('request', 'interrupted', ['$custom:alt hi']),
+    ]
+    assert _message_summary(shell.session.messages) == expected
+    assert shell.session.conversations is not None
+    reopened = await shell.session.conversations.get(conversation_id=shell.session.summary.id)
+    assert _message_summary(reopened.messages) == expected
 
 
 @pytest.mark.parametrize(
@@ -1928,8 +1971,6 @@ async def test_save_cancelled_prompts_keeps_history_when_store_fails(
                     await hook_waiting.wait()
                 fail_save = True
                 assert shell.interrupts.cancel(exit_on_repeat=False)
-                for item in list(shell.queue):
-                    shell.remove_queued(item.id)
                 await _turn_settled(shell)
                 live.submit(EOFError())
     finally:
