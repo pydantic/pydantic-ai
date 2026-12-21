@@ -8991,6 +8991,7 @@ class _GraphOutputSubmitter(Generic[DepsT]):
                 output = await self._submit_as_text(target, args)
         except ToolRetryError as e:
             submission.status = 'rejected'
+            self._record_counted_retry(submission, tool_name, target, e)
             raise ToolRetryError(_bind_retry_to_tool_call(e.tool_retry, ctx)) from e
         except exceptions.UnexpectedModelBehavior as e:
             # Out of output retries. Answer the call like any rejection: the step's tool call processor
@@ -9001,6 +9002,26 @@ class _GraphOutputSubmitter(Generic[DepsT]):
             raise ToolRetryError(_bind_retry_to_tool_call(feedback, ctx)) from e
         submission.status = 'accepted'
         submission.output = output
+
+    def _record_counted_retry(
+        self,
+        submission: _output.OutputSubmission,
+        tool_name: str,
+        target: _output.OutputSubmissionTarget | None,
+        error: ToolRetryError,
+    ) -> None:
+        """Record why a rejected tool-route submission counted against the shared output budget, for the error it raises on exhaustion."""
+        if target is None or target.route != 'tool':
+            return
+        if isinstance(error.tool_retry, _messages.ToolReturnPart) and error.tool_retry.retry is not None:
+            cause = error.tool_retry.retry.cause
+        elif (
+            isinstance(error.tool_retry, _messages.RetryFeedbackPart) and error.tool_retry.retry.cause == 'model_retry'
+        ):
+            cause = 'model_retry'
+        else:
+            cause = 'validation_error'
+        submission.counted_retry = (tool_name, cause)
 
     async def _submit_for_run(self, tool_name: str, args: dict[str, Any]) -> None:
         """Submit the run's output from outside a tool call, such as from a capability hook.

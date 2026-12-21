@@ -157,8 +157,9 @@ class ToolOutput(Generic[OutputDataT]):
     max_retries: int | None
     """Per-tool retry limit for this output tool.
 
-    Overrides the output side of the agent's retry budget, which itself acts as the per-tool default
-    for output tools that do not specify their own limit. If not set, the agent-level value is used.
+    Caps this tool's retries on top of the agent's run-wide output retry budget, which itself
+    acts as the per-tool default for output tools that do not specify their own limit: whichever
+    limit is reached first stops retries. If not set, the agent-level value is used.
     """
     strict: bool | None
     """Whether to use strict mode for the tool."""

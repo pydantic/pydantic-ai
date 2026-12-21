@@ -629,6 +629,11 @@ def test_output_validator_retries(end_strategy: EndStrategy):
 
 @pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
 def test_mixed_text_and_tool_output_retries_share_budget(end_strategy: EndStrategy):
+    """Text, empty, and output-tool failures share one run-wide budget.
+
+    A scripted `FunctionModel` sequence, which no recorded provider can be made to send on demand, so this is a
+    unit test, not a VCR test.
+    """
     model_request_count = 0
 
     def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -652,6 +657,11 @@ def test_mixed_text_and_tool_output_retries_share_budget(end_strategy: EndStrate
 
 @pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
 def test_valid_output_wins_over_mixed_retry_exhaustion(end_strategy: EndStrategy):
+    """A valid output in the same response wins even when a sibling failure exhausts the shared budget.
+
+    A scripted `FunctionModel` sequence, which no recorded provider can be made to send on demand, so this is a
+    unit test, not a VCR test.
+    """
     model_request_count = 0
 
     def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -676,6 +686,11 @@ def test_valid_output_wins_over_mixed_retry_exhaustion(end_strategy: EndStrategy
 
 @pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
 def test_output_validator_retry_counter_across_mixed_paths(end_strategy: EndStrategy):
+    """`ctx.retry` in an output validator sees the run-wide count across mixed text and tool failures.
+
+    A scripted `FunctionModel` sequence, which no recorded provider can be made to send on demand, so this is a
+    unit test, not a VCR test.
+    """
     model_request_count = 0
     retries_log: list[int] = []
 
@@ -697,6 +712,79 @@ def test_output_validator_retry_counter_across_mixed_paths(end_strategy: EndStra
     result = agent.run_sync('Hello')
     assert result.output == Foo(a=1, b='foo')
     assert retries_log == [1]
+
+
+def test_early_strategy_submit_output_counts_against_shared_budget():
+    """A `submit_output` rejection in the `'early'` function-call branch counts against the shared budget.
+
+    The invalid output-tool call uses the budget's only unit, and the function tool's rejected submission is the
+    second counted failure, so the run raises after the first response instead of continuing to a valid output.
+    A scripted `FunctionModel` sequence, which no recorded provider can be made to send on demand, so this is a
+    unit test, not a VCR test.
+    """
+    model_request_count = 0
+
+    def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal model_request_count
+        model_request_count += 1
+        assert info.output_tools is not None
+        output_tool = info.output_tools[0].name
+        if model_request_count == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(output_tool, '{"a": "x", "b": "foo"}', tool_call_id='bad-out'),
+                    ToolCallPart('submit_bad', {}, tool_call_id='fn-1'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": 1, "b": "foo"}', tool_call_id='good-out')])
+
+    agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': 1}, end_strategy='early')
+
+    @agent.tool
+    async def submit_bad(ctx: RunContext) -> str:
+        await ctx.submit_output('final_result', {'a': 'x', 'b': 'foo'})
+        return 'submitted'  # pragma: no cover
+
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)') as exc_info:
+        agent.run_sync('Hello')
+    assert model_request_count == 1
+    assert (exc_info.value.tool_name, exc_info.value.last_cause) == ('final_result', 'validation_error')
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+async def test_mixed_streamed_output_retries_share_budget(end_strategy: EndStrategy):
+    """Streamed text and empty failures consume the shared budget; a streamed output tool call is not retried.
+
+    Streaming validates an output tool call as it streams and does not retry it, so the bad streamed call ends
+    the run with the streaming validation error after the text and empty failures used two of the budget's units.
+    A scripted `FunctionModel` stream, which no recorded provider can be made to send on demand, so this is a
+    unit test, not a VCR test.
+    """
+    model_request_count = 0
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal model_request_count
+        model_request_count += 1
+        assert info.output_tools is not None
+        if model_request_count == 1:
+            yield 'not JSON'
+        elif model_request_count == 2:
+            yield ''
+        elif model_request_count == 3:
+            yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"a": "x", "b": "foo"}')}
+        else:  # pragma: no cover
+            yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"a": 1, "b": "foo"}')}
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function),
+        output_type=Foo,
+        retries={'output': 2},
+        end_strategy=end_strategy,
+    )
+    with pytest.raises(UnexpectedModelBehavior, match='Output validation failed during streaming'):
+        async with agent.run_stream('Hello') as result:
+            await result.get_output()
+    assert model_request_count == 3
 
 
 def test_output_function_retries():

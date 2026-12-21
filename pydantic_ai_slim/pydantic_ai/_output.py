@@ -1842,6 +1842,9 @@ class OutputSubmission:
     exhausted: UnexpectedModelBehavior | None = None
     """Set on a `'rejected'` submission that used up the output retries. Like a model's output tool call that
     does, it ends the run unless another output in the same response becomes the final result."""
+    counted_retry: tuple[str, _messages.ToolRetryCause] | None = None
+    """The output tool name and cause of a `'rejected'` tool-route submission's counted retry, for the
+    `OutputRetriesExceeded` the shared budget raises when the submission's count exhausts it."""
 
 
 _TEXT_SUBMISSION_KEY = 'response'

@@ -959,6 +959,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # retry still wins over its submission, though not over the calls left deferred.
             if self.final_result is not None and not isinstance(self.final_result.output, DeferredToolRequests):
                 self._apply_retry_wins()
+            # Deferred-call handlers may have counted output retries by submitting output.
+            self._commit_output_retry_increments()
             self._raise_if_submission_exhausted()
             # After the deferred calls are resolved, so a tool a handler approved inline that submitted is covered.
             for part, refusal in self.refused_submissions:
@@ -1111,7 +1113,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
                 r = await self._run_output_tool_call(call)
             if r.raise_exc is not None:
-                self.ctx.state.output_retries_used += self.output_retries_increment
+                self._commit_output_retry_increments()
                 self.ctx.state.check_incomplete_tool_call()  # pragma: lax no cover
                 raise r.raise_exc
             if r.final_result is not None:
@@ -1157,6 +1159,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         submission = self.ctx.deps.output_submissions.get(call.tool_call_id)
         if submission is None:
             return
+        if submission.counted_retry is not None:
+            self.last_counted_output_retry = submission.counted_retry
         if submission.exhausted is not None and self.submission_exhausted is None:
             self.submission_exhausted = submission.exhausted
         if submission.status == 'refused':
@@ -2192,6 +2196,8 @@ class _EarlyProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
             async with aclosing(self._run_function_calls(function_calls)) as events:
                 async for event in events:  # pragma: no branch
                     yield event
+            # Function tools may have counted output retries by submitting output; check the shared budget again.
+            self._commit_output_retry_increments()
 
 
 @dataclasses.dataclass
@@ -2389,7 +2395,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         for i in self.output_indices:
             r = results.output_results.get(i)
             if r is not None and r.raise_exc is not None:
-                self.ctx.state.output_retries_used += self.output_retries_increment
+                self._commit_output_retry_increments()
                 self.ctx.state.check_incomplete_tool_call()  # pragma: lax no cover
                 raise r.raise_exc
 
