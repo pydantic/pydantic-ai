@@ -8919,10 +8919,7 @@ def _holds_only_framework_marks(namespace: object) -> bool:
     return (
         _utils.is_str_dict(namespace)
         and bool(namespace)
-        and all(
-            key in _FRAMEWORK_MARK_KEYS and value is True
-            for key, value in namespace.items()
-        )
+        and all(key in _FRAMEWORK_MARK_KEYS and value is True for key, value in namespace.items())
     )
 
 
