@@ -3371,14 +3371,13 @@ class Session(Generic[DepsT, OutputT]):
 
     async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
         """Record prompts popped for a turn cancelled before `prompt()` ran its own save."""
-        parts: list[ModelRequestPart] = [
-            UserPromptPart(_prompt_content(text, images)) for text, images in prompts if text or images
-        ]
-        if not parts:
-            return
+        parts: list[ModelRequestPart] = [UserPromptPart(_prompt_content(text, images)) for text, images in prompts]
         self._messages = [*self._messages, ModelRequest(parts=parts, state='interrupted')]
-        with move_on_after(5, shield=True):
-            await self._save_turn(outcome='cancelled')
+        try:
+            with move_on_after(5, shield=True):
+                await self._save_turn(outcome='cancelled')
+        except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
+            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
 
     async def _save_cancelled_turn(
         self, cancelled: BaseException, messages: list[ModelMessage], *, run_id: str

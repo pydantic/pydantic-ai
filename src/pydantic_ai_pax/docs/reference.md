@@ -1961,9 +1961,14 @@ this way and are never steered.
 
 With `input.busy_delivery=after-turn`, Enter queues messages and slash commands
 in submission order after the current turn, and the steer key steers instead.
-After an interrupted turn, consecutive plain queued prompts go into one turn as
-separate user parts; the batch stops at a slash command, a `!` line, a
-`$MODEL`/`+EFFORT` override, a held edit, or an `on_turn_start` cancellation.
+After an interrupted turn, Pax prints `Interrupted. Sending N queued message(s)...`
+before sending consecutive plain queued prompts in one turn as separate user parts;
+the batch stops at a slash command, a `!` line, a `$MODEL`/`+EFFORT` override, a held
+edit, or an `on_turn_start` cancellation. For the first 1.5 seconds of that queued
+turn, a single Esc warns (`Sending queued message(s). Press Esc again to cancel.`)
+instead of cancelling it; pressing Esc again cancels normally, and submitted prompts
+are preserved in conversation history even if cancellation lands before the model
+request starts.
 F4 (configurable in `/input`) then `m` switches delivery persistently,
 or use `/set input.busy_delivery after-turn`. Changing delivery mode does not promote
 existing entries. F4 opens delivery controls even with an empty queue, showing only the
@@ -2144,7 +2149,9 @@ on the remote host with `export WT_SESSION=1` before starting Pax.
 
 Press Esc or Ctrl+C to cancel the active agent turn without discarding your draft.
 Queued messages, slash commands, and `!` shell commands stay queued and run next, in
-the order you queued them. While you edit a queued message, the first Esc stops
+the order you queued them. When plain follow-up prompts are queued, Pax prints
+`Interrupted. Sending N queued message(s)...` before starting the next turn, and a
+stray Esc within 1.5 seconds warns instead of cancelling that queued turn. While you edit a queued message, the first Esc stops
 editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does:
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
