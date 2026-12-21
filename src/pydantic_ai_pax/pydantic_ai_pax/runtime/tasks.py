@@ -366,7 +366,7 @@ class BackgroundToolRecord:
     conversation_id: str
     started_at: float
     call: RunningCall
-    started_monotonic: float = 0.0
+    started_monotonic: float
     preview: str = ''
     status: Literal['running', 'finished'] = 'running'
     outcome: BackgroundOutcome | None = None

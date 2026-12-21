@@ -363,11 +363,12 @@ async def test_compact_partial_background_group_non_shell_expand_and_detailed_gr
 
 
 async def test_background_completion_handles_multimodal_content_and_fallback_metadata() -> None:
-    """Completion rows handle sequence content, empty content, error outcome, and untracked ok/failed fallback parts."""
+    """Completion rows handle sequence content, empty content, error/denied outcomes, and untracked fallback parts."""
     surface = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     console = Console(file=surface, force_terminal=True, color_system='truecolor', width=100)
     infos = {
         'enq-err': BackgroundCompletionInfo(tool_name='run_job', preview='build', outcome='error', elapsed=12.0),
+        'enq-denied': BackgroundCompletionInfo(tool_name='guard_tool', preview='deploy', outcome='ok', elapsed=3.0),
     }
     renderer = StreamRenderer(
         console,
@@ -383,6 +384,13 @@ async def test_background_completion_handles_multimodal_content_and_fallback_met
         outcome='failed',
         source=ToolResultSource(tool_name='run_job', tool_call_id='c-err'),
     )
+    tracked_denied = BackgroundToolResultPart(
+        tool_name='guard_tool',
+        tool_call_id='c-td',
+        content='blocked by policy',
+        outcome='denied',
+        source=ToolResultSource(tool_name='guard_tool', tool_call_id='c-td'),
+    )
     fallback_ok = BackgroundToolResultPart(
         tool_name='plain_tool',
         tool_call_id='c-fb-ok',
@@ -397,8 +405,18 @@ async def test_background_completion_handles_multimodal_content_and_fallback_met
         outcome='failed',
         source=ToolResultSource(tool_name='broken_tool', tool_call_id='c-fb-fail'),
     )
+    fallback_denied = BackgroundToolResultPart(
+        tool_name='denied_tool',
+        tool_call_id='c-fb-denied',
+        content='not allowed',
+        outcome='denied',
+        source=ToolResultSource(tool_name='denied_tool', tool_call_id='c-fb-denied'),
+    )
     await renderer.on_stream_event(
         EnqueuedMessagesEvent(enqueue_id='enq-err', messages=(ModelRequest(parts=[err_part]),))
+    )
+    await renderer.on_stream_event(
+        EnqueuedMessagesEvent(enqueue_id='enq-denied', messages=(ModelRequest(parts=[tracked_denied]),))
     )
     await renderer.on_stream_event(
         EnqueuedMessagesEvent(enqueue_id='enq-fb-ok', messages=(ModelRequest(parts=[fallback_ok]),))
@@ -406,14 +424,21 @@ async def test_background_completion_handles_multimodal_content_and_fallback_met
     await renderer.on_stream_event(
         EnqueuedMessagesEvent(enqueue_id='enq-fb-fail', messages=(ModelRequest(parts=[fallback_failed]),))
     )
+    await renderer.on_stream_event(
+        EnqueuedMessagesEvent(enqueue_id='enq-fb-denied', messages=(ModelRequest(parts=[fallback_denied]),))
+    )
     await renderer.finish()
 
     assert _plain_rows(surface) == [
         '● run_job build',
         '  ⎿ error in background · 12s · ctrl+o to expand',
+        '● guard_tool deploy',
+        '  ⎿ failed in background · 3s · ctrl+o to expand',
         '● plain_tool',
         '  ⎿ finished in background',
         '● broken_tool',
+        '  ⎿ failed in background · ctrl+o to expand',
+        '● denied_tool',
         '  ⎿ failed in background · ctrl+o to expand',
     ]
 
@@ -423,16 +448,22 @@ async def test_background_completion_handles_multimodal_content_and_fallback_met
         '  ⎿ error in background · 12s',
         '    line one',
         '    line two',
+        '● guard_tool deploy',
+        '  ⎿ failed in background · 3s',
+        '    blocked by policy',
         '● plain_tool',
         '  ⎿ finished in background',
         '● broken_tool',
         '  ⎿ failed in background',
         '    boom',
+        '● denied_tool',
+        '  ⎿ failed in background',
+        '    not allowed',
     ]
 
 
 async def test_tasks_preview_and_handoff_public_api() -> None:
-    """`Tasks` refreshes reused-ID previews, records handoffs once, and clears pending completions per conversation."""
+    """`Tasks` refreshes/clears previews, preserves command overrides, clears turn tracking, and clears per conversation."""
     now = [50.0]
     ui = Tasks(
         console=Console(file=io.StringIO()),
@@ -443,25 +474,34 @@ async def test_tasks_preview_and_handoff_public_api() -> None:
     )
     assert ui.calls is not None
     ui.note_tool_call(CommandStartedEvent(tool_call_id='c-blank', command='   \n  ', pid=1))
-    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('read_file', {'path': 'old.py'}, tool_call_id='c-reuse')))
-    # Reusing a `tool_call_id` refreshes the preview (and clears it when empty), while `CommandStartedEvent` overrides.
-    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('other', {'count': 3}, tool_call_id='c-reuse')))
-    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('grep', {'pattern': 'fresh'}, tool_call_id='c-reuse')))
-    ui.note_tool_call(CommandStartedEvent(tool_call_id='c-shell', command='echo hi', pid=2))
     assert ui.consume_background_handoff('missing') is False
     assert ui.consume_completion_info('missing') is None
 
-    async with live_tools(('c-reuse', 'grep'), calls=ui.calls) as (_, release):
+    # Reusing a `tool_call_id` with no string preview clears the prior preview.
+    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('read_file', {'path': 'old.py'}, tool_call_id='c-clear')))
+    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('other', {'count': 3}, tool_call_id='c-clear')))
+    async with live_tools(('c-clear', 'other'), calls=ui.calls) as (_, release):
+        assert ui.promote() == 'Moved `other` to background.'
+        assert [record.preview for record in ui.tool_records()] == ['']
+        release.set()
+    # `clear_turn_tracking` drops unconsumed handoff markers and previews when a turn ends without consuming them.
+    ui.clear_turn_tracking()
+    assert ui.consume_background_handoff('c-clear') is False
+
+    # `CommandStartedEvent` overrides the preview for a shell call, and `FunctionToolCallEvent` refreshes reused IDs.
+    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'old'}, tool_call_id='c-shell')))
+    ui.note_tool_call(CommandStartedEvent(tool_call_id='c-shell', command='echo hi', pid=2))
+    async with live_tools(('c-shell', 'shell'), calls=ui.calls) as (_, release):
         ui.rows('*')
         now[0] = 65.0
-        assert ui.promote() == 'Moved `grep` to background.'
-        assert [record.preview for record in ui.tool_records()] == ['fresh']
-        assert ui.consume_background_handoff('c-reuse') is True
-        assert ui.consume_background_handoff('c-reuse') is False
+        assert ui.promote() == 'Moved `shell` to background.'
+        assert [record.preview for record in ui.tool_records() if record.call_id == 'c-shell'] == ['echo hi']
+        assert ui.consume_background_handoff('c-shell') is True
+        assert ui.consume_background_handoff('c-shell') is False
         now[0] = 95.0
         release.set()
 
-    # Completed detached call is waiting for delivery; clearing another conversation leaves it, clearing `'root'` drops it.
+    # Completed detached calls wait for delivery; clearing another conversation leaves them, clearing `'root'` drops them.
     assert ui.waiting('root') is True
     await ui.clear_tools(conversation_id='other')
     assert ui.waiting('root') is True

@@ -548,7 +548,9 @@ class ToolOutput:
         tool_name = info.tool_name if info is not None else part.tool_name
         preview = info.preview if info is not None else ''
         outcome: BackgroundOutcome = (
-            info.outcome if info is not None else ('failed' if part.outcome in ('failed', 'denied') else 'ok')
+            'failed'
+            if part.outcome == 'denied'
+            else (info.outcome if info is not None else ('failed' if part.outcome == 'failed' else 'ok'))
         )
         label, role = _BACKGROUND_OUTCOME_LABELS[outcome]
         parts = [label]
