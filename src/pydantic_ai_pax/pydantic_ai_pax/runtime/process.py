@@ -15,6 +15,7 @@ from pydantic_ai_pax.models.resolver import CodexProviderHold
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.live_runtimes import LiveRuntimes
+from pydantic_ai_pax.runtime.search_index import SearchIndex, open_search_index
 from pydantic_ai_pax.runtime.session import step_store
 from pydantic_ai_pax.runtime.session_naming import SessionNamer
 from pydantic_ai_pax.runtime.tasks import TaskRouter
@@ -46,6 +47,8 @@ class PaxProcess(Generic[DepsT]):
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, shared by every session's `ModelResolver`, so each refreshes once."""
     _codex_hold: CodexProviderHold = field(init=False, repr=False, compare=False)
+    search_index: SearchIndex | None = None
+    """The conversation search index over `conversations`, which every session's step store carries; `None` without FTS5."""
     trusts: dict[Path, WorkspaceTrust] = field(default_factory=dict[Path, WorkspaceTrust])
     """Shared folder trust per `TrustScope.key`, accessed on the event loop so every live session in scope shares it."""
     _trust_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
@@ -151,4 +154,5 @@ class PaxProcess(Generic[DepsT]):
             namer=SessionNamer(store=conversations),
             plugins=plugins,
             live=live,
+            search_index=open_search_index(conversations.database),
         )

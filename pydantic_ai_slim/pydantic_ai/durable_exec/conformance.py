@@ -294,14 +294,16 @@ class DurableEngineSuite:
       the same, and makes no counted request again. With `can_fork_mid_run`, recovery from the middle of the record
       returns and observes the same, and keeps the units before the cut. When `expected_units` names the units, the
       run records exactly those.
-    - `limited`: the same, and the cell's `check` asserts the limit.
+    - `limited`: the same, except that the cell's `check` asserts the limit, and owns the count of the model
+      requests `expected_units` pins.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching `match`, before the
       refused operation records anything: at build or run start, or mid-run. A refused operation that runs in a unit
       leaves that one unit failed, with no result recorded for it. The units recorded before it are unaffected, so
       recovering the record records the same units, fails the same unit and refuses again, without a counted
       request.
-    - `broken`: some check above fails with a message, or the run raises an error, that matches `match`. Once the
-      bug is fixed it no longer does, and the cell fails, saying to update it.
+    - `broken`: some check above fails with a message, or the run raises an error, that matches `match`, and every
+      other check passes: a failure `match` doesn't explain fails the cell, naming it. Once the bug is fixed nothing
+      matches, and the cell fails, saying to update it.
 
     A `restart` [`Recovery`][pydantic_ai.durable_exec.conformance.Recovery] makes the cells that check recovery
     equality limited: a recovery makes each counted request exactly once more, returns the same output, and observes
@@ -503,7 +505,9 @@ class DurableEngineSuite:
             return unit == model_request or unit.startswith(f'{model_request}:')
 
         requests = sum(map(is_request, run.units))
-        if requests != len(calls.made) + calls.follow_ups + 1:
+        cell = self.support.get(name)
+        counted = cell is None or cell.level != 'limited'
+        if counted and requests != len(calls.made) + calls.follow_ups + 1:
             breaks.append(
                 f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
                 'one to answer'
@@ -593,9 +597,11 @@ class DurableEngineSuite:
             assert breaks[1:] == [], f'{where} is refused, but not before it records anything: ' + '; '.join(breaks[1:])
         else:
             assert cell.match is not None
-            assert any(re.search(cell.match, line) for line in breaks), (
+            unexplained = [line for line in breaks if re.search(cell.match, line) is None]
+            assert len(unexplained) < len(breaks), (
                 f'{where} no longer shows {cell.match!r}: update its cell ({"; ".join(breaks) or "it now passes"})'
             )
+            assert not unexplained, f'{where} breaks beyond {cell.match!r}: ' + '; '.join(unexplained)
 
 
 _REQUIRE_EXTRAS_VARIABLE = 'PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS'

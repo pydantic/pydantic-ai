@@ -21,7 +21,7 @@ from .abstract import (
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _repeated_id_message,  # pyright: ignore[reportPrivateUsage]
 )
-from .combined import CombinedCapability
+from .combined import CombinedCapability, deactivate_departed
 from .wrapper import WrapperCapability
 
 if TYPE_CHECKING:
@@ -109,19 +109,15 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
     async def _resolve_toolset(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         # Inside a run, `for_run` has already resolved this capability once: reuse that
         # instance so hooks, instructions, and tools all observe the same per-run state,
-        # and so the factory keeps its once-per-run contract. Read the registry via
-        # `__dict__` because contexts rehydrated across a durable boundary (e.g.
-        # `TemporalRunContext` inside an activity) deliberately don't carry it and raise
-        # on regular attribute access.
-        registry: dict[str, AbstractCapability[AgentDepsT]] = ctx.__dict__.get('capabilities') or {}
-        for capability in registry.values():
-            if isinstance(capability, PerStepDynamicCapability) and capability.dynamic_toolset is self._toolset:
-                return await capability.step_toolset(ctx)
-            if isinstance(capability, ResolvedDynamicCapability) and capability.dynamic_toolset is self._toolset:
-                return await _evaluate_agent_toolset(capability.wrapped.get_toolset(), ctx)
-            if capability is self:
-                # `for_run` kept this capability as-is because the factory returned `None`.
-                return None
+        # and so the factory keeps its once-per-run contract.
+        resolved = self._resolved_in_run(ctx)
+        if resolved is self:
+            # `for_run` kept this capability as-is because the factory returned `None`.
+            return None
+        if isinstance(resolved, PerStepDynamicCapability):
+            return await resolved.step_toolset(ctx)
+        if isinstance(resolved, ResolvedDynamicCapability):
+            return await _evaluate_agent_toolset(resolved.wrapped.get_toolset(), ctx)
         # No resolved instance to reuse: the toolset is being used standalone, or inside a
         # durable unit (activity) whose deserialized context carries no capability registry —
         # re-resolve the factory there, where its I/O is allowed.
@@ -136,10 +132,28 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
             capability = CombinedCapability[AgentDepsT]([capability])
         return await _evaluate_agent_toolset(capability.get_toolset(), ctx)
 
+    def _resolved_in_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        """What `for_run` resolved this capability to in the run's registry: its replacement, or itself, if found."""
+        # Read via `__dict__` because contexts rehydrated across a durable boundary (e.g. `TemporalRunContext` inside
+        # an activity) deliberately don't carry the registry and raise on regular attribute access.
+        registry: dict[str, AbstractCapability[AgentDepsT]] = ctx.__dict__.get('capabilities') or {}
+        for registered in registry.values():
+            # A wrapper over a leaf is registered in its place, so the resolved instance can sit beneath wrappers.
+            for capability in _wrapper_chain(registered):
+                if capability is self or (
+                    isinstance(capability, ResolvedDynamicCapability) and capability.dynamic_toolset is self._toolset
+                ):
+                    return capability
+        return None
+
     async def _call_factory(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
         """Call the factory, without binding what it returns to the agent."""
-        # The factory is this capability's code, so what it enqueues is held to this capability's authority.
-        capability = self.capability_func(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
+        # The factory is this capability's code, so what it enqueues is held to this capability's authority. A context
+        # already attributed stays as it is: under a `WrapperCapability` the run registers instead of this one, it's
+        # the wrapper's, as in the rest of this capability's code.
+        if ctx._own_capability() is None:  # pyright: ignore[reportPrivateUsage]
+            ctx = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
+        capability = self.capability_func(ctx)
         if inspect.isawaitable(capability):
             capability = await capability
         return capability
@@ -228,6 +242,9 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
             _check_per_step_capability(resolved)
         # Registered on their own, so they carry the source's authority themselves, as the factory's one capability
         # does through the wrapper that stands in for it once per run.
+        if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
+            # The previous step's copies are gone, so an instance both steps resolved has one live copy again.
+            run_state.retire(self.wrapped)
         self.wrapped = self.source._keep_authority(
             CombinedCapability[AgentDepsT]([resolved] if resolved is not None else [])
         )
@@ -483,11 +500,24 @@ async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
         for capability, state in zip(per_step, saved):
             capability._restore(state)  # pyright: ignore[reportPrivateUsage]
         raise
+    if refreshed:
+        # The step no longer has a capability a factory stopped returning: one that was active stops being active here,
+        # before the step's toolsets are prepared without it.
+        await deactivate_departed(ctx)
 
 
 def has_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> bool:
     """Whether any of `capabilities` is a `DynamicCapability(per_run_step=True)` resolved for a run."""
     return any(isinstance(cap, PerStepDynamicCapability) for cap in capabilities)
+
+
+def _wrapper_chain(capability: AbstractCapability[AgentDepsT]) -> Generator[AbstractCapability[AgentDepsT]]:
+    """`capability`, then each capability held by the chain of wrappers it starts."""
+    while True:
+        yield capability
+        if not isinstance(capability, WrapperCapability):
+            return
+        capability = capability.wrapped
 
 
 def _bind_returned(

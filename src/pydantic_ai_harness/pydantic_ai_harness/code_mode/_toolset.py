@@ -6,8 +6,9 @@ import inspect
 import keyword
 import re
 import warnings
-from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Coroutine, Mapping, Sequence
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice
@@ -19,7 +20,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
@@ -33,7 +34,6 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnContent,
     ToolReturnPart,
-    UserContent,
     _rebuild_recorded_file,  # pyright: ignore[reportPrivateUsage]
     _recording_files,  # pyright: ignore[reportPrivateUsage]
 )
@@ -246,6 +246,66 @@ def _in_temporal_agent_workflow(ctx: RunContext[object]) -> bool:
     return not ctx.durability.active and in_temporal_workflow()
 
 
+def _replaying_engine(ctx: RunContext[object]) -> tuple[str, str] | None:
+    """The name of the engine replaying this code and what it calls that code, or `None` where nothing replays it.
+
+    There an elapsed-time limit could make a replay diverge, so `CodeMode` drops it: this is the one gate for both
+    dropping the limit and warning that it's dropped. Read from `ctx.durability`, which names the engine for messages,
+    and the name keys the once-per-engine warning.
+    """
+    durability = ctx.durability
+    # The `is not None` checks only narrow the types: `replays_code`, `name` and `container_noun` read the same
+    # engine spec, so when it replays code both nouns are set.
+    if (
+        _in_replayed_durable_code(ctx)
+        and (name := durability.name) is not None
+        and (container := durability.container_noun) is not None
+    ):
+        return name, container
+    if _in_temporal_agent_workflow(ctx):
+        # The deprecated `TemporalAgent` attaches no durability capability, but the limit is dropped all the same.
+        return _TEMPORAL_AGENT_ENGINE
+    return None
+
+
+_TEMPORAL_AGENT_ENGINE: tuple[str, str] = ('Temporal', 'workflow')
+"""`TEMPORAL_ENGINE_SPEC`'s engine name and container noun, for the deprecated `TemporalAgent`.
+
+Spelled out so this module doesn't import Temporal's package, which needs `temporalio`; a Temporal test checks they
+match the spec.
+"""
+
+
+warned_duration_ignored: set[str] = set()
+"""The engines whose ignored `max_duration_seconds` this process has already warned about."""
+
+
+def _warn_duration_ignored(
+    configured: CodeModeResourceLimits | Literal['unlimited'] | None, engine: str, container: str
+) -> None:
+    """Warn, once per engine per process, that an explicit `max_duration_seconds` is dropped in replayed code.
+
+    Once per engine rather than per `CodeMode` or per run: the run copies the toolset, so an instance
+    can't remember it warned, and a long-running worker would otherwise repeat the same line on every run.
+    A `None` value asks for no limit, so there is nothing to ignore.
+    """
+    if (
+        not isinstance(configured, dict)
+        or configured.get('max_duration_seconds') is None
+        or engine in warned_duration_ignored
+    ):
+        return
+    warnings.warn(
+        f'`max_duration_seconds` is ignored under {engine}: Code Mode runs in {container} code there, which is '
+        'replayed, so a time limit could make a replay diverge. Put long-running work in a tool configured to run '
+        f'as a durable unit outside the {container}.',
+        category=UserWarning,
+        stacklevel=2,
+    )
+    # After the warning: one promoted to an error must not make the next run skip it and drop the limit unannounced.
+    warned_duration_ignored.add(engine)
+
+
 def _blocks_thread_wakeups(ctx: RunContext[object]) -> bool:
     """Whether the durable container's event loop can't be woken from another thread, as the engine spec declares.
 
@@ -364,6 +424,67 @@ def _preview(value: Any, *, nested: bool = False) -> str:
     return f'<{type(value).__name__}>'
 
 
+def _describe_calls(calls: dict[str, ToolCallPart], outcome: Callable[[str], str]) -> str:
+    """One line per call, naming it with its arguments and `outcome` of its ID, inside a size cap."""
+    lines: list[str] = []
+    used = 0
+    for call_id, call in calls.items():
+        line = f'- {call.tool_name}({_preview(call.args)}) {outcome(call_id)}'
+        if used + len(line) > _RETRY_SUMMARY_MAX_CHARS:
+            lines.append(f'- ... and {len(calls) - len(lines)} more not shown')
+            break
+        lines.append(line)
+        used += len(line)
+    return '\n'.join(lines)
+
+
+def _returned_outcome(result: ToolReturnPart) -> str:
+    """How a nested call with a recorded return settled."""
+    # `ToolReturnPart.outcome` also allows 'interrupted' and 'retried', but this only ever sees parts
+    # recorded for nested calls, which set 'denied', or 'failed' for a nested call that raised
+    # `ToolFailed`, or leave the default 'success'. Record any further outcome here rather than
+    # letting it fall through and read as a return.
+    if result.outcome == 'denied':
+        return 'was denied and did not run'
+    if result.outcome == 'failed':
+        return f'failed: {_preview(result.content)}'
+    return f'returned {_preview(result.content)}'
+
+
+def _describe_unawaited_calls(execution: RunCodeExecution) -> str:
+    """Report the nested calls the code started but never awaited, which it shows only as unresolved futures.
+
+    The calls ran on the host regardless, so without this the model can't tell they did and repeats them.
+    """
+    calls = {call_id: execution.nested_calls[call_id] for call_id in execution.unawaited_call_ids}
+
+    def outcome(call_id: str) -> str:
+        if (result := execution.nested_returns.get(call_id)) is not None:
+            return _returned_outcome(result)
+        if (error := execution.nested_errors.get(call_id)) is not None:
+            return f'failed: {_preview(str(error))}'
+        return (
+            'was stopped when the code finished, before it returned, and may already have applied its change: '
+            'check its effect before calling it again'
+        )
+
+    if len(calls) == 1:
+        header = (
+            '1 nested tool call was not awaited, so the code got an unresolved future instead of its result, but it'
+        )
+        again = 'Calling it again'
+    else:
+        header = (
+            f'{len(calls)} nested tool calls were not awaited, so the code got unresolved futures instead of their '
+            'results, but each one'
+        )
+        again = 'Calling one again'
+    return (
+        f'{header} started anyway:\n{_describe_calls(calls, outcome)}\n'
+        f'{again} repeats whatever it already did. Use `await` to get a result.'
+    )
+
+
 def _describe_started_calls(calls: dict[str, ToolCallPart], returns: dict[str, ToolReturnPart]) -> str:
     """Report how many nested calls started, with per-call detail inside a size cap.
 
@@ -375,31 +496,16 @@ def _describe_started_calls(calls: dict[str, ToolCallPart], returns: dict[str, T
     total is always exact: it is the part that survives truncation, and it is what tells the model
     the list it can see is incomplete.
     """
-    lines: list[str] = []
-    used = 0
-    for call_id, call in calls.items():
+
+    def outcome(call_id: str) -> str:
         result = returns.get(call_id)
-        # `ToolReturnPart.outcome` also allows 'interrupted' and 'retried', but this function only
-        # ever sees parts built above, which set 'denied', or 'failed' for a nested call that
-        # raised `ToolFailed`, or leave the default 'success'. Record any further outcome here
-        # rather than letting it fall through and read as a return.
         if result is None:
-            outcome = 'did not finish, so it may have applied a partial change'
-        elif result.outcome == 'denied':
-            outcome = 'was denied and did not run'
-        elif result.outcome == 'failed':
-            outcome = f'failed: {_preview(result.content)}'
-        else:
-            outcome = f'returned {_preview(result.content)}'
-        line = f'- {call.tool_name}({_preview(call.args)}) {outcome}'
-        if used + len(line) > _RETRY_SUMMARY_MAX_CHARS:
-            lines.append(f'- ... and {len(calls) - len(lines)} more not shown')
-            break
-        lines.append(line)
-        used += len(line)
+            return 'did not finish, so it may have applied a partial change'
+        return _returned_outcome(result)
+
     return (
         f'{len(calls)} nested tool calls started before execution stopped:\n'
-        + '\n'.join(lines)
+        + _describe_calls(calls, outcome)
         + f'\nAccount for all {len(calls)} before retrying; repeating a call repeats whatever it already did.'
     )
 
@@ -884,6 +990,8 @@ class RunCodeExecution:
     """
 
     parent_tool_call_id: str
+    feeds: list[str] = field(default_factory=list[str])
+    """The code of each feed so far: the whole snippet, or under eager execution each statement run while it streams."""
     capture: PrintCapture = field(default_factory=PrintCapture)
     call_count: int = 0
     budget_exhausted: bool = False
@@ -891,9 +999,7 @@ class RunCodeExecution:
     nested_returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
     # Nested `ToolReturn.content` never enters the sandbox; it reaches the model on the `run_code` return.
     # Each call reserves its slot when it starts, so concurrent calls keep call order, as core does.
-    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
-        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
-    )
+    user_content: dict[str, NestedCallSegment | None] = field(default_factory=dict[str, NestedCallSegment | None])
     # Each nested call's error, by call ID in the order the calls settled. Monty hands back only an
     # uncaught error's text, so this is how the feed tells that a `ToolFailed` escaped the snippet.
     nested_errors: dict[str, Exception] = field(default_factory=dict[str, Exception])
@@ -908,6 +1014,28 @@ class RunCodeExecution:
     file_digests: set[str] = field(default_factory=set[str])
     # Speculative launches dispatches took over, which the feed stops if it ends before they do.
     claimed_launches: list[SpeculativeCall] = field(default_factory=list['SpeculativeCall'])
+    # The nested call ID each of the current feed's dispatches runs, by the coroutine the executor got for it.
+    dispatched_calls: dict[Coroutine[Any, Any, Any], str] = field(default_factory=dict[Coroutine[Any, Any, Any], str])
+    # Nested calls that started but whose outcome the code never received, because it never awaited them.
+    unawaited_call_ids: list[str] = field(default_factory=list[str])
+
+    def dispatching(self, tool_call_id: str, call: Coroutine[Any, Any, Any]) -> Coroutine[Any, Any, Any]:
+        """Remember that `call` runs the nested call `tool_call_id`, for `record_unawaited`, and return it."""
+        self.dispatched_calls[call] = tool_call_id
+        return call
+
+    def record_unawaited(self, undelivered: Sequence[Coroutine[Any, Any, object]]) -> None:
+        """Record the nested calls among a finished feed's `undelivered` dispatches that started running.
+
+        One stopped before it started, or denied, ran nothing, so it is left out.
+        """
+        for call in undelivered:
+            tool_call_id = self.dispatched_calls.get(call)
+            if tool_call_id is None or tool_call_id not in self.nested_calls:
+                continue
+            if (result := self.nested_returns.get(tool_call_id)) is not None and result.outcome == 'denied':
+                continue
+            self.unawaited_call_ids.append(tool_call_id)
 
     async def stop_claimed_launches(self) -> None:
         """Cancel each claimed launch still running, for a dispatch that could not stop its own.
@@ -939,7 +1067,7 @@ class RunCodeExecution:
             )
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
-        self.user_content[tool_call_id] = (None, [])
+        self.user_content[tool_call_id] = None
         return tool_call_id
 
     def finish(self, call_part: ToolCallPart, outcome: NestedCallOutcome) -> Any:
@@ -961,6 +1089,10 @@ class RunCodeExecution:
     def make_tool_return(self, result: Any) -> ToolReturn[Any]:
         """Build the single public result for the logical `run_code` call."""
         output = self.capture.joined
+        if self.unawaited_call_ids:
+            # The code shows each of these as an unresolved future, so this is what tells the model they ran.
+            note = _describe_unawaited_calls(self)
+            output = f'{output}\n{note}' if output else note
         if not output:
             return_value: Any = result if result is not None else {}
         elif result is None:
@@ -972,13 +1104,62 @@ class RunCodeExecution:
 
         return ToolReturn(
             return_value=return_value,
-            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
+            content=NestedCallContent([segment for segment in self.user_content.values() if segment is not None])
+            or None,
             metadata={
                 'code_mode': True,
                 'tool_calls': self.nested_calls,
                 'tool_returns': self.nested_returns,
             },
         )
+
+
+_RUNNING_CELL: ContextVar[Callable[[], RunningCell] | None] = ContextVar('code_mode_running_cell', default=None)
+
+
+@dataclass(frozen=True)
+class RunningCell:
+    """The `run_code` call a nested tool call runs inside, as `running_cell` returns it."""
+
+    tool_call_id: str
+    """The `run_code` call's id."""
+    code: str
+    """The code run so far: the whole snippet, or under eager execution the statements fed while the model writes it."""
+    tool_calls: Mapping[str, ToolCallPart]
+    """The nested calls the cell made so far, by id, as its `run_code` return's metadata records them."""
+    tool_returns: Mapping[str, ToolReturnPart]
+    """What those calls returned so far, by id."""
+
+
+def running_cell(ctx: RunContext[Any]) -> RunningCell | None:
+    """The `run_code` cell the tool call `ctx` is for runs inside, for its hooks such as `before_tool_execute`.
+
+    `None` outside a cell: for the `run_code` call itself, and for the calls of another agent run a cell's call
+    started, such as a delegate's. A call `speculate` launches early sees its cell's code as streamed so far, and
+    only itself among the cell's calls.
+    """
+    cell = _RUNNING_CELL.get()
+    running = cell() if cell is not None else None
+    return running if running is not None and ctx.tool_call_id in running.tool_calls else None
+
+
+@contextmanager
+def running_cell_scope(cell: Callable[[], RunningCell]) -> Generator[None]:
+    """Make `cell` the cell that `running_cell` reads for the nested calls started inside this block."""
+    token = _RUNNING_CELL.set(cell)
+    try:
+        yield
+    finally:
+        _RUNNING_CELL.reset(token)
+
+
+def _cell_of(execution: RunCodeExecution) -> RunningCell:
+    return RunningCell(
+        execution.parent_tool_call_id,
+        '\n'.join(execution.feeds),
+        dict(execution.nested_calls),
+        dict(execution.nested_returns),
+    )
 
 
 def _started_calls_note(execution: RunCodeExecution) -> str:
@@ -1331,7 +1512,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         tool = tool_manager.tools.get(RUN_CODE_TOOL_NAME)
         if tool is None:
-            return None  # pragma: no cover - `CodeMode` always contributes `run_code`
+            # A wrapper outside `CodeMode`, like a prefix, renamed `run_code`. The stream watchers only act on
+            # calls named `run_code`, so there's nothing for them to do.
+            return None
         return tool.toolset if isinstance(tool.toolset, cls) else None
 
     async def _functions_revealed_by(self, ctx: RunContext[AgentDepsT], names: Sequence[str]) -> dict[str, str]:
@@ -1475,7 +1658,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
-                capability_id=self._capability_id(ctx),
+                # The framework runs a capability's wrapper toolset as the capability's own code.
+                capability_id=None if self.capability is None else ctx.attributed_capability_id,
                 ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
@@ -1602,12 +1786,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """
         return None if ctx.durability.active else self._repl
 
-    def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
-        """The id `capability` is registered under this run, so `run_code` is attributed to it."""
-        if self.capability is None:
-            return None
-        return next((run_id for run_id, cap in ctx.capabilities.items() if cap is self.capability), None)
-
     def _turn_operation(self, ctx: RunContext[AgentDepsT]) -> Callable[[TurnRequest], Awaitable[MontyTurn]] | None:
         """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.
 
@@ -1712,6 +1890,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
+        if (engine := _replaying_engine(ctx)) is not None:
+            _warn_duration_ignored(self.resource_limits, *engine)
         session = await run_state.get_session(
             type_check=type_check, type_check_stubs=type_check_stubs, limits=limits, use_portal=blocks_thread_wakeups
         )
@@ -1740,6 +1920,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """Run the snippet from `start`, turning a failure into the retry the model sees."""
         try:
             completed = await executor.run(start)
+            execution.record_unawaited(executor.undelivered)
         except MontyStoresNoSessions:
             raise
         except executor.reraise:
@@ -1753,6 +1934,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             raise retry from exc
         finally:
             await execution.stop_claimed_launches()
+            execution.dispatched_calls.clear()
         run_state.has_executed_feed = True
         return completed
 
@@ -1771,6 +1953,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """
         if execution.output_accepted:
             return None
+        execution.feeds.append(code)
         result: Any = None
         try:
             result = await self._run_feed(code, ctx, tool, execution)
@@ -1851,9 +2034,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # calls a live session through the portal.
         blocks_thread_wakeups = _blocks_thread_wakeups(ctx)
         configured = _resolve_resource_limits(self.resource_limits)
-        limits = replay_safe_limits(
-            configured, replayed=_in_replayed_durable_code(ctx) or _in_temporal_agent_workflow(ctx)
-        )
+        limits = replay_safe_limits(configured, replayed=_replaying_engine(ctx) is not None)
         reraise = _durable_run_ending_error_types(ctx)
         if repl is not None and await repl.restore(run_state, limits=limits, use_portal=blocks_thread_wakeups):
             # The type checker would reject the names the restored state defines.
@@ -2009,8 +2190,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             claimed = speculation.claim(execution.parent_tool_call_id, sandbox_name, kwargs)
             if claimed is not None:
                 execution.claimed_launches.append(claimed)
-                return speculation.adopt(ctx, execution, claimed, call_part)
-        return self._run_tool_call(ctx, execution, tool_manager, sandbox_name, call_part)
+                return execution.dispatching(tool_call_id, speculation.adopt(ctx, execution, claimed, call_part))
+        return execution.dispatching(
+            tool_call_id, self._run_tool_call(ctx, execution, tool_manager, sandbox_name, call_part)
+        )
 
     @asynccontextmanager
     async def _module_call_guard(
@@ -2049,7 +2232,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             await speculation.report_miss(ctx, execution, sandbox_name, call_part)
         elif speculation is not None:
             guard = speculation.unsafe_call()
-        with guard:
+        with running_cell_scope(lambda: _cell_of(execution)), guard:
             return execution.finish(call_part, await run_nested_call(tool_manager, call_part))
 
     @staticmethod
