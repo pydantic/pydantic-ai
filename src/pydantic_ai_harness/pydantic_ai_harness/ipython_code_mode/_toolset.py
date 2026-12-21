@@ -65,10 +65,12 @@ def check_workspace(workspace: Workspace) -> None:
         if is_unattached(workspace):
             return
         backend = innermost_backend(workspace)
-        reason = backend.reason if isinstance(backend, UnavailableWorkspace) else 'the workspace reports no environment'
+        reason = (
+            backend.reason if isinstance(backend, UnavailableWorkspace) else 'The workspace reports no environment.'
+        )
         raise UserError(
-            f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run here: {reason}. '
-            'Use it with a local, writable workspace or no workspace.'
+            f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. {reason} '
+            'Run it with no workspace instead.'
         )
     if any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace)):
         raise UserError(

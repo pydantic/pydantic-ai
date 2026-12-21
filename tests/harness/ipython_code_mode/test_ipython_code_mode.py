@@ -1321,10 +1321,14 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(
             capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), IPythonCodeMode(kernel=kernel)],
         )
-        with pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'):
+        with pytest.raises(UserError) as exc_info:
             async with agent.realtime(_ScriptedRealtimeModel(_run_code_events(marker))).session() as session:
                 async for _ in session:
                     pass
+        assert str(exc_info.value) == snapshot(
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
+            'Realtime sessions do not support workspaces yet. Run it with no workspace instead.'
+        )
         assert not marker.exists()
 
     async def test_a_realtime_session_with_a_run_level_sandbox_workspace_is_refused(
@@ -1419,8 +1423,12 @@ class TestIPythonCodeModeConfiguration:
 
     async def test_a_workspace_misreporting_unattached_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
-        with pytest.raises(UserError, match='cannot run here: the workspace reports no environment'):
+        with pytest.raises(UserError) as exc_info:
             await agent.run('Hi', workspace=_MisreportingWorkspace(_SandboxBackend(tmp_path)))
+        assert str(exc_info.value) == snapshot(
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
+            'The workspace reports no environment. Run it with no workspace instead.'
+        )
 
     async def test_an_explicit_unavailable_workspace_is_refused(self, kernel: IPythonKernel) -> None:
         """An explicit `UnavailableWorkspace` is a deliberate refusal of workspace access, so it refuses.
@@ -1428,8 +1436,12 @@ class TestIPythonCodeModeConfiguration:
         Only a run with no workspace at all (core's placeholder) still runs code on the host.
         """
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
-        with pytest.raises(UserError, match='cannot run here: no workspace on purpose'):
-            await agent.run('Hi', workspace=UnavailableWorkspace('no workspace on purpose'))
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('Hi', workspace=UnavailableWorkspace('No workspace on purpose.'))
+        assert str(exc_info.value) == snapshot(
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
+            'No workspace on purpose. Run it with no workspace instead.'
+        )
 
     async def test_a_windows_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
