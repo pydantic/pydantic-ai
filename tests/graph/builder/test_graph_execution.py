@@ -1501,3 +1501,30 @@ async def test_stream_error_during_teardown_is_swallowed(close_sender: bool):
             await iterator._run_tracked_task(task)  # pyright: ignore[reportPrivateUsage]
 
     assert entered
+
+
+@pytest.mark.parametrize('close_sender', [False, True], ids=['closed-receiver', 'closed-sender'])
+async def test_stream_pulling_stops_when_send_fails_during_teardown(close_sender: bool):
+    """A failed send during teardown stops the task pulling from the user's iterable."""
+    pulls: list[int] = []
+
+    async def recording_stream() -> AsyncIterator[int]:
+        for item in (1, 2, 3):
+            pulls.append(item)
+            yield item
+
+    g = GraphBuilder(input_type=AsyncIterator[int], output_type=int)
+    g.add(g.edge_from(g.start_node).map().to(g.end_node))
+    graph = g.build()
+    fork = next(node for node in graph.nodes.values() if isinstance(node, Fork))
+
+    async with create_task_group() as task_group:
+        iterator = _GraphIterator(graph, None, None, task_group, lambda: NodeRunID('run:1'), lambda: TaskID('task:1'))
+        with iterator.iter_stream_sender:
+            if close_sender:
+                iterator.iter_stream_sender.close()
+            iterator.iter_stream_receiver.close()
+            task = GraphTask(fork.id, recording_stream(), (), TaskID('task:1'))
+            await iterator._run_tracked_task(task)  # pyright: ignore[reportPrivateUsage]
+
+    assert pulls == [1]

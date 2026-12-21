@@ -14,6 +14,7 @@ from pydantic_graph import GraphBuilder, StepContext
 from pydantic_graph.graph_builder import EndMarker, GraphTask, GraphTaskRequest
 from pydantic_graph.id_types import NodeID
 from pydantic_graph.join import reduce_list_append
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @dataclass
@@ -666,8 +667,8 @@ async def test_stream_node_error_surfaces_in_context(yield_first: bool, use_next
     )
     graph = g.build()
 
-    # real-wait: bound the run so a swallowed stream error fails fast instead of hanging the test.
-    with anyio.fail_after(10):
+    # Bound the run so a swallowed stream error fails instead of hanging the test.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with graph.iter() as run:
             with pytest.raises(error_type, match='stream node failed') as exc_info:
                 if use_next:
