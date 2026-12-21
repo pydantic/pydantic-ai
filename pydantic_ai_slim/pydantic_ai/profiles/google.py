@@ -557,9 +557,11 @@ def _with_google_cloud_media_types(profile: ModelProfile) -> ModelProfile:
 def google_cloud_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for a Google model served by Vertex AI."""
     profile = google_model_profile(model_name)
-    if profile is None:
-        return None
-    return _with_google_cloud_media_types(_with_google_cloud_sampling_params(profile, model_name))
+    return (
+        None
+        if profile is None
+        else _with_google_cloud_media_types(_with_google_cloud_sampling_params(profile, model_name))
+    )
 
 
 def _set_gemini_file_input(profile: ModelProfile, *, is_gemma: bool, is_gemini_2_5: bool) -> None:
