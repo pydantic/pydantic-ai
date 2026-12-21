@@ -983,11 +983,11 @@ class _RejectLoadApprovalsOnClientHeldHistory(AbstractCapability[AgentDepsT]):
     # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
     _safe_at_runtime: ClassVar[bool] = True
 
-    def _after_capabilities_resolved(
+    def _check_resolved_load_approvals(
         self,
         capabilities: Mapping[str, AbstractCapability[AgentDepsT]],
         messages: list[ModelMessage],
-    ) -> None:
+    ) -> bool:
         # Adapters stream the error's text to the client, so it names no capability: their IDs are server config.
         if any(requires_load_approval(capability) for capability in capabilities.values()):
             raise UserError(
@@ -996,6 +996,7 @@ class _RejectLoadApprovalsOnClientHeldHistory(AbstractCapability[AgentDepsT]):
                 "capability without the user's approval. "
                 "Use a `conversation_store` or `manage_message_history='server'`."
             )
+        return False
 
 
 @dataclass(frozen=True)
@@ -1061,22 +1062,24 @@ class _GuardServerHeldLoadApprovals(AbstractCapability[AgentDepsT]):
 
     check: _PendingServerLoadCheck
 
-    def _after_capabilities_resolved(
+    def _check_resolved_load_approvals(
         self,
         capabilities: Mapping[str, AbstractCapability[AgentDepsT]],
         messages: list[ModelMessage],
-    ) -> None:
+    ) -> bool:
         if not any(requires_load_approval(capability) for capability in capabilities.values()):
-            return
+            return False
         plain = frozenset(cid for cid, cap in capabilities.items() if cap.defer_loading is True)
         blocked = {tool_call_id for tool_call_id, cap_id in self.check.pending_loads.items() if cap_id not in plain}
         if not blocked:
-            return
+            return False
         if bad_deferred := [cid for cid in self.check.deferred_load_call_ids if cid in blocked]:
             _raise_answers_for_calls_not_pending(bad_deferred)
         dropped = _strip_blocked_tool_results(messages, start=self.check.new_turn_start, blocked=blocked)
         if dropped:
             warn_dropped_tool_results(dropped, stacklevel=4)
+            return True
+        return False
 
 
 @dataclass

@@ -15,6 +15,7 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
+    Mapping,
     Sequence,
 )
 from contextlib import (
@@ -30,7 +31,19 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NamedTuple, Self, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Generic,
+    Literal,
+    NamedTuple,
+    Protocol,
+    Self,
+    cast,
+    overload,
+    runtime_checkable,
+)
 from uuid import uuid4
 
 import anyio
@@ -850,14 +863,32 @@ def _validate_static_tool_choice(
                 )
 
 
+@runtime_checkable
+class _PostResolutionLoadGuard(Protocol):
+    """Private protocol for UI-adapter load-approval guards checked right after capability resolution."""
+
+    def _check_resolved_load_approvals(
+        self,
+        capabilities: Mapping[str, AbstractCapability[Any]],
+        messages: list[_messages.ModelMessage],
+    ) -> bool: ...
+
+
 def _run_post_resolution_checks(
     capabilities: dict[str, AbstractCapability[Any]],
-    messages: list[_messages.ModelMessage],
-) -> list[_messages.ModelMessage] | None:
-    """Run internal post-resolution hooks once `for_run` has settled `capabilities`, before active state or lifecycle hooks."""
+    state_messages: list[_messages.ModelMessage],
+    message_history: Sequence[_messages.ModelMessage] | None,
+) -> Sequence[_messages.ModelMessage] | None:
+    """Run UI-adapter load-approval guards once `for_run` has settled `capabilities`, before active state or lifecycle hooks.
+
+    Returns an independent snapshot of `state_messages` only when a guard actually stripped parts from it;
+    otherwise returns `message_history` unchanged so plain runs keep their exact snapshot.
+    """
+    stripped = False
     for capability in capabilities.values():
-        capability._after_capabilities_resolved(capabilities, messages)  # pyright: ignore[reportPrivateUsage]
-    return messages or None
+        if isinstance(capability, _PostResolutionLoadGuard):
+            stripped = capability._check_resolved_load_approvals(capabilities, state_messages) or stripped  # pyright: ignore[reportPrivateUsage]
+    return list(state_messages) if stripped else message_history
 
 
 def _select_pre_run_workspace(
@@ -2512,7 +2543,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         instrumentation_settings = _run_instrumentation_settings([run_capability])
         _set_run_context_instrumentation(initial_ctx, instrumentation_settings)
         capabilities_dict = resolved_caps.capabilities
-        message_history = _run_post_resolution_checks(capabilities_dict, state.message_history)
+        message_history = _run_post_resolution_checks(capabilities_dict, state.message_history, message_history)
         cap_instructions = resolved_caps.instructions
         cap_native_tools = resolved_caps.native_tools
         cap_model_settings = resolved_caps.model_settings
