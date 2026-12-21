@@ -390,6 +390,22 @@ def test_interactions_thinking_levels_match_google_model(
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'ignores_sampling_params'),
+    [
+        ('gemini-3.5-flash', True, False),
+        ('gemini-3.5-flash-lite', True, False),
+        ('gemini-3.5-flash', False, True),
+        ('gemini-3.6-flash', True, True),
+    ],
+)
+def test_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_sampling_params: bool):
+    """Google Cloud documents the sampling parameters ignored only from Gemini 3.6 Flash on."""
+    provider = GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='test-key')
+    model = GoogleInteractionsModel(model_name, provider=provider)
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+
+
+@pytest.mark.parametrize(
     ('model_name', 'profile', 'supports_native'),
     [
         ('gemini-3.8-flash', None, False),

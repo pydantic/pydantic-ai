@@ -252,7 +252,8 @@ class GoogleModelProfile(ModelProfile, total=False):
     Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3.7 Flash, Gemini 3.8 Flash and all Gemini 4
     models, so `GoogleModel` and `GoogleInteractionsModel` omit them from the request instead of
     sending values the service never applies. Earlier and unknown model names keep sending them.
-    Default: `False`.
+    On Google Cloud the Gemini 3.5 models keep sending them, as Google Cloud documents them ignored
+    only from Gemini 3.6 Flash on. Default: `False`.
     """
 
     google_supports_batch_api: bool
@@ -424,6 +425,22 @@ def _set_google_ignores_sampling_params(profile: GoogleModelProfile, model_name:
     """Set `google_ignores_sampling_params` on the profile when the model ignores `temperature`, `top_p`, and `top_k`."""
     if model_name.startswith(_SAMPLING_PARAM_IGNORING_MODEL_PREFIXES):
         profile['google_ignores_sampling_params'] = True
+
+
+_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES = ('gemini-3.5-flash',)
+"""Model prefixes that keep sending sampling parameters on Google Cloud, where Google does not document them ignored yet.
+
+Google Cloud documents custom sampling values as ignored only "for Gemini 3.6 Flash and later models", and says
+for Gemini 3.5 Flash only that `topK` is fixed at 64:
+<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>. The Gemini API
+documents the same models as ignoring them (see `_SAMPLING_PARAM_IGNORING_MODEL_PREFIXES`), so the route-specific
+default belongs in each model's `_instance_profile_defaults`, where a user's `profile=` still overrides it.
+"""
+
+
+def _sends_sampling_params_on_google_cloud(model_name: str) -> bool:
+    """Whether Google Cloud still sends sampling parameters for this model (see the prefixes above)."""
+    return model_name.startswith(_GOOGLE_CLOUD_SAMPLING_PARAM_SENDING_PREFIXES)
 
 
 def _thinks_by_default(

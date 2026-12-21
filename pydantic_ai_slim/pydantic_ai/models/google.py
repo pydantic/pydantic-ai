@@ -76,6 +76,7 @@ from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
     GoogleModelProfile,
+    _sends_sampling_params_on_google_cloud,  # pyright: ignore[reportPrivateUsage]
     _with_google_cloud_media_types,  # pyright: ignore[reportPrivateUsage]
 )
 from ..providers import Provider, infer_provider
@@ -761,6 +762,12 @@ class GoogleModel(Model[Client]):
         The Gemini API rejects `presence_penalty` and `frequency_penalty` for every model (verified live 2026-11-04),
         while Google Cloud accepts them for the models `google_model_profile` says do. Google Cloud also reads more
         image and document media types than the Gemini API.
+
+        On Google Cloud, Gemini 3.5 Flash and Flash-Lite keep sending `temperature`, `top_p` and `top_k`:
+        Google Cloud documents them ignored only from Gemini 3.6 Flash on
+        (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>),
+        unlike the Gemini API, which documents the 3.5 models as ignoring them too. A user who has checked a
+        model on Google Cloud can turn the omission back on with `profile=`.
         On the Gemini API, `gemini-2.5-flash-lite` also gets `google_minimal_thinking_budget=512`, and `gemini-2.5-flash`
         gets `thinking_always_enabled`, so `thinking=False` sends the minimum `thinking_budget` that its reroute target
         accepts instead of 0.
@@ -773,6 +780,8 @@ class GoogleModel(Model[Client]):
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
+            if _sends_sampling_params_on_google_cloud(self._model_name.rsplit('/', 1)[-1]):
+                profile = merge_profile(profile, GoogleModelProfile(google_ignores_sampling_params=False))
             return _with_google_cloud_media_types(profile)
         profile = merge_profile(
             profile, GoogleModelProfile(google_supports_batch_api=True, google_supports_penalties=False)

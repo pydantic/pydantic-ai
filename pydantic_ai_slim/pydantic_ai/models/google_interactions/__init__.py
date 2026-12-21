@@ -59,7 +59,11 @@ from ...native_tools import (
     WebSearchTool,
 )
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
-from ...profiles.google import GoogleModelProfile, google_interactions_model_profile
+from ...profiles.google import (
+    GoogleModelProfile,
+    _sends_sampling_params_on_google_cloud,  # pyright: ignore[reportPrivateUsage]
+    google_interactions_model_profile,
+)
 from ...providers import Provider, infer_provider
 from ...settings import ModelSettings, ThinkingEffort
 from ...usage import RequestUsage
@@ -257,6 +261,11 @@ class GoogleInteractionsModel(Model[Client]):
         `ComputerTool` error names `GoogleModel` only where it sends the tool.
         `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
         the Gemini API.
+
+        On Google Cloud, Gemini 3.5 Flash and Flash-Lite keep sending `temperature` and `top_p`, as Google Cloud
+        documents the sampling parameters ignored only from Gemini 3.6 Flash on
+        (<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters>).
+        A user who has checked a model on Google Cloud can turn the omission back on with `profile=`.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
@@ -265,6 +274,8 @@ class GoogleInteractionsModel(Model[Client]):
                 profile,
                 GoogleModelProfile(google_supports_computer_use=False, supports_system_prompts_before_user_turn=False),
             )
+            if _sends_sampling_params_on_google_cloud(self.model_name.rsplit('/', 1)[-1]):
+                profile = merge_profile(profile, GoogleModelProfile(google_ignores_sampling_params=False))
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
 
     @cached_property

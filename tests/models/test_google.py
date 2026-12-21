@@ -1102,6 +1102,28 @@ def test_google_cloud_penalty_support_by_model(model_name: str, supports_penalti
     assert penalties <= gemini_api._unsupported_settings()  # pyright: ignore[reportPrivateUsage]
 
 
+@pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'ignores_sampling_params'),
+    [
+        ('gemini-3.5-flash', True, False),
+        ('gemini-3.5-flash-lite', True, False),
+        ('gemini-3.5-flash', False, True),
+        ('gemini-3.6-flash', True, True),
+        ('gemini-3.6-flash', False, True),
+    ],
+)
+def test_google_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_sampling_params: bool):
+    """Google Cloud documents the sampling parameters ignored only from Gemini 3.6 Flash on, so the
+    Gemini 3.5 models keep sending them there; the Gemini API documents them ignored for both."""
+    provider: GoogleProvider | GoogleCloudProvider = (
+        GoogleCloudProvider(client=Client(vertexai=True, project='p', location='global'))
+        if google_cloud
+        else GoogleProvider(api_key='key')
+    )
+    model = GoogleModel(model_name, provider=provider)
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+
+
 async def test_google_model_safety_settings(allow_model_requests: None, google_provider: GoogleProvider):
     m = GoogleModel('gemini-1.5-flash', provider=google_provider)
     settings = GoogleModelSettings(
