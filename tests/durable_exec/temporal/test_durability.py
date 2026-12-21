@@ -1795,6 +1795,21 @@ async def test_terminal_retry_timer_replays(client: Client, monkeypatch: pytest.
     ).replay_workflow(history)
     assert replay.replay_failure is None
 
+    # A new run under current code keeps both timers: the wait before the last attempt and the terminal wait.
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[TerminalRetryWorkflow],
+        activities=[finish_terminal_retry],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            TerminalRetryWorkflow.run, custom_sleep, id=f'terminal-retry-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        assert 'maximum of 2 times' in await handle.result()
+        new_history = await handle.fetch_history()
+    assert sum(event.HasField('timer_started_event_attributes') for event in new_history.events) == 2
+
 
 _flaky_calls: list[str] = []
 
