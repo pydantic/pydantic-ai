@@ -15664,6 +15664,8 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
 
     Anthropic can report a server tool result in a response after the one that called it, so the second
     AG-UI stream never announced the call and has no client tool call to attach the result to.
+
+    Not VCR-backed: this pins local AG-UI stream handling with a `FunctionModel` and makes no model request.
     """
     response_count = 0
 
@@ -15715,7 +15717,10 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
 
 
 async def test_builtin_tool_search_return_without_announced_call() -> None:
-    """A native tool return whose call this stream never announced completes without a stream error."""
+    """A native tool return whose call this stream never announced completes without a stream error.
+
+    Not VCR-backed: this pins local AG-UI stream handling with a `FunctionModel` and makes no model request.
+    """
 
     async def stream_function(
         messages: list[ModelMessage], agent_info: AgentInfo
