@@ -344,7 +344,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
             return False
         if is_manual(request.reason):
             raise error
-        record_failed_compaction(ctx, strategy=self.strategy_id, skipped=skipped, error=error, messages=request.messages)
+        record_failed_compaction(
+            ctx, strategy=self.strategy_id, skipped=skipped, error=error, messages=request.messages
+        )
         return True
 
     async def _request_record(

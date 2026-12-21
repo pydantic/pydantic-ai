@@ -30,9 +30,9 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
@@ -704,7 +704,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
     @pytest.mark.parametrize(
         'limits',
         [
-            pytest.param(UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True), id='per-request'),
+            pytest.param(
+                UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True), id='per-request'
+            ),
             pytest.param(UsageLimits(input_tokens_limit=300, count_tokens_before_request=True), id='run-total'),
         ],
     )
@@ -719,7 +721,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         summarize = Summarize()
         agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction(), summarize])
 
-        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=limits)
+        result = await agent.run(
+            'next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=limits
+        )
 
         assert recorder.compactions == []
         assert [record.handler for record in result.compactions] == ['summarize']
@@ -764,9 +768,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
     async def test_automatic_leaves_the_request_to_the_next_handler_when_counting_fails(self):
         recorder = Recorder()
         summarize = Summarize()
-        agent = Agent(
-            _RecordCounted(recorder, count_fails=True), capabilities=[InContextCompaction(), summarize]
-        )
+        agent = Agent(_RecordCounted(recorder, count_fails=True), capabilities=[InContextCompaction(), summarize])
 
         result = await agent.run(
             'next',

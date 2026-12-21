@@ -251,3 +251,8 @@ reason = "`NativeCompaction` compacts with the conversation's own request to rea
 path = "src/pydantic_ai_harness/pydantic_ai_harness/compaction/_in_context_compaction.py"
 function = "InContextCompaction._request_record"
 reason = "Prepares, then sends through `pydantic_ai.direct` to hit the conversation's cached prefix byte for byte."
+
+[[allow]]
+path = "src/pydantic_ai_harness/pydantic_ai_harness/compaction/_in_context_compaction.py"
+function = "_counted_over_limit"
+reason = "Counts the record request's input tokens ahead of it under `count_tokens_before_request`, as core counts the run's own requests."
