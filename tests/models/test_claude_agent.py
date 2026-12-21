@@ -35,6 +35,7 @@ from pydantic_ai import (
     WebSearchTool,
 )
 from pydantic_ai._genai_prices import lookup_context_window
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -44,6 +45,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.messages import (
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -842,9 +844,10 @@ async def test_tool_url_identifier_lookalikes(url: DocumentUrl | ImageUrl):
         return url
 
     await agent.run('Read it.')
-    blocks = fake.sessions[1].frames[2]['message']['content']
-    assert blocks[0]['type'] == 'tool_result' and 'not sent' in str(blocks[0])
-    assert 'preceding tool result' in blocks[1]['text'] and 'report' in blocks[1]['text']
+    [session] = fake.sessions
+    assert 'not sent' in str(session.tool_results[0]['content'])
+    assert 'preceding tool result' in session.frames[1]['message']['content'][0]['text']
+    assert 'report' in session.frames[1]['message']['content'][0]['text']
 
 
 def test_tool_documents_follow_all_results_without_downloading_urls():
@@ -948,9 +951,9 @@ async def test_edited_history_replays_into_a_new_session(edit: str):
     assert all(session.closed for session in fake.sessions)
 
 
-async def test_a_run_ended_by_an_output_tool_replays_the_next_run():
-    """A run that ends on an output tool call leaves Claude Code waiting for its result, which the next run's
-    history sends together with a new prompt; that can't continue the waiting turn, so it's replayed."""
+async def test_a_run_ended_by_an_output_tool_continues_the_next_run():
+    """A run that ends on an output tool call leaves Claude Code waiting for its result; the next run's prompt
+    arrives alongside that tool result as a text block, which is queued into the live turn so the session stays warm."""
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'final_result', {'city': 'Lisbon'})], stop_reason='tool_use'),
         FakeResponse([tool_use('toolu_2', 'final_result', {'city': 'Porto'})], stop_reason='tool_use'),
@@ -962,9 +965,48 @@ async def test_a_run_ended_by_an_output_tool_replays_the_next_run():
         second = await agent.run('Another one?', message_history=first.all_messages())
 
     assert (first.output, second.output) == (City(city='Lisbon'), City(city='Porto'))
-    assert frame_shape(fake.sessions[1]) == snapshot(
-        [('user', ['text'], False), ('assistant', ['tool_use'], True), ('user', ['tool_result', 'text'], True)]
+    [session] = fake.sessions
+    assert len(session.tool_results) == 1
+    assert frame_shape(session) == snapshot([('user', ['text'], True), ('user', ['text'], True)])
+    assert session.frames[1]['message']['content'] == [{'type': 'text', 'text': 'Another one?'}]
+
+
+async def test_instruction_delta_on_tool_return_continues_session():
+    """An `on_change='append'` instruction changing during a tool call appends a `<system>` text block alongside
+    `tool_result`. Queuing that text block into the running turn keeps the live session (and prompt cache) intact."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {'key': 'a'})], stop_reason='tool_use'),
+        FakeResponse([tool_use('toolu_2', 'get_note', {'key': 'b'})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
     )
+    tick = 0
+
+    def clock() -> InstructionPart:
+        return InstructionPart(f'Minute {tick}', name='clock', on_change='append')
+
+    agent = Agent(
+        model,
+        instructions='Base.',
+        capabilities=[Capability(instructions=[clock], id='clock')],
+        model_settings={'framing_announcement': 'always'},
+    )
+
+    @agent.tool_plain
+    def get_note(key: str) -> str:
+        nonlocal tick
+        tick += 1
+        return f'note-{key}'
+
+    result = await agent.run('Read notes a and b.')
+
+    assert result.output == 'Done.'
+    [session] = fake.sessions
+    assert len(session.tool_results) == 2
+    assert frame_shape(session) == snapshot(
+        [('user', ['text'], True), ('user', ['text'], True), ('user', ['text'], True)]
+    )
+    assert 'Minute 1' in session.frames[1]['message']['content'][0]['text']
+    assert 'Minute 2' in session.frames[2]['message']['content'][0]['text']
 
 
 @dataclass

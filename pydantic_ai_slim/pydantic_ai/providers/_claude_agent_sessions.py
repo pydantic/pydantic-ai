@@ -673,13 +673,23 @@ class _Session:
         blocks = message.blocks()
         if self.awaiting_results:
             results = {str(block.get('tool_use_id')): block for block in blocks if block.get('type') == 'tool_result'}
-            if len(results) != len(blocks) or set(results) != set(self.awaiting_results):
+            extra = [block for block in blocks if block.get('type') != 'tool_result']
+            if (
+                len(results) + len(extra) != len(blocks)
+                or set(results) != set(self.awaiting_results)
+                or any(block.get('type') != 'text' for block in extra)
+            ):
                 return False
             mcp_results: dict[str, dict[str, JsonValue]] = {}
             for tool_use_id, block in results.items():
                 if (content := _mcp_content(block.get('content', ''))) is None:  # pragma: no cover
                     return False
                 mcp_results[tool_use_id] = {'content': content, 'is_error': bool(block.get('is_error'))}
+            if extra:
+                # Queue mid-turn text blocks (such as `InstructionDeltaPart` from `on_change='append'` or a follow-up
+                # prompt after an output tool) before resolving the MCP tool calls so Claude Code attaches them to the
+                # running turn instead of closing the session and replaying history (which invalidates the prompt cache).
+                await self.client.query(_one_frame(_frame('user', extra)))
             for tool_use_id, mcp_result in mcp_results.items():
                 self.result(tool_use_id).set_result(mcp_result)
             self.awaiting_results = []

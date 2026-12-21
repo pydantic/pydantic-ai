@@ -247,7 +247,7 @@ class FakeSession(Transport):
                             return
                         self._send(self._init())
                         self._send(self._result(num_turns=0))
-                    else:
+                    elif not self._tasks:
                         task = asyncio.create_task(self._turn())
                         self._tasks.add(task)
                         task.add_done_callback(self._tasks.discard)
