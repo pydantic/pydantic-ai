@@ -1790,14 +1790,10 @@ def _repeated_case(
 ) -> ReportCase:
     score_source = base.scores['score1'].source
     label_source = base.labels['label1'].source
-    assertion_source = base.assertions['MockEvaluator'].source
     return replace(
-        base,
+        _assertion_case(base, **assertions),
         name=name,
         source_case_name=source_case_name,
-        assertions={
-            n: EvaluationResult(name=n, value=v, reason=None, source=assertion_source) for n, v in assertions.items()
-        },
         scores={'score1': EvaluationResult(name='score1', value=score, reason=None, source=score_source)}
         if score is not None
         else {},
@@ -1832,10 +1828,10 @@ async def test_diff_averages_match_summary_for_repeated_cases(sample_report_case
         report = EvaluationReport(cases=cases, name='test_report')
         averages = report.averages()
         assert averages is not None and averages.assertions == 0.5
-        diff_averages = _averages_rows(report.render(width=200, include_durations=False, baseline=report))
-        assert '50.0%' in diff_averages
-        assert '25.0%' not in diff_averages
-        assert '75.0%' not in diff_averages
+        assert _averages_rows(report.render(width=200, include_durations=False, baseline=report)) == snapshot("""\
+│ Averages │ 50.0% ✔    │
+└──────────┴────────────┘\
+""")
 
 
 async def test_diff_averages_weight_filtered_baseline_by_original_case(sample_report_case: ReportCase):
@@ -1849,13 +1845,12 @@ async def test_diff_averages_weight_filtered_baseline_by_original_case(sample_re
     baseline = EvaluationReport(cases=[*passing, *failing, *removed], name='baseline_report')
     report = EvaluationReport(cases=[*passing, *failing], name='test_report')
 
-    diff_averages = _averages_rows(report.render(width=200, include_durations=False, baseline=baseline))
-
     # Filtered to A and B on both sides: each original case weighs the same, so both sides show 50%.
     # Flat counting over the filtered cases would show 25%; including the removed case C would show 66.7% on the baseline side.
-    assert '50.0%' in diff_averages
-    assert '25.0%' not in diff_averages
-    assert '66.7%' not in diff_averages
+    assert _averages_rows(report.render(width=200, include_durations=False, baseline=baseline)) == snapshot("""\
+│ Averages │ 50.0% ✔    │
+└──────────┴────────────┘\
+""")
 
 
 async def test_diff_averages_match_summary_for_scores_labels_metrics_and_durations(sample_report_case: ReportCase):
@@ -1895,14 +1890,18 @@ async def test_diff_averages_match_summary_for_scores_labels_metrics_and_duratio
     assert averages.metrics == {'accuracy': 4.5}
     assert averages.task_duration == 4.5
 
-    diff_averages = _averages_rows(report.render(width=200, baseline=report))
+    assert _averages_rows(report.render(width=200, baseline=report)) == snapshot("""\
+│ Averages │ score1: 4.50  │ label1: {'x': 0.5, 'y': 0.5} │ accuracy: 4.50  │ 100.0% ✔   │     4.5s │
+└──────────┴───────────────┴──────────────────────────────┴─────────────────┴────────────┴──────────┘\
+""")
 
-    assert 'score1: 4.50' in diff_averages
-    assert "'x': 0.5" in diff_averages
-    assert "'y': 0.5" in diff_averages
-    assert 'accuracy: 4.50' in diff_averages
-    assert '4.5s' in diff_averages
-    assert '3.00' not in diff_averages
+
+async def test_diff_table_has_no_averages_row_when_the_baseline_side_is_empty(sample_report_case: ReportCase):
+    """A diff with no matching baseline cases renders no Averages row (the helper returns `None` for an empty list)."""
+    report = EvaluationReport(cases=[sample_report_case], name='test_report')
+    baseline = EvaluationReport(cases=[replace(sample_report_case, name='other_case')], name='baseline_report')
+
+    assert 'Averages' not in report.render(width=200, baseline=baseline)
 
 
 async def test_assertions_diff_names_assertions_dropped_by_the_new_run(sample_report_case: ReportCase):
