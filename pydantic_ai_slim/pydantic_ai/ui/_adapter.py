@@ -44,6 +44,7 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ReinjectSystemPrompt
+from pydantic_ai.capabilities._post_resolution import PostResolutionGuard
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
@@ -972,20 +973,20 @@ def warn_dropped_tool_results(dropped: int, *, stacklevel: int) -> None:
 
 
 @dataclass
-class _RejectLoadApprovalsOnClientHeldHistory(AbstractCapability[AgentDepsT]):
+class _RejectLoadApprovalsOnClientHeldHistory(PostResolutionGuard[AgentDepsT]):
     """Refuses to start a run on client-held history when a capability's load needs the user's approval.
 
     A client holding the history could send a `load_capability` exchange the server never ran, which loads the
-    capability without the approval. Checked once the run has resolved its capabilities, so a capability added
-    for the run, or nested in another, counts too.
+    capability without the approval. Checked right after `for_run` resolves capabilities, so a capability added
+    for the run, or nested in another, counts too, before active state or lifecycle hooks run.
     """
 
     # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
     _safe_at_runtime: ClassVar[bool] = True
 
-    def _check_resolved_load_approvals(
+    def check_resolved(
         self,
-        capabilities: Mapping[str, AbstractCapability[AgentDepsT]],
+        capabilities: Mapping[str, AbstractCapability[Any]],
         messages: list[ModelMessage],
     ) -> bool:
         # Adapters stream the error's text to the client, so it names no capability: their IDs are server config.
@@ -1048,13 +1049,13 @@ def _strip_blocked_tool_results(messages: list[ModelMessage], *, start: int, blo
 
 
 @dataclass
-class _GuardServerHeldLoadApprovals(AbstractCapability[AgentDepsT]):
+class _GuardServerHeldLoadApprovals(PostResolutionGuard[AgentDepsT]):
     """Enforces `'require_approval'` on client-submitted `load_capability` results once capabilities resolve.
 
     Checked right after `for_run` resolves all capabilities, before `loaded_capability_ids` is seeded or any
-    lifecycle hook (`wrap_run`, `before_run`) runs: runs with no `'require_approval'` capability keep main's
-    behavior, while any run that has one drops client-submitted results and rejects `DeferredToolResults.calls`
-    entries for loads other than plainly deferred (`defer_loading=True`) capabilities.
+    lifecycle hook (`wrap_run`, `before_run`) runs: runs with no `'require_approval'` capability keep every
+    client result for pending loads, while any run that has one drops client-submitted results and rejects
+    `DeferredToolResults.calls` entries for loads other than plainly deferred (`defer_loading=True`) capabilities.
     """
 
     # It adds no toolsets or durable operations, so a durable workflow has nothing to register for it.
@@ -1062,9 +1063,9 @@ class _GuardServerHeldLoadApprovals(AbstractCapability[AgentDepsT]):
 
     check: _PendingServerLoadCheck
 
-    def _check_resolved_load_approvals(
+    def check_resolved(
         self,
-        capabilities: Mapping[str, AbstractCapability[AgentDepsT]],
+        capabilities: Mapping[str, AbstractCapability[Any]],
         messages: list[ModelMessage],
     ) -> bool:
         if not any(requires_load_approval(capability) for capability in capabilities.values()):
@@ -1077,7 +1078,9 @@ class _GuardServerHeldLoadApprovals(AbstractCapability[AgentDepsT]):
             _raise_answers_for_calls_not_pending(bad_deferred)
         dropped = _strip_blocked_tool_results(messages, start=self.check.new_turn_start, blocked=blocked)
         if dropped:
-            warn_dropped_tool_results(dropped, stacklevel=4)
+            # `run_stream_events` runs in a background task, so the caller's frame isn't on this stack;
+            # `stacklevel=2` points at this guard in `ui/_adapter.py`.
+            warn_dropped_tool_results(dropped, stacklevel=2)
             return True
         return False
 
@@ -1437,7 +1440,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     """The turn the run's result replaces a stored one with, when the client resubmitted a message."""
 
     _pending_server_load_check: _PendingServerLoadCheck | None = field(default=None, init=False, repr=False)
-    """Pending `load_capability` calls under server-held history, checked in `before_run` once capabilities resolve."""
+    """Pending `load_capability` calls under server-held history, checked right after `for_run` resolves capabilities in `Agent._prepare_run`."""
 
     _saved_run: tuple[AgentRunResult[Any], list[ConversationEntry]] | None = field(default=None, init=False, repr=False)
     """The result the last `conversation_store` save stored, with its entries, for `_announce_saved_entries`."""

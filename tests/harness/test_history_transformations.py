@@ -803,6 +803,10 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         'lists the messages a lowered `wrap_model_request` received and handed on, to check what it added to them; '
         'the history stays as it is'
     ),
+    'pydantic_ai.agent._run_post_resolution_checks': (
+        'runs internal post-resolution guards and returns a snapshot only when a UI-adapter guard stripped blocked '
+        'client tool results; no new parts are added'
+    ),
     **dict.fromkeys(
         [
             'pydantic_ai.messages.narrow_message_parts',

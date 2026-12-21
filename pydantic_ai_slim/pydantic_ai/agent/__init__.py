@@ -15,7 +15,6 @@ from collections.abc import (
     Callable,
     Collection,
     Generator,
-    Mapping,
     Sequence,
 )
 from contextlib import (
@@ -31,19 +30,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    ClassVar,
-    Generic,
-    Literal,
-    NamedTuple,
-    Protocol,
-    Self,
-    cast,
-    overload,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, NamedTuple, Self, cast, overload
 from uuid import uuid4
 
 import anyio
@@ -60,6 +47,7 @@ from pydantic_ai._instrumentation import (
 )
 from pydantic_ai._spec import load_from_registry
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._post_resolution import PostResolutionGuard
 
 from .. import (
     _agent_graph,
@@ -863,31 +851,20 @@ def _validate_static_tool_choice(
                 )
 
 
-@runtime_checkable
-class _PostResolutionLoadGuard(Protocol):
-    """Private protocol for UI-adapter load-approval guards checked right after capability resolution."""
-
-    def _check_resolved_load_approvals(
-        self,
-        capabilities: Mapping[str, AbstractCapability[Any]],
-        messages: list[_messages.ModelMessage],
-    ) -> bool: ...
-
-
 def _run_post_resolution_checks(
     capabilities: dict[str, AbstractCapability[Any]],
     state_messages: list[_messages.ModelMessage],
     message_history: Sequence[_messages.ModelMessage] | None,
 ) -> Sequence[_messages.ModelMessage] | None:
-    """Run UI-adapter load-approval guards once `for_run` has settled `capabilities`, before active state or lifecycle hooks.
+    """Run internal `PostResolutionGuard` capabilities once `for_run` has settled `capabilities`, before active state or lifecycle hooks.
 
     Returns an independent snapshot of `state_messages` only when a guard actually stripped parts from it;
-    otherwise returns `message_history` unchanged so plain runs keep their exact snapshot.
+    otherwise returns `message_history` unchanged so runs with no stripped parts keep their exact snapshot.
     """
     stripped = False
     for capability in capabilities.values():
-        if isinstance(capability, _PostResolutionLoadGuard):
-            stripped = capability._check_resolved_load_approvals(capabilities, state_messages) or stripped  # pyright: ignore[reportPrivateUsage]
+        if isinstance(capability, PostResolutionGuard):
+            stripped = capability.check_resolved(capabilities, state_messages) or stripped
     return list(state_messages) if stripped else message_history
 
 
