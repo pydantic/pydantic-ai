@@ -7,11 +7,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - "1501"
+      - "1517"
       content-type:
       - application/json
       host:
@@ -27,7 +27,7 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: tsc_062371b1ba913032006ade32317a3487d2bf691c00e3056bfa
+          - id: tsc_0f87e4b0ea0d9b8b006b2989c43e8c87d2a72807ae46edd60d
             type: tool_use
             name: search_tools
             input:
@@ -35,7 +35,7 @@ interactions:
               - get_exchange_rate
         - role: user
           content:
-          - tool_use_id: tsc_062371b1ba913032006ade32317a3487d2bf691c00e3056bfa
+          - tool_use_id: tsc_0f87e4b0ea0d9b8b006b2989c43e8c87d2a72807ae46edd60d
             type: tool_result
             content:
             - tool_name: get_exchange_rate
@@ -43,14 +43,14 @@ interactions:
             is_error: false
         - role: assistant
           content:
-          - id: call_m2WRZS3bJrxaWKCry0CVzM47
+          - id: call_6e79594451944a4187df1d880e0e1e2c
             type: tool_use
             name: get_exchange_rate
             input:
               pair: USD/EUR
         - role: user
           content:
-          - tool_use_id: call_m2WRZS3bJrxaWKCry0CVzM47
+          - tool_use_id: call_6e79594451944a4187df1d880e0e1e2c
             type: tool_result
             content:
             - text: "USD/EUR: 0.92"
@@ -88,20 +88,20 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
-      connection:
-      - keep-alive
       content-security-policy:
       - default-src 'none'; frame-ancestors 'none'
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=156
+      - x-originResponse;dur=124
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-097a0baeda5cc7d932cda32956257a57-54d7073cd4b17928-01
+      - 00-567ba340ee3e400d8ef7a56f03cf98f7-6832ad3987ee14d5-01
       transfer-encoding:
       - chunked
       vary:
@@ -110,36 +110,36 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgPHz61W2bGGZ2RnjQJsq","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":974,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":24,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}}
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CiFVPDghSt7zX8BWMmBb7","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":974,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":24,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}              }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01YWNnqXSJ5emcTN6485LEvX","name":"get_exchange_rate","input":{},"caller":{"type":"direct"}}   }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_015QnRmSFsgqoDwbycVppTRm","name":"get_exchange_rate","input":{},"caller":{"type":"direct"}}           }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}             }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}      }
 
         event: content_block_delta
         data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pair\""}        }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":": \"GBP/"}        }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":": \"GBP/"}          }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"USD\"}"}           }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"USD\"}"}              }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0         }
+        data: {"type":"content_block_stop","index":0              }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":974,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":58,"output_tokens_details":{"thinking_tokens":0}}               }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":974,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":58,"output_tokens_details":{"thinking_tokens":0}} }
 
         event: message_stop
-        data: {"type":"message_stop"    }
+        data: {"type":"message_stop"          }
 
-  recorded_at: 2026-10-25T16:45:42.175625+00:00
+  recorded_at: 2026-12-21T20:19:20.468880+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -147,11 +147,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - "1812"
+      - "1828"
       content-type:
       - application/json
       host:
@@ -167,7 +167,7 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: tsc_062371b1ba913032006ade32317a3487d2bf691c00e3056bfa
+          - id: tsc_0f87e4b0ea0d9b8b006b2989c43e8c87d2a72807ae46edd60d
             type: tool_use
             name: search_tools
             input:
@@ -175,7 +175,7 @@ interactions:
               - get_exchange_rate
         - role: user
           content:
-          - tool_use_id: tsc_062371b1ba913032006ade32317a3487d2bf691c00e3056bfa
+          - tool_use_id: tsc_0f87e4b0ea0d9b8b006b2989c43e8c87d2a72807ae46edd60d
             type: tool_result
             content:
             - tool_name: get_exchange_rate
@@ -183,14 +183,14 @@ interactions:
             is_error: false
         - role: assistant
           content:
-          - id: call_m2WRZS3bJrxaWKCry0CVzM47
+          - id: call_6e79594451944a4187df1d880e0e1e2c
             type: tool_use
             name: get_exchange_rate
             input:
               pair: USD/EUR
         - role: user
           content:
-          - tool_use_id: call_m2WRZS3bJrxaWKCry0CVzM47
+          - tool_use_id: call_6e79594451944a4187df1d880e0e1e2c
             type: tool_result
             content:
             - text: "USD/EUR: 0.92"
@@ -206,14 +206,14 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01YWNnqXSJ5emcTN6485LEvX
+          - id: toolu_015QnRmSFsgqoDwbycVppTRm
             type: tool_use
             name: get_exchange_rate
             input:
               pair: GBP/USD
         - role: user
           content:
-          - tool_use_id: toolu_01YWNnqXSJ5emcTN6485LEvX
+          - tool_use_id: toolu_015QnRmSFsgqoDwbycVppTRm
             type: tool_result
             content:
             - text: "GBP/USD: 0.92"
@@ -243,20 +243,20 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
-      connection:
-      - keep-alive
       content-security-policy:
       - default-src 'none'; frame-ancestors 'none'
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=94
+      - x-originResponse;dur=105
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-9d7a3c6e3615362dc29789f4e882c107-91bcd843d32a8289-01
+      - 00-98be65fe7eb1c26e5ffdc446d5b8d4af-81dc2b7e1feeb66b-01
       transfer-encoding:
       - chunked
       vary:
@@ -265,30 +265,36 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgPHzCNznJNSXhAQrsWJ4","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1048,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":14,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}              }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CiFVPHJjjSHDcGM3uCgm3","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1048,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":20,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null} }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}               }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}        }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"GBP/USD is"}   }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The G"}            }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" 0.92."}       }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"BP/USD ex"}             }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"change rate is 0."}    }
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"92."}  }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0}
+        data: {"type":"content_block_stop","index":0            }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":1048,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":14,"output_tokens_details":{"thinking_tokens":0}}       }
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":1048,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":20,"output_tokens_details":{"thinking_tokens":0}} }
 
         event: message_stop
-        data: {"type":"message_stop"           }
+        data: {"type":"message_stop"  }
 
-  recorded_at: 2026-10-25T16:45:43.540330+00:00
+  recorded_at: 2026-12-21T20:19:21.207057+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -296,7 +302,7 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
@@ -338,17 +344,15 @@ interactions:
     status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID, Server-Timing-Total
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
       content-type:
       - application/json
       openai-processing-ms:
-      - "1558"
+      - "1769"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -358,40 +362,40 @@ interactions:
     body:
       type: json
       content:
-        id: resp_062371b1ba913032006ade3230bf2c87d2a609e275983d2e90
-        object: response
-        created_at: 1792946736
-        status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1792946738
+        completed_at: 1797884357
+        created_at: 1797884355
         error: null
         frequency_penalty: 0.0
+        id: resp_0f87e4b0ea0d9b8b006b2989c3ca2c87d2bc41b5758499e8b0
+        image:
+          context_compression: disabled
         incomplete_details: null
+        input_transformations: []
         instructions: Always use get_exchange_rate to answer exchange-rate questions.
         max_output_tokens: null
         max_tool_calls: null
         model: gpt-5.4-2026-03-05
         moderation: null
+        object: response
         output:
-        - id: tsc_062371b1ba913032006ade32317a3487d2bf691c00e3056bfa
-          type: tool_search_call
-          status: completed
-          arguments:
+        - arguments:
             paths:
             - get_exchange_rate
           call_id: null
           execution: server
-        - id: tso_062371b1ba913032006ade3231913487d2b47cc44cdc194d35
-          type: tool_search_output
+          id: tsc_0f87e4b0ea0d9b8b006b2989c43e8c87d2a72807ae46edd60d
           status: completed
-          call_id: null
+          type: tool_search_call
+        - call_id: null
           execution: server
+          id: tso_0f87e4b0ea0d9b8b006b2989c4b1f887d2aa7bf574781ebbd1
+          status: completed
           tools:
-          - type: function
-            defer_loading: true
+          - defer_loading: true
             description: Look up the exchange rate for a currency pair.
             name: get_exchange_rate
             output_schema: null
@@ -404,13 +408,15 @@ interactions:
               - pair
               type: object
             strict: true
-        - id: fc_062371b1ba913032006ade3231f72887d2a5a93f447dabf491
-          type: function_call
-          status: completed
-          arguments: "{\"pair\":\"USD/EUR\"}"
-          call_id: call_m2WRZS3bJrxaWKCry0CVzM47
+            type: function
+          type: tool_search_output
+        - arguments: "{\"pair\":\"USD/EUR\"}"
+          call_id: call_6e79594451944a4187df1d880e0e1e2c
+          id: fc_0f87e4b0ea0d9b8b006b2989c53ae487d287d4842a87dc8c97
           name: get_exchange_rate
           namespace: get_exchange_rate
+          status: completed
+          type: function_call
         parallel_tool_calls: true
         presence_penalty: 0.0
         previous_response_id: null
@@ -423,6 +429,7 @@ interactions:
           summary: null
         safety_identifier: null
         service_tier: default
+        status: completed
         store: true
         temperature: 1.0
         text:
@@ -444,8 +451,7 @@ interactions:
           web_search:
             num_requests: 0
         tools:
-        - type: function
-          defer_loading: true
+        - defer_loading: true
           description: Look up the exchange rate for a currency pair.
           name: get_exchange_rate
           output_schema: null
@@ -458,9 +464,10 @@ interactions:
             - pair
             type: object
           strict: true
-        - type: tool_search
-          description: null
+          type: function
+        - description: null
           parameters: null
+          type: tool_search
         top_logprobs: 0
         top_p: 0.98
         truncation: disabled
@@ -468,6 +475,9 @@ interactions:
           input_tokens: 580
           input_tokens_details:
             cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
             cached_tokens: 0
           output_tokens: 43
           output_tokens_details:
@@ -475,7 +485,7 @@ interactions:
           total_tokens: 623
         user: null
         metadata: {}
-  recorded_at: 2026-10-25T16:45:38.362947+00:00
+  recorded_at: 2026-12-21T20:19:17.608111+00:00
 - request:
     method: POST
     uri: https://api.openai.com/v1/responses
@@ -483,11 +493,11 @@ interactions:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - "1525"
+      - "1539"
       content-type:
       - application/json
       host:
@@ -504,12 +514,12 @@ interactions:
           content: What is the USD/EUR exchange rate?
         - call_id: null
           arguments:
-            queries:
+            paths:
             - get_exchange_rate
           type: tool_search_call
           execution: server
           status: completed
-          id: tsc_062371b1ba913032006ade32317a3487d2bf691c00e3056bfa
+          id: tsc_0f87e4b0ea0d9b8b006b2989c43e8c87d2a72807ae46edd60d
         - type: tool_search_output
           execution: server
           tools:
@@ -528,15 +538,15 @@ interactions:
             defer_loading: true
           call_id: null
           status: completed
-          id: tso_062371b1ba913032006ade3231913487d2b47cc44cdc194d35
+          id: tso_0f87e4b0ea0d9b8b006b2989c4b1f887d2aa7bf574781ebbd1
         - name: get_exchange_rate
           arguments: "{\"pair\":\"USD/EUR\"}"
-          call_id: call_m2WRZS3bJrxaWKCry0CVzM47
+          call_id: call_6e79594451944a4187df1d880e0e1e2c
           type: function_call
-          id: fc_062371b1ba913032006ade3231f72887d2a5a93f447dabf491
+          id: fc_0f87e4b0ea0d9b8b006b2989c53ae487d287d4842a87dc8c97
           namespace: get_exchange_rate
         - type: function_call_output
-          call_id: call_m2WRZS3bJrxaWKCry0CVzM47
+          call_id: call_6e79594451944a4187df1d880e0e1e2c
           output: "USD/EUR: 0.92"
         instructions: Always use get_exchange_rate to answer exchange-rate questions.
         reasoning:
@@ -561,17 +571,15 @@ interactions:
     status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID, Server-Timing-Total
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
       content-type:
       - application/json
       openai-processing-ms:
-      - "1566"
+      - "1382"
       openai-version:
       - 2020-10-01
       strict-transport-security:
@@ -581,25 +589,28 @@ interactions:
     body:
       type: json
       content:
-        id: resp_062371b1ba913032006ade3232805087d2b2730c07e6e5acf9
+        id: resp_0f87e4b0ea0d9b8b006b2989c5ce8887d2b8aa308190b20522
         object: response
-        created_at: 1792946738
+        created_at: 1797884357
         status: completed
         access_programs: null
         background: false
         billing:
           payer: developer
-        completed_at: 1792946739
+        completed_at: 1797884359
         error: null
         frequency_penalty: 0.0
+        image:
+          context_compression: disabled
         incomplete_details: null
+        input_transformations: []
         instructions: Always use get_exchange_rate to answer exchange-rate questions.
         max_output_tokens: null
         max_tool_calls: null
         model: gpt-5.4-2026-03-05
         moderation: null
         output:
-        - id: msg_062371b1ba913032006ade323382c087d28e9d5197be479269
+        - id: msg_0f87e4b0ea0d9b8b006b2989c6cb7887d2a9e6aecec6eb0be4
           type: message
           status: completed
           content:
@@ -666,14 +677,17 @@ interactions:
         top_p: 0.98
         truncation: disabled
         usage:
-          input_tokens: 624
+          input_tokens: 617
           input_tokens_details:
             cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
             cached_tokens: 0
           output_tokens: 13
           output_tokens_details:
             reasoning_tokens: 0
-          total_tokens: 637
+          total_tokens: 630
         user: null
         metadata: {}
-  recorded_at: 2026-10-25T16:45:40.539761+00:00
+  recorded_at: 2026-12-21T20:19:19.224789+00:00

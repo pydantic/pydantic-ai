@@ -1,125 +1,210 @@
+version: 1
 interactions:
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '1426'
+      - "1552"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: 'Complete both tasks in order before answering: use tool search to find and call the weather tool for Paris;
-          then load the refunds capability and call its refund-policy tool for order-123.'
-        role: user
-      instructions: |-
-        The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
-        - refunds: Refund policy tools.
-      model: gpt-5.6-sol
-      reasoning:
-        context: all_turns
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - description: Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability
-          instructions and any tools it provides available.
-        name: load_capability
-        parameters:
-          additionalProperties: false
-          description: Typed arguments for a `load_capability` tool call.
-          properties:
-            id:
-              description: The id of the capability to load.
-              type: string
-          required:
-          - id
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Get the current weather in a city.
-        name: get_weather
-        parameters:
-          additionalProperties: false
-          properties:
-            city:
-              type: string
-          required:
-          - city
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
+    body:
+      type: json
+      content:
+        model: gpt-5.6-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: "Complete both tasks in order before answering: use tool search to find and call the weather tool for Paris; then load the refunds capability and call its refund-policy tool for order-123."
+        instructions: |-
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
+          - refunds: Refund policy tools.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - type: tool_search
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+        - name: get_weather
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          type: function
+          description: Get the current weather in a city.
+          strict: true
+          defer_loading: true
   response:
+    status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '4669'
       content-type:
       - application/json
       openai-processing-ms:
-      - '2738'
+      - "1538"
       openai-version:
-      - '2020-10-01'
+      - 2020-10-01
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       transfer-encoding:
       - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1785861674
-      created_at: 1785861671
-      error: null
-      frequency_penalty: 0.0
-      id: resp_0340ae0a8b1cb97e006a721627d6ec8193814a86d0263fabb7
-      incomplete_details: null
-      instructions: |-
-        The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
-        - refunds: Refund policy tools.
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.6-sol
-      moderation: null
-      object: response
-      output:
-      - content: []
-        encrypted_content: gAAAAABqchYqlw1tH_IUQkDiR_YsWYqIoMO-J0n0DyTNzcbpULANJ9sv3GCY1hTuoOdw3JSq9y_NmCLYma59QX5s06oyrpZVIbJQKKbBbeyCkMehhBX9mjJ_xG2ySdzcZ9aZND5yryOJ8G-sNpzmOCQ5MTBEMdSMNzXzHWnnjI6yM8q1hvqKtM7AtYtdgJUyufaQbFZRHamtrCSV9s1V9OBSRBMZsSpcSJvzD-f-9rosci29oVzJiRpQuv9WP3U48AWuapRPj-sJZO_l85cMY286pa62DZAEI-YNK0TUuTbzFo6S-x_-qaEIFNyHF6LbWy-EpPfvyyDYUUiiu0QeXLlNgLRBBOGjfwbQpUqxjRLBieAeHY0dNFuy-5NytVkCfCrkp_C01sU7xbU71rEexbUmYaQcangGOh5_5s0F1WPX7vZmF-L_A9VkZhrBilgAQv4BlOz5jMKCQsa8eONH842K-9F8zw3FEyU0SdGNBlXTaH-0HBg7OXzhG8zWFrq9AaaknoknrtVExoSQKh7HlVC0_cMJsg8_qSrpERNodswBC8yix3Pj05kfSi3RcKHYNKycd-ZbxeADG_HDfpY3qJseT8MYrkiIqwBYIYvxNt_lEZwAW107ji8O7iCIIgK-xtZUUWFi3bKYCi51bR-KbYt3_9GnyR-XtxL55FuPO7UPTL63bB-GjgymqYwxopnl8uP7Zj2Ii5k4Xtai1u1_KPRiBw_B4Mo1-EnT5SklxS190Ca5JJ7i_cxKAtE4bGaV7C0x3pnbdQOd2zHwfurdpXk-ynMcXG0oYI3SCEVEcjpY-BUgiODJWF31qJe6pWDzskA8TUXDtyALV3cGffUY17IaKuAxWjHsBPJb9Zi7g0FlIn-ZeRtMmufosxmtf2uiSO14KZ80guLYCiXtsfXYTsr2_NqHsFqcxvmgOBV0SNuAGWTkpxsImUHvFK_GBWxJhk_8lkEHHXbbNib6-EfwdvPOty5LqERBI2FzcJgucgEru85PVwshzgPQgcuDJmdWySzj3jFxnZYq1_J1wkm9K0dkyfj4jZ6sJFauxAkP34M4PAk88fzujA_Scy_Qa_5dx-zMcx5BAT7yHc7IIyWZ7U8VZZaot-q1AZ-QlDm8NVRYqbeOUW2iT3o=
-        id: rs_0340ae0a8b1cb97e006a721628d74881939148cd17d5552fde
-        summary: []
-        type: reasoning
-      - arguments:
-          paths:
-          - get_weather
-        call_id: null
-        execution: server
-        id: tsc_0340ae0a8b1cb97e006a72162958188193af444149f7c49678
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884388
+        created_at: 1797884386
+        error: null
+        frequency_penalty: 0.0
+        id: resp_0cbd4e278196eb0b006b2989e298f087d29f4418511ddf7ec3
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
+          - refunds: Refund policy tools.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.6-sol
+        moderation: null
+        object: response
+        output:
+        - content: []
+          encrypted_content: >-
+            gAAAAABrKYnjhbuSBN38DUlfLk8lTPI6Zdy1lNbDAWSkNWiKBK_JAaIHAed7Rd9-EQ2IGAsbryBx-nBgqz5A1gMayJy3swzID3IMDoBW4in4oAfa9onFVrUw79zPS_vWbKHpSCvGPnSeTQK-rPurHCP-NCFGCB_TMzlNpmzK5Z10IJNlTe7Y9XvMTTXNiixg1e3Sd6C58fpJa_5Tcktu4V3_QUHrCw7-rSnzp89iAnqC_BRCdiCDwhavLALiUHjneDm6x1jIgEmF69Am8dSaDv7isWS2j5XnP7NZ39xCoNFHkswpxJKYc1Z1xPxdnPwlUH4C32tubRIoxOYIM8dW6FRFwySg3y8XzPAgCDtptvcA6-XZB41p5hoxDG18EB5583aYI51B5tkX-Q-0b0M4oyUMCoA-ok_BeGIiWwyc0laLeAALM6Pvc9FeCb_8Ku32pJNGlUoTo0_ZC17b2gs1J_XnwIfmzkj-FS7ndp4TGACsqP8vB1Z_6SoHHKgkA4dP9mKEgYW-1zlGHwFPIm-BfDcwMdSn6uN-gNUvlQcaVdCG5CJJmKU-csgSv0bvn4UXUVPEj5GpkoFm9TDrG8lcnBSDjXAh9CAUysNgrVyqjViVRJYlY3xcnUaQ-vr3zhuvUtWz4TISboRylN2cCJiMEV885jQgpPX_5IfTY5BNPAJbKxR86gllyO9ZQ_HiHcWArEppOfBicI1-VS3UVvC9G0hpeMqZAT4zby1i2LRKkXbYIcVA56pVEdJ7oJYiJ-PATbcq3I6sR2BiDdlGNPP3jACYqghsSbsuA8abIkQ3eeDNL6TJL2RTabuyXYhjrZRoI2OAF_Y4xDQCiZU9hjeoohzgJ4Gv89zLyjrNXk744TE3NGWhgw1WRq5bvDSkO-PSXegVnL1jj8tiUYX3FvtIsYUhaliyvvm2c7A3Gh84EBEnI8fN4vkdQ6V4jR65msoQFX0mmWqBF10nPK9Bp7ac4Wy-9eq2z10gBjA4NAsLhxPp8af1I7Ctpi7iiMBJFZ4OkQByn6Sv3a2mIqITmfHB_Q1iLVURHElUW4t0j0ex6aZh2dQ1Td64zj8wWveoBvpCQ0ib84RZTLKVYZAh45Kls6kXAeCXN2jHM-YS8KiuyfrfC470FlwYsou8BJUGGX4Lxb-iEF7xHK03aWf7V4b8KX-eIKxRh_Uj9zQxPDZioUzZA15iq7c1OpENxBmqqvQ9oKn13d7vwI64NfxS6NfO_AkuYd8KhQqayS_vXbm8Yo5_mqF4G1RRYxteiOKCwbvBEUxsKGBT8dM5u-YLRlT_t5H7cgfMtvOgREYN-urP_Q7rrGGn0lZPnDfuZTduneO4WPFOZgIFRLyaGrgOm5nhd4aZNTqZXQMYFhKi7T7tdPxwPs7B7ypvEZPpp4V9mhw9F2fLK_2dSbwS9LfMkY5aWkEOThC9T-ztNlydYkAaLlmsOR8MCZzuekFK_t4jlcxKxRjDZ0p24asNrHIPtPMABCwQFpMjQFlQlZchatn4iFLgyc1ZBbYOy6k4m58cd26Ik08C3gno1zdl0-BieM3rrm_7oRM4Q_DJwbxTUvX23xJkULQNI3vJuzQ9uJptH57z3E7dGsgaktlkwnhNcP4Qzqr21JzqwHBHdHmE-wnwDWq5FUMf0OZc0dtC_MjZuR5B7GXxD8yEZ1o_i-1VYPYf9CzZdcqpuXEQH0d5YfU_rx7m8-GF12w-K0X_ibeTpNocI7w0Nu_eSAUdxYNYT1joXKMgZUwUri-93Flh1qT2Kge95UJ2utOSlzd1jW_8ue6a5sT98jpshFL5os7G6eXV-yljciQEtZlToT2NonLiIu1jcQzslOmbakGQQTIxOf2KngC9nd48pAujk6IbpQlA-5eodzKLUWeBoAgudVAJOHYiIlkNxCBWSn8U9vmx9QjXNR8Sah6xsnMuBEQ-qywC7fqFKonvuOuc_t3YZLYJtiaU70rDf1yOVB8t39ANAw6wXrTcEq7-kkdgCWmK4HqS0HEekDJhb87T64_c7ktuxXk7_vOYg9BVcOAMveakA2ThjLAn0lTCAy9nJR719a-VeRtXk0-99qrLSw5arqcv6JwFg-mt9JvYUyv8Okpxh2svtbUJAv_E6eGEUEKTR-dyPHoansIwUtoOyxnCn_mf6Geb-O7BSjk0RJPpREOfq_Mh7W9U2OcVEH9V6odyongDsGC_QPzlV03RfZg5HoMDAoygIQpUJsmaLlZDf-JSEw1Mo9cHlyiMd40H4YrXj9sMvMtLdOS3CruD1wOy6cCyt8dihZr06ngBPIhP3R4iiU8vgA95IK3PUVxsRqYhvB_4u4fWiVNcYVHguHCWUyii0FTTyVhFeWzMCp5tMOdRP6_QIwofN7h8BLA88cfHvTU6f16M0_D-yfrlv3-SBSk0jgCs8J48mhyK__BcD-_Ty8DkZbpq3mIVdPFmTO15HZOjwp3_8oVheNs_uTaRPvtaN05jyM3U6NHStTuMLv9vTigiGWTlD6idxisOJnEyUVmMTbBliHK5VrRQBUpN06FHFwdhV9k8vaUKzmxqIF9VmlzAfkz5sS8k7CsyhGo7tZCSeys2lJ6CTzCIXsZUNyBeKeObQvMyBvbWC5XI3ojdQ_5__j4j1Iatl8K_wCFDI7hsVtKVS3bK-nrBr8eVffZ8iS70pU8igGR0YCz_ZK6gbr7NgE8fv5aPWBtxE7GLKQPUqNSt8K2-3Y8yYAuqPwTDLCkCdcgoYP3xM4sYWqYZuXYOhjGHZLwxCQ4wFOYbZTIyDhUv75_6BtqRzPTrAREQtFEBsrEJAMjNNx_7RJHYZqE0j77LxcHHCbeWKSW7tZpdaFCIRhBNZpd2fdsGCI0dz8da0VnAQ47euNxHdn2VHckDnQWUxkpI05l9W5_00s2bdobSfW7F5GeRxZKfCZwLz5J076seKez7zeo=
+          id: rs_0cbd4e278196eb0b006b2989e3423087d2832ba2b1e85ce4f9
+          summary: []
+          type: reasoning
+        - arguments:
+            paths:
+            - get_weather
+          call_id: null
+          execution: server
+          id: tsc_0cbd4e278196eb0b006b2989e35bac87d2b7ca895e99c421c0
+          status: completed
+          type: tool_search_call
+        - call_id: null
+          execution: server
+          id: tso_0cbd4e278196eb0b006b2989e3968c87d2bb9091abdab0a7f4
+          status: completed
+          tools:
+          - defer_loading: true
+            description: Get the current weather in a city.
+            name: get_weather
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            strict: true
+            type: function
+          type: tool_search_output
+        - arguments: "{\"city\":\"Paris\"}"
+          call_id: call_87c40b4636f4488499178c6134f17fe8
+          id: fc_0cbd4e278196eb0b006b2989e3e23487d2a47979d63326658e
+          name: get_weather
+          namespace: get_weather
+          status: completed
+          type: function_call
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
         status: completed
-        type: tool_search_call
-      - call_id: null
-        execution: server
-        id: tso_0340ae0a8b1cb97e006a72162978e08193bcf7d846e6756420
-        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
         tools:
+        - description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+          strict: true
+          type: function
         - defer_loading: true
           description: Get the current weather in a city.
           name: get_weather
@@ -134,139 +219,124 @@ interactions:
             type: object
           strict: true
           type: function
-        type: tool_search_output
-      - arguments: '{"city":"Paris"}'
-        call_id: call_Fx8dukHYEhxmz6mkFyhBNMZo
-        id: fc_0340ae0a8b1cb97e006a72162a28c0819389daf38269da84cf
-        name: get_weather
-        namespace: get_weather
-        status: completed
-        type: function_call
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: all_turns
-        effort: medium
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
+        - description: null
+          parameters: null
+          type: tool_search
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 794
           input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 72
           output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - description: Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability
-          instructions and any tools it provides available.
-        name: load_capability
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          description: Typed arguments for a `load_capability` tool call.
-          properties:
-            id:
-              description: The id of the capability to load.
-              type: string
-          required:
-          - id
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Get the current weather in a city.
-        name: get_weather
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          properties:
-            city:
-              type: string
-          required:
-          - city
-          type: object
-        strict: true
-        type: function
-      - description: null
-        parameters: null
-        type: tool_search
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 748
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 72
-        output_tokens_details:
-          reasoning_tokens: 54
-        total_tokens: 820
-      user: null
-    status:
-      code: 200
-      message: OK
+            reasoning_tokens: 54
+          total_tokens: 866
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:48.277044+00:00
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '3671'
+      - "5640"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: 'Complete both tasks in order before answering: use tool search to find and call the weather tool for Paris;
-          then load the refunds capability and call its refund-policy tool for order-123.'
-        role: user
-      - encrypted_content: gAAAAABqchYqlw1tH_IUQkDiR_YsWYqIoMO-J0n0DyTNzcbpULANJ9sv3GCY1hTuoOdw3JSq9y_NmCLYma59QX5s06oyrpZVIbJQKKbBbeyCkMehhBX9mjJ_xG2ySdzcZ9aZND5yryOJ8G-sNpzmOCQ5MTBEMdSMNzXzHWnnjI6yM8q1hvqKtM7AtYtdgJUyufaQbFZRHamtrCSV9s1V9OBSRBMZsSpcSJvzD-f-9rosci29oVzJiRpQuv9WP3U48AWuapRPj-sJZO_l85cMY286pa62DZAEI-YNK0TUuTbzFo6S-x_-qaEIFNyHF6LbWy-EpPfvyyDYUUiiu0QeXLlNgLRBBOGjfwbQpUqxjRLBieAeHY0dNFuy-5NytVkCfCrkp_C01sU7xbU71rEexbUmYaQcangGOh5_5s0F1WPX7vZmF-L_A9VkZhrBilgAQv4BlOz5jMKCQsa8eONH842K-9F8zw3FEyU0SdGNBlXTaH-0HBg7OXzhG8zWFrq9AaaknoknrtVExoSQKh7HlVC0_cMJsg8_qSrpERNodswBC8yix3Pj05kfSi3RcKHYNKycd-ZbxeADG_HDfpY3qJseT8MYrkiIqwBYIYvxNt_lEZwAW107ji8O7iCIIgK-xtZUUWFi3bKYCi51bR-KbYt3_9GnyR-XtxL55FuPO7UPTL63bB-GjgymqYwxopnl8uP7Zj2Ii5k4Xtai1u1_KPRiBw_B4Mo1-EnT5SklxS190Ca5JJ7i_cxKAtE4bGaV7C0x3pnbdQOd2zHwfurdpXk-ynMcXG0oYI3SCEVEcjpY-BUgiODJWF31qJe6pWDzskA8TUXDtyALV3cGffUY17IaKuAxWjHsBPJb9Zi7g0FlIn-ZeRtMmufosxmtf2uiSO14KZ80guLYCiXtsfXYTsr2_NqHsFqcxvmgOBV0SNuAGWTkpxsImUHvFK_GBWxJhk_8lkEHHXbbNib6-EfwdvPOty5LqERBI2FzcJgucgEru85PVwshzgPQgcuDJmdWySzj3jFxnZYq1_J1wkm9K0dkyfj4jZ6sJFauxAkP34M4PAk88fzujA_Scy_Qa_5dx-zMcx5BAT7yHc7IIyWZ7U8VZZaot-q1AZ-QlDm8NVRYqbeOUW2iT3o=
-        id: rs_0340ae0a8b1cb97e006a721628d74881939148cd17d5552fde
-        summary: []
-        type: reasoning
-      - arguments:
-          queries:
-          - get_weather
-        call_id: null
-        execution: server
-        id: tsc_0340ae0a8b1cb97e006a72162958188193af444149f7c49678
-        status: completed
-        type: tool_search_call
-      - call_id: null
-        execution: server
-        id: tso_0340ae0a8b1cb97e006a72162978e08193bcf7d846e6756420
-        status: completed
+    body:
+      type: json
+      content:
+        model: gpt-5.6-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: "Complete both tasks in order before answering: use tool search to find and call the weather tool for Paris; then load the refunds capability and call its refund-policy tool for order-123."
+        - summary: []
+          encrypted_content: >-
+            gAAAAABrKYnjhbuSBN38DUlfLk8lTPI6Zdy1lNbDAWSkNWiKBK_JAaIHAed7Rd9-EQ2IGAsbryBx-nBgqz5A1gMayJy3swzID3IMDoBW4in4oAfa9onFVrUw79zPS_vWbKHpSCvGPnSeTQK-rPurHCP-NCFGCB_TMzlNpmzK5Z10IJNlTe7Y9XvMTTXNiixg1e3Sd6C58fpJa_5Tcktu4V3_QUHrCw7-rSnzp89iAnqC_BRCdiCDwhavLALiUHjneDm6x1jIgEmF69Am8dSaDv7isWS2j5XnP7NZ39xCoNFHkswpxJKYc1Z1xPxdnPwlUH4C32tubRIoxOYIM8dW6FRFwySg3y8XzPAgCDtptvcA6-XZB41p5hoxDG18EB5583aYI51B5tkX-Q-0b0M4oyUMCoA-ok_BeGIiWwyc0laLeAALM6Pvc9FeCb_8Ku32pJNGlUoTo0_ZC17b2gs1J_XnwIfmzkj-FS7ndp4TGACsqP8vB1Z_6SoHHKgkA4dP9mKEgYW-1zlGHwFPIm-BfDcwMdSn6uN-gNUvlQcaVdCG5CJJmKU-csgSv0bvn4UXUVPEj5GpkoFm9TDrG8lcnBSDjXAh9CAUysNgrVyqjViVRJYlY3xcnUaQ-vr3zhuvUtWz4TISboRylN2cCJiMEV885jQgpPX_5IfTY5BNPAJbKxR86gllyO9ZQ_HiHcWArEppOfBicI1-VS3UVvC9G0hpeMqZAT4zby1i2LRKkXbYIcVA56pVEdJ7oJYiJ-PATbcq3I6sR2BiDdlGNPP3jACYqghsSbsuA8abIkQ3eeDNL6TJL2RTabuyXYhjrZRoI2OAF_Y4xDQCiZU9hjeoohzgJ4Gv89zLyjrNXk744TE3NGWhgw1WRq5bvDSkO-PSXegVnL1jj8tiUYX3FvtIsYUhaliyvvm2c7A3Gh84EBEnI8fN4vkdQ6V4jR65msoQFX0mmWqBF10nPK9Bp7ac4Wy-9eq2z10gBjA4NAsLhxPp8af1I7Ctpi7iiMBJFZ4OkQByn6Sv3a2mIqITmfHB_Q1iLVURHElUW4t0j0ex6aZh2dQ1Td64zj8wWveoBvpCQ0ib84RZTLKVYZAh45Kls6kXAeCXN2jHM-YS8KiuyfrfC470FlwYsou8BJUGGX4Lxb-iEF7xHK03aWf7V4b8KX-eIKxRh_Uj9zQxPDZioUzZA15iq7c1OpENxBmqqvQ9oKn13d7vwI64NfxS6NfO_AkuYd8KhQqayS_vXbm8Yo5_mqF4G1RRYxteiOKCwbvBEUxsKGBT8dM5u-YLRlT_t5H7cgfMtvOgREYN-urP_Q7rrGGn0lZPnDfuZTduneO4WPFOZgIFRLyaGrgOm5nhd4aZNTqZXQMYFhKi7T7tdPxwPs7B7ypvEZPpp4V9mhw9F2fLK_2dSbwS9LfMkY5aWkEOThC9T-ztNlydYkAaLlmsOR8MCZzuekFK_t4jlcxKxRjDZ0p24asNrHIPtPMABCwQFpMjQFlQlZchatn4iFLgyc1ZBbYOy6k4m58cd26Ik08C3gno1zdl0-BieM3rrm_7oRM4Q_DJwbxTUvX23xJkULQNI3vJuzQ9uJptH57z3E7dGsgaktlkwnhNcP4Qzqr21JzqwHBHdHmE-wnwDWq5FUMf0OZc0dtC_MjZuR5B7GXxD8yEZ1o_i-1VYPYf9CzZdcqpuXEQH0d5YfU_rx7m8-GF12w-K0X_ibeTpNocI7w0Nu_eSAUdxYNYT1joXKMgZUwUri-93Flh1qT2Kge95UJ2utOSlzd1jW_8ue6a5sT98jpshFL5os7G6eXV-yljciQEtZlToT2NonLiIu1jcQzslOmbakGQQTIxOf2KngC9nd48pAujk6IbpQlA-5eodzKLUWeBoAgudVAJOHYiIlkNxCBWSn8U9vmx9QjXNR8Sah6xsnMuBEQ-qywC7fqFKonvuOuc_t3YZLYJtiaU70rDf1yOVB8t39ANAw6wXrTcEq7-kkdgCWmK4HqS0HEekDJhb87T64_c7ktuxXk7_vOYg9BVcOAMveakA2ThjLAn0lTCAy9nJR719a-VeRtXk0-99qrLSw5arqcv6JwFg-mt9JvYUyv8Okpxh2svtbUJAv_E6eGEUEKTR-dyPHoansIwUtoOyxnCn_mf6Geb-O7BSjk0RJPpREOfq_Mh7W9U2OcVEH9V6odyongDsGC_QPzlV03RfZg5HoMDAoygIQpUJsmaLlZDf-JSEw1Mo9cHlyiMd40H4YrXj9sMvMtLdOS3CruD1wOy6cCyt8dihZr06ngBPIhP3R4iiU8vgA95IK3PUVxsRqYhvB_4u4fWiVNcYVHguHCWUyii0FTTyVhFeWzMCp5tMOdRP6_QIwofN7h8BLA88cfHvTU6f16M0_D-yfrlv3-SBSk0jgCs8J48mhyK__BcD-_Ty8DkZbpq3mIVdPFmTO15HZOjwp3_8oVheNs_uTaRPvtaN05jyM3U6NHStTuMLv9vTigiGWTlD6idxisOJnEyUVmMTbBliHK5VrRQBUpN06FHFwdhV9k8vaUKzmxqIF9VmlzAfkz5sS8k7CsyhGo7tZCSeys2lJ6CTzCIXsZUNyBeKeObQvMyBvbWC5XI3ojdQ_5__j4j1Iatl8K_wCFDI7hsVtKVS3bK-nrBr8eVffZ8iS70pU8igGR0YCz_ZK6gbr7NgE8fv5aPWBtxE7GLKQPUqNSt8K2-3Y8yYAuqPwTDLCkCdcgoYP3xM4sYWqYZuXYOhjGHZLwxCQ4wFOYbZTIyDhUv75_6BtqRzPTrAREQtFEBsrEJAMjNNx_7RJHYZqE0j77LxcHHCbeWKSW7tZpdaFCIRhBNZpd2fdsGCI0dz8da0VnAQ47euNxHdn2VHckDnQWUxkpI05l9W5_00s2bdobSfW7F5GeRxZKfCZwLz5J076seKez7zeo=
+          type: reasoning
+          id: rs_0cbd4e278196eb0b006b2989e3423087d2832ba2b1e85ce4f9
+        - call_id: null
+          arguments:
+            paths:
+            - get_weather
+          type: tool_search_call
+          execution: server
+          status: completed
+          id: tsc_0cbd4e278196eb0b006b2989e35bac87d2b7ca895e99c421c0
+        - type: tool_search_output
+          execution: server
+          tools:
+          - name: get_weather
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: Get the current weather in a city.
+            strict: true
+            defer_loading: true
+          call_id: null
+          status: completed
+          id: tso_0cbd4e278196eb0b006b2989e3968c87d2bb9091abdab0a7f4
+        - name: get_weather
+          arguments: "{\"city\":\"Paris\"}"
+          call_id: call_87c40b4636f4488499178c6134f17fe8
+          type: function_call
+          id: fc_0cbd4e278196eb0b006b2989e3e23487d2a47979d63326658e
+          namespace: get_weather
+        - type: function_call_output
+          call_id: call_87c40b4636f4488499178c6134f17fe8
+          output: "Weather in Paris: sunny"
+        instructions: |-
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
+          - refunds: Refund policy tools.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_0cbd4e278196eb0b006b2989e298f087d29f4418511ddf7ec3
+        reasoning:
+          context: all_turns
+        tool_choice: auto
         tools:
-        - defer_loading: true
-          description: Get the current weather in a city.
-          name: get_weather
+        - type: tool_search
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+        - name: get_weather
           parameters:
             additionalProperties: false
             properties:
@@ -275,233 +345,289 @@ interactions:
             required:
             - city
             type: object
-          strict: true
           type: function
-        type: tool_search_output
-      - arguments: '{"city":"Paris"}'
-        call_id: call_Fx8dukHYEhxmz6mkFyhBNMZo
-        id: fc_0340ae0a8b1cb97e006a72162a28c0819389daf38269da84cf
-        name: get_weather
-        namespace: get_weather
-        type: function_call
-      - call_id: call_Fx8dukHYEhxmz6mkFyhBNMZo
-        output: 'Weather in Paris: sunny'
-        type: function_call_output
-      instructions: |-
-        The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
-        - refunds: Refund policy tools.
-      model: gpt-5.6-sol
-      reasoning:
-        context: all_turns
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - description: Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability
-          instructions and any tools it provides available.
-        name: load_capability
-        parameters:
-          additionalProperties: false
-          description: Typed arguments for a `load_capability` tool call.
-          properties:
-            id:
-              description: The id of the capability to load.
-              type: string
-          required:
-          - id
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Get the current weather in a city.
-        name: get_weather
-        parameters:
-          additionalProperties: false
-          properties:
-            city:
-              type: string
-          required:
-          - city
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
+          description: Get the current weather in a city.
+          strict: true
+          defer_loading: true
   response:
+    status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '2787'
       content-type:
       - application/json
       openai-processing-ms:
-      - '1148'
+      - "1713"
       openai-version:
-      - '2020-10-01'
+      - 2020-10-01
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       transfer-encoding:
       - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1785861675
-      created_at: 1785861674
-      error: null
-      frequency_penalty: 0.0
-      id: resp_0340ae0a8b1cb97e006a72162aa658819389843487137e6e1d
-      incomplete_details: null
-      instructions: |-
-        The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
-        - refunds: Refund policy tools.
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.6-sol
-      moderation: null
-      object: response
-      output:
-      - arguments: '{"id":"refunds"}'
-        call_id: call_jqS4MBNMCfhuxTPNzyphTuIc
-        id: fc_0340ae0a8b1cb97e006a72162b78c481938eb49c049e81672b
-        name: load_capability
+    body:
+      type: json
+      content:
+        id: resp_0cbd4e278196eb0b006b2989e4653887d288aef3a9c07a9a17
+        object: response
+        created_at: 1797884388
         status: completed
-        type: function_call
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: all_turns
-        effort: medium
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
-          input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
-          output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - description: Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability
-          instructions and any tools it provides available.
-        name: load_capability
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          description: Typed arguments for a `load_capability` tool call.
-          properties:
-            id:
-              description: The id of the capability to load.
-              type: string
-          required:
-          - id
-          type: object
-        strict: true
-        type: function
-      - description: null
-        parameters: null
-        type: tool_search
-      - description: Get the current weather in a city.
-        name: get_weather
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884389
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
+          - refunds: Refund policy tools.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.6-sol
+        moderation: null
+        output:
+        - id: rs_0cbd4e278196eb0b006b2989e5ac9087d2b68c2100ac58ae40
+          type: reasoning
+          content: []
+          encrypted_content: >-
+            gAAAAABrKYnm8pxLNbjMgvMfnutFdjGltugjlyqzy1JdJnsdCQSJ6l69IUeGmIuk5kdN1--91MksxCV_JjTnpUfo8RO-IjJy3hiBQTt_RuaGfeJsw15jCUUlqWzelIayFfDXbSytEpY60RtwiC6RYfcFX4qjpxkafnM6VNagW88cJW3Z8zTRJHmTvDTX7jyCo4QvHT55jO-tL4OF_fIf0v21_s4MkeEn0u1VlEx5cdf-NZVz1YSTdae5fe6fj_FTkeXFEYggD1vERqNPEpR9CspxrE26VE3-27rRuk5RxLmQoy33JWWKeK1X6DKg-ZEs2ofdVGoPZ_WyCFLCWAGb6SKuaSoC9VOBqRzJ3XFdbwg-YnCJy2vyDh_l7IMpu0XPEENgQRQviUat95ln26zIjUKhI6w_zZlE1kItruRaojZphV_G7_o0qXGG7bt6z0zxtgJMZX6MwFE-rMTKdZathGvmtMA_yDUcTOdEtjKyee-TOKCT6kJLWnJKHc9vWHllfX8ZDABaVFWIf02D6IWFsI4bXjXRyfKIk7WRVnzVcN2YypCZ0aFR7oDWfmsrxqUJ0685ICgTOlEsXrshMSOXBdolpdlO8U9BcnrOHJfFsiMksIr0EAGO_jYS4gO03QNdEjeJsVFoPAF2piBXwKq3BM0ThiFLfKPeaJfrNNQtoxjbKDqns0oK5d5TuWMSOyposx4AFAf-Ws3w8HPyBzsr5pBr29SjBTaJQ8Y02J0mOP_bid9hMGg8W3WA7ulh_e9M-cHt1LRJoxZbyBmwK7Cxu2riY1l95tfk_3uiDJlBwts3xo5sQ9RZH3VMC6u4z5K6Iuzi6k90OYmgQbNMiNBXSIatC--lqo2C3pPQhYBwlyrSYyAAi13QQIyhG5Hmp3eHf28k60tYb_FV-lFV0RlhKyu5r4zjbtZiVZmyTrMtRiKoD8ar8BJLCaR8S78gZyHiDWQk-VD1gp5z6CGQOqYpbOO3KnJxgQZ29OruSYIFKMRH3IHhD41mNYx-esiMAFwLl5FfGBXXNES4hbAIkxmTOGG2TX4o9J6rhNdLJOtVktcn70FascK3DA26PpDucnT8tIoknWvwJBj1YUJPD4i0-ulOswe0Y2J3EnHlMi9OUBiiZnvaEhHPyAj-UHHpEoKXcT8IS_U54z-oGpevxV-uk3a9APXnhm6CCTEbMk66YxH9ko0EhhrrkB1jKSUpoXwqGh2vPVN2VhVR4IVA5h8j-YAEBJXvHgy3YgK3ep9Y69h70RsRjVMBIh1UqoInzl7OEWYkpKTpjXolukNk1_tU6TVlRFo-SIiAQaao-8oJIKziaeM7HnUFfEliUuB9LuRSlCjt_wx6iB0OgA9Tqlp5PkQ6mlkY9dUCCGX6uE1PVhPAtMBIAF6vJ54pHwBXd1gNvj81iRxtJpZ_kKACIhjRL--m9FllbyGT4vkTdzde5zVUsCzGBRu6RRlljfD-hwcwjKbLdJJag0GJWCd7dCsJWF3_6koIv4Lb0pvrxlfmfTdwcPqsW9TWKm_IKHfmChHM7rllwmhtDhA558oR9UJ_cRYej_xaRRZS612YmcIojt6GFXvquM7pPX6gDNhm1gc8y5mg6pzE6dCAf6bhl3uyiUvbEamtaUauD0tU9EWDC9wO2XAJJzwaEjgb5n2iA9ty4zuEzCWFNLVvTMThP_IxxRY2m3_P6xXdAwrLP80K9vkZ02Ad1EL1yW9rX7MCcNeudvkRLg67SqD2ZsMrdASS9zDvhEcFHQnN2NpzzIgDQ9nGvjGIdAFxgqHmokQ8LOKV2qEXYF1CZQPLlzy4m9NbOoIqBHyuZbFJNevLZvkV3FEM3vNFdKKZSOOGbrrepR8A_mup8K2Qb-memoLLcfgammDAqErCqZ3uNaka3a9sh-0rc3_OnciWydTp_nNQKX0bYSS-IEnN_YwFo2EQ6IrC-3xDb4X-7WZKVXDY3ul80vA3rZEv6Yll4CyEF-Pz0zHWBJySlg4M_K_UJy4eCUnMc76NiZ3CWirPp-Rvjd7zNIe9X30f_rooEcVFy1zJ_3ea0vkZMBX4l2E14jXL9smQphBWiMSP6-yXAKeJNuFHISi0acORMRTT64R9b0ubMUd5mP_8awsqxsWp4K8lfFXzW3EKwIFPNQHWxPFplzkl6xUyAmWXFhdbzzD0oT2OnEOXbWCH-IP-TtAbVCPM2FM2bNbTrU7xU98C70wQpmqa_kCjRsSH3Q9LqqQq35mzqQJbw8BvTY85WIeUiSzmhtC4z--kI6CJ3DwnABgJ-cohsEA0vbTCCd7NopMsuvQoaxZwzAy9Ep2jJR_Vc0CZs_zxU1BSNeLS2dB5wmzTQ15zKGw58XPYRPeHWih59ELA4fkaTmrmY6Es8ENFNXK5FwrFB8iYDTy61QWm8G2oHY_6v_v44z0b7EOmlltKjr1dsX1pWtUxYyWCvMuI5x3QNWUp0Ov7DBHcfBJapsO9pgZ4MexKq_0IEhCeQGkSyXrwfvuHy9wanbD57ADXPpVS-BAS1cbdkSyC3C1s0HiamHkD4dEZ1KwF_7mrq-nMV0Z8-hj1Uduo99yuJ2TmWby2dB26jgXhwD_ioZ_phKHaDb347q4slYzI0N8KmFDtCgroRctFTT1VBZIrsbmoLhB-xuwWmh96WIKXhwHONJ7Zn4BHRZu67vuHE2byP7Jvpu5MAT5iYu__luyh6TFPs9t4hk4jECyZtKe9OvsT510a8FAsgxeJnB2lQ3lTAXFWketAYKgMMIwS2FsjCr0gPjwV97wHNevvALcFe1aDSaDgLCjnk9HMnkOG4zGEZv9VFmludtSO9_0ccWKQUKAaDblAjV-f7CUFWH6irqF2DYcrG1lrg3xK8L-wHDPlEK0hyYasCq46rIy1UMUr5XM6yc-xnKy1hgySHlMqssW4SLx2maAL4OF3Bhvu_wWW07bzEfSBmahUWAzCwEsdtBod4HuqUPksxVV0uAkDvyoYrg==
+          summary: []
+        - id: fc_0cbd4e278196eb0b006b2989e5bd9887d2a35faae5a03d7a3d
+          type: function_call
+          status: completed
+          arguments: "{\"id\":\"refunds\"}"
+          call_id: call_ENwWyG0iPKFQ1idGut3WYH9J
+          name: load_capability
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0cbd4e278196eb0b006b2989e298f087d29f4418511ddf7ec3
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
         tools:
-        - description: Get the current weather in a city.
-          name: get_weather
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
           output_schema: null
           parameters:
-            additionalProperties: false
+            description: Typed arguments for a `load_capability` tool call.
             properties:
-              city:
+              id:
+                description: The id of the capability to load.
                 type: string
             required:
-            - city
+            - id
             type: object
+            additionalProperties: false
           strict: true
-          type: function
-        type: namespace
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 405
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 20
-        output_tokens_details:
-          reasoning_tokens: 0
-        total_tokens: 425
-      user: null
-    status:
-      code: 200
-      message: OK
+        - type: tool_search
+          description: null
+          parameters: null
+        - type: namespace
+          description: Get the current weather in a city.
+          name: get_weather
+          tools:
+          - type: function
+            description: Get the current weather in a city.
+            name: get_weather
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 822
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 30
+          output_tokens_details:
+            reasoning_tokens: 8
+          total_tokens: 852
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:50.144028+00:00
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '4292'
+      - "9397"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: 'Complete both tasks in order before answering: use tool search to find and call the weather tool for Paris;
-          then load the refunds capability and call its refund-policy tool for order-123.'
-        role: user
-      - encrypted_content: gAAAAABqchYqlw1tH_IUQkDiR_YsWYqIoMO-J0n0DyTNzcbpULANJ9sv3GCY1hTuoOdw3JSq9y_NmCLYma59QX5s06oyrpZVIbJQKKbBbeyCkMehhBX9mjJ_xG2ySdzcZ9aZND5yryOJ8G-sNpzmOCQ5MTBEMdSMNzXzHWnnjI6yM8q1hvqKtM7AtYtdgJUyufaQbFZRHamtrCSV9s1V9OBSRBMZsSpcSJvzD-f-9rosci29oVzJiRpQuv9WP3U48AWuapRPj-sJZO_l85cMY286pa62DZAEI-YNK0TUuTbzFo6S-x_-qaEIFNyHF6LbWy-EpPfvyyDYUUiiu0QeXLlNgLRBBOGjfwbQpUqxjRLBieAeHY0dNFuy-5NytVkCfCrkp_C01sU7xbU71rEexbUmYaQcangGOh5_5s0F1WPX7vZmF-L_A9VkZhrBilgAQv4BlOz5jMKCQsa8eONH842K-9F8zw3FEyU0SdGNBlXTaH-0HBg7OXzhG8zWFrq9AaaknoknrtVExoSQKh7HlVC0_cMJsg8_qSrpERNodswBC8yix3Pj05kfSi3RcKHYNKycd-ZbxeADG_HDfpY3qJseT8MYrkiIqwBYIYvxNt_lEZwAW107ji8O7iCIIgK-xtZUUWFi3bKYCi51bR-KbYt3_9GnyR-XtxL55FuPO7UPTL63bB-GjgymqYwxopnl8uP7Zj2Ii5k4Xtai1u1_KPRiBw_B4Mo1-EnT5SklxS190Ca5JJ7i_cxKAtE4bGaV7C0x3pnbdQOd2zHwfurdpXk-ynMcXG0oYI3SCEVEcjpY-BUgiODJWF31qJe6pWDzskA8TUXDtyALV3cGffUY17IaKuAxWjHsBPJb9Zi7g0FlIn-ZeRtMmufosxmtf2uiSO14KZ80guLYCiXtsfXYTsr2_NqHsFqcxvmgOBV0SNuAGWTkpxsImUHvFK_GBWxJhk_8lkEHHXbbNib6-EfwdvPOty5LqERBI2FzcJgucgEru85PVwshzgPQgcuDJmdWySzj3jFxnZYq1_J1wkm9K0dkyfj4jZ6sJFauxAkP34M4PAk88fzujA_Scy_Qa_5dx-zMcx5BAT7yHc7IIyWZ7U8VZZaot-q1AZ-QlDm8NVRYqbeOUW2iT3o=
-        id: rs_0340ae0a8b1cb97e006a721628d74881939148cd17d5552fde
-        summary: []
-        type: reasoning
-      - arguments:
-          queries:
-          - get_weather
-        call_id: null
-        execution: server
-        id: tsc_0340ae0a8b1cb97e006a72162958188193af444149f7c49678
-        status: completed
-        type: tool_search_call
-      - call_id: null
-        execution: server
-        id: tso_0340ae0a8b1cb97e006a72162978e08193bcf7d846e6756420
-        status: completed
+    body:
+      type: json
+      content:
+        model: gpt-5.6-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: "Complete both tasks in order before answering: use tool search to find and call the weather tool for Paris; then load the refunds capability and call its refund-policy tool for order-123."
+        - summary: []
+          encrypted_content: >-
+            gAAAAABrKYnjhbuSBN38DUlfLk8lTPI6Zdy1lNbDAWSkNWiKBK_JAaIHAed7Rd9-EQ2IGAsbryBx-nBgqz5A1gMayJy3swzID3IMDoBW4in4oAfa9onFVrUw79zPS_vWbKHpSCvGPnSeTQK-rPurHCP-NCFGCB_TMzlNpmzK5Z10IJNlTe7Y9XvMTTXNiixg1e3Sd6C58fpJa_5Tcktu4V3_QUHrCw7-rSnzp89iAnqC_BRCdiCDwhavLALiUHjneDm6x1jIgEmF69Am8dSaDv7isWS2j5XnP7NZ39xCoNFHkswpxJKYc1Z1xPxdnPwlUH4C32tubRIoxOYIM8dW6FRFwySg3y8XzPAgCDtptvcA6-XZB41p5hoxDG18EB5583aYI51B5tkX-Q-0b0M4oyUMCoA-ok_BeGIiWwyc0laLeAALM6Pvc9FeCb_8Ku32pJNGlUoTo0_ZC17b2gs1J_XnwIfmzkj-FS7ndp4TGACsqP8vB1Z_6SoHHKgkA4dP9mKEgYW-1zlGHwFPIm-BfDcwMdSn6uN-gNUvlQcaVdCG5CJJmKU-csgSv0bvn4UXUVPEj5GpkoFm9TDrG8lcnBSDjXAh9CAUysNgrVyqjViVRJYlY3xcnUaQ-vr3zhuvUtWz4TISboRylN2cCJiMEV885jQgpPX_5IfTY5BNPAJbKxR86gllyO9ZQ_HiHcWArEppOfBicI1-VS3UVvC9G0hpeMqZAT4zby1i2LRKkXbYIcVA56pVEdJ7oJYiJ-PATbcq3I6sR2BiDdlGNPP3jACYqghsSbsuA8abIkQ3eeDNL6TJL2RTabuyXYhjrZRoI2OAF_Y4xDQCiZU9hjeoohzgJ4Gv89zLyjrNXk744TE3NGWhgw1WRq5bvDSkO-PSXegVnL1jj8tiUYX3FvtIsYUhaliyvvm2c7A3Gh84EBEnI8fN4vkdQ6V4jR65msoQFX0mmWqBF10nPK9Bp7ac4Wy-9eq2z10gBjA4NAsLhxPp8af1I7Ctpi7iiMBJFZ4OkQByn6Sv3a2mIqITmfHB_Q1iLVURHElUW4t0j0ex6aZh2dQ1Td64zj8wWveoBvpCQ0ib84RZTLKVYZAh45Kls6kXAeCXN2jHM-YS8KiuyfrfC470FlwYsou8BJUGGX4Lxb-iEF7xHK03aWf7V4b8KX-eIKxRh_Uj9zQxPDZioUzZA15iq7c1OpENxBmqqvQ9oKn13d7vwI64NfxS6NfO_AkuYd8KhQqayS_vXbm8Yo5_mqF4G1RRYxteiOKCwbvBEUxsKGBT8dM5u-YLRlT_t5H7cgfMtvOgREYN-urP_Q7rrGGn0lZPnDfuZTduneO4WPFOZgIFRLyaGrgOm5nhd4aZNTqZXQMYFhKi7T7tdPxwPs7B7ypvEZPpp4V9mhw9F2fLK_2dSbwS9LfMkY5aWkEOThC9T-ztNlydYkAaLlmsOR8MCZzuekFK_t4jlcxKxRjDZ0p24asNrHIPtPMABCwQFpMjQFlQlZchatn4iFLgyc1ZBbYOy6k4m58cd26Ik08C3gno1zdl0-BieM3rrm_7oRM4Q_DJwbxTUvX23xJkULQNI3vJuzQ9uJptH57z3E7dGsgaktlkwnhNcP4Qzqr21JzqwHBHdHmE-wnwDWq5FUMf0OZc0dtC_MjZuR5B7GXxD8yEZ1o_i-1VYPYf9CzZdcqpuXEQH0d5YfU_rx7m8-GF12w-K0X_ibeTpNocI7w0Nu_eSAUdxYNYT1joXKMgZUwUri-93Flh1qT2Kge95UJ2utOSlzd1jW_8ue6a5sT98jpshFL5os7G6eXV-yljciQEtZlToT2NonLiIu1jcQzslOmbakGQQTIxOf2KngC9nd48pAujk6IbpQlA-5eodzKLUWeBoAgudVAJOHYiIlkNxCBWSn8U9vmx9QjXNR8Sah6xsnMuBEQ-qywC7fqFKonvuOuc_t3YZLYJtiaU70rDf1yOVB8t39ANAw6wXrTcEq7-kkdgCWmK4HqS0HEekDJhb87T64_c7ktuxXk7_vOYg9BVcOAMveakA2ThjLAn0lTCAy9nJR719a-VeRtXk0-99qrLSw5arqcv6JwFg-mt9JvYUyv8Okpxh2svtbUJAv_E6eGEUEKTR-dyPHoansIwUtoOyxnCn_mf6Geb-O7BSjk0RJPpREOfq_Mh7W9U2OcVEH9V6odyongDsGC_QPzlV03RfZg5HoMDAoygIQpUJsmaLlZDf-JSEw1Mo9cHlyiMd40H4YrXj9sMvMtLdOS3CruD1wOy6cCyt8dihZr06ngBPIhP3R4iiU8vgA95IK3PUVxsRqYhvB_4u4fWiVNcYVHguHCWUyii0FTTyVhFeWzMCp5tMOdRP6_QIwofN7h8BLA88cfHvTU6f16M0_D-yfrlv3-SBSk0jgCs8J48mhyK__BcD-_Ty8DkZbpq3mIVdPFmTO15HZOjwp3_8oVheNs_uTaRPvtaN05jyM3U6NHStTuMLv9vTigiGWTlD6idxisOJnEyUVmMTbBliHK5VrRQBUpN06FHFwdhV9k8vaUKzmxqIF9VmlzAfkz5sS8k7CsyhGo7tZCSeys2lJ6CTzCIXsZUNyBeKeObQvMyBvbWC5XI3ojdQ_5__j4j1Iatl8K_wCFDI7hsVtKVS3bK-nrBr8eVffZ8iS70pU8igGR0YCz_ZK6gbr7NgE8fv5aPWBtxE7GLKQPUqNSt8K2-3Y8yYAuqPwTDLCkCdcgoYP3xM4sYWqYZuXYOhjGHZLwxCQ4wFOYbZTIyDhUv75_6BtqRzPTrAREQtFEBsrEJAMjNNx_7RJHYZqE0j77LxcHHCbeWKSW7tZpdaFCIRhBNZpd2fdsGCI0dz8da0VnAQ47euNxHdn2VHckDnQWUxkpI05l9W5_00s2bdobSfW7F5GeRxZKfCZwLz5J076seKez7zeo=
+          type: reasoning
+          id: rs_0cbd4e278196eb0b006b2989e3423087d2832ba2b1e85ce4f9
+        - call_id: null
+          arguments:
+            paths:
+            - get_weather
+          type: tool_search_call
+          execution: server
+          status: completed
+          id: tsc_0cbd4e278196eb0b006b2989e35bac87d2b7ca895e99c421c0
+        - type: tool_search_output
+          execution: server
+          tools:
+          - name: get_weather
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: Get the current weather in a city.
+            strict: true
+            defer_loading: true
+          call_id: null
+          status: completed
+          id: tso_0cbd4e278196eb0b006b2989e3968c87d2bb9091abdab0a7f4
+        - name: get_weather
+          arguments: "{\"city\":\"Paris\"}"
+          call_id: call_87c40b4636f4488499178c6134f17fe8
+          type: function_call
+          id: fc_0cbd4e278196eb0b006b2989e3e23487d2a47979d63326658e
+          namespace: get_weather
+        - type: function_call_output
+          call_id: call_87c40b4636f4488499178c6134f17fe8
+          output: "Weather in Paris: sunny"
+        - summary: []
+          encrypted_content: >-
+            gAAAAABrKYnm8pxLNbjMgvMfnutFdjGltugjlyqzy1JdJnsdCQSJ6l69IUeGmIuk5kdN1--91MksxCV_JjTnpUfo8RO-IjJy3hiBQTt_RuaGfeJsw15jCUUlqWzelIayFfDXbSytEpY60RtwiC6RYfcFX4qjpxkafnM6VNagW88cJW3Z8zTRJHmTvDTX7jyCo4QvHT55jO-tL4OF_fIf0v21_s4MkeEn0u1VlEx5cdf-NZVz1YSTdae5fe6fj_FTkeXFEYggD1vERqNPEpR9CspxrE26VE3-27rRuk5RxLmQoy33JWWKeK1X6DKg-ZEs2ofdVGoPZ_WyCFLCWAGb6SKuaSoC9VOBqRzJ3XFdbwg-YnCJy2vyDh_l7IMpu0XPEENgQRQviUat95ln26zIjUKhI6w_zZlE1kItruRaojZphV_G7_o0qXGG7bt6z0zxtgJMZX6MwFE-rMTKdZathGvmtMA_yDUcTOdEtjKyee-TOKCT6kJLWnJKHc9vWHllfX8ZDABaVFWIf02D6IWFsI4bXjXRyfKIk7WRVnzVcN2YypCZ0aFR7oDWfmsrxqUJ0685ICgTOlEsXrshMSOXBdolpdlO8U9BcnrOHJfFsiMksIr0EAGO_jYS4gO03QNdEjeJsVFoPAF2piBXwKq3BM0ThiFLfKPeaJfrNNQtoxjbKDqns0oK5d5TuWMSOyposx4AFAf-Ws3w8HPyBzsr5pBr29SjBTaJQ8Y02J0mOP_bid9hMGg8W3WA7ulh_e9M-cHt1LRJoxZbyBmwK7Cxu2riY1l95tfk_3uiDJlBwts3xo5sQ9RZH3VMC6u4z5K6Iuzi6k90OYmgQbNMiNBXSIatC--lqo2C3pPQhYBwlyrSYyAAi13QQIyhG5Hmp3eHf28k60tYb_FV-lFV0RlhKyu5r4zjbtZiVZmyTrMtRiKoD8ar8BJLCaR8S78gZyHiDWQk-VD1gp5z6CGQOqYpbOO3KnJxgQZ29OruSYIFKMRH3IHhD41mNYx-esiMAFwLl5FfGBXXNES4hbAIkxmTOGG2TX4o9J6rhNdLJOtVktcn70FascK3DA26PpDucnT8tIoknWvwJBj1YUJPD4i0-ulOswe0Y2J3EnHlMi9OUBiiZnvaEhHPyAj-UHHpEoKXcT8IS_U54z-oGpevxV-uk3a9APXnhm6CCTEbMk66YxH9ko0EhhrrkB1jKSUpoXwqGh2vPVN2VhVR4IVA5h8j-YAEBJXvHgy3YgK3ep9Y69h70RsRjVMBIh1UqoInzl7OEWYkpKTpjXolukNk1_tU6TVlRFo-SIiAQaao-8oJIKziaeM7HnUFfEliUuB9LuRSlCjt_wx6iB0OgA9Tqlp5PkQ6mlkY9dUCCGX6uE1PVhPAtMBIAF6vJ54pHwBXd1gNvj81iRxtJpZ_kKACIhjRL--m9FllbyGT4vkTdzde5zVUsCzGBRu6RRlljfD-hwcwjKbLdJJag0GJWCd7dCsJWF3_6koIv4Lb0pvrxlfmfTdwcPqsW9TWKm_IKHfmChHM7rllwmhtDhA558oR9UJ_cRYej_xaRRZS612YmcIojt6GFXvquM7pPX6gDNhm1gc8y5mg6pzE6dCAf6bhl3uyiUvbEamtaUauD0tU9EWDC9wO2XAJJzwaEjgb5n2iA9ty4zuEzCWFNLVvTMThP_IxxRY2m3_P6xXdAwrLP80K9vkZ02Ad1EL1yW9rX7MCcNeudvkRLg67SqD2ZsMrdASS9zDvhEcFHQnN2NpzzIgDQ9nGvjGIdAFxgqHmokQ8LOKV2qEXYF1CZQPLlzy4m9NbOoIqBHyuZbFJNevLZvkV3FEM3vNFdKKZSOOGbrrepR8A_mup8K2Qb-memoLLcfgammDAqErCqZ3uNaka3a9sh-0rc3_OnciWydTp_nNQKX0bYSS-IEnN_YwFo2EQ6IrC-3xDb4X-7WZKVXDY3ul80vA3rZEv6Yll4CyEF-Pz0zHWBJySlg4M_K_UJy4eCUnMc76NiZ3CWirPp-Rvjd7zNIe9X30f_rooEcVFy1zJ_3ea0vkZMBX4l2E14jXL9smQphBWiMSP6-yXAKeJNuFHISi0acORMRTT64R9b0ubMUd5mP_8awsqxsWp4K8lfFXzW3EKwIFPNQHWxPFplzkl6xUyAmWXFhdbzzD0oT2OnEOXbWCH-IP-TtAbVCPM2FM2bNbTrU7xU98C70wQpmqa_kCjRsSH3Q9LqqQq35mzqQJbw8BvTY85WIeUiSzmhtC4z--kI6CJ3DwnABgJ-cohsEA0vbTCCd7NopMsuvQoaxZwzAy9Ep2jJR_Vc0CZs_zxU1BSNeLS2dB5wmzTQ15zKGw58XPYRPeHWih59ELA4fkaTmrmY6Es8ENFNXK5FwrFB8iYDTy61QWm8G2oHY_6v_v44z0b7EOmlltKjr1dsX1pWtUxYyWCvMuI5x3QNWUp0Ov7DBHcfBJapsO9pgZ4MexKq_0IEhCeQGkSyXrwfvuHy9wanbD57ADXPpVS-BAS1cbdkSyC3C1s0HiamHkD4dEZ1KwF_7mrq-nMV0Z8-hj1Uduo99yuJ2TmWby2dB26jgXhwD_ioZ_phKHaDb347q4slYzI0N8KmFDtCgroRctFTT1VBZIrsbmoLhB-xuwWmh96WIKXhwHONJ7Zn4BHRZu67vuHE2byP7Jvpu5MAT5iYu__luyh6TFPs9t4hk4jECyZtKe9OvsT510a8FAsgxeJnB2lQ3lTAXFWketAYKgMMIwS2FsjCr0gPjwV97wHNevvALcFe1aDSaDgLCjnk9HMnkOG4zGEZv9VFmludtSO9_0ccWKQUKAaDblAjV-f7CUFWH6irqF2DYcrG1lrg3xK8L-wHDPlEK0hyYasCq46rIy1UMUr5XM6yc-xnKy1hgySHlMqssW4SLx2maAL4OF3Bhvu_wWW07bzEfSBmahUWAzCwEsdtBod4HuqUPksxVV0uAkDvyoYrg==
+          type: reasoning
+          id: rs_0cbd4e278196eb0b006b2989e5ac9087d2b68c2100ac58ae40
+        - name: load_capability
+          arguments: "{\"id\":\"refunds\"}"
+          call_id: call_ENwWyG0iPKFQ1idGut3WYH9J
+          type: function_call
+          id: fc_0cbd4e278196eb0b006b2989e5bd9887d2a35faae5a03d7a3d
+        - type: function_call_output
+          call_id: call_ENwWyG0iPKFQ1idGut3WYH9J
+          output: "{\"message\":\"Capability 'refunds' loaded. Its instructions, if any, follow.\"}"
+        - type: additional_tools
+          role: developer
+          tools:
+          - name: lookup_refund_policy
+            parameters:
+              additionalProperties: false
+              properties:
+                order_id:
+                  type: string
+              required:
+              - order_id
+              type: object
+            type: function
+            description: Look up the refund policy for an order.
+            strict: true
+        instructions: |-
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
+          - refunds: Refund policy tools.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_0cbd4e278196eb0b006b2989e4653887d288aef3a9c07a9a17
+        reasoning:
+          context: all_turns
+        tool_choice: auto
         tools:
-        - defer_loading: true
-          description: Get the current weather in a city.
-          name: get_weather
+        - type: tool_search
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+        - name: get_weather
           parameters:
             additionalProperties: false
             properties:
@@ -510,30 +636,124 @@ interactions:
             required:
             - city
             type: object
-          strict: true
           type: function
-        type: tool_search_output
-      - arguments: '{"city":"Paris"}'
-        call_id: call_Fx8dukHYEhxmz6mkFyhBNMZo
-        id: fc_0340ae0a8b1cb97e006a72162a28c0819389daf38269da84cf
-        name: get_weather
-        namespace: get_weather
-        type: function_call
-      - call_id: call_Fx8dukHYEhxmz6mkFyhBNMZo
-        output: 'Weather in Paris: sunny'
-        type: function_call_output
-      - arguments: '{"id":"refunds"}'
-        call_id: call_jqS4MBNMCfhuxTPNzyphTuIc
-        id: fc_0340ae0a8b1cb97e006a72162b78c481938eb49c049e81672b
-        name: load_capability
-        type: function_call
-      - call_id: call_jqS4MBNMCfhuxTPNzyphTuIc
-        output: '{}'
-        type: function_call_output
-      - role: developer
-        tools:
-        - description: Look up the refund policy for an order.
+          description: Get the current weather in a city.
+          strict: true
+          defer_loading: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "1113"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0cbd4e278196eb0b006b2989e6473c87d2bce2b1db6ff617f5
+        object: response
+        created_at: 1797884390
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884391
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
+          - refunds: Refund policy tools.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.6-sol
+        moderation: null
+        output:
+        - id: fc_0cbd4e278196eb0b006b2989e6ee1487d2a18f3a9599f5f0bd
+          type: function_call
+          status: completed
+          arguments: "{\"order_id\":\"order-123\"}"
+          call_id: call_QUpYI1lciMAceJKfAoK3FvRm
           name: lookup_refund_policy
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0cbd4e278196eb0b006b2989e4653887d288aef3a9c07a9a17
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          strict: true
+        - type: function
+          description: Look up the refund policy for an order.
+          name: lookup_refund_policy
+          output_schema: null
           parameters:
             additionalProperties: false
             properties:
@@ -543,236 +763,178 @@ interactions:
             - order_id
             type: object
           strict: true
-          type: function
-        type: additional_tools
-      instructions: |-
-        The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
-        - refunds: Refund policy tools.
-      model: gpt-5.6-sol
-      reasoning:
-        context: all_turns
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - description: Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability
-          instructions and any tools it provides available.
-        name: load_capability
-        parameters:
-          additionalProperties: false
-          description: Typed arguments for a `load_capability` tool call.
-          properties:
-            id:
-              description: The id of the capability to load.
-              type: string
-          required:
-          - id
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Get the current weather in a city.
-        name: get_weather
-        parameters:
-          additionalProperties: false
-          properties:
-            city:
-              type: string
-          required:
-          - city
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
-  response:
-    headers:
-      access-control-expose-headers:
-      - X-Request-ID
-      - CF-Ray
-      - CF-Ray
-      alt-svc:
-      - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '3090'
-      content-type:
-      - application/json
-      openai-processing-ms:
-      - '1363'
-      openai-version:
-      - '2020-10-01'
-      strict-transport-security:
-      - max-age=31536000; includeSubDomains; preload
-      transfer-encoding:
-      - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1785861677
-      created_at: 1785861676
-      error: null
-      frequency_penalty: 0.0
-      id: resp_0340ae0a8b1cb97e006a72162beac081938ef2395cf406a2e1
-      incomplete_details: null
-      instructions: |-
-        The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
-        - refunds: Refund policy tools.
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.6-sol
-      moderation: null
-      object: response
-      output:
-      - arguments: '{"order_id":"order-123"}'
-        call_id: call_H0ROaRkHlQhzGuiJmGeEBOEt
-        id: fc_0340ae0a8b1cb97e006a72162cee70819396f28c71006c694d
-        name: lookup_refund_policy
-        status: completed
-        type: function_call
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: all_turns
-        effort: medium
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
-          input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
-          output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - description: Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability
-          instructions and any tools it provides available.
-        name: load_capability
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          description: Typed arguments for a `load_capability` tool call.
-          properties:
-            id:
-              description: The id of the capability to load.
-              type: string
-          required:
-          - id
-          type: object
-        strict: true
-        type: function
-      - description: Look up the refund policy for an order.
-        name: lookup_refund_policy
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          properties:
-            order_id:
-              type: string
-          required:
-          - order_id
-          type: object
-        strict: true
-        type: function
-      - description: null
-        parameters: null
-        type: tool_search
-      - description: Get the current weather in a city.
-        name: get_weather
-        tools:
-        - description: Get the current weather in a city.
+        - type: tool_search
+          description: null
+          parameters: null
+        - type: namespace
+          description: Get the current weather in a city.
           name: get_weather
-          output_schema: null
-          parameters:
-            additionalProperties: false
-            properties:
-              city:
-                type: string
-            required:
-            - city
-            type: object
-          strict: true
-          type: function
-        type: namespace
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 562
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 23
-        output_tokens_details:
-          reasoning_tokens: 0
-        total_tokens: 585
-      user: null
-    status:
-      code: 200
-      message: OK
+          tools:
+          - type: function
+            description: Get the current weather in a city.
+            name: get_weather
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 1007
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 23
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 1030
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:51.424996+00:00
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '4657'
+      - "9744"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: 'Complete both tasks in order before answering: use tool search to find and call the weather tool for Paris;
-          then load the refunds capability and call its refund-policy tool for order-123.'
-        role: user
-      - encrypted_content: gAAAAABqchYqlw1tH_IUQkDiR_YsWYqIoMO-J0n0DyTNzcbpULANJ9sv3GCY1hTuoOdw3JSq9y_NmCLYma59QX5s06oyrpZVIbJQKKbBbeyCkMehhBX9mjJ_xG2ySdzcZ9aZND5yryOJ8G-sNpzmOCQ5MTBEMdSMNzXzHWnnjI6yM8q1hvqKtM7AtYtdgJUyufaQbFZRHamtrCSV9s1V9OBSRBMZsSpcSJvzD-f-9rosci29oVzJiRpQuv9WP3U48AWuapRPj-sJZO_l85cMY286pa62DZAEI-YNK0TUuTbzFo6S-x_-qaEIFNyHF6LbWy-EpPfvyyDYUUiiu0QeXLlNgLRBBOGjfwbQpUqxjRLBieAeHY0dNFuy-5NytVkCfCrkp_C01sU7xbU71rEexbUmYaQcangGOh5_5s0F1WPX7vZmF-L_A9VkZhrBilgAQv4BlOz5jMKCQsa8eONH842K-9F8zw3FEyU0SdGNBlXTaH-0HBg7OXzhG8zWFrq9AaaknoknrtVExoSQKh7HlVC0_cMJsg8_qSrpERNodswBC8yix3Pj05kfSi3RcKHYNKycd-ZbxeADG_HDfpY3qJseT8MYrkiIqwBYIYvxNt_lEZwAW107ji8O7iCIIgK-xtZUUWFi3bKYCi51bR-KbYt3_9GnyR-XtxL55FuPO7UPTL63bB-GjgymqYwxopnl8uP7Zj2Ii5k4Xtai1u1_KPRiBw_B4Mo1-EnT5SklxS190Ca5JJ7i_cxKAtE4bGaV7C0x3pnbdQOd2zHwfurdpXk-ynMcXG0oYI3SCEVEcjpY-BUgiODJWF31qJe6pWDzskA8TUXDtyALV3cGffUY17IaKuAxWjHsBPJb9Zi7g0FlIn-ZeRtMmufosxmtf2uiSO14KZ80guLYCiXtsfXYTsr2_NqHsFqcxvmgOBV0SNuAGWTkpxsImUHvFK_GBWxJhk_8lkEHHXbbNib6-EfwdvPOty5LqERBI2FzcJgucgEru85PVwshzgPQgcuDJmdWySzj3jFxnZYq1_J1wkm9K0dkyfj4jZ6sJFauxAkP34M4PAk88fzujA_Scy_Qa_5dx-zMcx5BAT7yHc7IIyWZ7U8VZZaot-q1AZ-QlDm8NVRYqbeOUW2iT3o=
-        id: rs_0340ae0a8b1cb97e006a721628d74881939148cd17d5552fde
-        summary: []
-        type: reasoning
-      - arguments:
-          queries:
-          - get_weather
-        call_id: null
-        execution: server
-        id: tsc_0340ae0a8b1cb97e006a72162958188193af444149f7c49678
-        status: completed
-        type: tool_search_call
-      - call_id: null
-        execution: server
-        id: tso_0340ae0a8b1cb97e006a72162978e08193bcf7d846e6756420
-        status: completed
+    body:
+      type: json
+      content:
+        model: gpt-5.6-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: "Complete both tasks in order before answering: use tool search to find and call the weather tool for Paris; then load the refunds capability and call its refund-policy tool for order-123."
+        - summary: []
+          encrypted_content: >-
+            gAAAAABrKYnjhbuSBN38DUlfLk8lTPI6Zdy1lNbDAWSkNWiKBK_JAaIHAed7Rd9-EQ2IGAsbryBx-nBgqz5A1gMayJy3swzID3IMDoBW4in4oAfa9onFVrUw79zPS_vWbKHpSCvGPnSeTQK-rPurHCP-NCFGCB_TMzlNpmzK5Z10IJNlTe7Y9XvMTTXNiixg1e3Sd6C58fpJa_5Tcktu4V3_QUHrCw7-rSnzp89iAnqC_BRCdiCDwhavLALiUHjneDm6x1jIgEmF69Am8dSaDv7isWS2j5XnP7NZ39xCoNFHkswpxJKYc1Z1xPxdnPwlUH4C32tubRIoxOYIM8dW6FRFwySg3y8XzPAgCDtptvcA6-XZB41p5hoxDG18EB5583aYI51B5tkX-Q-0b0M4oyUMCoA-ok_BeGIiWwyc0laLeAALM6Pvc9FeCb_8Ku32pJNGlUoTo0_ZC17b2gs1J_XnwIfmzkj-FS7ndp4TGACsqP8vB1Z_6SoHHKgkA4dP9mKEgYW-1zlGHwFPIm-BfDcwMdSn6uN-gNUvlQcaVdCG5CJJmKU-csgSv0bvn4UXUVPEj5GpkoFm9TDrG8lcnBSDjXAh9CAUysNgrVyqjViVRJYlY3xcnUaQ-vr3zhuvUtWz4TISboRylN2cCJiMEV885jQgpPX_5IfTY5BNPAJbKxR86gllyO9ZQ_HiHcWArEppOfBicI1-VS3UVvC9G0hpeMqZAT4zby1i2LRKkXbYIcVA56pVEdJ7oJYiJ-PATbcq3I6sR2BiDdlGNPP3jACYqghsSbsuA8abIkQ3eeDNL6TJL2RTabuyXYhjrZRoI2OAF_Y4xDQCiZU9hjeoohzgJ4Gv89zLyjrNXk744TE3NGWhgw1WRq5bvDSkO-PSXegVnL1jj8tiUYX3FvtIsYUhaliyvvm2c7A3Gh84EBEnI8fN4vkdQ6V4jR65msoQFX0mmWqBF10nPK9Bp7ac4Wy-9eq2z10gBjA4NAsLhxPp8af1I7Ctpi7iiMBJFZ4OkQByn6Sv3a2mIqITmfHB_Q1iLVURHElUW4t0j0ex6aZh2dQ1Td64zj8wWveoBvpCQ0ib84RZTLKVYZAh45Kls6kXAeCXN2jHM-YS8KiuyfrfC470FlwYsou8BJUGGX4Lxb-iEF7xHK03aWf7V4b8KX-eIKxRh_Uj9zQxPDZioUzZA15iq7c1OpENxBmqqvQ9oKn13d7vwI64NfxS6NfO_AkuYd8KhQqayS_vXbm8Yo5_mqF4G1RRYxteiOKCwbvBEUxsKGBT8dM5u-YLRlT_t5H7cgfMtvOgREYN-urP_Q7rrGGn0lZPnDfuZTduneO4WPFOZgIFRLyaGrgOm5nhd4aZNTqZXQMYFhKi7T7tdPxwPs7B7ypvEZPpp4V9mhw9F2fLK_2dSbwS9LfMkY5aWkEOThC9T-ztNlydYkAaLlmsOR8MCZzuekFK_t4jlcxKxRjDZ0p24asNrHIPtPMABCwQFpMjQFlQlZchatn4iFLgyc1ZBbYOy6k4m58cd26Ik08C3gno1zdl0-BieM3rrm_7oRM4Q_DJwbxTUvX23xJkULQNI3vJuzQ9uJptH57z3E7dGsgaktlkwnhNcP4Qzqr21JzqwHBHdHmE-wnwDWq5FUMf0OZc0dtC_MjZuR5B7GXxD8yEZ1o_i-1VYPYf9CzZdcqpuXEQH0d5YfU_rx7m8-GF12w-K0X_ibeTpNocI7w0Nu_eSAUdxYNYT1joXKMgZUwUri-93Flh1qT2Kge95UJ2utOSlzd1jW_8ue6a5sT98jpshFL5os7G6eXV-yljciQEtZlToT2NonLiIu1jcQzslOmbakGQQTIxOf2KngC9nd48pAujk6IbpQlA-5eodzKLUWeBoAgudVAJOHYiIlkNxCBWSn8U9vmx9QjXNR8Sah6xsnMuBEQ-qywC7fqFKonvuOuc_t3YZLYJtiaU70rDf1yOVB8t39ANAw6wXrTcEq7-kkdgCWmK4HqS0HEekDJhb87T64_c7ktuxXk7_vOYg9BVcOAMveakA2ThjLAn0lTCAy9nJR719a-VeRtXk0-99qrLSw5arqcv6JwFg-mt9JvYUyv8Okpxh2svtbUJAv_E6eGEUEKTR-dyPHoansIwUtoOyxnCn_mf6Geb-O7BSjk0RJPpREOfq_Mh7W9U2OcVEH9V6odyongDsGC_QPzlV03RfZg5HoMDAoygIQpUJsmaLlZDf-JSEw1Mo9cHlyiMd40H4YrXj9sMvMtLdOS3CruD1wOy6cCyt8dihZr06ngBPIhP3R4iiU8vgA95IK3PUVxsRqYhvB_4u4fWiVNcYVHguHCWUyii0FTTyVhFeWzMCp5tMOdRP6_QIwofN7h8BLA88cfHvTU6f16M0_D-yfrlv3-SBSk0jgCs8J48mhyK__BcD-_Ty8DkZbpq3mIVdPFmTO15HZOjwp3_8oVheNs_uTaRPvtaN05jyM3U6NHStTuMLv9vTigiGWTlD6idxisOJnEyUVmMTbBliHK5VrRQBUpN06FHFwdhV9k8vaUKzmxqIF9VmlzAfkz5sS8k7CsyhGo7tZCSeys2lJ6CTzCIXsZUNyBeKeObQvMyBvbWC5XI3ojdQ_5__j4j1Iatl8K_wCFDI7hsVtKVS3bK-nrBr8eVffZ8iS70pU8igGR0YCz_ZK6gbr7NgE8fv5aPWBtxE7GLKQPUqNSt8K2-3Y8yYAuqPwTDLCkCdcgoYP3xM4sYWqYZuXYOhjGHZLwxCQ4wFOYbZTIyDhUv75_6BtqRzPTrAREQtFEBsrEJAMjNNx_7RJHYZqE0j77LxcHHCbeWKSW7tZpdaFCIRhBNZpd2fdsGCI0dz8da0VnAQ47euNxHdn2VHckDnQWUxkpI05l9W5_00s2bdobSfW7F5GeRxZKfCZwLz5J076seKez7zeo=
+          type: reasoning
+          id: rs_0cbd4e278196eb0b006b2989e3423087d2832ba2b1e85ce4f9
+        - call_id: null
+          arguments:
+            paths:
+            - get_weather
+          type: tool_search_call
+          execution: server
+          status: completed
+          id: tsc_0cbd4e278196eb0b006b2989e35bac87d2b7ca895e99c421c0
+        - type: tool_search_output
+          execution: server
+          tools:
+          - name: get_weather
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            type: function
+            description: Get the current weather in a city.
+            strict: true
+            defer_loading: true
+          call_id: null
+          status: completed
+          id: tso_0cbd4e278196eb0b006b2989e3968c87d2bb9091abdab0a7f4
+        - name: get_weather
+          arguments: "{\"city\":\"Paris\"}"
+          call_id: call_87c40b4636f4488499178c6134f17fe8
+          type: function_call
+          id: fc_0cbd4e278196eb0b006b2989e3e23487d2a47979d63326658e
+          namespace: get_weather
+        - type: function_call_output
+          call_id: call_87c40b4636f4488499178c6134f17fe8
+          output: "Weather in Paris: sunny"
+        - summary: []
+          encrypted_content: >-
+            gAAAAABrKYnm8pxLNbjMgvMfnutFdjGltugjlyqzy1JdJnsdCQSJ6l69IUeGmIuk5kdN1--91MksxCV_JjTnpUfo8RO-IjJy3hiBQTt_RuaGfeJsw15jCUUlqWzelIayFfDXbSytEpY60RtwiC6RYfcFX4qjpxkafnM6VNagW88cJW3Z8zTRJHmTvDTX7jyCo4QvHT55jO-tL4OF_fIf0v21_s4MkeEn0u1VlEx5cdf-NZVz1YSTdae5fe6fj_FTkeXFEYggD1vERqNPEpR9CspxrE26VE3-27rRuk5RxLmQoy33JWWKeK1X6DKg-ZEs2ofdVGoPZ_WyCFLCWAGb6SKuaSoC9VOBqRzJ3XFdbwg-YnCJy2vyDh_l7IMpu0XPEENgQRQviUat95ln26zIjUKhI6w_zZlE1kItruRaojZphV_G7_o0qXGG7bt6z0zxtgJMZX6MwFE-rMTKdZathGvmtMA_yDUcTOdEtjKyee-TOKCT6kJLWnJKHc9vWHllfX8ZDABaVFWIf02D6IWFsI4bXjXRyfKIk7WRVnzVcN2YypCZ0aFR7oDWfmsrxqUJ0685ICgTOlEsXrshMSOXBdolpdlO8U9BcnrOHJfFsiMksIr0EAGO_jYS4gO03QNdEjeJsVFoPAF2piBXwKq3BM0ThiFLfKPeaJfrNNQtoxjbKDqns0oK5d5TuWMSOyposx4AFAf-Ws3w8HPyBzsr5pBr29SjBTaJQ8Y02J0mOP_bid9hMGg8W3WA7ulh_e9M-cHt1LRJoxZbyBmwK7Cxu2riY1l95tfk_3uiDJlBwts3xo5sQ9RZH3VMC6u4z5K6Iuzi6k90OYmgQbNMiNBXSIatC--lqo2C3pPQhYBwlyrSYyAAi13QQIyhG5Hmp3eHf28k60tYb_FV-lFV0RlhKyu5r4zjbtZiVZmyTrMtRiKoD8ar8BJLCaR8S78gZyHiDWQk-VD1gp5z6CGQOqYpbOO3KnJxgQZ29OruSYIFKMRH3IHhD41mNYx-esiMAFwLl5FfGBXXNES4hbAIkxmTOGG2TX4o9J6rhNdLJOtVktcn70FascK3DA26PpDucnT8tIoknWvwJBj1YUJPD4i0-ulOswe0Y2J3EnHlMi9OUBiiZnvaEhHPyAj-UHHpEoKXcT8IS_U54z-oGpevxV-uk3a9APXnhm6CCTEbMk66YxH9ko0EhhrrkB1jKSUpoXwqGh2vPVN2VhVR4IVA5h8j-YAEBJXvHgy3YgK3ep9Y69h70RsRjVMBIh1UqoInzl7OEWYkpKTpjXolukNk1_tU6TVlRFo-SIiAQaao-8oJIKziaeM7HnUFfEliUuB9LuRSlCjt_wx6iB0OgA9Tqlp5PkQ6mlkY9dUCCGX6uE1PVhPAtMBIAF6vJ54pHwBXd1gNvj81iRxtJpZ_kKACIhjRL--m9FllbyGT4vkTdzde5zVUsCzGBRu6RRlljfD-hwcwjKbLdJJag0GJWCd7dCsJWF3_6koIv4Lb0pvrxlfmfTdwcPqsW9TWKm_IKHfmChHM7rllwmhtDhA558oR9UJ_cRYej_xaRRZS612YmcIojt6GFXvquM7pPX6gDNhm1gc8y5mg6pzE6dCAf6bhl3uyiUvbEamtaUauD0tU9EWDC9wO2XAJJzwaEjgb5n2iA9ty4zuEzCWFNLVvTMThP_IxxRY2m3_P6xXdAwrLP80K9vkZ02Ad1EL1yW9rX7MCcNeudvkRLg67SqD2ZsMrdASS9zDvhEcFHQnN2NpzzIgDQ9nGvjGIdAFxgqHmokQ8LOKV2qEXYF1CZQPLlzy4m9NbOoIqBHyuZbFJNevLZvkV3FEM3vNFdKKZSOOGbrrepR8A_mup8K2Qb-memoLLcfgammDAqErCqZ3uNaka3a9sh-0rc3_OnciWydTp_nNQKX0bYSS-IEnN_YwFo2EQ6IrC-3xDb4X-7WZKVXDY3ul80vA3rZEv6Yll4CyEF-Pz0zHWBJySlg4M_K_UJy4eCUnMc76NiZ3CWirPp-Rvjd7zNIe9X30f_rooEcVFy1zJ_3ea0vkZMBX4l2E14jXL9smQphBWiMSP6-yXAKeJNuFHISi0acORMRTT64R9b0ubMUd5mP_8awsqxsWp4K8lfFXzW3EKwIFPNQHWxPFplzkl6xUyAmWXFhdbzzD0oT2OnEOXbWCH-IP-TtAbVCPM2FM2bNbTrU7xU98C70wQpmqa_kCjRsSH3Q9LqqQq35mzqQJbw8BvTY85WIeUiSzmhtC4z--kI6CJ3DwnABgJ-cohsEA0vbTCCd7NopMsuvQoaxZwzAy9Ep2jJR_Vc0CZs_zxU1BSNeLS2dB5wmzTQ15zKGw58XPYRPeHWih59ELA4fkaTmrmY6Es8ENFNXK5FwrFB8iYDTy61QWm8G2oHY_6v_v44z0b7EOmlltKjr1dsX1pWtUxYyWCvMuI5x3QNWUp0Ov7DBHcfBJapsO9pgZ4MexKq_0IEhCeQGkSyXrwfvuHy9wanbD57ADXPpVS-BAS1cbdkSyC3C1s0HiamHkD4dEZ1KwF_7mrq-nMV0Z8-hj1Uduo99yuJ2TmWby2dB26jgXhwD_ioZ_phKHaDb347q4slYzI0N8KmFDtCgroRctFTT1VBZIrsbmoLhB-xuwWmh96WIKXhwHONJ7Zn4BHRZu67vuHE2byP7Jvpu5MAT5iYu__luyh6TFPs9t4hk4jECyZtKe9OvsT510a8FAsgxeJnB2lQ3lTAXFWketAYKgMMIwS2FsjCr0gPjwV97wHNevvALcFe1aDSaDgLCjnk9HMnkOG4zGEZv9VFmludtSO9_0ccWKQUKAaDblAjV-f7CUFWH6irqF2DYcrG1lrg3xK8L-wHDPlEK0hyYasCq46rIy1UMUr5XM6yc-xnKy1hgySHlMqssW4SLx2maAL4OF3Bhvu_wWW07bzEfSBmahUWAzCwEsdtBod4HuqUPksxVV0uAkDvyoYrg==
+          type: reasoning
+          id: rs_0cbd4e278196eb0b006b2989e5ac9087d2b68c2100ac58ae40
+        - name: load_capability
+          arguments: "{\"id\":\"refunds\"}"
+          call_id: call_ENwWyG0iPKFQ1idGut3WYH9J
+          type: function_call
+          id: fc_0cbd4e278196eb0b006b2989e5bd9887d2a35faae5a03d7a3d
+        - type: function_call_output
+          call_id: call_ENwWyG0iPKFQ1idGut3WYH9J
+          output: "{\"message\":\"Capability 'refunds' loaded. Its instructions, if any, follow.\"}"
+        - type: additional_tools
+          role: developer
+          tools:
+          - name: lookup_refund_policy
+            parameters:
+              additionalProperties: false
+              properties:
+                order_id:
+                  type: string
+              required:
+              - order_id
+              type: object
+            type: function
+            description: Look up the refund policy for an order.
+            strict: true
+        - name: lookup_refund_policy
+          arguments: "{\"order_id\":\"order-123\"}"
+          call_id: call_QUpYI1lciMAceJKfAoK3FvRm
+          type: function_call
+          id: fc_0cbd4e278196eb0b006b2989e6ee1487d2a18f3a9599f5f0bd
+          namespace: lookup_refund_policy
+        - type: function_call_output
+          call_id: call_QUpYI1lciMAceJKfAoK3FvRm
+          output: "order-123: refund allowed"
+        instructions: |-
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
+          - refunds: Refund policy tools.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        prompt_cache_options:
+          comparison_response_id: resp_0cbd4e278196eb0b006b2989e6473c87d2bce2b1db6ff617f5
+        reasoning:
+          context: all_turns
+        tool_choice: auto
         tools:
-        - defer_loading: true
-          description: Get the current weather in a city.
-          name: get_weather
+        - type: tool_search
+        - name: load_capability
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          strict: true
+        - name: get_weather
           parameters:
             additionalProperties: false
             properties:
@@ -781,30 +943,130 @@ interactions:
             required:
             - city
             type: object
-          strict: true
           type: function
-        type: tool_search_output
-      - arguments: '{"city":"Paris"}'
-        call_id: call_Fx8dukHYEhxmz6mkFyhBNMZo
-        id: fc_0340ae0a8b1cb97e006a72162a28c0819389daf38269da84cf
-        name: get_weather
-        namespace: get_weather
-        type: function_call
-      - call_id: call_Fx8dukHYEhxmz6mkFyhBNMZo
-        output: 'Weather in Paris: sunny'
-        type: function_call_output
-      - arguments: '{"id":"refunds"}'
-        call_id: call_jqS4MBNMCfhuxTPNzyphTuIc
-        id: fc_0340ae0a8b1cb97e006a72162b78c481938eb49c049e81672b
-        name: load_capability
-        type: function_call
-      - call_id: call_jqS4MBNMCfhuxTPNzyphTuIc
-        output: '{}'
-        type: function_call_output
-      - role: developer
+          description: Get the current weather in a city.
+          strict: true
+          defer_loading: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "1255"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_0cbd4e278196eb0b006b2989e78d3887d2a8f578fe6ff85ca6
+        object: response
+        created_at: 1797884391
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884392
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: |-
+          <pyai:context id="capability:deferred_capabilities">
+          The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
+          - refunds: Refund policy tools.
+          </pyai:context>
+          A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.6-sol
+        moderation: null
+        output:
+        - id: msg_0cbd4e278196eb0b006b2989e848b487d298637038821aa848
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: |-
+              - **Paris weather:** Sunny
+              - **Order `order-123`:** Refund allowed
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_0cbd4e278196eb0b006b2989e6473c87d2bce2b1db6ff617f5
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
         tools:
-        - description: Look up the refund policy for an order.
+        - type: function
+          description: >-
+            Load a listed capability whenever it is plausibly relevant to the task. Loading
+            makes the capability instructions and any tools it provides available.
+          name: load_capability
+          output_schema: null
+          parameters:
+            description: Typed arguments for a `load_capability` tool call.
+            properties:
+              id:
+                description: The id of the capability to load.
+                type: string
+            required:
+            - id
+            type: object
+            additionalProperties: false
+          strict: true
+        - type: function
+          description: Look up the refund policy for an order.
           name: lookup_refund_policy
+          output_schema: null
           parameters:
             additionalProperties: false
             properties:
@@ -814,207 +1076,41 @@ interactions:
             - order_id
             type: object
           strict: true
-          type: function
-        type: additional_tools
-      - arguments: '{"order_id":"order-123"}'
-        call_id: call_H0ROaRkHlQhzGuiJmGeEBOEt
-        id: fc_0340ae0a8b1cb97e006a72162cee70819396f28c71006c694d
-        name: lookup_refund_policy
-        namespace: lookup_refund_policy
-        type: function_call
-      - call_id: call_H0ROaRkHlQhzGuiJmGeEBOEt
-        output: 'order-123: refund allowed'
-        type: function_call_output
-      instructions: |-
-        The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
-        - refunds: Refund policy tools.
-      model: gpt-5.6-sol
-      reasoning:
-        context: all_turns
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - description: Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability
-          instructions and any tools it provides available.
-        name: load_capability
-        parameters:
-          additionalProperties: false
-          description: Typed arguments for a `load_capability` tool call.
-          properties:
-            id:
-              description: The id of the capability to load.
-              type: string
-          required:
-          - id
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Get the current weather in a city.
-        name: get_weather
-        parameters:
-          additionalProperties: false
-          properties:
-            city:
-              type: string
-          required:
-          - city
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
-  response:
-    headers:
-      access-control-expose-headers:
-      - X-Request-ID
-      - CF-Ray
-      - CF-Ray
-      alt-svc:
-      - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '3160'
-      content-type:
-      - application/json
-      openai-processing-ms:
-      - '1978'
-      openai-version:
-      - '2020-10-01'
-      strict-transport-security:
-      - max-age=31536000; includeSubDomains; preload
-      transfer-encoding:
-      - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1785861679
-      created_at: 1785861677
-      error: null
-      frequency_penalty: 0.0
-      id: resp_0340ae0a8b1cb97e006a72162d63a88193bf16843986e5c181
-      incomplete_details: null
-      instructions: |-
-        The following capabilities are deferred and can be loaded using the `load_capability` tool. A capability's tools stay hidden until it is loaded -- load the capability first rather than searching for its tools:
-        - refunds: Refund policy tools.
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.6-sol
-      moderation: null
-      object: response
-      output:
-      - content:
-        - annotations: []
-          logprobs: []
-          text: |-
-            - **Paris weather:** Sunny
-            - **Order order-123:** Refund allowed
-          type: output_text
-        id: msg_0340ae0a8b1cb97e006a72162eb5ec8193b89bc6a9d8843cb7
-        phase: final_answer
-        role: assistant
-        status: completed
-        type: message
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: all_turns
-        effort: medium
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
-          input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
-          output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - description: Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability
-          instructions and any tools it provides available.
-        name: load_capability
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          description: Typed arguments for a `load_capability` tool call.
-          properties:
-            id:
-              description: The id of the capability to load.
-              type: string
-          required:
-          - id
-          type: object
-        strict: true
-        type: function
-      - description: Look up the refund policy for an order.
-        name: lookup_refund_policy
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          properties:
-            order_id:
-              type: string
-          required:
-          - order_id
-          type: object
-        strict: true
-        type: function
-      - description: null
-        parameters: null
-        type: tool_search
-      - description: Get the current weather in a city.
-        name: get_weather
-        tools:
-        - description: Get the current weather in a city.
+        - type: tool_search
+          description: null
+          parameters: null
+        - type: namespace
+          description: Get the current weather in a city.
           name: get_weather
-          output_schema: null
-          parameters:
-            additionalProperties: false
-            properties:
-              city:
-                type: string
-            required:
-            - city
-            type: object
-          strict: true
-          type: function
-        type: namespace
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 604
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 20
-        output_tokens_details:
-          reasoning_tokens: 0
-        total_tokens: 624
-      user: null
-    status:
-      code: 200
-      message: OK
-version: 1
+          tools:
+          - type: function
+            description: Get the current weather in a city.
+            name: get_weather
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                city:
+                  type: string
+              required:
+              - city
+              type: object
+            strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 1049
+          input_tokens_details:
+            cache_write_tokens: 1046
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 1046
+            cached_tokens: 0
+          output_tokens: 22
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 1071
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:52.842651+00:00

@@ -1,117 +1,184 @@
+version: 1
 interactions:
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '874'
+      - "849"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: What is the current USD to EUR exchange rate?
-        role: user
-      model: gpt-5.6-sol
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - defer_loading: true
-        description: Look up the current exchange rate between two currencies.
-        name: get_exchange_rate
-        parameters:
-          additionalProperties: false
-          properties:
-            from_currency:
-              type: string
-            to_currency:
-              type: string
-          required:
-          - from_currency
-          - to_currency
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Look up stock price by ticker symbol.
-        name: stock_lookup
-        parameters:
-          additionalProperties: false
-          properties:
-            symbol:
-              type: string
-          required:
-          - symbol
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
+    body:
+      type: json
+      content:
+        model: gpt-5.6-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: What is the current USD to EUR exchange rate?
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - type: tool_search
+        - name: get_exchange_rate
+          parameters:
+            additionalProperties: false
+            properties:
+              from_currency:
+                type: string
+              to_currency:
+                type: string
+            required:
+            - from_currency
+            - to_currency
+            type: object
+          type: function
+          description: Look up the current exchange rate between two currencies.
+          strict: true
+          defer_loading: true
+        - name: stock_lookup
+          parameters:
+            additionalProperties: false
+            properties:
+              symbol:
+                type: string
+            required:
+            - symbol
+            type: object
+          type: function
+          description: Look up stock price by ticker symbol.
+          strict: true
+          defer_loading: true
   response:
+    status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '4318'
       content-type:
       - application/json
       openai-processing-ms:
-      - '32260'
+      - "2137"
       openai-version:
-      - '2020-10-01'
+      - 2020-10-01
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       transfer-encoding:
       - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1783719075
-      created_at: 1783719043
-      error: null
-      frequency_penalty: 0.0
-      id: resp_0489b1f645a1aa85006a516483b0c8819686cd13994fc43588
-      incomplete_details: null
-      instructions: null
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.6-sol
-      moderation: null
-      object: response
-      output:
-      - content: []
-        encrypted_content: gAAAAABqUWSjO2SGkKr_M8OgVa7BaRCaprM0MKk9tolzZSIPE6WIWcdAWHGotRK5_OtquPPZylCw2sd_qb72zbN_RRCq5CNML5e8J9J8K0NN0kbEPrBALHpgf1iEXkrykPZphnX52EWvxaR7I-GCLJt2xwSAel7yqGeaXnHfxFuHnXZsDXGMERvZMp4It6zByCCjLtrpD6OCot8VwJV4gvAjDRwBCz67eFakoCoMIGBhgzvDz8YbipljBjStVRxQC4i70UneJgjnc_OorKCVEZlaSNxMM0Xp_asRYq88cIRWf4qXouFIYq4xFSh_2yl_Pjc7X443PLNtOjl_hfvgbsbxDpZ0B4xuT2fHMQ0kyy6tCmf3i875l5jAVqlkQA0soC-9S-FeKD6z83eXO1UzgJEy8wQq2kS4678ZU7A-58QwoKIu-wzQhmO5c0rtT-cyfOkdlrnk_FYgerqbt072ksLSpiC5X1BjGZBrqxtP09xh2lPHBpNPvcBryER_mLYrCjbW8dtpRtEDu2plH6gPHLt5hNLgELUhp3GnLRcTDjJ2Q1vHz9Mlo7f3bGffOKUF2GFoKx4i4BeR6TEMgZvXtnl7P_bkkMPnvMfMixQpRHn63G_bH8olBOGttQOpDKGQETvCBpmZ1j94c_1peDjCFOVxz8YAq8HecCyBl2NgSK3o3ZcO8pWDPAnfSA6tb40i8on66W3Tm_ZfzPG8XEDXfzMcVi95JIlTq0Lpe5mTECBti4IY5zZynpAigvKfWFoNKImvLzh31QUCLHuFPXzQ7PUAUCq9W2R0tzKToN19k3BPZAyEoMFq1F7C71EggxL4iVOQ2SIiw-WIQ99oXn14YjxsoyUtexThdGv6EmkYSJvj8i8GYaLXjTUuhTOvyzjw0ONmngSBkJ22Jf_zXitf_B3RvypuCCqg6liGqTsOBvmITvRJubtngzDLK3ZZZHKEHS65btnO-wVx-v8_Nx4mVbAOCEOMbYpxCA==
-        id: rs_0489b1f645a1aa85006a51649fd6648196babd4e851ffdede9
-        summary: []
-        type: reasoning
-      - arguments:
-          paths:
-          - get_exchange_rate
-        call_id: null
-        execution: server
-        id: tsc_0489b1f645a1aa85006a5164a1505c8196b4ee11daad7a1c38
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884373
+        created_at: 1797884371
+        error: null
+        frequency_penalty: 0.0
+        id: resp_06cecf982de5f29d006b2989d3110087d2811058611a614737
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.6-sol
+        moderation: null
+        object: response
+        output:
+        - content: []
+          encrypted_content: >-
+            gAAAAABrKYnTAV-LzqNfkyc48JR9Hu5AHgAxI11nlp_qXyEd14Nk2FZ6HxsDfOxkMyTgd22SLL6o2WeTJKcWqTJHVpGJm5laCnXFCqFdrR0x63pwSCLY4E5xzR1UeuxwbymJcv1kQ6eeacAIxDsZ9_1VoEK9tD4-AsUQRTHltlns9cuqufYlZbzMYWtY3VJfg8FsO_x8r34jgHAxfoVczAwvqX0S21dGBqJeKGiZf_mwL_a6emYtvvxrH-r2A3TBOrs7bXX9AMxFYmRYd4k1kSFmOGNqCvUMmChTcvk4eLjqm4OyL-moD8oEC07IJg0N7117XdGyc7a0Y5uz5QM5gyG_MQgjNFvVDYL12Hwa5W7cpJxeJDemba6EgCXXXhcTJzjc5koF0qHILy8Wbx4u5HFFGuiEn411OMZ5bwRPL1aUImUcByEC58L_gUwvyO7MPEyUW2oUsFcDokvinHNqmWVsGr8EOlPvf3EJ9E0mssyasvUQ-Wg469hfo0itlHsR0xTzq_UJQ3Yw_LJt_cLPCPL4eInvwOhVwrZ8bHdfZrNo9NSmeGUuQI0TfaZbMB-ufsjWzDF7Hz0oMSW7EnJahpaXC5rdogAmg3wtBtd962QZuDjmYB-CGaFnPLlw7sRIudizCmPmA0sMKVnaCqeM7UcNLTOF4JdoK0DU8gQL2u6TtgA-8kGcWnbhqmoFQPcVF9IU6_7IDTTSWtGzsbOAf09jdTVzV2POdq1Kyvg9_j4Z8wGKrUYOWDado8V8jWPkF0XeRrp5REpk8sYA05KCN7894kKM13XY-u-5Kxo0GaG_J_jTN75iv24YOqkdwGl6nnUyeLEPzdxiQ8rLEU92ZzM7rgaNc1b14R2Jj3nyZPEeV3VmsH5kUQLIzhbcvYylWt9dwEpE7xeq14Eepi0Ie6P3Jey226venfhexBtiVsBk-133THPz5FQyM4HLeVPisRrWM6zEk9_zjHTJ9oiw9qHqq9e3-dADSfXfkXKiKT4J5Nhue_f3Lq6xKx0d835Vd4fomRcj529Ru2unx0DBjSZ160Q-U2ScDbisXqbyq26Mgyu_oW7vhMv-VX9MolVSAHfWmVd2OoOl8GdJWXQ8r0smw02U7B6BGecOm0bYKtJXWziIQ2sIe0y2naq18NKsSB0CwRuWi5fKbfm4hsA_2S1E073oYdR51k1bZWpw3aCsCeHPBD3AlX98URqXZeBlQWTLfPlzeRaPrn7n2eowVW0nt0Ce3mQ1531owAevPkb6er3j0L0tuer52mufOnq8IQ_vo7AQMedFSN4Cnd1ikCPIaSQ8gkss6hiZu_2O1Me3Nju4q0bvBSyUNTBczpUu21c46WiV_ijvqfNmw5mf9R1Tn0vBZYgNodHwttLM9QrQSH4Of_O3yJYuVFsx7cvUHMlaAnccqIeUzHpAHotesKKzABD1AWmW3qndFWg-Dg3q3oeWaaQv_I63JV4zhWAPZBguxZ4elaz87tDhne4r8Qu7KN32df4iQZz6HCBTWkPVOY2yW8tDlnHrQUluEO0hBowJ8DOCXMFnBDlbVpBIBSijQ4KFOeFb2iCDcZlBtR6r11W085WimLo07dQQSvkGZhXfr1wS0_vwmdgJqGGrZTOzTGNpfo2lx0kL3NGB9HorokLBs1TcZUWLFBJjSZaKsx6Ch3_3CbzergxzQ0sRmb3fY1GKFHl8XsMbQHCwmC1V3lM4kn15UMk3y7tc5xO7nefP2oowAgY-eEa0LXR37s37un8bj2taPojaA9_0RcV2tB4Q0IdyJ6qCXkQOCnsBdWECcrLezDSOSI0nqf3o-3rqrBRsCbtvivtjSwPHeJgpqsZ_17E3pK5LmHF5tDJar9C85sS_GsLtQenc84nkQuZ7wxKuJbyAhVnDOa7t85rzme-LQtVtZNE5wbNL8Edhuz4RpwZBBSry3I_hRvS0ovIHOPzTgeo8GlJ1Xs6Qt4neTcGVKL1fcUvMl7_lQL85z-uUTkNkNPbtUNS_aTSJijow4w2s2kRDG2xGWgwo05vHFNoQ26eWZ9-mcMJ8g0jsyglDSbsxtREZhccJou6vAbUE5BvPaar5weegEuC19cdsqfYNbblTjFOuCMLmfJKE3hbLZoSMGSsbX0ale4F642Fld27g0-Z8PU0bss2DQX-mf_CrNBidv3uMq5p9kmD4kH5bPlSXUB-oAB2PVOs907MhGeHyYq-uSAoaIe_um34foh0QrHnoCm3ARhReHRMy06l5_xMNe8gSPvfvzlOfdQ7bsrDs5-IWlutmyBfd2DKl4RbPIYNdhRNF09yzDph6q2SiCQzraRKT0SEcR6xaBm9MI8ZNOp3p1eh1srL7oDBbMn1l3VV3bFyBY-ck-ia-gqnTXWKZ33jS40W_HxzmQ6q14HlRJLjUlhP5Sp_9NzGXBqL6nc0dw8vsNwnEGrdxLD5q3B9iG2pk64Ghu6w-rlxAKqVgoOeEvWCBU1uNbIgFfOTrrowfuCbgwgym0j31z-8_Y5uB_42gFQGu1Fdz9xjglcgjgZq60jb_7L_GDJTyYgz7TxjNer5g_qIMvWdwtz1G64rVSWdN
+          id: rs_06cecf982de5f29d006b2989d3d24887d2a3ec6f2bd1ea36e7
+          summary: []
+          type: reasoning
+        - arguments:
+            paths:
+            - get_exchange_rate
+          call_id: null
+          execution: server
+          id: tsc_06cecf982de5f29d006b2989d3e46087d2bc45c41c274390cc
+          status: completed
+          type: tool_search_call
+        - call_id: null
+          execution: server
+          id: tso_06cecf982de5f29d006b2989d41f9c87d2a5ea5933e5b13e79
+          status: completed
+          tools:
+          - defer_loading: true
+            description: Look up the current exchange rate between two currencies.
+            name: get_exchange_rate
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                from_currency:
+                  type: string
+                to_currency:
+                  type: string
+              required:
+              - from_currency
+              - to_currency
+              type: object
+            strict: true
+            type: function
+          type: tool_search_output
+        - arguments: "{\"from_currency\":\"USD\",\"to_currency\":\"EUR\"}"
+          call_id: call_d3b7f9e2ab2a4b69a2086fc0cb6855ff
+          id: fc_06cecf982de5f29d006b2989d4dffc87d299626a53c33d9cc7
+          name: get_exchange_rate
+          namespace: get_exchange_rate
+          status: completed
+          type: function_call
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
         status: completed
-        type: tool_search_call
-      - call_id: null
-        execution: server
-        id: tso_0489b1f645a1aa85006a5164a1959481969c75e36cb3545c6b
-        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
         tools:
         - defer_loading: true
           description: Look up the current exchange rate between two currencies.
@@ -130,307 +197,291 @@ interactions:
             type: object
           strict: true
           type: function
-        type: tool_search_output
-      - arguments: '{"from_currency":"USD","to_currency":"EUR"}'
-        call_id: call_lRWI31sPzLp5ep5gSbVID3v7
-        id: fc_0489b1f645a1aa85006a5164a2ecb08196b8fed4e0deebd9da
-        name: get_exchange_rate
-        namespace: get_exchange_rate
-        status: completed
-        type: function_call
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: all_turns
-        effort: medium
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
+        - defer_loading: true
+          description: Look up stock price by ticker symbol.
+          name: stock_lookup
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              symbol:
+                type: string
+            required:
+            - symbol
+            type: object
+          strict: true
+          type: function
+        - description: null
+          parameters: null
+          type: tool_search
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 613
           input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 61
           output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - defer_loading: true
-        description: Look up the current exchange rate between two currencies.
-        name: get_exchange_rate
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          properties:
-            from_currency:
-              type: string
-            to_currency:
-              type: string
-          required:
-          - from_currency
-          - to_currency
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Look up stock price by ticker symbol.
-        name: stock_lookup
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          properties:
-            symbol:
-              type: string
-          required:
-          - symbol
-          type: object
-        strict: true
-        type: function
-      - description: null
-        parameters: null
-        type: tool_search
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 613
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 61
-        output_tokens_details:
-          reasoning_tokens: 35
-        total_tokens: 674
-      user: null
-    status:
-      code: 200
-      message: OK
+            reasoning_tokens: 35
+          total_tokens: 674
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:33.247703+00:00
 - request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
     headers:
       accept:
       - application/json
       accept-encoding:
-      - gzip, deflate, br
+      - gzip, deflate, br, zstd
       connection:
       - keep-alive
       content-length:
-      - '2627'
+      - "4708"
       content-type:
       - application/json
       host:
       - api.openai.com
-    method: POST
-    parsed_body:
-      include:
-      - reasoning.encrypted_content
-      input:
-      - content: What is the current USD to EUR exchange rate?
-        role: user
-      - encrypted_content: gAAAAABqUWSjO2SGkKr_M8OgVa7BaRCaprM0MKk9tolzZSIPE6WIWcdAWHGotRK5_OtquPPZylCw2sd_qb72zbN_RRCq5CNML5e8J9J8K0NN0kbEPrBALHpgf1iEXkrykPZphnX52EWvxaR7I-GCLJt2xwSAel7yqGeaXnHfxFuHnXZsDXGMERvZMp4It6zByCCjLtrpD6OCot8VwJV4gvAjDRwBCz67eFakoCoMIGBhgzvDz8YbipljBjStVRxQC4i70UneJgjnc_OorKCVEZlaSNxMM0Xp_asRYq88cIRWf4qXouFIYq4xFSh_2yl_Pjc7X443PLNtOjl_hfvgbsbxDpZ0B4xuT2fHMQ0kyy6tCmf3i875l5jAVqlkQA0soC-9S-FeKD6z83eXO1UzgJEy8wQq2kS4678ZU7A-58QwoKIu-wzQhmO5c0rtT-cyfOkdlrnk_FYgerqbt072ksLSpiC5X1BjGZBrqxtP09xh2lPHBpNPvcBryER_mLYrCjbW8dtpRtEDu2plH6gPHLt5hNLgELUhp3GnLRcTDjJ2Q1vHz9Mlo7f3bGffOKUF2GFoKx4i4BeR6TEMgZvXtnl7P_bkkMPnvMfMixQpRHn63G_bH8olBOGttQOpDKGQETvCBpmZ1j94c_1peDjCFOVxz8YAq8HecCyBl2NgSK3o3ZcO8pWDPAnfSA6tb40i8on66W3Tm_ZfzPG8XEDXfzMcVi95JIlTq0Lpe5mTECBti4IY5zZynpAigvKfWFoNKImvLzh31QUCLHuFPXzQ7PUAUCq9W2R0tzKToN19k3BPZAyEoMFq1F7C71EggxL4iVOQ2SIiw-WIQ99oXn14YjxsoyUtexThdGv6EmkYSJvj8i8GYaLXjTUuhTOvyzjw0ONmngSBkJ22Jf_zXitf_B3RvypuCCqg6liGqTsOBvmITvRJubtngzDLK3ZZZHKEHS65btnO-wVx-v8_Nx4mVbAOCEOMbYpxCA==
-        id: rs_0489b1f645a1aa85006a51649fd6648196babd4e851ffdede9
-        summary: []
-        type: reasoning
-      - arguments:
-          queries:
-          - get_exchange_rate
-        call_id: tsc_0489b1f645a1aa85006a5164a1505c8196b4ee11daad7a1c38
-        execution: server
-        id: tsc_0489b1f645a1aa85006a5164a1505c8196b4ee11daad7a1c38
-        status: completed
-        type: tool_search_call
-      - arguments: '{"from_currency":"USD","to_currency":"EUR"}'
-        call_id: call_lRWI31sPzLp5ep5gSbVID3v7
-        id: fc_0489b1f645a1aa85006a5164a2ecb08196b8fed4e0deebd9da
-        name: get_exchange_rate
-        namespace: get_exchange_rate
-        type: function_call
-      - call_id: call_lRWI31sPzLp5ep5gSbVID3v7
-        output: 1 USD = 0.92 EUR
-        type: function_call_output
-      model: gpt-5.6-sol
-      stream: false
-      tool_choice: auto
-      tools:
-      - type: tool_search
-      - defer_loading: true
-        description: Look up the current exchange rate between two currencies.
-        name: get_exchange_rate
-        parameters:
-          additionalProperties: false
-          properties:
-            from_currency:
-              type: string
-            to_currency:
-              type: string
-          required:
-          - from_currency
-          - to_currency
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Look up stock price by ticker symbol.
-        name: stock_lookup
-        parameters:
-          additionalProperties: false
-          properties:
-            symbol:
-              type: string
-          required:
-          - symbol
-          type: object
-        strict: true
-        type: function
-    uri: https://api.openai.com/v1/responses
+    body:
+      type: json
+      content:
+        model: gpt-5.6-sol
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: What is the current USD to EUR exchange rate?
+        - summary: []
+          encrypted_content: >-
+            gAAAAABrKYnTAV-LzqNfkyc48JR9Hu5AHgAxI11nlp_qXyEd14Nk2FZ6HxsDfOxkMyTgd22SLL6o2WeTJKcWqTJHVpGJm5laCnXFCqFdrR0x63pwSCLY4E5xzR1UeuxwbymJcv1kQ6eeacAIxDsZ9_1VoEK9tD4-AsUQRTHltlns9cuqufYlZbzMYWtY3VJfg8FsO_x8r34jgHAxfoVczAwvqX0S21dGBqJeKGiZf_mwL_a6emYtvvxrH-r2A3TBOrs7bXX9AMxFYmRYd4k1kSFmOGNqCvUMmChTcvk4eLjqm4OyL-moD8oEC07IJg0N7117XdGyc7a0Y5uz5QM5gyG_MQgjNFvVDYL12Hwa5W7cpJxeJDemba6EgCXXXhcTJzjc5koF0qHILy8Wbx4u5HFFGuiEn411OMZ5bwRPL1aUImUcByEC58L_gUwvyO7MPEyUW2oUsFcDokvinHNqmWVsGr8EOlPvf3EJ9E0mssyasvUQ-Wg469hfo0itlHsR0xTzq_UJQ3Yw_LJt_cLPCPL4eInvwOhVwrZ8bHdfZrNo9NSmeGUuQI0TfaZbMB-ufsjWzDF7Hz0oMSW7EnJahpaXC5rdogAmg3wtBtd962QZuDjmYB-CGaFnPLlw7sRIudizCmPmA0sMKVnaCqeM7UcNLTOF4JdoK0DU8gQL2u6TtgA-8kGcWnbhqmoFQPcVF9IU6_7IDTTSWtGzsbOAf09jdTVzV2POdq1Kyvg9_j4Z8wGKrUYOWDado8V8jWPkF0XeRrp5REpk8sYA05KCN7894kKM13XY-u-5Kxo0GaG_J_jTN75iv24YOqkdwGl6nnUyeLEPzdxiQ8rLEU92ZzM7rgaNc1b14R2Jj3nyZPEeV3VmsH5kUQLIzhbcvYylWt9dwEpE7xeq14Eepi0Ie6P3Jey226venfhexBtiVsBk-133THPz5FQyM4HLeVPisRrWM6zEk9_zjHTJ9oiw9qHqq9e3-dADSfXfkXKiKT4J5Nhue_f3Lq6xKx0d835Vd4fomRcj529Ru2unx0DBjSZ160Q-U2ScDbisXqbyq26Mgyu_oW7vhMv-VX9MolVSAHfWmVd2OoOl8GdJWXQ8r0smw02U7B6BGecOm0bYKtJXWziIQ2sIe0y2naq18NKsSB0CwRuWi5fKbfm4hsA_2S1E073oYdR51k1bZWpw3aCsCeHPBD3AlX98URqXZeBlQWTLfPlzeRaPrn7n2eowVW0nt0Ce3mQ1531owAevPkb6er3j0L0tuer52mufOnq8IQ_vo7AQMedFSN4Cnd1ikCPIaSQ8gkss6hiZu_2O1Me3Nju4q0bvBSyUNTBczpUu21c46WiV_ijvqfNmw5mf9R1Tn0vBZYgNodHwttLM9QrQSH4Of_O3yJYuVFsx7cvUHMlaAnccqIeUzHpAHotesKKzABD1AWmW3qndFWg-Dg3q3oeWaaQv_I63JV4zhWAPZBguxZ4elaz87tDhne4r8Qu7KN32df4iQZz6HCBTWkPVOY2yW8tDlnHrQUluEO0hBowJ8DOCXMFnBDlbVpBIBSijQ4KFOeFb2iCDcZlBtR6r11W085WimLo07dQQSvkGZhXfr1wS0_vwmdgJqGGrZTOzTGNpfo2lx0kL3NGB9HorokLBs1TcZUWLFBJjSZaKsx6Ch3_3CbzergxzQ0sRmb3fY1GKFHl8XsMbQHCwmC1V3lM4kn15UMk3y7tc5xO7nefP2oowAgY-eEa0LXR37s37un8bj2taPojaA9_0RcV2tB4Q0IdyJ6qCXkQOCnsBdWECcrLezDSOSI0nqf3o-3rqrBRsCbtvivtjSwPHeJgpqsZ_17E3pK5LmHF5tDJar9C85sS_GsLtQenc84nkQuZ7wxKuJbyAhVnDOa7t85rzme-LQtVtZNE5wbNL8Edhuz4RpwZBBSry3I_hRvS0ovIHOPzTgeo8GlJ1Xs6Qt4neTcGVKL1fcUvMl7_lQL85z-uUTkNkNPbtUNS_aTSJijow4w2s2kRDG2xGWgwo05vHFNoQ26eWZ9-mcMJ8g0jsyglDSbsxtREZhccJou6vAbUE5BvPaar5weegEuC19cdsqfYNbblTjFOuCMLmfJKE3hbLZoSMGSsbX0ale4F642Fld27g0-Z8PU0bss2DQX-mf_CrNBidv3uMq5p9kmD4kH5bPlSXUB-oAB2PVOs907MhGeHyYq-uSAoaIe_um34foh0QrHnoCm3ARhReHRMy06l5_xMNe8gSPvfvzlOfdQ7bsrDs5-IWlutmyBfd2DKl4RbPIYNdhRNF09yzDph6q2SiCQzraRKT0SEcR6xaBm9MI8ZNOp3p1eh1srL7oDBbMn1l3VV3bFyBY-ck-ia-gqnTXWKZ33jS40W_HxzmQ6q14HlRJLjUlhP5Sp_9NzGXBqL6nc0dw8vsNwnEGrdxLD5q3B9iG2pk64Ghu6w-rlxAKqVgoOeEvWCBU1uNbIgFfOTrrowfuCbgwgym0j31z-8_Y5uB_42gFQGu1Fdz9xjglcgjgZq60jb_7L_GDJTyYgz7TxjNer5g_qIMvWdwtz1G64rVSWdN
+          type: reasoning
+          id: rs_06cecf982de5f29d006b2989d3d24887d2a3ec6f2bd1ea36e7
+        - call_id: null
+          arguments:
+            paths:
+            - get_exchange_rate
+          type: tool_search_call
+          execution: server
+          status: completed
+          id: tsc_06cecf982de5f29d006b2989d3e46087d2bc45c41c274390cc
+        - type: tool_search_output
+          execution: server
+          tools:
+          - name: get_exchange_rate
+            parameters:
+              additionalProperties: false
+              properties:
+                from_currency:
+                  type: string
+                to_currency:
+                  type: string
+              required:
+              - from_currency
+              - to_currency
+              type: object
+            type: function
+            description: Look up the current exchange rate between two currencies.
+            strict: true
+            defer_loading: true
+          call_id: null
+          status: completed
+          id: tso_06cecf982de5f29d006b2989d41f9c87d2a5ea5933e5b13e79
+        - name: get_exchange_rate
+          arguments: "{\"from_currency\":\"USD\",\"to_currency\":\"EUR\"}"
+          call_id: call_d3b7f9e2ab2a4b69a2086fc0cb6855ff
+          type: function_call
+          id: fc_06cecf982de5f29d006b2989d4dffc87d299626a53c33d9cc7
+          namespace: get_exchange_rate
+        - type: function_call_output
+          call_id: call_d3b7f9e2ab2a4b69a2086fc0cb6855ff
+          output: 1 USD = 0.92 EUR
+        prompt_cache_options:
+          comparison_response_id: resp_06cecf982de5f29d006b2989d3110087d2811058611a614737
+        reasoning:
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - type: tool_search
+        - name: get_exchange_rate
+          parameters:
+            additionalProperties: false
+            properties:
+              from_currency:
+                type: string
+              to_currency:
+                type: string
+            required:
+            - from_currency
+            - to_currency
+            type: object
+          type: function
+          description: Look up the current exchange rate between two currencies.
+          strict: true
+          defer_loading: true
+        - name: stock_lookup
+          parameters:
+            additionalProperties: false
+            properties:
+              symbol:
+                type: string
+            required:
+            - symbol
+            type: object
+          type: function
+          description: Look up stock price by ticker symbol.
+          strict: true
+          defer_loading: true
   response:
+    status: 200
     headers:
       access-control-expose-headers:
-      - X-Request-ID
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
       - CF-Ray
       - CF-Ray
       alt-svc:
       - h3=":443"; ma=86400
-      connection:
-      - keep-alive
-      content-length:
-      - '2419'
       content-type:
       - application/json
       openai-processing-ms:
-      - '1466'
+      - "1288"
       openai-version:
-      - '2020-10-01'
+      - 2020-10-01
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       transfer-encoding:
       - chunked
-    parsed_body:
-      background: false
-      billing:
-        payer: developer
-      completed_at: 1783719077
-      created_at: 1783719076
-      error: null
-      frequency_penalty: 0.0
-      id: resp_0489b1f645a1aa85006a5164a40f8c8196afade8180284154d
-      incomplete_details: null
-      instructions: null
-      max_output_tokens: null
-      max_tool_calls: null
-      metadata: {}
-      model: gpt-5.6-sol
-      moderation: null
-      object: response
-      output:
-      - content:
-        - annotations: []
-          logprobs: []
-          text: The current exchange rate is **1 USD = 0.92 EUR**.
-          type: output_text
-        id: msg_0489b1f645a1aa85006a5164a4e9a881969f36f90dbba9f20c
-        phase: final_answer
-        role: assistant
+    body:
+      type: json
+      content:
+        id: resp_06cecf982de5f29d006b2989d55c4087d2801d83a2b3569250
+        object: response
+        created_at: 1797884373
         status: completed
-        type: message
-      parallel_tool_calls: true
-      presence_penalty: 0.0
-      previous_response_id: null
-      prompt_cache_key: null
-      prompt_cache_retention: 24h
-      reasoning:
-        context: all_turns
-        effort: medium
-        mode: standard
-        summary: null
-      safety_identifier: null
-      service_tier: default
-      status: completed
-      store: true
-      temperature: 1.0
-      text:
-        format:
-          type: text
-        verbosity: medium
-      tool_choice: auto
-      tool_usage:
-        image_gen:
-          input_tokens: 0
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1797884374
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.6-sol
+        moderation: null
+        output:
+        - id: msg_06cecf982de5f29d006b2989d62d6087d2ae625bcaeff9c949
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: The current exchange rate is **1 USD = 0.92 EUR**.
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_06cecf982de5f29d006b2989d3110087d2811058611a614737
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: medium
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          defer_loading: true
+          description: Look up stock price by ticker symbol.
+          name: stock_lookup
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              symbol:
+                type: string
+            required:
+            - symbol
+            type: object
+          strict: true
+        - type: tool_search
+          description: null
+          parameters: null
+        - type: namespace
+          description: Look up the current exchange rate between two currencies.
+          name: get_exchange_rate
+          tools:
+          - type: function
+            description: Look up the current exchange rate between two currencies.
+            name: get_exchange_rate
+            output_schema: null
+            parameters:
+              additionalProperties: false
+              properties:
+                from_currency:
+                  type: string
+                to_currency:
+                  type: string
+              required:
+              - from_currency
+              - to_currency
+              type: object
+            strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 654
           input_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          output_tokens: 0
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 20
           output_tokens_details:
-            image_tokens: 0
-            text_tokens: 0
-          total_tokens: 0
-        web_search:
-          num_requests: 0
-      tools:
-      - defer_loading: true
-        description: Look up the current exchange rate between two currencies.
-        name: get_exchange_rate
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          properties:
-            from_currency:
-              type: string
-            to_currency:
-              type: string
-          required:
-          - from_currency
-          - to_currency
-          type: object
-        strict: true
-        type: function
-      - defer_loading: true
-        description: Look up stock price by ticker symbol.
-        name: stock_lookup
-        output_schema: null
-        parameters:
-          additionalProperties: false
-          properties:
-            symbol:
-              type: string
-          required:
-          - symbol
-          type: object
-        strict: true
-        type: function
-      - description: null
-        parameters: null
-        type: tool_search
-      top_logprobs: 0
-      top_p: 0.98
-      truncation: disabled
-      usage:
-        input_tokens: 510
-        input_tokens_details:
-          cache_write_tokens: 0
-          cached_tokens: 0
-        output_tokens: 20
-        output_tokens_details:
-          reasoning_tokens: 0
-        total_tokens: 530
-      user: null
-    status:
-      code: 200
-      message: OK
-version: 1
+            reasoning_tokens: 0
+          total_tokens: 674
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-21T20:19:34.688547+00:00

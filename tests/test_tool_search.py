@@ -91,7 +91,7 @@ from pydantic_ai.toolsets._tool_search import (
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from .cassette_utils import request_json
+from .cassette_utils import recorded_request_body, request_json
 from .conftest import RequestCapture, iter_message_parts, message, message_part, try_import
 from .function_model_prefix import TOOLS_CHANGE_MID_RUN
 from .models.conftest import content_blocks
@@ -4395,7 +4395,7 @@ async def test_openai_replays_hosted_tool_search_call_and_output(
 
     expected_call: dict[str, Any] = {
         'call_id': None,
-        'arguments': {'queries': ['get_exchange_rate']},
+        'arguments': {'paths': ['get_exchange_rate']},
         'type': 'tool_search_call',
         'execution': 'server',
         'status': call_status,
@@ -4478,7 +4478,7 @@ async def test_openai_replays_legacy_tool_search_history_call_only(
 
     expected_call: dict[str, Any] = {
         'call_id': 'ts_old',
-        'arguments': {'queries': ['get_exchange_rate']},
+        'arguments': {'paths': ['get_exchange_rate']},
         'type': 'tool_search_call',
         'execution': 'server',
         'status': 'completed',
@@ -4486,6 +4486,35 @@ async def test_openai_replays_legacy_tool_search_history_call_only(
     if send_item_ids:
         expected_call['id'] = 'ts_old'
     assert openai_messages == [expected_call]
+
+
+async def test_openai_replays_hosted_tool_search_paths_after_round_trip() -> None:
+    """A hosted search mapped in from a response replays under `paths` after a JSON round trip.
+
+    Stored history keeps the canonical `queries`; only the server-executed replay
+    renames it back to the shape OpenAI originally sent. This pins the request
+    payload because cassette matching does not compare request bodies.
+    """
+    model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(())))
+    calls, outputs = _openai_hosted_tool_search_items()
+    response = model._process_response(  # pyright: ignore[reportPrivateUsage]
+        response_message([calls[0], outputs[0]]), OpenAIResponsesModelSettings(), ModelRequestParameters()
+    )
+    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([response]))
+    [stored_call] = [part for part in history[0].parts if isinstance(part, NativeToolSearchCallPart)]
+    assert stored_call.args_as_dict() == {'queries': ['get_exchange_rate']}
+
+    _, openai_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        history,
+        OpenAIResponsesModelSettings(),
+        _openai_hosted_tool_search_parameters(),
+    )
+
+    [replayed_call] = [
+        item for item in openai_messages if isinstance(item, dict) and item.get('type') == 'tool_search_call'
+    ]
+    assert replayed_call.get('execution') == 'server'
+    assert replayed_call.get('arguments') == {'paths': ['get_exchange_rate']}
 
 
 async def test_openai_replay_falls_back_from_invalid_provider_call_id() -> None:
@@ -4690,13 +4719,14 @@ async def test_openai_hosted_tool_search_stateless_continuation_without_item_ids
     interactions = cast(list[dict[str, Any]], cassette['interactions'])
     replayed = [
         item
-        for item in interactions[1]['request']['parsed_body']['input']
+        for item in recorded_request_body(interactions[1]['request'])['input']
         if item.get('type') in ('tool_search_call', 'tool_search_output')
     ]
     assert [(item['type'], 'id' in item, item.get('call_id')) for item in replayed] == [
         ('tool_search_call', False, None),
         ('tool_search_output', False, None),
     ]
+    assert replayed[0]['arguments'] == {'paths': ['get_exchange_rate']}
 
 
 @pytest.mark.vcr
@@ -5352,7 +5382,7 @@ async def test_openai_native_tool_search_streaming(allow_model_requests: None, o
     assert builtin_call_parts[0].tool_call_id == builtin_return_parts[0].tool_call_id
     assert builtin_return_parts[0].content == {'discovered_tools': [{'name': 'get_exchange_rate'}]}
     assert builtin_return_parts[0].provider_details == {
-        'id': 'tso_060f468708eb0ff90069f3e2f20c84819385b1d75b9c1ffc7d',
+        'id': 'tso_047a96fe26d96a57006b2989d7cf7c87d29e6ae7f3c8426554',
         'call_id': None,
         'execution': 'server',
         'status': 'completed',
@@ -7997,6 +8027,8 @@ async def test_openai_promotes_local_search_history_with_default_native_strategy
     )
     assert len(tool_search_outputs) == 1
     assert tool_search_calls[0].get('execution') == 'client'
+    # Client-executed searches follow the registered schema, so they keep `queries`.
+    assert tool_search_calls[0].get('arguments') == {'queries': ['weather']}
     assert tool_search_outputs[0].get('execution') == 'client'
 
     # Output carries the discovered tool's full schema for OpenAI to "rediscover".
