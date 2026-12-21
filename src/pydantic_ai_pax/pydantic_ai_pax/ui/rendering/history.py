@@ -94,17 +94,23 @@ async def render_history(
 
 
 def background_handoffs(messages: Sequence[ModelMessage]) -> set[int]:
-    """The `id()`s of the tool returns a later background result answers: the receipts of calls moved to the background."""
-    latest: dict[str, ToolReturnPart] = {}
+    """The `id()`s of the tool returns a later background result answers: the receipts of calls moved to the background.
+
+    A result answers the earliest unanswered successful return of the same tool and call id, so a call that reuses the
+    id before the result arrives keeps its own row.
+    """
+    unanswered: dict[tuple[str, str], list[ToolReturnPart]] = {}
     handoffs: set[int] = set()
     for message in messages:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
-            if isinstance(part, ToolReturnPart):
-                latest[part.tool_call_id] = part
-            elif isinstance(part, BackgroundToolResultPart) and (receipt := latest.pop(part.tool_call_id, None)):
-                handoffs.add(id(receipt))
+            if isinstance(part, ToolReturnPart) and part.outcome == 'success':
+                unanswered.setdefault((part.tool_call_id, part.tool_name), []).append(part)
+            elif isinstance(part, BackgroundToolResultPart) and (
+                receipts := unanswered.get((part.tool_call_id, part.tool_name))
+            ):
+                handoffs.add(id(receipts.pop(0)))
     return handoffs
 
 

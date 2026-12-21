@@ -535,6 +535,10 @@ async def test_resumed_history_replays_background_handoff_and_completion(
         ModelRequest(parts=[UserPromptPart('run tests')], run_id='a'),
         ModelResponse(parts=[ToolCallPart('shell', {'command': 'make test'}, tool_call_id='c1')], run_id='a'),
         ModelRequest(parts=[ToolReturnPart('shell', 'running in background', tool_call_id='c1')], run_id='a'),
+        ModelResponse(parts=[ToolCallPart('read_file', {'path': 'gone.py'}, tool_call_id='c1')], run_id='a'),
+        ModelRequest(
+            parts=[ToolReturnPart('read_file', 'no such file', tool_call_id='c1', outcome='failed')], run_id='a'
+        ),
         ModelResponse(parts=[TextPart('continuing')], run_id='a'),
         ModelRequest(
             parts=[BackgroundToolResultPart(tool_name='shell', tool_call_id='c1', content='passed', source=source)],
@@ -550,4 +554,5 @@ async def test_resumed_history_replays_background_handoff_and_completion(
         surface.toggle_details()
     joined = '\n'.join(_plain_rows(surface))
     assert joined.count('moved to background · /tasks to inspect') == 1
-    assert 'finished in background' in joined
+    assert joined.count('finished in background') == 1
+    assert 'no such file' in joined
