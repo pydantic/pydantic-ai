@@ -15,7 +15,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from contextvars import ContextVar, Token
 from copy import copy
 from dataclasses import field, replace
@@ -32,7 +38,7 @@ from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 from . import _utils, messages as _messages
 from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
-from ._capability_code import capability_code, operator_scope
+from ._capability_code import capability_code, operator_scope, running_capability
 from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
@@ -1493,7 +1499,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
         See `capability_ceiling`; the capability is named by its run id.
         """
         capability = self._own_capability()
-        if capability is None:
+        # The authority first: it's `'operator'` for most capabilities, which then need no run id.
+        if capability is None or capability._effective_authority == 'operator':  # pyright: ignore[reportPrivateUsage]
             return None
         # Read via `__dict__`, as `_own_capability` is: a durable unit's context, such as a `TemporalRunContext` in an
         # activity, doesn't carry the registry and raises on regular attribute access.
@@ -2430,15 +2437,18 @@ def capability_ceiling(
     return capability_id or type(capability).__name__, ceiling
 
 
-@contextmanager
-def running_capability_code(ctx: RunContext[Any], hook: _CapabilityHook | None = None) -> Generator[None]:
+def running_capability_code(ctx: RunContext[Any], hook: _CapabilityHook | None = None) -> AbstractContextManager[None]:
     """Run what's inside as the code of the capability `ctx` is attributed to: its hook `hook`, or other code it runs.
 
     Below `'operator'`, a `SystemPromptPart` built inside, or in a task started inside, carries the capability's id and
-    authority as its `source` (see `_capability_code`). Anywhere else, what's inside runs as the operator's code.
+    authority as its `source` (see `_capability_code`). Anywhere else, what's inside runs as the operator's code. When
+    the operator's code is already running, as it is in a run whose capabilities are all at `'operator'`, there's
+    nothing to switch, so nothing is entered.
     """
-    with capability_code(ctx._held_ceiling(hook)):  # pyright: ignore[reportPrivateUsage]
-        yield
+    held = ctx._held_ceiling(hook)  # pyright: ignore[reportPrivateUsage]
+    if held is None and running_capability() is None:
+        return nullcontext()
+    return capability_code(held)
 
 
 def in_operator_scope(handler: Callable[_HandlerP, Awaitable[_HandlerT]]) -> Callable[_HandlerP, Awaitable[_HandlerT]]:
