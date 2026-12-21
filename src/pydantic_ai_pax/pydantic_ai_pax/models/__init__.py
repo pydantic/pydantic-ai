@@ -6,6 +6,7 @@ PAX_PROVIDERS = frozenset(
     {
         'anthropic-compatible',
         'chain',
+        'claude-agent',
         'deepinfra',
         'github-copilot',
         'openai-codex',
@@ -28,13 +29,13 @@ DEPRECATED_CONNECTIONS = {'vllm': 'openai-compatible'}
 CONNECTIONS = ('openrouter', *COMPATIBLE, *DEPRECATED_CONNECTIONS)
 """Providers whose account is a saved connection; the default one is what `/model add` connects."""
 
-LOGINS = ('openai-codex', 'github-copilot')
+LOGINS = ('openai-codex', 'github-copilot', 'claude-agent')
 """`/login NAME` sign-ins Pax ships, named after the model prefix each one unlocks."""
 
 COPILOT_ENV_TOKENS = ('GITHUB_COPILOT_API_KEY', 'GITHUB_COPILOT_API_TOKEN', 'COPILOT_GITHUB_TOKEN')
 """Environment variables accepted for GitHub Copilot's default profile when no login is saved."""
 
-LOGIN_ALIASES = {'codex': 'openai-codex', 'copilot': 'github-copilot'}
+LOGIN_ALIASES = {'codex': 'openai-codex', 'copilot': 'github-copilot', 'claude-code': 'claude-agent'}
 """Earlier sign-in names `/login` still accepts."""
 
 

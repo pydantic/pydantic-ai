@@ -162,10 +162,15 @@ def login_target(item: Account, plugins: Mapping[str, PluginLogin]) -> str:
     return item.login
 
 
-def remember(store: SettingsStore, *, login: str, profile: str | None, plugin: PluginLogin | None = None) -> None:
-    """Record a sign-in that succeeded, under the model prefix it unlocks."""
+def remember(
+    store: SettingsStore, *, login: str, profile: str | None, plugin: PluginLogin | None = None, external: bool = False
+) -> None:
+    """Record a sign-in that succeeded, under the model prefix it unlocks.
+
+    `external` records a sign-in Pax keeps no credentials for, such as Claude Code's, as a plugin's is.
+    """
     if plugin is None:
-        store.add_account(StoredAccount(provider=login, profile=profile))
+        store.add_account(StoredAccount(provider=login, profile=profile, plugin_login=login if external else None))
         return
     store.add_account(
         StoredAccount(provider=plugin_provider(plugin.name, plugin), profile=profile, plugin_login=plugin.name)
@@ -180,6 +185,13 @@ def sign_out(store: SettingsStore, item: Account) -> str:
     if not any((row.provider, row.profile) == (item.provider, item.profile) for row in store.accounts()):
         return f'{item.login} is only listed in accounts.list; there is nothing to sign out of.'
     store.remove_account(provider=item.provider, profile=item.profile)
+    if item.provider == 'claude-agent':
+        from pydantic_ai_pax.models import claude_code
+
+        try:
+            return claude_code.logout(item.profile)
+        except UserError as exc:
+            return f'Removed {item.login} from the list. {exc}'
     if item.plugin_login is not None:
         return f'Removed {item.login} from the list. Its plugin keeps the sign-in; use its own logout to end it.'
     name = account(item.provider, item.profile)

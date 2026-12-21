@@ -377,7 +377,7 @@ def claude_defaults(*, model: str) -> dict[str, JsonValue]:
     Generic `thinking`, which core sends as adaptive thinking on these models, so a capability's own
     thinking or effort still applies and Anthropic's default effort is used otherwise.
     """
-    if provider_of(model) not in ('anthropic', 'gateway/anthropic', 'claude-code'):
+    if provider_of(model) not in ('anthropic', 'gateway/anthropic', 'claude-agent', 'claude-code'):
         return {}
     claude = anthropic_model_profile(_model_name(model)) or {}
     return {'thinking': True} if claude.get('anthropic_supports_adaptive_thinking', False) else {}

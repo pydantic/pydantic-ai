@@ -33,9 +33,21 @@ CODEX_MODELS = tuple(
         'gpt-5.6-sol',
     )
 )
-"""Subscription models offered in the catalog and setting completions."""
+CLAUDE_AGENT_MODELS = tuple(
+    f'claude-agent:{model}'
+    for model in (
+        'claude-fable-5-2',
+        'claude-haiku-4-5',
+        'claude-haiku-5-5',
+        'claude-opus-4-8',
+        'claude-opus-5-5',
+        'claude-sonnet-4-6',
+        'claude-sonnet-5-5',
+    )
+)
+"""Claude models Claude Code can run, offered in the catalog and setting completions."""
 
-EXTRA_PROVIDERS = frozenset({'github-copilot', 'openai-codex', *hosted.ENDPOINTS})
+EXTRA_PROVIDERS = frozenset({'claude-agent', 'github-copilot', 'openai-codex', *hosted.ENDPOINTS})
 """Provider prefixes Pax or core can run that core does not list in `known_model_names()`."""
 
 _SLIM_EXTRA = re.compile(r'pydantic-ai-slim\[([\w-]+)\]')
@@ -64,6 +76,19 @@ def check_installed(name: str) -> None:
     Core imports provider SDKs lazily, so without this a missing extra only surfaces on the next turn.
     """
     provider = provider_of(name)
+    if provider == 'claude-agent':
+        try:
+            import claude_agent_sdk  # noqa: F401
+
+            import pydantic_ai.providers.claude_agent  # noqa: F401
+        except ImportError as exc:
+            where = f'the Python Pax runs on ({sys.executable})'
+            raise ValueError(
+                f'Cannot use {name}: the Claude Agent SDK is not installed in {where}. '
+                'Run /login claude-agent to install it there, '
+                'or `pip install "pydantic-ai-slim[claude-agent]"`.'
+            ) from exc
+        return
     try:
         infer_provider_class('openai-chat' if provider in hosted.ENDPOINTS else provider)
         if provider == 'cloudflare':
@@ -137,6 +162,7 @@ def catalog(*, include: Iterable[str] = (), discovered: Iterable[CatalogModel] =
     for name in (
         *known_model_names(),
         *CODEX_MODELS,
+        *CLAUDE_AGENT_MODELS,
         *hosted.MODELS,
         *include,
     ):

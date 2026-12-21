@@ -121,7 +121,7 @@ _ACP_PERMISSION_RULES: tuple[PermissionRule[None], ...] = (
 
 def _terminal_auth_description(name: str) -> str:
     return (
-        f'Runs {name} --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+        f'Runs {name} --login to sign in to openai-codex, github-copilot, or claude-agent, then exits. For an API key '
         f'used as PROVIDER@PROFILE:MODEL, run {name} --login PROVIDER@PROFILE in a terminal.'
     )
 

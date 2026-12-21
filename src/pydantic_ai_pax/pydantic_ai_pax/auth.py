@@ -30,7 +30,14 @@ from pydantic_ai_pax.config.credential_store import (
     storage_summary,
 )
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import LOGIN_ALIASES, SignInCancelled, codex as codex_models, github_copilot, login_names
+from pydantic_ai_pax.models import (
+    LOGIN_ALIASES,
+    SignInCancelled,
+    claude_code,
+    codex as codex_models,
+    github_copilot,
+    login_names,
+)
 from pydantic_ai_pax.models.accounts import remember
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model, split_profile, with_profile
 from pydantic_ai_pax.plugins import PluginLogin
@@ -73,6 +80,7 @@ async def login_command(
     A plugin sign-in that succeeds saves its `models` to `store`. So does a GitHub Copilot sign-in, with every
     model the account serves, and `select_default` decides whether its preferred one becomes current.
     A Codex sign-in saves every model its catalog lists, or `CODEX_MODELS` when the catalog cannot be read.
+    A Claude Code sign-in signs in through the `claude` executable and saves `CLAUDE_AGENT_MODELS`.
     `dialogs` asks wherever a menu was opened, such as the web UI: subscriptions wait on their waiting
     screen and API keys come from `/keys`;
     connections and plugin sign-ins, which ask in the terminal, raise `ValueError` saying so.
@@ -95,13 +103,14 @@ async def login_command(
         profile = None
     plugin = plugins.get(name)
     message = await _sign_in(name, profile=profile, codex=codex, plugins=plugins, store=store, dialogs=dialogs)
-    # A plugin keeps its own tokens; skip recording or adding models after a cancelled sign-in.
+    # A plugin and Claude Code keep their own tokens; skip recording or adding models after a cancelled sign-in.
+    external = plugin is not None or name == claude_code.ACCOUNT
     if (
         store is not None
         and not isinstance(message, SignInCancelled)
-        and (plugin is not None or has_credentials(account=account(name, profile)))
+        and (external or has_credentials(account=account(name, profile)))
     ):
-        remember(store, login=name, profile=profile, plugin=plugin)
+        remember(store, login=name, profile=profile, plugin=plugin, external=external and plugin is None)
         message += await _add_subscription_models(
             name, store=store, codex=codex, profile=profile, select_default=select_default
         )
@@ -121,6 +130,8 @@ async def _add_subscription_models(
         return ' ' + await _add_copilot_models(store, profile=profile, select_default=select_default)
     if name == CODEX:
         return ' ' + await _add_codex_models(store, codex=codex, profile=profile)
+    if name == claude_code.ACCOUNT:
+        return ' ' + _add_claude_code_models(store, profile=profile, select_default=select_default)
     return ''
 
 
@@ -138,6 +149,20 @@ async def _add_codex_models(store: SettingsStore, *, codex: 'CodexAuth', profile
         added = f'{exc} Added the {len(models)} built-in Codex models.'
     for model in models:
         store.add_model(name=model)
+    return added
+
+
+def _add_claude_code_models(store: SettingsStore, *, profile: str | None, select_default: Callable[[str], bool]) -> str:
+    """Save the Claude models Claude Code runs and offer the newest Fable or Opus one to `select_default`."""
+    from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS
+
+    models = [with_profile(model, profile) for model in CLAUDE_AGENT_MODELS]
+    for model in models:
+        store.add_model(name=model)
+    added = f'Added {len(models)} Claude Code models.'
+    preferred = claude_code.default_model(models)
+    if select_default(preferred):
+        return f'{added} Selected {preferred}.'
     return added
 
 
@@ -172,6 +197,8 @@ async def _sign_in(
         return await codex.login(
             [] if profile is None else [account(name, profile)], dialogs=dialogs or remote_dialogs()
         )
+    if name == claude_code.ACCOUNT:
+        return await claude_code.login(console=codex.console, account=account(name, profile), dialogs=dialogs)
     if name == github_copilot.ACCOUNT:
         return await github_copilot.login(console=codex.console, account=account(name, profile), dialogs=dialogs)
     if (login := plugins.get(name)) is not None:

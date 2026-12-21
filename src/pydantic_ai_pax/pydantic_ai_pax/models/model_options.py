@@ -47,7 +47,7 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
     return options
 
 
-_ANTHROPIC_PROVIDERS = ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-code')
+_ANTHROPIC_PROVIDERS = ('anthropic', 'anthropic-compatible', 'gateway/anthropic', 'claude-agent', 'claude-code')
 
 
 def _provider_and_name(model: str) -> tuple[str, str]:

@@ -29,7 +29,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/model chains` | Open the `/model` picker on its fallback chains (alias `/chain`) |
 | `/effort [VALUE\|reset]` | View or set the active model's reasoning effort |
 | `/fast [on\|off\|ultrafast]` | Codex speed (ultrafast by default where offered), shown only for `openai-codex:` models |
-| `/login [NAME[@PROFILE]]` | Sign in: `openai-codex`, `github-copilot`, or one a plugin adds; `@PROFILE` adds another account |
+| `/login [NAME[@PROFILE]]` | Sign in: `openai-codex`, `github-copilot`, `claude-agent`, or one a plugin adds; `@PROFILE` adds another account |
 | `/accounts` | Add, rename, reorder, and sign out of accounts |
 | `/keys` | Manage saved API keys |
 | `/input [test\|reset]` | Keyboard setup, safe key testing, send/steer/newline/question/queue bindings and question routing |
@@ -483,8 +483,9 @@ Python or set `PYTHONWARNINGS=default` to record them in `pax.log` during
 interactive sessions (or print them to stderr in `-p`). Log messages from Logfire and
 OpenTelemetry, such as export retries and timeouts, never print to the terminal
 either; logging handlers that a plugin configures still receive them.
-`/login` offers both Codex and GitHub Copilot without loading their integrations for
-completion. Copilot requests use your saved login through the lazy provider resolver.
+`/login` offers Codex, GitHub Copilot, and Claude Code without loading their
+integrations for completion. Copilot requests use your saved login through the lazy
+provider resolver.
 
 Once plugins have loaded, the terminal prints one line for each loaded plugin Pax
 doesn't ship, naming the tools it gives the model, such as
@@ -1512,6 +1513,24 @@ It does not read `GH_TOKEN`, `GITHUB_TOKEN`, or another application's token file
 Core owns inference and its telemetry; Pax adds no login-specific spans.
 `/login` without a name asks which sign-in to run.
 
+### Claude Code subscriptions
+
+In Pax, run `/login claude-agent` (the earlier `claude-code` still works). It
+runs the Claude Code executable's own `claude auth login` — the one bundled with
+the `claude-agent` extra, else the `claude` installed for you — shows the link
+it prints, and takes the code Claude Code asks for when the browser cannot reach
+this machine. Pax never reads, stores, or forwards Claude credentials, and
+neither does core: `claude-agent:` models run through Pydantic AI's Claude Agent
+provider, which starts that same signed-in Claude Code through the Claude Agent
+SDK.
+
+Login adds Claude's models to `/model` (`claude-agent@PROFILE:MODEL` for a
+profile). Each profile signs in to its own Claude Code configuration directory,
+under Pax's `claude-agent/PROFILE` folder, passed to Claude Code as
+`CLAUDE_CONFIG_DIR`. `/login claude-agent` installs the Claude Agent SDK, with its
+bundled Claude Code (about 170 MB), into the Python Pax runs on when it is
+missing: Pax does not ship it. `claude-agent:` models need that SDK too.
+
 #### Several accounts and fallback chains
 
 `/accounts` lists every account you are signed in to, grouped by provider.
@@ -1552,7 +1571,7 @@ in to another account adds it to the rotation, with nothing else to change. If
 every account fails, Pax lists why each one did. An account a plugin signs in to
 that needs signing in again is left out until you do, so it doesn't stop the others.
 
-A model that names no account, such as `claude-code:claude-opus-5-5`, runs on the
+A model that names no account, such as `claude-agent:claude-opus-5-5`, runs on the
 default account. `/set accounts.pool true` makes it work like `@*` instead: once its
 provider has two or more signed-in accounts, it runs on all of them in `/accounts`
 order. With one, it runs on that one. `PROVIDER@default:MODEL` runs the default
@@ -1567,6 +1586,7 @@ Under the menus, an account other than the default is a profile, written
 /login openrouter@team           # an OpenRouter browser sign-in or key
 /login openai-compatible@lab     # another OpenAI-compatible server
 /login openai@work               # any provider that takes an API key: a /keys entry or a typed key
+/login claude-agent@work         # a second Claude Code login, in its own configuration directory
 /model openai-codex@work:gpt-6-astra
 /model openai-codex@*:gpt-6-astra  # every signed-in Codex account, in /accounts order
 /model openai-codex@default:gpt-6-astra  # the default account alone
@@ -1578,7 +1598,7 @@ OpenRouter, and compatible servers that is the existing login. Providers such as
 a profile uses the key saved at `/login`. Anything else a provider needs, such as an
 Azure endpoint or an Ollama URL, still comes from the environment, and `/login`
 refuses to save the key until it is set. Plugins can support profiles too, such
-as `/login claude@work` for a plugin's `claude-code` models. A profile name is 1
+as `/login my-service@work` for a plugin's `my-service` models. A profile name is 1
 to 32 lowercase letters, digits, hyphens, or underscores; `default` names the
 account without a profile, and `/login NAME@default` signs in to it. Each profile's
 credentials are stored separately, the same way as the default login.
@@ -1645,7 +1665,7 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 
 ### Long subscription retry waits
 
-With a `claude-code:` model, when Claude asks Pax to wait more than a minute before
+With a `claude-agent:` model, when Claude asks Pax to wait more than a minute before
 retrying (usually because your subscription limit was reached), Pax shows the error
 at once instead of waiting silently. The error says about how long Claude asked you
 to wait. Try again later, or pick another model or a chain with `/model`.

@@ -139,6 +139,7 @@ def _credential_usable(account_name: str, *, keys: Collection[str], checked: dic
 def _default_account_has_credentials(
     ref: ModelRef,
     *,
+    store: SettingsStore,
     has_override_key: bool,
     keys: Collection[str],
     checked: dict[str, bool],
@@ -146,6 +147,12 @@ def _default_account_has_credentials(
     """Whether the default account of `ref.provider` has usable credentials."""
     from pydantic_ai_pax.config.credential_store import has_credentials
 
+    if ref.provider == 'claude-agent':
+        # Claude Code keeps its own login: Pax records the account at `/login`, as it does a plugin's.
+        return any(
+            row.provider == ref.provider and row.profile is None and row.plugin_login is not None
+            for row in store.accounts()
+        )
     if ref.provider == 'github-copilot':
         return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
     if ref.provider in LOGINS:
@@ -178,7 +185,9 @@ def _account_has_credentials(
             return keyed
         has_override_key = True
     if ref.profile in (None, DEFAULT):
-        return _default_account_has_credentials(ref, has_override_key=has_override_key, keys=keys, checked=checked)
+        return _default_account_has_credentials(
+            ref, store=store, has_override_key=has_override_key, keys=keys, checked=checked
+        )
     acct = account(ref.provider, ref.profile)
     stored = (
         has_credentials(account=acct)
@@ -492,7 +501,7 @@ class ModelResolver:
             name = base_model(name)
             ref = _parse(name)
         provider = self.plugins().get(ref.provider)
-        _check_built(ref.provider, built, plugin=provider is not None)
+        _check_built(ref.provider, built, plugin=provider is not None or ref.provider == 'claude-agent')
         if ref.provider in (*CONNECTIONS, 'github-copilot'):
             from pydantic_ai_pax.models import compatible, github_copilot, openrouter
 
@@ -515,6 +524,13 @@ class ModelResolver:
                 from pydantic_ai_pax.models.retry_after import limit_retry_after
 
                 limit_retry_after(model=model)
+            return model
+        if ref.provider == 'claude-agent':
+            from pydantic_ai_pax.models import claude_code
+            from pydantic_ai_pax.models.retry_after import limit_retry_after
+
+            model = await to_thread.run_sync(partial(claude_code.model, name), abandon_on_cancel=True)
+            limit_retry_after(model=model)
             return model
         if ref.profile is not None or built or ref.provider in hosted.ENDPOINTS:
             from pydantic_ai_pax.models import key_profiles

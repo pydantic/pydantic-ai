@@ -183,7 +183,7 @@ async def test_terminal_auth_is_offered_to_clients_that_run_it(
             'id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
             'description': (
-                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'Runs pax --login to sign in to openai-codex, github-copilot, or claude-agent, then exits. For an API key '
                 'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
             'args': ['--login'],
