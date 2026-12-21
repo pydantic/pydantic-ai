@@ -85,6 +85,11 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     script = tmp_path / 'claude.py'
     script.write_text(FAKE_CLAUDE)
     monkeypatch.setattr(claude_code, 'claude_command', lambda: [sys.executable, str(script)])
+
+    async def ensure_sdk(console: Console) -> None:
+        return None
+
+    monkeypatch.setattr(claude_code, 'ensure_sdk', ensure_sdk)
     return script
 
 
@@ -170,8 +175,8 @@ async def test_a_cancelled_paste_signs_nothing_in(tmp_path: Path, monkeypatch: p
 async def test_a_rejected_code_fails_the_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted(['wrong-code']))
-    message = await claude_code.login(console=Console(file=io.StringIO()))
-    assert message.startswith('claude auth login failed:')
+    with pytest.raises(UserError, match='Invalid code'):
+        await claude_code.login(console=Console(file=io.StringIO()))
     assert not (await to_thread.run_sync(claude_code.status)).loggedIn
 
 
@@ -256,6 +261,7 @@ def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
         '/usr/bin/uv',
         'pip',
         'install',
+        '--no-config',
         '--python',
         sys.executable,
         'claude-agent-sdk>=0.2.185,<0.3',
@@ -266,6 +272,7 @@ def test_install_command_prefers_uv(monkeypatch: pytest.MonkeyPatch) -> None:
         '-m',
         'pip',
         'install',
+        '--isolated',
         'claude-agent-sdk>=0.2.185,<0.3',
     ]
 
@@ -352,19 +359,15 @@ async def test_dialogs_cancelling_the_waiting_screen_cancels_the_sign_in(
 async def test_dialogs_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setenv('FAKE_NO_URL', '1')
-    message = await claude_code.login(console=Console(file=io.StringIO()), dialogs=cast(Dialogs, FakeDialogs()))
-    assert message.startswith('claude auth login failed:') or message.endswith(
-        'showed no sign-in link within 30 seconds.'
-    )
+    with pytest.raises(UserError, match=r'(no link here|showed no sign-in link within 30 seconds)'):
+        await claude_code.login(console=Console(file=io.StringIO()), dialogs=cast(Dialogs, FakeDialogs()))
 
 
 async def test_a_terminal_sign_in_without_a_link_reports_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setenv('FAKE_NO_URL', '1')
-    message = await claude_code.login(console=Console(file=io.StringIO()))
-    assert message.startswith('claude auth login failed:') or message.endswith(
-        'showed no sign-in link within 30 seconds.'
-    )
+    with pytest.raises(UserError, match=r'(no link here|showed no sign-in link within 30 seconds)'):
+        await claude_code.login(console=Console(file=io.StringIO()))
 
 
 def test_authorization_url_gives_up_when_the_process_exited() -> None:
@@ -501,7 +504,7 @@ async def test_wait_times_out_and_closes_the_paste_prompt(tmp_path: Path, monkey
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
     running = await to_thread.run_sync(claude_code.start_login, None)
     try:
-        assert await claude_code._wait(running, timeout=0.2, console=Console(file=io.StringIO())) is None  # pyright: ignore[reportPrivateUsage]
+        assert await claude_code._wait(running, timeout=0.2, console=Console(file=io.StringIO())) == 'timeout'  # pyright: ignore[reportPrivateUsage]
     finally:
         await to_thread.run_sync(claude_code._stop, running.process)  # pyright: ignore[reportPrivateUsage]
 
@@ -515,8 +518,8 @@ async def test_finished_reports_a_status_pax_cannot_read(tmp_path: Path, monkeyp
         raise UserError('status broke')
 
     monkeypatch.setattr(claude_code, 'status', status)
-    message = await claude_code.login(console=Console(file=io.StringIO()))
-    assert message == 'status broke'
+    with pytest.raises(UserError, match='status broke'):
+        await claude_code.login(console=Console(file=io.StringIO()))
 
 
 def logged_out(profile: str | None = None) -> claude_code.AuthStatus:
@@ -530,16 +533,31 @@ async def test_finished_fails_when_claude_code_is_not_logged_in(
     monkeypatch.setenv('FAKE_AUTO', '1')
     monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
     monkeypatch.setattr(claude_code, 'status', logged_out)
-    message = await claude_code.login(console=Console(file=io.StringIO()))
-    assert message.startswith('claude auth login failed:')
+    with pytest.raises(UserError, match='claude auth login failed'):
+        await claude_code.login(console=Console(file=io.StringIO()))
 
 
 async def test_a_login_that_shows_no_link_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_claude(tmp_path, monkeypatch)
     monkeypatch.setenv('FAKE_SILENT', '1')
     monkeypatch.setattr(claude_code, 'URL_TIMEOUT', 0.2)
-    message = await claude_code.login(console=Console(file=io.StringIO()))
-    assert message == 'claude auth login showed no sign-in link within 0.2 seconds.'
+    with pytest.raises(UserError, match=r'showed no sign-in link within 0\.2 seconds'):
+        await claude_code.login(console=Console(file=io.StringIO()))
+
+
+async def test_a_login_that_never_finishes_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_claude(tmp_path, monkeypatch)
+    monkeypatch.setattr(claude_code, 'LOGIN_TIMEOUT', 0.2)
+    monkeypatch.setattr(claude_code.line_input, 'read_line', pasted([]))
+    with pytest.raises(UserError, match='Claude Code login timed out'):
+        await claude_code.login(console=Console(file=io.StringIO()))
+
+
+async def test_a_dialogs_login_that_never_finishes_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_claude(tmp_path, monkeypatch)
+    monkeypatch.setattr(claude_code, 'LOGIN_TIMEOUT', 0.2)
+    with pytest.raises(UserError, match='Claude Code login timed out'):
+        await claude_code.login(console=Console(file=io.StringIO()), dialogs=cast(Dialogs, FakeDialogs()))
 
 
 def test_strip_removes_osc8_links_and_control_sequences() -> None:
@@ -687,3 +705,16 @@ async def test_resolver_builds_a_claude_agent_model(monkeypatch: pytest.MonkeyPa
     model = await resolver.resolve('claude-agent:claude-opus-5-5')
     assert model is built
     assert calls == ['claude-agent:claude-opus-5-5']
+
+
+def test_sdk_installed_is_true_when_the_sdk_is_there(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', ModuleType('claude_agent_sdk'))
+    monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', ModuleType('pydantic_ai.models.claude_agent'))
+    assert claude_code.sdk_installed() is True
+
+
+async def test_ensure_sdk_does_nothing_when_the_sdk_is_there(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_code, 'sdk_installed', lambda: True)
+    output = io.StringIO()
+    await claude_code.ensure_sdk(Console(file=output))
+    assert output.getvalue() == ''

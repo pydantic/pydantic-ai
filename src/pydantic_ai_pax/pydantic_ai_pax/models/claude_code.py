@@ -15,13 +15,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 from anyio import to_thread
 from pydantic import BaseModel, ValidationError
@@ -90,16 +91,23 @@ def install_command() -> list[str]:
 
     uv = find_uv()
     if uv is not None:
-        return [uv, 'pip', 'install', '--python', sys.executable, _SDK_REQUIREMENT]
-    return [sys.executable, '-m', 'pip', 'install', _SDK_REQUIREMENT]
+        return [uv, 'pip', 'install', '--no-config', '--python', sys.executable, _SDK_REQUIREMENT]
+    return [sys.executable, '-m', 'pip', 'install', '--isolated', _SDK_REQUIREMENT]
 
 
 def install_sdk() -> None:
     """Install the Claude Agent SDK into the Python Pax runs on, raising `UserError` when that fails."""
     command = install_command()
     try:
+        # A neutral directory, so a checkout's `uv.toml` config or `pip.py` cannot redirect or shadow the install.
         result = subprocess.run(
-            command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False
+            command,
+            cwd=tempfile.gettempdir(),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            check=False,
         )
     except OSError as exc:
         raise UserError(_install_failed(str(exc))) from None
@@ -337,15 +345,18 @@ async def login(*, console: Console, account: str = ACCOUNT, dialogs: Dialogs | 
 async def _login_in_terminal(running: RunningLogin, *, console: Console, who: str, profile: str | None) -> str:
     url = await to_thread.run_sync(partial(authorization_url, running))
     if url is None:
-        return _failure(running.seen) if running.process.poll() is not None else _no_link()
+        _failed(running)
     console.print(f'Sign in to {who} in your browser. Waiting up to five minutes.', style=theme.color(theme.INFO))
     console.print(Text(url, style=Style(link=url)), highlight=False)
     console.print(
         'If the browser cannot reach this machine (for example over SSH), paste the code Claude Code shows.',
         style=theme.color(theme.MUTED),
     )
-    if await _wait(running, console=console, timeout=LOGIN_TIMEOUT) is None:
+    waited = await _wait(running, console=console, timeout=LOGIN_TIMEOUT)
+    if waited == 'cancelled':
         return CANCELLED
+    if waited == 'timeout':
+        raise UserError(_timed_out(profile))
     return await _finished(running, profile)
 
 
@@ -355,25 +366,28 @@ async def _login_with_dialogs(running: RunningLogin, *, dialogs: Dialogs, who: s
     async def authorize(show: Callable[[str], None]) -> None:
         url = await to_thread.run_sync(partial(authorization_url, running))
         if url is None:
-            result[0] = _failure(running.seen) if running.process.poll() is not None else _no_link()
-            return
+            _failed(running)
         show(f'Open this link to sign in:\n\n{url}')
         waited = await _wait(running, timeout=LOGIN_TIMEOUT)
-        result[0] = CANCELLED if waited is None else await _finished(running, profile)
+        if waited == 'timeout':
+            raise UserError(_timed_out(profile))
+        result[0] = CANCELLED if waited == 'cancelled' else await _finished(running, profile)
 
     description = (
         f'Sign in to {who} in your browser. This closes by itself once Claude Code has the sign-in; '
-        'if it asks for a code, run /login claude-code in the terminal instead.'
+        f'if it asks for a code, run /login {_model_prefix(profile)} in the terminal instead.'
     )
     if not await dialogs.wait(title=f'Signing in to {who}', description=description, task=authorize):
         return CANCELLED
     return result[0]
 
 
-async def _wait(running: RunningLogin, *, timeout: float, console: Console | None = None) -> str | None:
+async def _wait(
+    running: RunningLogin, *, timeout: float, console: Console | None = None
+) -> Literal['done', 'cancelled', 'timeout']:
     """Wait for `claude auth login` to finish, feeding it a pasted code when there is a `console`.
 
-    `None` when the user cancelled the pasted code or the deadline passed.
+    `'cancelled'` when the user dismissed the pasted code, `'timeout'` when the deadline passed.
     """
     exited = asyncio.ensure_future(to_thread.run_sync(running.process.wait))
     prompt: asyncio.Task[str | None] | None = None
@@ -393,12 +407,12 @@ async def _wait(running: RunningLogin, *, timeout: float, console: Console | Non
                 text = prompt.result()
                 prompt = None
                 if text is None:
-                    return None
+                    return 'cancelled'
                 if text := text.strip():
                     await to_thread.run_sync(partial(running.send, text))
             await exited
     except TimeoutError:
-        return None
+        return 'timeout'
     finally:
         if prompt is not None:
             prompt.cancel()
@@ -413,13 +427,10 @@ async def _finished(running: RunningLogin, profile: str | None) -> str:
     """The message for a `claude auth login` that exited, saying what Claude Code now holds."""
     lines = await to_thread.run_sync(_complete, running)
     if running.process.returncode != 0:
-        return _failure(lines)
-    try:
-        info = await to_thread.run_sync(partial(status, profile))
-    except UserError as exc:
-        return str(exc)
+        raise UserError(_failure(lines))
+    info = await to_thread.run_sync(partial(status, profile))
     if not info.loggedIn:
-        return _failure(lines)
+        raise UserError(_failure(lines))
     who = _account_label(profile)
     details = ' '.join(filter(None, [info.email, info.subscriptionType]))
     suffix = f' ({details})' if details else ''
@@ -442,6 +453,17 @@ def _model_prefix(profile: str | None) -> str:
 
 def _no_link() -> str:
     return f'claude auth login showed no sign-in link within {URL_TIMEOUT:g} seconds.'
+
+
+def _timed_out(profile: str | None) -> str:
+    return f'Claude Code login timed out. Run /login {_model_prefix(profile)} to try again.'
+
+
+def _failed(running: RunningLogin) -> NoReturn:
+    """Raise the failure for a `claude auth login` that printed no link."""
+    if running.process.poll() is not None:
+        raise UserError(_failure(_complete(running)))
+    raise UserError(_no_link())
 
 
 def _strip(line: str) -> str:
