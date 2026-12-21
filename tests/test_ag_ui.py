@@ -200,7 +200,6 @@ with try_import() as imports_successful:
         INTERRUPT_ID_PREFIX,
         REASONING_MESSAGE_ROLE,
         detect_ag_ui_version,
-        dump_tool_return_content,
         parse_ag_ui_version,
     )
 
@@ -9620,15 +9619,22 @@ def test_detect_ag_ui_version_old(monkeypatch: pytest.MonkeyPatch) -> None:
     assert detect_ag_ui_version() == snapshot('0.1.10')
 
 
-def test_dump_tool_return_content_keeps_serialization_aliases_of_recipe_model() -> None:
-    """A `serialize_by_alias=True` model dumps its aliases as an AG-UI tool result, not its field names."""
+def test_dump_messages_keeps_serialization_aliases_of_recipe_model_tool_result() -> None:
+    """A `serialize_by_alias=True` model's aliases reach the AG-UI tool message, not its field names."""
 
     class AliasedResult(BaseModel):
         model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True)
 
         order_id: int
 
-    assert dump_tool_return_content(AliasedResult(order_id=7)) == '{"orderId":7}'
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[ToolReturnPart(tool_name='t', content=AliasedResult(order_id=7), tool_call_id='c')])
+    ]
+
+    result = AGUIAdapter.dump_messages(messages)
+    assert [m.model_dump(exclude={'id'}, exclude_none=True) for m in result] == snapshot(
+        [{'role': 'tool', 'content': '{"orderId":7}', 'tool_call_id': 'c'}]
+    )
 
 
 def test_dump_messages_text_content() -> None:

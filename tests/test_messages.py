@@ -2272,6 +2272,26 @@ def test_tool_return_aliased_model_keeps_aliases_through_stored_history():
     assert carried.typed_content == content
     assert carried.typed_metadata == content
 
+    # The documented fallback for a model without the recipe: dumping `by_alias=True` keeps the
+    # model-facing text, but a field with only a `serialization_alias` reloads typed at its default.
+    class FallbackResult(BaseModel):
+        order_id: int = Field(default=0, serialization_alias='orderId')
+
+    fallback_kind = ToolKind('probe', 'fallback', content=FallbackResult)
+
+    class FallbackReturnPart(ToolReturnPart[FallbackResult], kind=fallback_kind):
+        pass
+
+    fallback = FallbackReturnPart(tool_name='t', content=FallbackResult(order_id=7), tool_call_id='c')
+    fallback_messages: list[ModelMessage] = [ModelRequest(parts=[fallback])]
+
+    fallback_loaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(fallback_messages, by_alias=True)
+    )
+    fallback_reloaded = message_part(fallback_loaded, ToolReturnPart)
+    assert fallback_reloaded.model_response_str() == fallback.model_response_str() == '{"orderId":7}'
+    assert fallback_reloaded.typed_content == FallbackResult()
+
 
 def _dumped_file(item: FileUrl | UploadedFile) -> dict[str, Any]:
     """The mapping a tool result serializes `item` to, which a tool could also return as data."""
