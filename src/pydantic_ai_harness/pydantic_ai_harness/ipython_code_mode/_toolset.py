@@ -263,8 +263,8 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         Refuses durable execution here, before any code runs: an engine replays a workflow's code on
         recovery, and a kernel's state can't be rebuilt that way. `IPythonCodeMode` is refused earlier,
         when its agent is built or its run starts; this covers the toolset used without the capability.
-        Refuses a sandbox or read-only workspace here too: the workspace is selected before toolset
-        `for_run`, including one only a capability `for_run` returns, and a deferred instance's wrapper
+        Refuses a sandbox or read-only workspace, or one attached with no ref, here too: the workspace
+        is selected before toolset `for_run`, including one only a capability `for_run` returns, and a deferred instance's wrapper
         `for_run` runs at run start, so this one check covers every path that can start the kernel.
         """
         if (durability := ctx.durability).active:
