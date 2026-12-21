@@ -4,10 +4,10 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Itera
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, cast
 
 import anyio
 from pydantic import ValidationError
@@ -49,6 +49,7 @@ from pydantic_ai.tools import (
     AgentNativeTool,
     DeferredToolRequests,
     DeferredToolResults,
+    ObjectJsonSchema,
     RunContext,
     ToolDefinition,
 )
@@ -90,8 +91,10 @@ if TYPE_CHECKING:
         KnownModelName,
         Model,
         ModelRequestContext,
+        ModelRequestParameters,
         ModelResolutionContext,
     )
+    from pydantic_ai.native_tools import AbstractNativeTool
     from pydantic_ai.output import OutputContext, OutputMode, OutputObjectDefinition
     from pydantic_ai.result import FinalResult
     from pydantic_ai.run import AgentRunResult
@@ -763,7 +766,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 if enclosing_inactive:
                     cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
-                tool_defs = await capability.prepare_tools(cap_ctx, tool_defs)
+                tool_defs = await _prepare_tools_held(capability, cap_ctx, tool_defs)
             elif not _unloaded_from_code(capability, ctx):
                 tool_defs = await _prepare_unloaded_capability_tools(capability, ctx, tool_defs)
         return tool_defs
@@ -1975,7 +1978,7 @@ async def _prepare_unloaded_capability_tools(
     others = [d for d in tool_defs if d.capability_id != capability.id]
     cap_ctx = _replace_capability_context(ctx, capability=capability, capability_active=False)
     own = [d for d in tool_defs if d.capability_id == capability.id]
-    prepared = await capability.prepare_tools(cap_ctx, own)
+    prepared = await _prepare_tools_held(capability, cap_ctx, own)
     # It sees only its own tools, so it can't bring back one a permission filter removed ahead of it.
     if unknown := {d.name for d in prepared} - {d.name for d in own}:
         raise UserError(
@@ -2109,7 +2112,7 @@ async def _request_hook_held(
 
 @dataclass
 class _InstructionsSaid:
-    """What decides the request's instructions before a hook ran, for `_check_instructions_unchanged`."""
+    """What decides the request's instructions and tool definitions before a hook ran."""
 
     # Each instruction part, with whether it goes to the system prompt or to the history.
     parts: list[tuple[InstructionPart, InstructionVisibility]]
@@ -2119,6 +2122,9 @@ class _InstructionsSaid:
     # they're rendered at all.
     output_object: OutputObjectDefinition | None
     output_mode: OutputMode
+    # The text of each tool definition and the native tools, which the model reads as the operator's too.
+    tool_texts: dict[tuple[str, str], _ToolText]
+    native_tools: list[AbstractNativeTool]
 
     @classmethod
     def of(cls, request_context: ModelRequestContext) -> _InstructionsSaid:
@@ -2130,18 +2136,34 @@ class _InstructionsSaid:
             # Copied, as a hook can edit its JSON schema in place.
             output_object=deepcopy(params.output_object),
             output_mode=params.output_mode,
+            # Copied, as a hook can edit a schema or a native tool's description or lists in place.
+            tool_texts={key: deepcopy(_tool_text(tool_def)) for key, tool_def in _request_tool_defs(params)},
+            native_tools=[_native_tool_copy(tool) for tool in params.native_tools],
         )
+
+
+def _native_tool_copy(tool: AbstractNativeTool) -> AbstractNativeTool:
+    """A copy of `tool` with its own lists and dicts, such as `MCPServerTool.allowed_tools`, so an edit to one is seen.
+
+    Its other fields are shared, so a field it compares by identity still compares equal.
+    """
+    copied = copy(tool)
+    for tool_field in fields(tool):
+        if isinstance(getattr(tool, tool_field.name), list | dict):
+            setattr(copied, tool_field.name, deepcopy(getattr(tool, tool_field.name)))
+    return copied
 
 
 def _check_instructions_unchanged(
     held: tuple[str, Authority], instructions: _InstructionsSaid, request_context: ModelRequestContext
 ) -> None:
-    """Raise if a capability below `'operator'` added to or changed the request's instructions.
+    """Raise if a capability below `'operator'` added to or changed the request's instructions or tool definitions.
 
     The model reads them as the operator's, so there's no lower authority to hold them to. Removing them adds nothing.
     Where each one goes, and the output instructions `Model.prepare_request` renders from the output mode, template
     and schema, decide what the system prompt says too, so a part that moves between the system prompt and the
-    history, or a change to any of those, is refused.
+    history, or a change to any of those, is refused. The definition gate has run by the time a request hook does, so a
+    tool definition's text, or a native tool, can't be lowered here as `prepare_tools` lowers it.
     """
     params = request_context.model_request_parameters
     if (
@@ -2162,6 +2184,108 @@ def _check_instructions_unchanged(
             "instructions, which the model reads as the operator's. Only a capability with operator authority can "
             'write instructions.'
         )
+    texts = instructions.tool_texts
+    changed = any(not _keeps_text(tool_def, texts.get(key)) for key, tool_def in _request_tool_defs(params))
+    if changed or any(tool not in instructions.native_tools for tool in params.native_tools):
+        capability_id, ceiling = held
+        raise UserError(
+            f"Capability {capability_id!r} has {ceiling!r} authority, so it cannot add to or change the request's tool "
+            "definitions, which the model reads as the operator's. Only a capability with operator authority can "
+            "write them; one it changes in `prepare_tools` is offered at the capability's authority instead."
+        )
+
+
+class _ToolText(NamedTuple):
+    """What a tool definition says to the model: its name, its description and its schemas, with their descriptions."""
+
+    name: str
+    description: str | None
+    parameters: ObjectJsonSchema
+    returns: ObjectJsonSchema | None
+
+
+def _tool_text(tool_def: ToolDefinition) -> _ToolText:
+    return _ToolText(tool_def.name, tool_def.description, tool_def.parameters_json_schema, tool_def.return_schema)
+
+
+def _keeps_text(tool_def: ToolDefinition, text: _ToolText | None) -> bool:
+    """Whether `tool_def` says no more than `text`: dropping its description or return schema adds nothing."""
+    return (
+        text is not None
+        and tool_def.name == text.name
+        and tool_def.parameters_json_schema == text.parameters
+        and tool_def.description in (None, text.description)
+        and tool_def.return_schema in (None, text.returns)
+    )
+
+
+def _request_tool_defs(params: ModelRequestParameters) -> Iterator[tuple[tuple[str, str], ToolDefinition]]:
+    """The request's function and output tool definitions, each keyed by which of those it is and its name."""
+    for kind, tool_defs in (('function', params.function_tools), ('output', params.output_tools)):
+        for tool_def in tool_defs:
+            yield (kind, tool_def.name), tool_def
+
+
+async def _prepare_tools_held(
+    capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+) -> list[ToolDefinition]:
+    """`capability`'s `prepare_tools`, held to its authority below `'operator'`.
+
+    A definition whose text it changed is its own writing, so its `description_authority` is lowered to the
+    capability's: the definition gate then offers it as data rather than in the application's voice. Removing a
+    definition, its description or its return schema, or lowering its authority, adds nothing; a definition whose text
+    it keeps comes back at no more than the authority it was handed at. It's handed copies, so a change it makes in
+    place doesn't reach the definitions a toolset gives again next step.
+    """
+    held = _held_to_ceiling(cap_ctx, 'prepare_tools')
+    if held is None or type(capability).prepare_tools is AbstractCapability.prepare_tools:
+        return await capability.prepare_tools(cap_ctx, tool_defs)
+    texts = {tool_def.name: _tool_text(tool_def) for tool_def in tool_defs}
+    # What each definition was handed at: one it kept can't come back at more, which would undo a lowering upstream.
+    authorities: dict[str, Authority] = {tool_def.name: tool_def.description_authority for tool_def in tool_defs}
+    handed = [
+        replace(
+            tool_def,
+            parameters_json_schema=deepcopy(tool_def.parameters_json_schema),
+            return_schema=deepcopy(tool_def.return_schema),
+        )
+        for tool_def in tool_defs
+    ]
+    prepared = await capability.prepare_tools(cap_ctx, handed)
+    return [
+        _kept(tool_def, authorities[tool_def.name])
+        if _keeps_text(tool_def, texts.get(tool_def.name))
+        else _rewritten(held, tool_def)
+        for tool_def in prepared
+    ]
+
+
+def _kept(tool_def: ToolDefinition, handed: Authority) -> ToolDefinition:
+    """`tool_def`, whose text a capability below `'operator'` kept, at no more than the authority it was handed at."""
+    authority = _lower_authority(tool_def.description_authority, handed)
+    if authority == tool_def.description_authority:
+        return tool_def
+    return replace(tool_def, description_authority=authority)
+
+
+def _rewritten(held: tuple[str, Authority], tool_def: ToolDefinition) -> ToolDefinition:
+    """`tool_def`, whose text a capability below `'operator'` changed, lowered to its authority for the gate to offer.
+
+    A local fallback is never gated, and a definition with no capability or toolset has no gate to go through, so a
+    change to either has no lower-authority form, and is refused as a request hook's is.
+    """
+    capability_id, ceiling = held
+    if tool_def.unless_native is not None:
+        reason = 'is a local fallback for a native tool, which is never offered through a gate tool'
+    elif tool_def.capability_id is None and tool_def.toolset_id is None:
+        reason = 'belongs to no capability or toolset with an `id` to name a gate tool for'
+    else:
+        return replace(tool_def, description_authority=_lower_authority(tool_def.description_authority, ceiling))
+    raise UserError(
+        f'Capability {capability_id!r} has {ceiling!r} authority, so a tool definition it changes in `prepare_tools` '
+        f'is offered through a gate tool, as data, but the tool {tool_def.name!r} {reason}. Only a capability with '
+        'operator authority can change its definition.'
+    )
 
 
 async def _after_model_request_held(

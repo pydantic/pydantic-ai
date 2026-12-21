@@ -16,7 +16,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.github_copilot import GitHubCopilotModel
 from pydantic_ai.providers.github_copilot import GitHubCopilotCredentials, GitHubCopilotOAuthFlow, GitHubCopilotProvider
 from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials, storage_summary
-from pydantic_ai_pax.models import SignInCancelled
+from pydantic_ai_pax.models import COPILOT_ENV_TOKENS, SignInCancelled
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.ui.rendering.rendering import linkify_text
@@ -89,7 +89,7 @@ def token(account: str = ACCOUNT) -> str:
         return connection.credentials.access_token
     if account != ACCOUNT:
         raise UserError(f'Copilot is not connected for this profile. Run /login {account}.')
-    for name in ('GITHUB_COPILOT_API_KEY', 'GITHUB_COPILOT_API_TOKEN', 'COPILOT_GITHUB_TOKEN'):
+    for name in COPILOT_ENV_TOKENS:
         if value := os.getenv(name):
             return value
     raise UserError('Copilot is not connected. Run /login github-copilot or set GITHUB_COPILOT_API_KEY.')

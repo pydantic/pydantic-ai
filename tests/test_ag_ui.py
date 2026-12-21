@@ -92,6 +92,7 @@ from pydantic_ai.messages import (
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
     OperatorSource,
+    ToolSearchCallPart,
     _clean_message_history,  # pyright: ignore[reportPrivateUsage]
     sanitize_messages,
 )
@@ -15657,3 +15658,129 @@ async def test_resent_run_input_run_id_fails_the_run():
 
     errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
     assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]
+
+
+async def test_builtin_tool_search_return_from_previous_request() -> None:
+    """A native tool return reported in a later request than its call is skipped, not a stream error.
+
+    Run 1 emits a native `tool_search` call and then calls a frontend tool, so it ends on deferred
+    requests with the search result not yet reported. Run 2 continues from the server-stored history
+    plus the frontend result, and its response opens with the search result, which run 2's stream
+    never announced. Server-held history is what carries the waiting search call across: client-held
+    sanitizing drops an unpaired native search call (see `sanitize_messages`). This is the
+    cross-request boundary from https://github.com/pydantic/pydantic-ai/issues/18619.
+
+    Not VCR-backed: this pins local AG-UI stream handling with a `FunctionModel` and makes no model request.
+    """
+    response_count = 0
+    seen: list[list[ModelMessage]] = []
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[BuiltinToolCallsReturns | DeltaToolCalls | str]:
+        nonlocal response_count
+        response_count += 1
+        seen.append(list(messages))
+        if response_count == 1:
+            yield {
+                0: NativeToolSearchCallPart(
+                    tool_call_id='srv_1', args='{"queries": ["location"]}', provider_name='anthropic'
+                )
+            }
+            yield {1: DeltaToolCall(name='get_location', json_args='{}', tool_call_id='toolu_2')}
+        else:
+            yield {
+                0: NativeToolSearchReturnPart(
+                    tool_call_id='srv_1',
+                    content={'discovered_tools': []},
+                    provider_name='anthropic',
+                )
+            }
+            yield 'You are in Ghent.'
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+    frontend_tool = Tool(
+        name='get_location',
+        description='Get the current location',
+        parameters={'type': 'object', 'properties': {}},
+    )
+    thread_id = uuid_str()
+    results: list[AgentRunResult[Any]] = []
+
+    async def turn(run_input: RunAgentInput, message_history: list[ModelMessage] | None) -> list[dict[str, Any]]:
+        adapter = AGUIAdapter(agent, run_input, manage_message_history='server')
+        return [
+            json.loads(event.removeprefix('data: '))
+            async for event in adapter.encode_stream(
+                adapter.run_stream(message_history=message_history, on_complete=results.append)
+            )
+        ]
+
+    first_events = await turn(
+        create_input(UserMessage(id='msg_1', content='Where am I?'), tools=[frontend_tool], thread_id=thread_id),
+        None,
+    )
+    assert [event['type'] for event in first_events][-1] == 'RUN_FINISHED'
+    assert 'pyd_ai_builtin|anthropic|srv_1' in [
+        event.get('toolCallId') for event in first_events if event['type'] == 'TOOL_CALL_START'
+    ]
+    stored = results[-1].all_messages()
+
+    second_events = await turn(
+        create_input(
+            ToolMessage(id='msg_3', content='Ghent', tool_call_id='toolu_2'),
+            tools=[frontend_tool],
+            thread_id=thread_id,
+        ),
+        stored,
+    )
+
+    # Run 2's model request still carries the waiting search call from run 1, in the non-native
+    # `ToolSearchCallPart` view the agent presents to the model.
+    assert [
+        part.tool_call_id for message in seen[1] for part in message.parts if isinstance(part, ToolSearchCallPart)
+    ] == ['srv_1']
+    # The skipped return still reaches model history.
+    assert [
+        part.tool_call_id
+        for message in results[-1].all_messages()
+        for part in message.parts
+        if isinstance(part, NativeToolSearchReturnPart)
+    ] == ['srv_1']
+    # No result frame for the search call: run 2's stream never announced it, so the return is skipped
+    # and the text still reaches the client.
+    assert second_events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': (run_id := IsSameStr()),
+                **run_started_protocol_version(),
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+                'delta': 'You are in Ghent.',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+            },
+            {
+                'type': 'RUN_FINISHED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': run_id,
+                **run_finished_outcome(),
+            },
+        ]
+    )
