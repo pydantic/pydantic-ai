@@ -1,15 +1,32 @@
-"""SIGINT cancels operations without cancelling the interactive application."""
+"""SIGINT cancels operations without cancelling the interactive application.
+
+Not VCR tests: they drive `Interrupts` and local `FunctionModel` turns directly with no provider request.
+"""
 
 import asyncio
 import signal
 import socket
 import sys
 import threading
+from collections.abc import AsyncIterator
+from io import StringIO
+from pathlib import Path
 
 import anyio
 import pytest
+from rich.console import Console
 
+from pydantic_ai import Agent, ModelMessage, ModelRequest
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts, _drain  # pyright: ignore[reportPrivateUsage]
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_live_prompt import editor
+from tests.pax.test_tasks import task
 
 
 def wakeup_fd() -> int:
@@ -433,3 +450,146 @@ async def test_escape_cancellation_does_not_arm_exit() -> None:
     assert not interrupts.active
     assert not interrupts.exit_requested
     assert not interrupts.press()
+
+
+async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
+    idle = anyio.Event()
+
+    def _check() -> None:
+        if not shell.turning and not shell.handling:
+            idle.set()
+
+    unsubscribe = shell.process.live.subscribe(_check)
+    try:
+        _check()
+        await idle.wait()
+    finally:
+        unsubscribe()
+
+
+async def test_empty_enter_continues_held_task_and_peer_wakes_after_interrupt(tmp_path: Path) -> None:
+    """Task reports and peer messages wait after Esc, running background work is listed, and empty Enter resumes them.
+
+    Not a VCR test: drives local `FunctionModel` turns and shell/editor events with no provider request.
+    """
+    streaming = anyio.Event()
+    resumed_report = anyio.Event()
+    streaming_two = anyio.Event()
+    resumed_peer = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        if calls == 2:
+            finished_bg.delivered = True
+            yield 'handled report'
+            resumed_report.set()
+            return
+        if calls == 3:
+            yield 'working again '
+            streaming_two.set()
+            await anyio.sleep_forever()
+        yield 'handled peer'
+        resumed_peer.set()
+
+    output = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+    cid = shell.session.summary.id
+    running_bg = task(task_id='a' * 32, conversation_id=cid)
+    running_bg.background = True
+    finished_bg = task(task_id='b' * 32, conversation_id=cid)
+    finished_bg.background, finished_bg.status, finished_bg.outcome, finished_bg.output = (
+        True,
+        'finished',
+        'ok',
+        'child result',
+    )
+    shell.tasks.owner.records.update({running_bg.id: running_bg, finished_bg.id: finished_bg})
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                shell.wake()
+                for _ in range(200):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 1
+                assert 'Still running in background:' in output.getvalue()
+                assert 'task report' in live.notice
+                # Empty Enter resumes the held task report and automated wake-up.
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await resumed_report.wait()
+                await _wait_until_idle(shell)
+                # Empty Enter when nothing is held does not start another turn.
+                live.feed('enter')
+                for _ in range(50):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 2
+
+                # Interrupt a second turn with no waiting tasks, then deliver a peer message via empty Enter.
+                live.buffer.replace('second')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming_two.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                # Empty Enter while paused with nothing waiting is a no-op.
+                live.feed('enter')
+                for _ in range(50):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 3
+                # Peer message arriving while paused is queued and waits for empty Enter.
+                assert shell.send_message('peer hello', sender='bob') == 'queued'
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 3
+                assert 'peer message' in live.notice
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await resumed_peer.wait()
+                await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+
+    assert calls == 4
+    peers = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert ('bob', 'peer hello') in peers

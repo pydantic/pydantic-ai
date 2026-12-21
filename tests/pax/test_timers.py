@@ -48,8 +48,6 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, PromptWakeup, QueuedPrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
-from tests.pax.test_live_prompt import editor
-from tests.pax.test_tasks import task
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -394,7 +392,6 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
             shell.send_input('/exit')
 
     reason = None
-    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -464,7 +461,6 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
             assert not plugin.timers.waiting(conversation_id=shell.session.summary.id)
             shell.send_input('/exit')
 
-    reason = None
     reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
@@ -561,7 +557,6 @@ async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> Non
             await _wait_until_idle(shell)
             shell.send_input('/exit')
 
-    reason = None
     reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
@@ -663,7 +658,6 @@ async def test_wake_ups_are_held_after_repeated_failures_until_a_turn_completes(
             shell.send_input('/exit')
 
     reason = None
-    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
@@ -706,7 +700,6 @@ async def test_a_peer_message_starts_a_turn_while_wake_ups_are_held(tmp_path: Pa
             await send('second')
             shell.send_input('/exit')
 
-    reason = None
     reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
@@ -823,7 +816,10 @@ async def test_a_registry_that_fails_to_open_fails_session_start(monkeypatch: py
 
 
 async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_prompt(tmp_path: Path) -> None:
-    """After Esc/interrupt, timers and peer messages do not restart the agent until the user sends input."""
+    """After Esc/interrupt, timers and peer messages do not restart the agent until the user sends input.
+
+    Not a VCR test: `FunctionModel` streams locally and `FakeClock` drives timer scheduling with no provider request.
+    """
     clock = FakeClock()
     streaming = anyio.Event()
     resumed = anyio.Event()
@@ -915,128 +911,3 @@ async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_pro
         if isinstance(part, PeerMessagePart)
     ]
     assert ('alice', 'peer ping') in peers
-
-
-async def test_empty_enter_continues_held_wakes_after_interrupt_and_lists_background_work(tmp_path: Path) -> None:
-    """Task reports wait after Esc, running background work is listed, and empty Enter resumes held wakes."""
-    streaming = anyio.Event()
-    resumed = anyio.Event()
-    calls = 0
-
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            yield 'working '
-            streaming.set()
-            await anyio.sleep_forever()
-        yield 'handled report'
-        resumed.set()
-
-    output = StringIO()
-    shell = create_shell(
-        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=output, force_terminal=True, width=200),
-        settings=Settings(model=None),
-        store=SettingsStore(tmp_path / 'settings.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        workspace=tmp_path,
-        signals=False,
-    )
-    await shell.loader.load_all()
-    cid = shell.session.summary.id
-    running_bg = task(task_id='a' * 32, conversation_id=cid)
-    running_bg.background = True
-    finished_bg = task(task_id='b' * 32, conversation_id=cid)
-    finished_bg.background, finished_bg.status, finished_bg.outcome, finished_bg.output = (
-        True,
-        'finished',
-        'ok',
-        'child result',
-    )
-    shell.tasks.owner.records.update({running_bg.id: running_bg, finished_bg.id: finished_bg})
-
-    async with editor() as (live, _, _):
-        live.interrupts = shell.interrupts
-        live.images = shell.images
-        live.commands = shell.commands
-        shell.bind(live)
-        try:
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(shell.loop)
-                live.buffer.replace('start')
-                live.feed('enter')
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    await streaming.wait()
-                live.feed('escape')
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    await _wait_until_idle(shell)
-                # Another wake signal arriving while paused must still not restart the agent.
-                shell.wake()
-                for _ in range(200):
-                    await anyio.lowlevel.checkpoint()
-                # Background task report did not auto-restart the agent after Esc.
-                assert calls == 1
-                assert 'Still running in background:' in output.getvalue()
-                assert 'task report' in live.notice
-                # Pressing Enter on an empty draft resumes the held wake-up.
-                live.feed('enter')
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    await resumed.wait()
-                await _wait_until_idle(shell)
-                # Empty Enter when nothing is held does not start another turn.
-                live.feed('enter')
-                for _ in range(50):
-                    await anyio.lowlevel.checkpoint()
-                assert calls == 2
-                live.submit(EOFError())
-        finally:
-            shell.bind(None)
-    await shell.close('eof')
-
-
-async def test_held_wake_summary_reports_shell_jobs_and_clears_when_empty(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Running and waiting background shell jobs appear in interrupt summaries; empty wakes stay silent."""
-    output = StringIO()
-    shell = create_shell(
-        Agent(TestModel(), deps_type=type(None)),
-        deps=None,
-        plugins=(),
-        usage_limits=None,
-        console=Console(file=output, width=200),
-        settings=Settings(model=None),
-        store=SettingsStore(tmp_path / 'settings.db'),
-        builtin_plugins=(),
-        project=ProjectSettings(),
-        workspace=tmp_path,
-        signals=False,
-    )
-    shell.shown_in(None)
-    await shell.loader.load_all()
-    cid = shell.session.summary.id
-
-    def is_cid(conv: str) -> bool:
-        return conv == cid
-
-    def never(conv: str) -> bool:
-        return False
-
-    # Background shell job running (busy but not yet waiting): listed on interrupt, no waiting summary yet.
-    monkeypatch.setattr(shell.shell_jobs, 'busy', is_cid)
-    monkeypatch.setattr(shell.shell_jobs, 'waiting', never)
-    shell._hold_wakes_after_interrupt()  # pyright: ignore[reportPrivateUsage]
-    assert 'Still running in background: background shell jobs.' in output.getvalue()
-    assert not shell._continue_held_wakes()  # pyright: ignore[reportPrivateUsage]
-
-    # Once shell job finishes (waiting): waiting summary names it and empty Enter can continue without `_held_wake`.
-    monkeypatch.setattr(shell.shell_jobs, 'waiting', is_cid)
-    shell._show_held_wakes()  # pyright: ignore[reportPrivateUsage]
-    assert 'Waiting while paused: background shell output. Enter continues.' in output.getvalue()
-    assert shell._continue_held_wakes()  # pyright: ignore[reportPrivateUsage]
-    await shell.close('eof')

@@ -1232,7 +1232,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _wake_requested: bool = field(default=False, init=False, repr=False)
     """Whether a plugin requested an automated wake-up turn via `wake()`."""
     _peer_wake_requested: bool = field(default=False, init=False, repr=False)
-    """Whether a peer message told its sender a turn started, which wakes the session even while wake-ups are held."""
+    """Whether a peer message told its sender a turn started, waking through failure holds (not an interrupt hold)."""
     _failed_turns: int = field(default=0, init=False, repr=False)
     """Turns that failed in a row, since the last one that completed."""
     _wakes_held: bool = field(default=False, init=False, repr=False)
@@ -2313,7 +2313,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if not self._wakes_held_by_interrupt or not self._waiting_wake_summary():
             return False
         self._wakes_held_by_interrupt = False
-        if self._held_wake:
+        if self._held_wake or self.session.peer_input.pending:
             self._held_wake = False
             self._wake_requested = True
         return True
@@ -2351,7 +2351,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         bg_tasks = sum(1 for r in self.tasks.records() if r.background and r.status == 'running')
         if bg_tasks:
             running.append('1 background task (/tasks)' if bg_tasks == 1 else f'{bg_tasks} background tasks (/tasks)')
-        if self.shell_jobs.busy(cid) and not self.shell_jobs.waiting(cid):
+        if self.shell_jobs.busy(cid):
             running.append('background shell jobs')
         if running:
             _report_muted(f'Still running in background: {", ".join(running)}.', self.console)
