@@ -82,15 +82,19 @@ from pydantic_ai._utils import (
     now_utc,
 )
 from pydantic_ai._uuid import uuid7
-from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     ModelSelector,
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
+    _relocates_tools,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities.capability import Capability
-from pydantic_ai.capabilities.combined import CombinedCapability
+from pydantic_ai.capabilities.combined import (
+    CombinedCapability,
+    native_tool_capability_id,
+)
 from pydantic_ai.capabilities.compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.models import (
@@ -104,6 +108,8 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.toolsets._tool_search import (
     _discovered_tool_names_in_order,  # pyright: ignore[reportPrivateUsage]
     parse_discovered_tools,
+    removed_tool_names,
+    withdrawn_tool_names,
 )
 from pydantic_graph import BaseNode, End, Graph, GraphBuilder, GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
@@ -123,15 +129,17 @@ from . import (
     usage as _usage,
 )
 from ._appended_messages import AppendedMessages
-from ._cancel import RunCancellation
-from ._capability_activation import activate_capabilities
+from ._cancel import RunCancellation, claim_run_work
+from ._capability_activation import activate_capabilities, deactivate_unloaded
 from ._capability_loads import (
     deferred_capability_ids,
     keep_loaded_state,
     keep_lowered_instructions,
+    keep_surviving_parts,
     latest_compaction_index,
 )
 from ._capability_parts import has_capability_parts
+from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
@@ -146,7 +154,11 @@ from ._conversation_marks import stored_boundary
 from ._conversation_step import conversation_requests, record_requests
 from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
+    code_unloaded_capability_ids,
+    code_unloaded_prepared_tools,
     parse_loaded_capabilities,
+    prepared_tools_record,
+    rebuild_prepared_tools,
     registered_loaded_capability_ids,
     unloaded_reveals,
 )
@@ -157,6 +169,7 @@ from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
     LoadedInstructionValues,
     instruction_window,
+    loaded_instruction_withdrawal,
     loaded_part_capability_id,
     lowered_block_id,
     recorded_prefix,
@@ -176,6 +189,18 @@ from ._run_context import (
     set_current_request_attempt,
     set_current_run_context,
 )
+from ._state_parts import (
+    RequestState,
+    StateKey,
+    StateStatement,
+    capability_statements,
+    drop_state_a_hook_ended,
+    may_hold_state,
+    record_enqueued_state,
+    record_state,
+    record_state_after_compaction,
+    restate_state_hooks_dropped,
+)
 from ._telemetry import current_run_span
 from ._token_estimate import estimate_token_count
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -189,6 +214,7 @@ from .messages import (
     _is_deferred_pause_record,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _merge_consecutive_messages,  # pyright: ignore[reportPrivateUsage]
+    _names_client_tools,  # pyright: ignore[reportPrivateUsage]
     _repair_dangling_tool_calls,  # pyright: ignore[reportPrivateUsage]
 )
 from .models._batch_model import check_collectable
@@ -212,7 +238,7 @@ from .models._continuation import (
 from .models._request_timeout import enforce_request_deadline, start_request_deadline, without_carried_deadline
 from .models._unwrap import unwrap_model
 from .models.wrapper import serving_wrapper_scope
-from .output import OutputDataT, OutputSpec, PendingModelResponse, StructuredOutputMode
+from .output import OutputDataT, OutputSpec, PendingModelResponse, StructuredOutputMode, is_output_tool_part
 from .settings import ModelSettings, ThinkingEffort
 from .tools import (
     AgentNativeTool,
@@ -224,12 +250,14 @@ from .tools import (
     ToolDefinition,
     ToolUIVisibility,
 )
+from .toolsets._capability_owned import stored_tool_members
 from .toolsets._deferred_capability_loader import (
     capability_load_window,
     capability_tool_names,
     resolve_capability_block_instructions,
     resolve_loaded_capability_instructions,
 )
+from .toolsets._definition_gate import gate_catalogs
 from .toolsets._instruction_collection import collect_toolset_instructions
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .toolsets.combined import CombinedToolset
@@ -774,17 +802,19 @@ class _AttemptBaseline:
             introduced_tool_names=set(parameters.introduced_tool_names),
             deferred_capability_ids=set(parameters.deferred_capability_ids),
             output_tools=[copy_tools(tool) for tool in parameters.output_tools],
-            instruction_parts=_copy_container(parameters.instruction_parts),
+            instruction_parts=_copy_instruction_parts(parameters.instruction_parts),
         )
 
 
 @dataclasses.dataclass
 class _StepRecording:
-    """The instructions and model settings changes the step recorded on its request, to record again for another model.
+    """The instructions and model settings changes the step recorded on its request, to record again for an attempt.
 
     An attempt at another model than the step's is sent the instructions and settings resolved for that model, so
     history records those instead: the changes recorded for the step's model are replaced by the ones recorded, the
-    same way, for the model serving the attempt. Whichever attempt is accepted, history holds what it was sent.
+    same way, for the model serving the attempt. An attempt a compaction is applied to records its instructions again
+    against the compacted messages (see `record_compacted`), since the compaction opens a new instruction window.
+    Whichever attempt is accepted, history holds what it was sent.
     """
 
     messages: list[_messages.ModelMessage]
@@ -822,6 +852,11 @@ class _StepRecording:
     """The thinking effort currently recorded, as `_record_model_settings_changes` resolves it."""
     rewrites_outside_prefix: bool
     """Whether the instructions were recorded for a model that reads dynamic rewrite-mode blocks outside the prefix."""
+    compacted: list[_messages.ModelMessage] | None = None
+    """The compacted messages the current attempt sends, which the instruction window is found in instead of `messages`.
+
+    A compaction ends the instruction window, so the request it's applied to opens a new one (see `record_compacted`).
+    """
 
     def record(
         self,
@@ -856,13 +891,10 @@ class _StepRecording:
             ]
         )
         if record_instructions:
-            for target, instructions in zip([*self.targets, *self.instruction_targets], self.instructions):
-                target.instructions = instructions
             self.resolved = resolved
             self.removed = removed
             self.rewrites_outside_prefix = rewrites_outside_prefix
-            self.sent = self._record_instructions(resolved)
-            self.instruction_records = [target.parts[start:] for target, start in zip(self.targets, self.starts)]
+            self._record_instructions()
         for target, tail in zip(self.targets, tails):
             target.parts = [*target.parts, *tail]
         if record_settings:
@@ -896,17 +928,42 @@ class _StepRecording:
             target.parts = target.parts[:start]
         return tails
 
-    def _record_instructions(
-        self, resolved: list[_messages.InstructionPart] | None
-    ) -> list[_messages.InstructionPart] | None:
-        """Record `resolved` as the step recorded its own, and render what's sent onto the instruction targets."""
+    def record_compacted(self, compacted: list[_messages.ModelMessage] | None) -> None:
+        """Record the instructions again with their window found in `compacted`, the messages an attempt sends.
+
+        A compaction applied to the attempt ends the instruction window, so the request opens a new one with the
+        current values, rather than being sent the old window's prefix and opening the new one only on the next
+        request. `None` records them against the step's own messages again, for an attempt whose compaction was
+        discarded. Only the prefix's records are replaced: the blocks delivered through history, loaded and below
+        `'operator'` authority, are stated on the compacted history by the compaction itself (see
+        `_keep_capability_loads`). Instruction parts a hook changed are left as it recorded them (see `parameters`).
+        """
+        if self.parameters is None or compacted is self.compacted:
+            return
+        self.compacted = compacted
+        tails = self._take_records([list(records) for records in self.instruction_records])
+        self._record_instructions()
+        for target, tail in zip(self.targets, tails):
+            target.parts = [*target.parts, *tail]
+
+    def _record_instructions(self) -> None:
+        """Record `resolved` as the step recorded its own, and render what's sent onto the instruction targets.
+
+        Expects the targets cut back to where the instruction changes start (see `_take_records`). Afterwards, `sent`
+        holds the instruction parts to send, and `instruction_records` what was recorded.
+        """
         assert self.parameters is not None
-        parameters = replace(self.parameters, instruction_parts=_request_instruction_parts(resolved, self.loaded_parts))
+        for target, instructions in zip([*self.targets, *self.instruction_targets], self.instructions):
+            target.instructions = instructions
+        messages = self.compacted if self.compacted is not None else self.messages
+        parameters = replace(
+            self.parameters, instruction_parts=_request_instruction_parts(self.resolved, self.loaded_parts)
+        )
         prefix_parts, _ = _split_loaded_instruction_parts(
             parameters, self.resolved_loaded_parts, self.loaded_capability_ids
         )
         sent = update_instruction_history(
-            self.messages,
+            messages,
             prefix_parts,
             self.targets,
             removed=self.removed,
@@ -917,8 +974,9 @@ class _StepRecording:
                 # As the step left the request when it resolved no instructions.
                 target.instructions = None
             else:
-                _apply_instruction_parts(target, sent, self.messages)
-        return sent
+                _apply_instruction_parts(target, sent, messages)
+        self.sent = sent
+        self.instruction_records = [target.parts[start:] for target, start in zip(self.targets, self.starts)]
 
 
 def _attempt_run_context(run_context: RunContext[DepsT], request_context: ModelRequestContext) -> RunContext[DepsT]:
@@ -959,6 +1017,11 @@ def _copy_container(value: T) -> T:
         # A subclass, or a set, whose items are hashable and so not edited in place: a copy of the same type.
         return cast(T, copy(value))  # pyright: ignore[reportUnknownArgumentType]
     return value
+
+
+def _copy_instruction_parts(parts: list[_messages.InstructionPart] | None) -> list[_messages.InstructionPart] | None:
+    """Copies of `parts`, so a hook editing one in place for an attempt changes neither the recording nor another attempt."""
+    return None if parts is None else [copy(part) for part in parts]
 
 
 @dataclasses.dataclass
@@ -1129,6 +1192,8 @@ class _AttemptCompaction:
     """The record the compaction's usage was committed with, at the provider boundary."""
     size: tuple[_messages.ModelRequest, int] | None = None
     """The compacted size recorded on the compacted history's last request, removed if the attempt is discarded."""
+    recording: _StepRecording | None = None
+    """The step's instruction recording, recorded again for the compacted history while it's sent."""
 
     def commit(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
         """Replace the run's history with the compacted one, now that a response to it is kept."""
@@ -1168,6 +1233,9 @@ class _AttemptCompaction:
             request_context._usage_response_ledger.rejected.append(self.billed)  # pyright: ignore[reportPrivateUsage]
         if self.size is not None:
             unmark_compacted_size(self.size[0])
+        if self.recording is not None:
+            # The next attempt starts from the step's own recording, as it does from the history before compacting.
+            self.recording.record_compacted(None)
         self.result = self.committed = self.sent = self.record = self.billed = self.error = self.size = None
 
     def restore(self, request_context: ModelRequestContext, prepared: _PreparedAttempt) -> None:
@@ -1177,6 +1245,24 @@ class _AttemptCompaction:
             request_context.messages = list(self.sent)
             # A reader of the hooked request, like a trajectory judge, sees the request this compaction sends.
             request_context._hooked_messages = list(self.sent)  # pyright: ignore[reportPrivateUsage]
+            self._record_instructions(request_context)
+
+    def _record_instructions(self, request_context: ModelRequestContext) -> None:
+        """Open the instruction window the compaction starts on the request it's sent, rather than the next one."""
+        recording = self.recording
+        parameters = request_context.model_request_parameters
+        # Instruction parts a `before_model_request` hook changed stay as it recorded them (see `record_compacted`), and
+        # ones a `prepare_model_request` hook changed for this attempt are sent as it left them. Either way the request
+        # stays in the window it was recorded in, so history holds what it was sent.
+        if (
+            recording is not None
+            and recording.parameters is not None
+            and parameters.instruction_parts == recording.sent
+        ):
+            recording.record_compacted(self.sent)
+            request_context.model_request_parameters = replace(
+                parameters, instruction_parts=_copy_instruction_parts(recording.sent)
+            )
 
     def raise_error(self) -> None:
         """Fail the attempt with the error compacting failed with, if it did."""
@@ -1436,7 +1522,8 @@ def _keep_capability_loads(
 
     Whichever capability compacted. Returns the compacted history with the records, and where its kept messages start
     now: the records go ahead of them, or, after a provider's compaction response and the requests following it, into
-    them, which ends the kept tail after them.
+    them, which ends the kept tail after them. The capability parts that must survive compaction it dropped are added
+    again in the same place (see `CompactionSurvival`).
 
     The instructions of a load recorded again are stated with it, and the blocks below `'operator'` authority the
     compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
@@ -1446,6 +1533,7 @@ def _keep_capability_loads(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
+    messages = keep_surviving_parts(original, messages, kept_from=kept_from)
     if messages is not compacted:
         inserted = len(messages) - len(compacted)
         index = next(
@@ -1764,6 +1852,14 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     durable replay re-executes the same steps against the same history.
     """
 
+    offered_tool_names: set[str] = dataclasses.field(default_factory=set[str], repr=False)
+    """Every function tool a model request of this run has carried, deferred ones included.
+
+    A tool this run reveals counts as given to the model only once a request has carried it: a reveal can name a
+    tool there's no definition for, which no request then shows the model. A reveal from an earlier run is taken
+    on the history's word, since that run's requests aren't recorded. Re-derived like `established_tool_names`.
+    """
+
     may_add_deferred_tools: bool | None = dataclasses.field(default=None, repr=False)
     """Whether the run's deferred capabilities may reveal tools, decided at the run's first model request.
 
@@ -1864,6 +1960,12 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     """The capabilities `on_activate` ran for in this run, shared by reference with every `RunContext`.
 
     See `RunContext._activated_capabilities`.
+    """
+
+    run_state: CapabilityStateValues = dataclasses.field(default_factory=CapabilityStateValues, repr=False)
+    """The run's `CapabilityState` values, shared by reference with every `RunContext`.
+
+    See `RunContext._run_state`.
     """
 
     capability_resolutions: Mapping[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = dataclasses.field(
@@ -2034,6 +2136,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 # deferred ones pause the run again.
                 index = last_response_index(messages)
                 assert index is not None  # `_answered_at_pause` found it.
+                await _record_unloads_before_resumed_calls(ctx)
                 response, _ = await self._adopt_resumed_response(ctx, messages, index)
                 return CallToolsNode[DepsT, NodeRunEndT](response, _answered_calls=answered_at_pause)
             case _messages.ModelRequest() as request if self.user_prompt is None:
@@ -2098,7 +2201,10 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             return ModelRequestNode[DepsT, NodeRunEndT](
                 request=_messages.ModelRequest(parts=[]), _resume_suspended=response
             )
-        response, run_context = await self._adopt_resumed_response(ctx, messages, len(messages) - 1)
+        index = len(messages) - 1
+        if response.tool_calls:
+            await _record_unloads_before_resumed_calls(ctx)
+        response, run_context = await self._adopt_resumed_response(ctx, messages, index)
         if response.tool_calls:
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
@@ -2208,6 +2314,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                         f'Tool call {part.tool_call_id!r} was already executed and its result cannot be overridden.'
                     )
                 tool_call_results[part.tool_call_id] = 'skip'
+
+        await _record_unloads_before_resumed_calls(ctx)
 
         # Skip ModelRequestNode and go directly to CallToolsNode
         return CallToolsNode[DepsT, NodeRunEndT](
@@ -2535,19 +2643,27 @@ async def _get_lowered_instructions(
     run_context: RunContext[DepsT],
     loaded: Collection[str],
     only: Collection[str] | None = None,
-) -> tuple[dict[str, list[_messages.InstructionPart]], dict[str, _messages.Authority], dict[str | None, set[str]]]:
+) -> tuple[
+    dict[str, list[_messages.InstructionPart]],
+    dict[str, _messages.Authority],
+    dict[str | None, set[str]],
+    dict[str, _messages.Authority],
+]:
     """Resolve the instructions of the capabilities below operator authority, each as one block, by the block's id.
 
     They reach the model through history, as framed data at their authority, rather than in the prefix: like a loaded
     capability's, they go into `instruction_parts` marked `'via_history'`, and `update_lowered_instruction_history`
-    records their changes. Also returns each block's authority: the lowest of the capabilities stating it, and the
-    deferred groups that hold back some of them, by id, with the blocks they hold. A source in a deferred group is
-    left out unless the group is among the `loaded` capabilities. With `only`, just those blocks are resolved, but the
-    authorities and groups are still returned for all of them.
+    records their changes. Also returns each block's authority: the lowest of the capabilities stating it, the
+    deferred groups that hold back some of them, by id, with the blocks they hold, and the authority of the gate
+    catalog each loaded deferred capability below operator authority carries in its own block, by capability id. A
+    source in a deferred group is left out unless the group is among the `loaded` capabilities. With `only`, just those
+    blocks are resolved, but the authorities and groups are still returned for all of them.
     """
     sources = await _replay_lowered_instruction_sources(ctx.deps.root_capability, run_context)
     parts: dict[str, list[_messages.InstructionPart]] = {}
     authorities: dict[str, _messages.Authority] = {}
+    loaded_catalog_authorities: dict[str, _messages.Authority] = {}
+    resolved: list[AbstractCapability[DepsT]] = []
     gate_ids: dict[str | None, set[str]] = {}
     for source in sources:
         capability = source.capability
@@ -2564,6 +2680,7 @@ async def _get_lowered_instructions(
             gate_ids.setdefault(gate_id, set()).add(lowered_block_id(capability))
             if gate_id not in loaded:
                 continue  # Held back until the deferred group it belongs to is loaded.
+        resolved.append(capability)
         block_id = lowered_block_id(capability)
         if only is None or block_id in only:
             parts.setdefault(block_id, []).extend(
@@ -2573,7 +2690,130 @@ async def _get_lowered_instructions(
             )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
-    return parts, authorities, gate_ids
+    await _add_gate_catalogs(ctx, run_context, parts, authorities, loaded_catalog_authorities, resolved, only)
+    await _add_lowered_catalog_entries(run_context, parts, authorities, only)
+    return parts, authorities, gate_ids, loaded_catalog_authorities
+
+
+async def _add_gate_catalogs(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+    run_context: RunContext[DepsT],
+    parts: dict[str, list[_messages.InstructionPart]],
+    authorities: dict[str, _messages.Authority],
+    loaded_authorities: dict[str, _messages.Authority],
+    resolved: Sequence[AbstractCapability[DepsT]],
+    only: Collection[str] | None,
+) -> None:
+    """State the catalog of each tool gate, below `'operator'`, as a block at its definitions' authority.
+
+    A gate whose capability states its instructions as a block already has its catalog in it (see
+    `resolve_capability_block_instructions`; `resolved` are those capabilities), so only the block's authority is
+    lowered to the definitions'. Any other gate's catalog goes in a block of its own: its capability's, when the
+    capability isn't lowered and isn't deferred (capabilities sharing a block each add theirs), or one named for the
+    gate's toolset or operator-authority deferred capability. A lowered deferred capability's is delivered when it
+    loads, in its loaded block, whose authority in `loaded_authorities` is lowered to the definitions'. With `only`, as
+    for `_get_lowered_instructions`, just those blocks get their catalog.
+    """
+    for group, catalog, authority in await gate_catalogs(ctx.deps.tool_manager.toolset, run_context):
+        owner = group.owner
+        if (
+            owner is not None and owner.defer_loading is True and owner._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+        ):
+            # Its own block is delivered when it loads, below `'operator'`, and carries its catalog, so the block is
+            # stated no higher than the catalog's definitions.
+            loaded_authorities[group.namespace] = _messages._lower_authority(  # pyright: ignore[reportPrivateUsage]
+                loaded_authorities.get(group.namespace, authority), authority
+            )
+            continue
+        # A deferred capability's own block key is its loaded block's, so its catalog is named for the gate instead.
+        if owner is not None and owner.defer_loading is not True:
+            block_id = lowered_block_id(owner)
+        else:
+            block_id = f':toolset.{group.namespace}'
+        if not any(owner is capability for capability in resolved) and (only is None or block_id in only):
+            parts.setdefault(block_id, []).append(
+                replace(
+                    catalog,
+                    id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name=catalog.name),
+                )
+            )
+        authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
+
+
+async def _get_state(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
+) -> tuple[list[StateStatement], set[str]]:
+    """The state the capabilities state this request, and the ids of the capabilities that state any.
+
+    A capability states its state with [`get_state`][pydantic_ai.capabilities.AbstractCapability.get_state], at its
+    authority; one that defers loading, or is in a deferred group, isn't asked until it's loaded (`_collect_state`).
+    `record_state` records what changed before the hooks, naming each capability as `lowered_block_id` does, so a later
+    run knows whose a key was.
+    """
+    statements: dict[StateKey, StateStatement] = {}
+    producers: set[str] = set()
+    for source in await ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
+        capability = source.capability
+        # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
+        capability_id = lowered_block_id(capability)
+        producers.add(capability_id)
+        for statement in capability_statements(
+            source.state,
+            authority=source.authority,
+            capability_id=capability_id,
+            on_change=source.on_change or capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
+        ):
+            statements[statement.state_key] = statement
+    return list(statements.values()), producers
+
+
+def _state_owners(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], run_context: RunContext[DepsT]
+) -> set[str]:
+    """Every id a statement of a capability this run has can name: `record_state` withdraws the live keys of the rest.
+
+    The `lowered_block_id` of each capability in the tree, deferred or loaded, which `_get_state` names a statement's
+    producer by, and the key the run registers each one under, which `ctx.enqueue` stamps on a part.
+    """
+    owners = set(run_context.capabilities)
+    pending: list[AbstractCapability[Any]] = [ctx.deps.root_capability]
+    while pending:
+        capability = pending.pop()
+        owners.add(lowered_block_id(capability))
+        if isinstance(capability, CombinedCapability):
+            pending.extend(capability.capabilities)
+        elif isinstance(capability, WrapperCapability):
+            pending.append(capability.wrapped)
+    return owners
+
+
+async def _add_lowered_catalog_entries(
+    run_context: RunContext[DepsT],
+    parts: dict[str, list[_messages.InstructionPart]],
+    authorities: dict[str, _messages.Authority],
+    only: Collection[str] | None,
+) -> None:
+    """State each deferred capability below `'operator'` (its id and description) as a block of data at its authority.
+
+    The catalog in the instruction prefix leaves such a capability out, since its id and description are text a
+    lower authority wrote. With `only`, just those blocks are resolved, but the authorities are still added for all.
+    """
+    if (loader := _deferred_capability_loader(run_context)) is None:
+        return
+    await loader.catalog(run_context)
+    for capability_id, (description, authority) in loader.lowered_entries.items():
+        block_id = lowered_catalog_block_id(capability_id)
+        authorities[block_id] = authority
+        if only is not None and block_id not in only:
+            continue  # Not held back by a deferred group, so a hook's edits to it stand.
+        parts[block_id] = [
+            _messages.InstructionPart(
+                content=f'{capability_id}: {description}' if description else capability_id,
+                dynamic=True,
+                name='description',
+                id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name='description'),
+            )
+        ]
 
 
 def _split_loaded_instruction_parts(
@@ -2669,8 +2909,13 @@ async def _deferred_capability_catalog(run_context: RunContext[DepsT]) -> list[m
     Called after the instructions are rendered, which is when the loader resolves the catalog for the step, so both
     read the same resolution.
     """
-    loader = next((cap for cap in run_context.capabilities.values() if isinstance(cap, DeferredCapabilityLoader)), None)
+    loader = _deferred_capability_loader(run_context)
     return [] if loader is None else await loader.catalog(run_context)
+
+
+def _deferred_capability_loader(run_context: RunContext[DepsT]) -> DeferredCapabilityLoader[DepsT] | None:
+    """The run's deferred capability loader, if it has deferred capabilities."""
+    return next((cap for cap in run_context.capabilities.values() if isinstance(cap, DeferredCapabilityLoader)), None)
 
 
 def _run_may_add_deferred_tools(
@@ -2758,6 +3003,9 @@ async def _prepare_request_parameters(
             output_tools.append(tool_def)
         else:
             function_tools.append(tool_def)
+    function_tools = _with_prepared_tools_of_unloads(
+        function_tools, code_unloaded_prepared_tools(ctx.state.message_history)
+    )
 
     run_context = build_run_context(ctx)
     native_tools = await _resolve_native_tools(ctx, run_context, function_tools, native_tool_factories)
@@ -2781,7 +3029,9 @@ async def _prepare_request_parameters(
             run_context.discovered_tool_names,
             function_tools,
             deferred_capability_ids=deferred_capability_ids,
-            loaded_capability_ids=run_context.loaded_capability_ids,
+            # A capability unloaded from code keeps its tools in what the model was given: calls are refused instead.
+            loaded_capability_ids=run_context.loaded_capability_ids
+            | code_unloaded_capability_ids(ctx.state.message_history).keys(),
         ),
         output_mode=output_schema.mode,
         output_tools=output_tools,
@@ -3500,6 +3750,10 @@ def _after_model_request_load_window(
     the results, like a load from a tool. If the step ends the run anyway, because a call needs approval or is
     deferred or an output tool ends it first, the load is discarded, as one from a tool would be. A response without
     such calls may be final, so the window stays closed and a load there raises.
+
+    A suspended response ends the run, as a `PendingModelResponse` when the output type allows one and otherwise with
+    an error, and the history must end on it, so an unload there could never be recorded: it raises, as one does from
+    the hooks before a continuation.
     """
     tool_manager = run_context.tool_manager
     continues = tool_manager is not None and any(
@@ -3508,7 +3762,9 @@ def _after_model_request_load_window(
     )
     if not continues:
         return nullcontext()
-    return capability_load_window(run_context.pending_messages, response=response)
+    return capability_load_window(
+        run_context.pending_messages, response=response, continues_suspended=response.state == 'suspended'
+    )
 
 
 def _record_carried_attempts(
@@ -3846,12 +4102,28 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         repr=False, init=False, default_factory=dict[str, _messages.Authority]
     )
     """The capabilities below operator authority whose instructions this request resolved, by their block's id."""
+    _step_state: tuple[list[StateStatement], set[str]] = field(
+        default_factory=lambda: ([], set()), init=False, repr=False
+    )
+    """The state the capabilities stated this request before the hooks ran, and the ids of the capabilities that state any."""
+    _step_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
+    """The `record_id`s of the statements recorded on this request before the hooks ran."""
+    _step_earlier_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
+    """The `record_id`s of the statements on the requests before this step's, which a hook may make a target again."""
+    _step_state_dropped: dict[StateKey, _messages.StatePart] = field(
+        default_factory=dict[StateKey, _messages.StatePart], init=False, repr=False
+    )
+    """The latest statement of each key whose request the hooks dropped, to state again: see `RequestState.dropped`."""
     _lowered_gate_ids: dict[str | None, set[str]] = field(
         repr=False, init=False, default_factory=dict[str | None, set[str]]
     )
     """The deferred groups that hold back some of the lowered blocks' instructions, by id, with the blocks they hold."""
     _lowered_loaded_gates: set[str | None] = field(repr=False, init=False, default_factory=set[str | None])
     """Those of `_lowered_gate_ids` whose groups the lowered blocks were resolved as loaded."""
+    _loaded_catalog_authorities: dict[str, _messages.Authority] = field(
+        repr=False, init=False, default_factory=dict[str, _messages.Authority]
+    )
+    """The authority of the gate catalog each loaded deferred capability below operator authority carries, by its id."""
     _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
     """When the attempt whose stream was handed to the consumer started."""
     _attempt_stream: _ContinuationStreamedResponse | None = field(default=None, init=False, repr=False)
@@ -3887,6 +4159,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     _recorded_for_other_model: bool = field(repr=False, init=False, default=False)
     """Whether the step's request currently records what an attempt at another model than the step's was sent."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
@@ -4736,6 +5009,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 request_context.model = attempt_model
                 request_context._serving_wrapper = None  # pyright: ignore[reportPrivateUsage]
                 baseline.rewind_suspended()
+                baseline = await self._apply_unloads_before_retry(ctx, run_context, request_context, baseline)
                 await self._start_next_attempt(ctx, request_context, retry)
                 continue
             except BaseException as error:
@@ -4743,6 +5017,51 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 raise
             compaction.commit(ctx)
             return response
+
+    async def _apply_unloads_before_retry(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        baseline: _AttemptBaseline,
+    ) -> _AttemptBaseline:
+        """Record the unloads an `after_model_request` hook queued before asking for another attempt, and return its baseline.
+
+        The next attempt is the request that follows the unload, so it takes effect there, as one from
+        `before_model_request` does on the request it prepares: recorded on this step's request, which the attempt
+        sends, with the capability's native tools and model settings dropped, so the calls the attempt's response
+        makes to its tools are refused. Its loads still go on the next step's request, after the calls' results.
+        """
+        unloads = _enqueue.run_queue(run_context).pop_capability_unloads()
+        if not unloads:
+            return baseline
+        await _record_prepared_tools_of_unloads(ctx, run_context, unloads)
+        # Applied to the request as the before-chain left it, which every attempt starts from. The native tools are
+        # dropped from it before it's restored: an attempt gets copies of them when a `prepare_model_request` hook
+        # could edit them, and the tools to drop are found by identity.
+        attempt_model = request_context.model
+        request_context.model = baseline.model
+        baseline.model_request_parameters = self._without_unloaded_native_tools(
+            baseline.model_request_parameters, unloads
+        )
+        baseline.restore(request_context)
+        parts = with_unload_withdrawals(request_context.messages, unloads)
+        for target in _history_recording_targets(ctx, request_context.messages):
+            target.parts = [*target.parts, *parts]
+        self._capability_load_records.extend(unloads)
+        self._emit_capability_load_records(ctx)
+        await self._deactivate_and_refresh_settings(ctx, run_context, request_context, unloads)
+        # Captured from the before-chain's own parameters rather than an attempt's copies of them, like the step's
+        # first baseline, so each native tool factory still finds the tool it resolved to.
+        request_context.model_request_parameters = baseline.model_request_parameters
+        retry_baseline = _AttemptBaseline.capture(
+            request_context,
+            self._step_model_settings,
+            copy_tool_definitions=baseline.copy_tool_definitions,
+            native_tool_factories=self._native_tool_factories,
+        )
+        request_context.model = attempt_model
+        return retry_baseline
 
     def _overflow_retry(
         self,
@@ -4958,6 +5277,33 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if isinstance(outcome, _messages.ModelResponse) and outcome.state == 'suspended':
             await _cancel_interrupted_job(request_context, outcome)
 
+    def _record_step_state(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+    ) -> None:
+        """Record this step's statements on its request, and note which statements history held before it."""
+        history = ctx.state.message_history
+        # An agent that states nothing, with no statement in its history, has nothing to record: skip the history passes.
+        if not any(self._step_state) and not may_hold_state(history):
+            self._step_state_records = self._step_earlier_state_records = frozenset[str]()
+            return
+        recorded = record_state(
+            history,
+            history,
+            _history_recording_targets(ctx, history),
+            *self._step_state,
+            owners=_state_owners(ctx, run_context),
+        )
+        self._step_state_records = frozenset(part.record_id for part in recorded)
+        self._step_earlier_state_records = frozenset(
+            part.record_id
+            for message in history[:-1]
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+            if isinstance(part, _messages.StatePart)
+        )
+
     async def _prepare_request(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -5005,9 +5351,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Note: for_run_step may already have been called by UserPromptNode for the
         # resume-without-prompt path; ToolManager.for_run_step is a no-op for the same step.
         ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+        # Resolved without the capabilities it unloads, as its tools are from now on.
+        await _record_prepared_tools_of_unloads(
+            ctx, run_context, self._capability_load_records, resolved=ctx.deps.tool_manager.tool_defs
+        )
         self._capability_load_records = _reveal_tools_of_loads_before_run(
             ctx, self.request, self._capability_load_records
         )
+        await _deactivate_unloads(run_context, self._capability_load_records)
         # With the toolsets of what's active entered, so a hook can use them.
         await activate_capabilities(run_context)
 
@@ -5031,13 +5382,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ctx, run_context, LoadedInstructionValues.of(ctx.state.message_history).values
         )
         # Instructions below operator authority are delivered through history too, so hooks see them as loaded ones.
-        lowered_parts, self._lowered_authorities, self._lowered_gate_ids = await _get_lowered_instructions(
-            ctx, run_context, run_context.active_capability_ids
-        )
+        (
+            lowered_parts,
+            self._lowered_authorities,
+            self._lowered_gate_ids,
+            self._loaded_catalog_authorities,
+        ) = await _get_lowered_instructions(ctx, run_context, run_context.active_capability_ids)
         self._lowered_loaded_gates = self._lowered_gate_ids.keys() & run_context.active_capability_ids
         # A lowered block's key is never a loaded capability's (`lowered_block_id`), so neither replaces the other.
         assert not lowered_parts.keys() & self._resolved_loaded_parts.keys()
         self._resolved_loaded_parts |= lowered_parts
+        self._step_state = await _get_state(ctx, run_context)
+        # Recorded before the `before_model_request` hooks, like the content enqueued for this request, so a hook sees
+        # every statement it's sent and can redact or remove it: what a hook leaves out isn't stated again after it.
+        self._record_step_state(ctx, run_context)
         self._native_tool_factories = []
         self._step_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]
         model_request_parameters = await _prepare_request_parameters(
@@ -5203,23 +5561,50 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         *,
         original_request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Apply `process_history` and `before_model_request`, and finalize the step's persistent state, inside the wrap.
+        """Apply every capability's `process_history`, then the `before_model_request` chain, inside the wrap.
+
+        Also finalizes the step's persistent state.
 
         This runs once per request step, so the history the processors write back is in place before any attempt
         compacts it. Everything that depends on which model serves the request runs per attempt, in `_prepare_attempt`.
         """
+        # A skipped step can drain the queue without reaching state reconciliation. Its requests are history now.
+        _enqueue.run_queue(run_context).take_delivered()
         persistent_messages_before_processing = len(ctx.state.message_history)
+        # What the hooks are given, to tell which statements they dropped with the requests holding them.
+        request_state = RequestState(request_context.messages)
         mirrored_messages = HistoryMirroringMessages(
-            request_context.messages, MirroredHistory(ctx.state.message_history, ctx.state.appended_messages)
+            request_context.messages,
+            MirroredHistory(ctx.state.message_history, ctx.state.appended_messages, request_state),
         )
         request_context.messages = mirrored_messages
         try:
             # A load from code in `process_history` or `before_model_request` is recorded on the request being
-            # prepared, below.
-            with capability_load_window(run_context.pending_messages):
-                processed_context = await ctx.deps.root_capability._before_model_request_step(  # pyright: ignore[reportPrivateUsage]
-                    run_context, request_context
+            # prepared, below. With a capability that screens what enters the request, what the hooks enqueue is
+            # recorded, so only that joins this request (see below).
+            holds_outside_enqueues = ctx.deps.root_capability._screens_request_input  # pyright: ignore[reportPrivateUsage]
+            with (
+                capability_load_window(
+                    run_context.pending_messages, continues_suspended=self._resume_suspended is not None
+                ),
+                _enqueue.recording_hook_enqueues(_enqueue.run_queue(run_context))
+                if holds_outside_enqueues
+                else nullcontext(None) as hook_enqueue_ids,
+            ):
+                # Every capability processes the history before any `before_model_request` runs, so a processor
+                # sees persisted history, never what an earlier capability's hook added for this request only.
+                # The processors see the request as it stands: its model, settings and parameters.
+                history_context = replace(
+                    run_context,
+                    model=request_context.model,
+                    _model_id=request_context.model_id,
+                    model_settings=request_context.model_settings,
+                    model_request_parameters=request_context.model_request_parameters,
                 )
+                request_context = await ctx.deps.root_capability._process_history_step(  # pyright: ignore[reportPrivateUsage]
+                    history_context, request_context
+                )
+                processed_context = await ctx.deps.root_capability.before_model_request(run_context, request_context)
         finally:
             # Only the before-chain keeps the old write-back; wrap and after hooks get a request-only list.
             mirrored_messages.detach()
@@ -5228,9 +5613,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         persistent_messages_after_processing = len(ctx.state.message_history)
         # The drain capability ran ahead of the other hooks, so `'asap'` content a `before_model_request` hook
         # enqueued would wait for the next request. Delivering it now puts it in this request and in history with
-        # one call, which is what a request-scoped reminder needs.
+        # one call, which is what a request-scoped reminder needs. With a capability that screens what enters the
+        # request, only what the hooks enqueued themselves: content enqueued from outside while they ran (say, while an
+        # input guardrail awaited its verdict) was never screened, so it waits for the next request, whose hooks see it.
         if not _enqueue.resumes_suspended_response(processed_context):
-            processed_context = _enqueue.deliver_asap_messages(run_context, processed_context)
+            processed_context = _enqueue.deliver_asap_messages(
+                run_context, processed_context, enqueue_ids=hook_enqueue_ids
+            )
         # Content enqueued during a tool call replaces the request it went into with a copy. Keep this node on the
         # copy, so what's recorded on its request below, like the instructions sent, lands in history.
         self.request = _enqueue.run_queue(run_context).request_in_history(self.request)
@@ -5239,7 +5628,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # request produced by the before-chain. The lifecycle also continues with this original
         # object, retaining read-only dispatch fields such as `streaming`.
         original_request_context.model = processed_context.model
-        original_request_context.messages = list(processed_context.messages)
+        self._step_state_dropped = request_state.dropped(processed_context.messages)
+        # A rewrite key's latest statement a hook left out takes the earlier ones it replaced with it, so pruning
+        # history can't send the model a value that was withdrawn or replaced since.
+        original_request_context.messages = drop_state_a_hook_ended(
+            list(processed_context.messages), ctx.state.message_history
+        )
         original_request_context.model_settings = processed_context.model_settings
         original_request_context.model_request_parameters = processed_context.model_request_parameters
         original_request_context.model_id = processed_context.model_id
@@ -5260,6 +5654,59 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self.last_request_context = original_request_context
 
         return request_context
+
+    def _without_unloaded_native_tools(
+        self, parameters: models.ModelRequestParameters, records: Sequence[_enqueue.CapabilityLoadRecord]
+    ) -> models.ModelRequestParameters:
+        """`parameters` without the native tools of the capabilities `records` unload, which other attempts also drop.
+
+        The step resolved them while the capability was still loaded, ahead of the hook that unloaded it. A native tool
+        runs on the provider's side, where no call can be refused, so the request that unloads its capability is the
+        last one to declare it.
+        """
+        unloaded = {
+            capability_id
+            for record in records
+            if isinstance(record, _messages.CapabilityLoadDeltaPart)
+            for capability_id in record.unloaded
+        }
+        owned = [
+            (factory, tool)
+            for factory, tool in self._native_tool_factories
+            if native_tool_capability_id(factory) in unloaded
+        ]
+        if not owned:
+            return parameters
+        self._native_tool_factories[:] = [pair for pair in self._native_tool_factories if pair not in owned]
+        dropped = [tool for _, tool in owned if tool is not None]
+        return replace(
+            parameters, native_tools=[tool for tool in parameters.native_tools if not any(tool is d for d in dropped)]
+        )
+
+    async def _deactivate_and_refresh_settings(
+        self,
+        ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+        run_context: RunContext[DepsT],
+        request_context: ModelRequestContext,
+        records: Sequence[_enqueue.CapabilityLoadRecord],
+    ) -> None:
+        """Deactivate unloaded capabilities and resolve settings again, keeping what the hooks changed.
+
+        The step merged them while the capability was still loaded, ahead of the hook that unloaded it, so they still
+        carry what it contributed, such as an `extra_headers` entry with its credentials. What a hook set or removed
+        on top of the step's settings is applied to the new ones, as for an attempt at another model.
+        """
+        if not any(isinstance(record, _messages.CapabilityLoadDeltaPart) and record.unloaded for record in records):
+            return
+        _refresh_loaded_capability_ids(ctx)
+        await _deactivate_unloads(run_context, records)
+        previous = self._step_model_settings
+        final: dict[str, Any] = dict(request_context.model_settings or {})
+        resolved: dict[str, Any] = dict(previous.merged or {})
+        self._step_model_settings = ctx.deps.get_model_settings(run_context)
+        settings = _with_hook_changes(resolved, final, dict(self._step_model_settings.merged or {}))
+        request_context.model_settings = _copy_settings(cast(ModelSettings, settings)) or None
+        run_context.model_settings = request_context.model_settings or ModelSettings()
 
     async def _finish_new_request_step(
         self,
@@ -5292,13 +5739,20 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Loads a `before_model_request` hook made from code go on this request, ahead of the instructions
         # resolved below, so the request states the capabilities' instructions as after any other load.
         loads = _enqueue.run_queue(run_context).pop_capability_loads()
+        if loads:
+            await _record_prepared_tools_of_unloads(ctx, run_context, loads)
         # Capabilities the before-chain made active, from code or by a history processor: their toolsets waited.
         await self._admit_loaded_capabilities(ctx, loads, request_context)
         if loads:
             loads = _with_reveals(loads, _load_reveals(ctx, loads))
+            parts = with_unload_withdrawals(messages, loads)
             for target in _history_recording_targets(ctx, messages):
-                target.parts = [*target.parts, *loads]
+                target.parts = [*target.parts, *parts]
             self._capability_load_records.extend(loads)
+            request_context.model_request_parameters = self._without_unloaded_native_tools(
+                request_context.model_request_parameters, loads
+            )
+            await self._deactivate_and_refresh_settings(ctx, run_context, request_context, loads)
         self._emit_capability_load_records(ctx)
         # Diff the tools this request will actually carry — after the hooks, which may have changed them —
         # and record newcomers where both this request and the persisted history will carry them.
@@ -5453,6 +5907,23 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ):
             ctx.deps.resumed_request = located
 
+    def _loaded_block_authorities(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
+    ) -> dict[str, _messages.Authority]:
+        """The authority each block a load in history names is stated at: its capability's, lowered to its block's.
+
+        A load comes from history, which a client can write, so one naming a block below operator authority, such as a
+        tool gate's catalog, which may not be a capability's at all, never states it above the authority it has. A
+        loaded capability's block that carries its gate's catalog is stated no higher than the catalog's definitions.
+        """
+        authorities: dict[str, _messages.Authority] = {
+            capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+            for capability_id, capability in ctx.deps.capabilities.items()
+        }
+        for block_id, authority in [*self._lowered_authorities.items(), *self._loaded_catalog_authorities.items()]:
+            authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
+        return authorities
+
     async def _resolve_lowered_blocks_of_changed_gates(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -5472,7 +5943,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             for gate_id in loaded_gates ^ self._lowered_loaded_gates
             for block_id in self._lowered_gate_ids[gate_id]
         }
-        lowered_parts, self._lowered_authorities, _ = await _get_lowered_instructions(
+        lowered_parts, self._lowered_authorities, _, self._loaded_catalog_authorities = await _get_lowered_instructions(
             ctx, run_context, loaded, only=held_blocks
         )
         replaced_parts = [part for block_id in lowered_parts for part in self._resolved_loaded_parts.get(block_id, [])]
@@ -5527,6 +5998,19 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             loaded_capability_ids,
         )
         recording_targets = _history_recording_targets(ctx, messages)
+        # Before the instruction changes, which are recorded from where each target's parts end now.
+        emptied = record_enqueued_state(
+            messages,
+            recording_targets,
+            self._step_state[0],
+            self._step_state_records,
+            self._step_earlier_state_records,
+            _enqueue.run_queue(run_context).take_delivered(),
+        )
+        # A request the queue delivered that held only state, now recorded on the targets, carries nothing else.
+        _drop_requests(ctx, messages, emptied)
+        # A key whose latest statement the hooks dropped with its request is stated again, as after a compaction.
+        restate_state_hooks_dropped(messages, recording_targets, self._step_state_dropped)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
         starts = [len(target.parts) for target in recording_targets]
         # Compared by value, as a hook may return the parts it was given in a new list.
@@ -5561,10 +6045,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 for capability_id, capability in ctx.deps.capabilities.items()
                 if capability.defer_loading is not True
             },
-            authorities={
-                capability_id: capability._effective_authority  # pyright: ignore[reportPrivateUsage]
-                for capability_id, capability in ctx.deps.capabilities.items()
-            },
+            authorities=self._loaded_block_authorities(ctx),
         )
         update_lowered_instruction_history(
             messages, loaded_parts, self._lowered_authorities, recording_targets, loaded=loaded
@@ -5656,7 +6137,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # them in place for one attempt doesn't change the next attempt's.
             request_context.model_request_parameters = withhold_unowned_toolset_ids(
                 replace(
-                    request_context.model_request_parameters, instruction_parts=_copy_container(recording.sent or [])
+                    request_context.model_request_parameters,
+                    instruction_parts=_copy_instruction_parts(recording.sent or []),
                 ),
                 resolved,
             )
@@ -5685,6 +6167,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         the tracked resumed request that `_first_new_message_index` locates on later steps.
         """
         root_capability = ctx.deps.root_capability
+        # Before the `prepare_model_request` hooks, which may do I/O, and again after them, before compacting, counting
+        # tokens or sending the attempt, which may all call a model.
+        await ctx.deps.cancellation.deliver_requested()
         history = ctx.state.message_history
         resumed = ctx.deps.resumed_request
         position = next((i for i, m in enumerate(history) if m is resumed), None) if resumed is not None else None
@@ -5704,6 +6189,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             ):
                 ctx.deps.resumed_request = replacement
         _raise_if_output_submitted(ctx)
+        await ctx.deps.cancellation.deliver_requested()
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
         request_context.model = attempt_model
@@ -5723,7 +6209,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._serving_model = prepared.model
         self._serving_model_id = prepared.model_id or prepared.model.model_id
         self._serving_attempt = request_context.attempt
-        compaction = _AttemptCompaction()
+        compaction = _AttemptCompaction(recording=self._step_recording)
         await self._compact_attempt(ctx, run_context, request_context, prepared, compaction)
         if ctx.deps.compaction_only and compaction.error is None:
             # Nothing is sent, so the compaction is kept now. One that failed is the attempt's error, which the error
@@ -5732,7 +6218,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             raise _Compacted
         if compaction.error is None:
             compaction.restore(request_context, prepared)
-            await self._prepare_attempt(ctx, run_context, request_context, prepared)
+            try:
+                await self._prepare_attempt(ctx, run_context, request_context, prepared)
+            except BaseException:
+                # Like an attempt that fails once sent: history keeps nothing this unsent compaction recorded.
+                compaction.discard(request_context)
+                raise
         return request_context, attempt_model, compaction, prepared
 
     async def _prepare_attempt(
@@ -5955,6 +6446,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # A response that is only a compaction leaves behind just its summary, not the history it was given, so
             # its context size is the summary's: a size trigger reading it doesn't fire again straight away.
             mark_context_input_tokens(holder, 0)
+        record_state_after_compaction(history, view.messages, sent, committed)
         compaction.result = result
         compaction.committed = committed
         compaction.sent = sent
@@ -6026,7 +6518,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         request to send; when no capability compacted, the attempt is left as it was, to fail with the overflow. When
         compacting failed, that's noted on the overflow, which is still what the attempt failed with.
         """
-        retry = _AttemptCompaction()
+        retry = _AttemptCompaction(recording=self._step_recording)
         await self._compact_attempt(ctx, run_context, request_context, prepared, retry, overflow=True)
         if retry.result is None:
             if retry.error is not None:
@@ -6764,6 +7256,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     """Which attempt at its request step produced `model_response`, as `ModelResponseOrigin.attempt` counts it, when
     this run made that attempt."""
 
+    @claim_run_work
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]]:
@@ -7445,6 +7938,7 @@ def build_run_context(
         loaded_capability_ids=ctx.deps.loaded_capability_ids,
         discovered_tool_names=ctx.deps.discovered_tool_names,
         _activated_capabilities=ctx.deps.activated_capabilities,
+        _run_state=ctx.deps.run_state,
         pending_messages=ctx.state.pending_messages,
         _compaction_requests=ctx.state.compaction_requests,
         _cancellation=ctx.deps.cancellation,
@@ -7467,7 +7961,7 @@ def build_run_context(
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared
     # identity of the mutable members passed by reference above — `loaded_capability_ids`,
-    # `_activated_capabilities`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`,
+    # `_activated_capabilities`, `_run_state`, `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`,
     # `_in_flight`, `_event_stream_buffer`,
     # `_mcp_tool_defs_cache`, `_appended_messages`, `_durable_operations`, `_run_capabilities_by_id` (see the
     # invariant on `GraphAgentDeps.loaded_capability_ids`). Never add any of them as a `replace` kwarg — forking
@@ -7510,8 +8004,28 @@ def _deliver_capability_loads(
     queue = ctx.state.pending_messages
     assert isinstance(queue, _enqueue.PendingMessageQueue)
     if loads := queue.pop_capability_loads():
-        request.parts = [*request.parts, *loads]
+        request.parts = [*request.parts, *with_unload_withdrawals(ctx.state.message_history, loads)]
     return loads
+
+
+def with_unload_withdrawals(
+    messages: Sequence[_messages.ModelMessage], records: Sequence[_enqueue.CapabilityLoadRecord]
+) -> list[_enqueue.CapabilityLoadRecord | _messages.InstructionDeltaPart]:
+    """`records`, with the withdrawal of the instructions an unload among them takes out of scope ahead of it.
+
+    As a capability a per-step `DynamicCapability` stops returning is, a capability unloaded from code is withdrawn,
+    so the model keeps the record of what it was told and stops following it. Read from `messages`, which states
+    the block if it was ever stated, a request that unloads a capability whose load it also records has nothing to
+    withdraw.
+    """
+    parts: list[_enqueue.CapabilityLoadRecord | _messages.InstructionDeltaPart] = []
+    for record in records:
+        if isinstance(record, _messages.CapabilityLoadDeltaPart):
+            for capability_id in record.unloaded:
+                if (withdrawal := loaded_instruction_withdrawal(messages, capability_id)) is not None:
+                    parts.append(withdrawal)
+        parts.append(record)
+    return parts
 
 
 def _record_capability_unloads(
@@ -7549,19 +8063,22 @@ def _keep_loaded_state_across_response_compaction(
     `_keep_capability_loads`). Restored when the next request is prepared rather than when the response is committed,
     which would put a request between the response's tool calls and their results, or after a final answer. A no-op
     once recorded. Returns the records ahead of `delivered`, the loads already on `request`: a discovery's reveal
-    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed.
+    right after a `CapabilityLoadDeltaPart` would pass for what that load revealed. The capability parts that must
+    survive compaction it dropped go on `request` too, ahead of the records, unless a newer part of the same key is
+    on its way: on `request` already, or queued `'asap'`, which this step delivers once hooks run.
     """
     history = ctx.state.message_history
     index = latest_compaction_index(history)
-    # Only a response a run committed, which has its `run_id`: a history assembled by hand keeps what it records.
-    if index is None or not isinstance(response := history[index], _messages.ModelResponse) or response.run_id is None:
+    # Any compaction response, `run_id` or not: a UI adapter or a store that drops message metadata rebuilds history
+    # without it (#17183).
+    if index is None or not isinstance(history[index], _messages.ModelResponse):
         return delivered
-    restored = keep_loaded_state(
-        history[:index],
-        history,
-        kept_from=len(history),
-        deferred_ids=deferred_capability_ids(build_run_context(ctx)),
-    )
+    # A capability unloaded from code stays unloaded: a `process_history` can drop the record of that unload from
+    # ahead of the compaction, where its load still is, and it's recorded again after the compaction instead.
+    deferred_ids = deferred_capability_ids(build_run_context(ctx))
+    unloaded = code_unloaded_capability_ids(history).keys()
+    deferred_ids = None if deferred_ids is None else deferred_ids - unloaded
+    restored = keep_loaded_state(history[:index], history, kept_from=len(history), deferred_ids=deferred_ids)
     existing = {id(message) for message in history}
     records = [
         part
@@ -7570,8 +8087,24 @@ def _keep_loaded_state_across_response_compaction(
         for part in message.parts
         if isinstance(part, _enqueue.CapabilityLoadRecord)
     ]
+    surviving = [
+        part
+        for message in keep_surviving_parts(
+            history[:index],
+            history,
+            kept_from=len(history),
+            upcoming=[
+                message
+                for pending in list(ctx.state.pending_messages)
+                if pending.priority == 'asap'
+                for message in pending.messages
+            ],
+        )
+        if isinstance(message, _messages.ModelRequest) and id(message) not in existing
+        for part in message.parts
+    ]
     kept = len(request.parts) - len(delivered)
-    request.parts = [*request.parts[:kept], *records, *request.parts[kept:]]
+    request.parts = [*request.parts[:kept], *surviving, *records, *request.parts[kept:]]
     return [*records, *delivered]
 
 
@@ -7608,15 +8141,75 @@ def _load_reveals(
             following, _messages.ToolAvailabilityDeltaPart
         ):
             continue
-        names = sorted(
-            {name for capability_id in record.loaded for name in capability_tool_names(tool_defs, capability_id)}
-        )
-        if names:
-            reveals[id(record)] = _messages.ToolAvailabilityDeltaPart(
-                tools_added=names, tool_call_id=record.tool_call_id
-            )
-            ctx.deps.discovered_tool_names.update(names)
+        if (reveal := _tool_change_of_load(record, tool_defs, disclosed=ctx.deps.discovered_tool_names)) is not None:
+            reveals[id(record)] = reveal
+            ctx.deps.discovered_tool_names.update(reveal.tools_added)
     return reveals
+
+
+async def _record_unloads_before_resumed_calls(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+) -> None:
+    """Record the unloads `before_run` queued ahead of the calls of the history's last response a resumed run runs.
+
+    That's a run resumed with `deferred_tool_results`, or from a history that ends in a response with tool calls or in
+    what a run that paused for them wrote after it. Those calls run before the run's first model request, which would
+    otherwise deliver the unloads, so a call approved, or made, before the application unloaded its capability would
+    still run. The unloads are recorded as those
+    queued as a run pauses are (see `_record_capability_unloads_at_end`): on a request after the paused response,
+    marked as part of the pause, with the withdrawal of the instructions they take out of scope and the removal of
+    the capability's tools. The calls' tools are then resolved without the capability, so they're refused. Loads
+    queued in `before_run` stay queued for the first request.
+    """
+    queue = ctx.state.pending_messages
+    assert isinstance(queue, _enqueue.PendingMessageQueue)
+    if not (unloads := queue.pop_capability_unloads()):
+        return
+    request = _messages.ModelRequest(parts=with_unload_withdrawals(ctx.state.message_history, unloads))
+    fill_run_metadata(request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
+    mark_deferred_pause(request)
+    ctx.state.appended_messages.append(ctx.state.message_history, request)
+
+    _refresh_loaded_capability_ids(ctx)
+    _refresh_discovered_tool_names(ctx)
+    run_context = replace(
+        build_run_context(ctx),
+        retry=ctx.state.output_retries_used,
+        max_retries=ctx.deps.tool_manager.default_max_retries,
+    )
+    ctx.deps.tool_manager = await ctx.deps.tool_manager.for_run_step(run_context)
+    await _record_prepared_tools_of_unloads(ctx, run_context, unloads, resolved=ctx.deps.tool_manager.tool_defs)
+    records = _reveal_tools_of_loads_before_run(ctx, request, unloads)
+    ctx.state.event_stream_buffer.extend(
+        _messages.CapabilityLoadDeltaEvent(part=part)
+        if isinstance(part, _messages.CapabilityLoadDeltaPart)
+        else _messages.ToolAvailabilityDeltaEvent(part=part)
+        for part in records
+    )
+
+
+def _tool_change_of_load(
+    record: _messages.CapabilityLoadDeltaPart, tool_defs: Mapping[str, ToolDefinition], *, disclosed: Collection[str]
+) -> _messages.ToolAvailabilityDeltaPart | None:
+    """The reveal of the tools `record` loads, or the removal of those it unloads, or `None` if its capabilities have none.
+
+    An unload from code removes its capabilities' tools, which a hook may not have known to name. Only those the model
+    was already `disclosed`: a tool the capability's `prepare_tools` kept from the model while loaded isn't named now.
+    """
+    capability_ids = record.unloaded or record.loaded
+    names = sorted(
+        {
+            name
+            for capability_id in capability_ids
+            for name in capability_tool_names(tool_defs, capability_id)
+            if not record.unloaded or name in disclosed
+        }
+    )
+    if not names:
+        return None
+    if record.unloaded:
+        return _messages.ToolAvailabilityDeltaPart(tools_removed=names)
+    return _messages.ToolAvailabilityDeltaPart(tools_added=names, tool_call_id=record.tool_call_id)
 
 
 _PartT = TypeVar('_PartT', bound=_messages.ModelRequestPart)
@@ -7761,10 +8354,21 @@ def _record_tool_population_changes(
     Each delta recorded is also emitted as a `ToolAvailabilityDeltaEvent`, once however many requests
     carry it, so a UI that rebuilds history from the event stream keeps it.
 
-    Deferred tools are left to the reveal machinery that already owns them, and a tool that leaves the
-    population is not recorded (removals are https://github.com/pydantic/pydantic-ai/issues/6985).
-    Callability is untouched: `RunContext.is_tool_available` reads the tool's own definition, which
-    this doesn't change.
+    A tool the model has been given that has left the population is recorded as withdrawn in `tools_removed` on the
+    same delta, however it left: a `prepare_tools` hook hiding it, a dynamic toolset or MCP server no longer listing
+    it, a `before_model_request` hook leaving it out, a per-step `DynamicCapability` no longer returning its
+    capability, or a later run over the history not defining it. What the model has been given is read from
+    history wherever history records it, so restarting from any point of a history reproduces the same records:
+    the tools a delta or search in the window revealed (in an earlier run, or in this one if a request carried
+    them), the function tools the window shows it calling (see `_used_tool_names`), and this run's own
+    `established_tool_names`. A tool that was only ever in an earlier run's
+    `tools`, never revealed or called, leaves no trace in history, so its departure isn't recorded: the model has
+    no reason to believe it still has it. The model is told in a note, and a
+    call to it is refused (see `ToolManager`); its definition leaves `tools` as before. A tool that comes back
+    after that is a newcomer again, recorded and delivered like one. Deferred tools are left to the reveal
+    machinery that already owns them, and a capability unloaded from code keeps its tools in the population, so
+    its own removal record is the only one. Callability of a tool in the population is untouched: `RunContext.is_tool_available`
+    reads the tool's own definition, which this doesn't change.
 
     The delta goes on each of `requests` (see `_history_recording_targets`), and also on the outgoing tail
     when none of them is inside the post-compaction window of `messages`. They are empty on a
@@ -7778,6 +8382,114 @@ def _record_tool_population_changes(
     without a delta.
     """
     immediate = [tool.name for tool in parameters.function_tools if not tool.defer_loading]
+    population = {tool.name for tool in parameters.function_tools}
+    discovered = parse_discovered_tools(messages)
+    removed = removed_tool_names(messages)
+    established = _established_tool_names(ctx, parameters, immediate, messages)
+    # A tool withdrawn in the window no longer holds its place in `tools`: when it comes back, it's a newcomer.
+    in_tools = established - withdrawn_tool_names(messages)
+    departed = (
+        []
+        if _relocates_tools(ctx.deps.root_capability)
+        else sorted(_given_tool_names(ctx, parameters, messages, in_tools, discovered) - removed - population)
+    )
+    ctx.deps.offered_tool_names.update(population)
+    introduced = [name for name in immediate if name not in in_tools]
+    # A deferred tool the model found by search that's back after its withdrawal is revealed again: no search reveals
+    # it once more, and its withdrawal would keep refusing a call to it. A tool of an unloaded capability is left to
+    # its capability: it stays in the population while withdrawn, and a reload reveals it again.
+    unloaded = code_unloaded_capability_ids(messages).keys()
+    returned = sorted(
+        tool.name
+        for tool in parameters.function_tools
+        if tool.defer_loading
+        and tool.capability_id not in unloaded
+        and tool.name in removed
+        and tool.name in discovered
+    )
+    if not introduced and not departed and not returned:
+        return parameters
+
+    announced = [name for name in introduced if name not in discovered or name in removed] + returned
+    if (announced or departed) and requests:
+        _record_tool_availability_delta(ctx, announced, departed, messages, requests)
+    return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
+
+
+def _given_tool_names(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    parameters: models.ModelRequestParameters,
+    messages: Sequence[_messages.ModelMessage],
+    in_tools: set[str],
+    discovered: set[str],
+) -> set[str]:
+    """The function tools the model has been given, read from history wherever history records them.
+
+    `in_tools`, this run's own `tools`; the tools `discovered` names that an earlier run revealed, or that this run
+    revealed and a request has carried (a reveal can name a tool with no definition, which no request shows); and
+    the function tools history shows it calling (see `_used_tool_names`). A client's reveal doesn't count: a request
+    `sanitize_messages` marked as revealing client tools can name any tool, and recording its removal would tell the
+    model in the system voice what the client chose.
+    """
+    earlier_runs = [
+        message for message in messages if message.run_id != ctx.state.run_id and not _names_client_tools(message)
+    ]
+    revealed = discovered & (ctx.deps.offered_tool_names | parse_discovered_tools(earlier_runs))
+    used = _used_tool_names(messages) - {tool.name for tool in parameters.output_tools}
+    return in_tools | revealed | used
+
+
+def _used_tool_names(messages: Sequence[_messages.ModelMessage]) -> set[str]:
+    """The function tools the post-compaction window of `messages` shows the model calling and getting a result from.
+
+    A tool the model called and got a result from was one it had, whichever run gave it, so a run that no longer
+    offers it records its removal. That is what history keeps of a tool that was in `tools` from a run's first
+    request and never went through a `ToolAvailabilityDeltaPart`: nothing records the `tools` a request was sent
+    with, and recording them on every run would change every stored history. Only a call that ran, failed or was
+    denied counts: one answered with a retry may have named a tool that didn't exist, and one that was skipped or
+    interrupted never reached a tool. An output tool's call isn't a function tool's. A call in client-held history
+    counts too: the client holds the whole conversation, so it could as well have told the model the tool is gone.
+    """
+    used: set[str] = set()
+    # Each return answers the latest call with its id in an earlier response, so an id a later call reuses doesn't
+    # credit an earlier call to another tool with the later one's result.
+    calls: dict[str, _messages.ToolCallPart] = {}
+    for message in _messages.post_compaction_window(messages):
+        if isinstance(message, _messages.ModelResponse):
+            calls.update(_function_tool_calls(message))
+        else:
+            used.update(_answered_tool_names(message, calls))
+    return used
+
+
+def _function_tool_calls(response: _messages.ModelResponse) -> dict[str, _messages.ToolCallPart]:
+    """The function tool calls in `response`, by `tool_call_id`."""
+    return {
+        part.tool_call_id: part
+        for part in response.parts
+        if isinstance(part, _messages.ToolCallPart) and not is_output_tool_part(part)
+    }
+
+
+def _answered_tool_names(request: _messages.ModelRequest, calls: dict[str, _messages.ToolCallPart]) -> set[str]:
+    """The tools of the `calls` that `request` returns a result for that ran, failed or was denied, popped from `calls`."""
+    names: set[str] = set()
+    for part in request.parts:
+        if not isinstance(part, _messages.ToolReturnPart) or part.outcome not in ('success', 'failed', 'denied'):
+            continue
+        call = calls.pop(part.tool_call_id, None)
+        if call is not None and call.tool_name == part.tool_name:
+            names.add(call.tool_name)
+    return names
+
+
+def _established_tool_names(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    parameters: models.ModelRequestParameters,
+    immediate: list[str],
+    messages: Sequence[_messages.ModelMessage],
+) -> set[str]:
+    """The run's `established_tool_names`, set from this request's immediate tools if it has none yet, or nothing plainly visible is left."""
     established = ctx.deps.established_tool_names
     if established is None:
         # Only a delta makes a newcomer: a tool search hit can also name a tool that was never deferred.
@@ -7788,25 +8500,18 @@ def _record_tool_population_changes(
         # there is no `tools` section to protect, and a request whose only tools are deferred is one
         # Anthropic rejects. The tools present now establish it.
         established.update(immediate)
-    introduced = [name for name in immediate if name not in established]
-    if not introduced:
-        return parameters
-
-    discovered = parse_discovered_tools(messages)
-    announced = [name for name in introduced if name not in discovered]
-    if announced and requests:
-        _record_tool_availability_delta(ctx, announced, messages, requests)
-    return replace(parameters, introduced_tool_names=set(introduced))
+    return established
 
 
 def _record_tool_availability_delta(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
     announced: list[str],
+    departed: list[str],
     messages: list[_messages.ModelMessage],
     requests: Sequence[_messages.ModelRequest],
 ) -> None:
-    """Append a `ToolAvailabilityDeltaPart` naming `announced` to `requests`, emit its event and reveal the tools."""
-    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced)
+    """Append a `ToolAvailabilityDeltaPart` adding `announced` and removing `departed` to `requests`, emit its event and reveal the added tools."""
+    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced, tools_removed=departed)
     targets = list(requests)
     window = _messages.post_compaction_window(messages)
     if not any(message is target for message in window for target in targets):
@@ -7871,6 +8576,178 @@ def _record_model_settings_changes(
     return wanted
 
 
+def _with_hook_changes(resolved: dict[str, Any], final: dict[str, Any], new_resolved: dict[str, Any]) -> dict[str, Any]:
+    """`new_resolved`, the step's settings resolved again, with what the hooks changed to `resolved` that ended up as `final`.
+
+    A hook that edited a dict setting such as `extra_headers` leaves the whole dict in `final`, the entries of what
+    `resolved` has since dropped included, so for those only the entries it set or removed are applied.
+    """
+    hook_settings = {key: value for key, value in final.items() if key not in resolved or resolved[key] != value}
+    hook_removed = {key for key in resolved if key not in final}
+    settings = {key: value for key, value in {**new_resolved, **hook_settings}.items() if key not in hook_removed}
+    for key, value in hook_settings.items():
+        if isinstance(value, dict) and isinstance(resolved.get(key), dict):
+            settings[key] = _with_entry_changes(
+                cast('dict[str, Any]', resolved[key]),
+                cast('dict[str, Any]', value),
+                new_resolved.get(key) or {},
+                # Header names are case-insensitive, so one a hook renamed by case is still the entry it was given.
+                fold=str.casefold if key == 'extra_headers' else str,
+            )
+    return settings
+
+
+def _with_entry_changes(
+    was: dict[str, Any], entries: dict[str, Any], now: dict[str, Any], *, fold: Callable[[str], str]
+) -> dict[str, Any]:
+    """`now` with the entries a hook set in `was`, which it left as `entries`, applied on top.
+
+    A hook that dropped an entry of `was` replaced the map rather than edited it, as one that switches providers and
+    sends only an allowlist of headers does. Its map stands, so an entry of `now` that `was` masked, a credential of
+    the agent's own settings included, isn't added back to what the hook chose to send. An entry it kept from `was`
+    unchanged still takes its value from `now`, and is left out when `now` has none, so the unloaded capability's own
+    value, such as its credential, isn't sent. Keys are matched by `fold`, and an entry from `now` keeps its key.
+    """
+    was_values = {fold(key): value for key, value in was.items()}
+    entry_keys = {fold(key) for key in entries}
+    if any(key not in entry_keys for key in was_values):
+        return _replaced_entries(was_values, entries, now, fold)
+    settings = {k: v for k, v in now.items() if fold(k) in entry_keys or fold(k) not in was_values}
+    for key, value in entries.items():
+        if fold(key) not in was_values or was_values[fold(key)] != value:
+            settings = {k: v for k, v in settings.items() if fold(k) != fold(key)}
+            settings[key] = value
+    return settings
+
+
+def _replaced_entries(
+    was_values: dict[str, Any], entries: dict[str, Any], now: dict[str, Any], fold: Callable[[str], str]
+) -> dict[str, Any]:
+    """The map a hook replaced, with each entry it kept from `was` unchanged taking its value from `now`, if any.
+
+    `was_values` is keyed by `fold`.
+    """
+    now_entries = {fold(key): (key, value) for key, value in now.items()}
+    settings: dict[str, Any] = {}
+    for key, value in entries.items():
+        if fold(key) not in was_values or was_values[fold(key)] != value:
+            settings[key] = value
+        elif (kept := now_entries.get(fold(key))) is not None:
+            settings[kept[0]] = kept[1]
+    return settings
+
+
+def _with_prepared_tools_of_unloads(
+    tool_defs: list[ToolDefinition],
+    prepared: Mapping[str, _messages._PreparedToolsRecord | None],  # pyright: ignore[reportPrivateUsage]
+) -> list[ToolDefinition]:
+    """`tool_defs`, with the tools of each capability unloaded from code as its `prepare_tools` last left them.
+
+    The hook no longer runs, so its tools come as its toolset defines them; what its unload recorded in `prepared` is
+    applied to them, and the result checked against the record's hash. They take the place of its first tool, where
+    they were while it was loaded, so the tools array the model is offered doesn't change. If the check fails, as when
+    a deploy changed a tool since, the capability's tools are left out instead of being offered with definitions the
+    model was never given; calls to them are refused either way, and the unload already recorded them as removed.
+    """
+    if not prepared:
+        return tool_defs
+    offered: dict[str, list[ToolDefinition]] = {}
+    for capability_id, record in prepared.items():
+        raw = [tool_def for tool_def in tool_defs if tool_def.capability_id == capability_id]
+        offered[capability_id] = (rebuild_prepared_tools(raw, record) if record is not None else None) or []
+    result: list[ToolDefinition] = []
+    for tool_def in tool_defs:
+        if tool_def.capability_id in offered:
+            result.extend(offered.pop(tool_def.capability_id))
+        elif tool_def.capability_id not in prepared:
+            result.append(tool_def)
+    return result
+
+
+async def _deactivate_unloads(ctx: RunContext[DepsT], records: Sequence[_enqueue.CapabilityLoadRecord]) -> None:
+    """End activations once the request records the unload, not when a tool queues it."""
+    unloaded = {
+        name
+        for record in records
+        if isinstance(record, _messages.CapabilityLoadDeltaPart) and record.unloaded
+        for name in record.unloaded
+    }
+    if unloaded:
+        await deactivate_unloaded(ctx, unloaded)
+
+
+async def _record_prepared_tools_of_unloads(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    run_context: RunContext[DepsT],
+    records: Sequence[_enqueue.CapabilityLoadRecord],
+    *,
+    resolved: Sequence[ToolDefinition] | None = None,
+) -> None:
+    """Record on each unload from code in `records` what the capability's `prepare_tools` last made of its tools.
+
+    That's the internal reconstruction record, made before the record
+    reaches history, from the definitions the model was last given, which `RunContext.unload_capability` took from the
+    step it was made in, and those the capability's toolset defines without the hook, from `resolved` if the step's
+    tools were resolved without the capability, or else resolved here. An unload from `before_run`, made before any
+    step resolved its tools, resolves them as if the capability were still loaded, which is how the model was last
+    given them. For a capability with a toolset that has to be entered to list its tools, which a later run doesn't
+    enter, the record holds the definitions the model was last given instead.
+    """
+    queue = ctx.state.pending_messages
+    assert isinstance(queue, _enqueue.PendingMessageQueue)
+    toolset = ctx.deps.tool_manager.toolset
+    for record in records:
+        if not (
+            isinstance(record, _messages.CapabilityLoadDeltaPart)
+            and record.unloaded
+            and record.reloadable is not None
+            and record._prepared_tools is None  # pyright: ignore[reportPrivateUsage]
+        ):
+            continue
+        unloaded = set(record.unloaded)
+        loaded = run_context.loaded_capability_ids
+        prepared = queue.take_unload_tool_defs(record) or await _capability_tool_defs(
+            toolset, replace(run_context, loaded_capability_ids=loaded | unloaded), unloaded
+        )
+        raw = (
+            [tool_def for tool_def in resolved if tool_def.capability_id in unloaded]
+            if resolved is not None
+            else await _capability_tool_defs(
+                toolset,
+                # With the unload in history, so its hook doesn't run as it does before a capability's first load.
+                replace(
+                    run_context,
+                    loaded_capability_ids=loaded - unloaded,
+                    messages=[*run_context.messages, _messages.ModelRequest(parts=[record])],
+                ),
+                unloaded,
+            )
+        )
+        members = stored_tool_members(toolset, run_context, unloaded)
+        snapshot = prepared_tools_record(raw, prepared, store_definitions=bool(members))
+        if snapshot is not None and len(members) > 1:
+            snapshot.member_tools = members
+        record._prepared_tools = snapshot  # pyright: ignore[reportPrivateUsage]
+
+
+async def _capability_tool_defs(
+    toolset: AbstractToolset[DepsT], run_context: RunContext[DepsT], capability_ids: Collection[str]
+) -> list[ToolDefinition]:
+    tools = await toolset.get_tools(run_context)
+    return [
+        tool.tool_def
+        for tool in tools.values()
+        if tool.tool_def.kind != 'output' and tool.tool_def.capability_id in capability_ids
+    ]
+
+
+async def record_queued_unload_tools(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]]) -> None:
+    """Record `_prepared_tools` on the unloads still queued as the run ends, which record them at the end of its history."""
+    queue = ctx.state.pending_messages
+    if isinstance(queue, _enqueue.PendingMessageQueue) and (unloads := queue.queued_capability_unloads()):
+        await _record_prepared_tools_of_unloads(ctx, build_run_context(ctx), unloads)
+
+
 def _continuation_needs_prepare(messages: list[_messages.ModelMessage]) -> bool:
     """Whether a continuation's history must go through `Model.prepare_messages` before it is sent.
 
@@ -7898,7 +8775,7 @@ def _with_outgoing_reveal_state(
             parse_discovered_tools(messages),
             parameters.function_tools,
             deferred_capability_ids=parameters.deferred_capability_ids,
-            loaded_capability_ids=parse_loaded_capabilities(messages),
+            loaded_capability_ids=parse_loaded_capabilities(messages) | code_unloaded_capability_ids(messages).keys(),
         ),
     )
 
@@ -7957,6 +8834,18 @@ def _resumed_instruction_parts(
     ) is not None:
         return prefix
     return [_messages.InstructionPart(content=instructions)]
+
+
+def _drop_requests(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]],
+    messages: list[_messages.ModelMessage],
+    requests: Sequence[_messages.ModelRequest],
+) -> None:
+    """Remove each of `requests` from `messages`, the run's history and its appended messages, by identity."""
+    for request in requests:
+        for kept in (messages, ctx.state.message_history):
+            kept[:] = [message for message in kept if message is not request]
+        ctx.state.appended_messages.replace(request, None)
 
 
 def _history_recording_targets(
@@ -8023,6 +8912,14 @@ class OutputToolsFirstToolset(CombinedToolset[DepsT]):
     async def get_tools(self, ctx: RunContext[DepsT]) -> dict[str, ToolsetTool[DepsT]]:
         output_toolset, toolset = self.toolsets
         output_tools = await output_toolset.get_tools(ctx)
+        for name, tool in output_tools.items():
+            if tool.tool_def.description_authority != 'operator':
+                # Output validation needs the tool native, so it can't go through the definition gate.
+                raise exceptions.UserError(
+                    f'The output tool {name!r} has a definition written at {tool.tool_def.description_authority!r} '
+                    "authority, below 'operator'. Output tools are always sent to the model as they are, so their "
+                    "definitions have to be the operator's."
+                )
         # Only a `RunContext` built outside an agent run has no submitter.
         if (submitter := ctx._live_output_submitter) is not None:  # pyright: ignore[reportPrivateUsage]  # pragma: no branch
             submitter.record_prepared_tool_defs([tool.tool_def for tool in output_tools.values()])

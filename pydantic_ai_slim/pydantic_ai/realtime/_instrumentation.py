@@ -9,6 +9,7 @@ session module about conversation assembly rather than telemetry.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Literal
 
 import pydantic_core
@@ -33,6 +34,7 @@ from .._instrumentation import (
     response_price_calculation,
     safe_to_json,
     serialize_any,
+    unowned_state_capability_ids,
 )
 from ..messages import ModelMessage, ModelResponse
 from ..models.instrumented import InstrumentationSettings
@@ -175,12 +177,14 @@ class SessionInstrumentation:
         transcript_items_dropped: int,
         queue_dropped_deltas: int,
         queue_dropped_structural: int,
+        capability_ids: Iterable[str] = (),
     ) -> str | None:
         """Finalize and end the session span, returning its traceparent (for `AgentRunResult`).
 
         Attaches the session's own usage, run context, and the conversation to the span, mirroring the
         classic agent-run span's end-of-run contract. No-op (returning `None`) when instrumentation
-        is disabled or no span was started.
+        is disabled or no span was started. `capability_ids` are the session's capabilities, whose state
+        statements keep their ids (see `unowned_state_capability_ids`).
         """
         settings = self.settings
         span = self.session_span
@@ -210,15 +214,8 @@ class SessionInstrumentation:
         # `logfire.json_schema` entry marks the attribute as a JSON array so the Logfire UI
         # deserializes and renders it as a conversation rather than as a string.
         if messages:
-            mcp_url_ids = (
-                frozenset(model_request_telemetry_url_ids(self.model_request_parameters))
-                if self.model_request_parameters is not None
-                else frozenset[str]()
-            )
             attributes['pydantic_ai.all_messages'] = safe_to_json(
-                settings.messages_to_otel_messages(
-                    messages, mcp_url_ids=mcp_telemetry_history_ids(messages, mcp_url_ids)
-                )
+                settings.messages_to_otel_messages(messages, mcp_url_ids=self._withheld_ids(messages, capability_ids))
             ).decode()
             if new_message_index is not None:
                 attributes['pydantic_ai.new_message_index'] = new_message_index
@@ -303,10 +300,34 @@ class SessionInstrumentation:
             kind=SpanKind.CLIENT,
         )
 
+    def _withheld_ids(self, messages: list[ModelMessage], capability_ids: Iterable[str]) -> frozenset[str]:
+        """The ids the session's spans withhold from `messages`.
+
+        Those are the session's URL-derived MCP ids, the MCP names in `messages`, whose provenance is lost, and the ids
+        of state statements from capabilities not in `capability_ids` (see `unowned_state_capability_ids`).
+        """
+        parameters = self.model_request_parameters
+        mcp_url_ids = (
+            frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
+        )
+        include_content = self.settings is not None and self.settings.include_content
+        return mcp_telemetry_history_ids(messages, mcp_url_ids) | unowned_state_capability_ids(
+            messages, capability_ids, include_content=include_content
+        )
+
     def end_chat_span(
-        self, response_id: str, input_messages: list[ModelMessage], response: ModelResponse | None
+        self,
+        response_id: str,
+        input_messages: list[ModelMessage],
+        response: ModelResponse | None,
+        *,
+        capability_ids: Iterable[str] = (),
     ) -> None:
-        """Close a response's `chat` span, attaching its messages, usage, and state."""
+        """Close a response's `chat` span, attaching its messages, usage, and state.
+
+        `capability_ids` are the session's capabilities, whose state statements keep their ids (see
+        `unowned_state_capability_ids`).
+        """
         settings = self.settings
         span = self.chat_spans.pop(response_id, None)
         if settings is None or span is None:
@@ -317,7 +338,13 @@ class SessionInstrumentation:
             # instrumented model uses, so realtime `chat` spans can't drift from the classic path.
             if self.model_request_parameters is not None:
                 annotate_tool_call_otel_metadata(response, self.model_request_parameters)
-            settings.handle_messages(input_messages, response, span, self.model_request_parameters)
+            settings.handle_messages(
+                input_messages,
+                response,
+                span,
+                self.model_request_parameters,
+                withheld_ids=self._withheld_ids(input_messages, capability_ids),
+            )
             span.set_attributes(
                 response_attributes(response, response.model_name or self.model_name, price_calculation)
             )

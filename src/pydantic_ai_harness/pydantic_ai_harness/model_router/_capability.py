@@ -4,17 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import Annotated, Literal, Union
+from typing import Annotated, ClassVar, Literal, Union
 
-from opentelemetry.trace import Span, Status, StatusCode
 from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypeForm
 
 from pydantic_ai import Agent
-from pydantic_ai._instrumentation import record_uncaught_errors
 from pydantic_ai._utils import is_str_dict, replace_no_init
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CapabilityState,
     ModelSelection,
     ModelSelector,
     durable_operation,
@@ -41,6 +40,14 @@ class ModelChoice:
     """When the router should select this choice."""
 
 
+@dataclass
+class _Routing:
+    """What a run's router has picked."""
+
+    choice: str | None = None
+    """The choice `once` mode picked for this run."""
+
+
 class _Route(BaseModel):
     """The router agent's output. Each router narrows `choice` to its own keys."""
 
@@ -61,6 +68,8 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
     fails, the declared `default` choice is used and the main run continues; a `UserError`,
     which means the request can never succeed as configured, propagates instead.
     """
+
+    telemetry_namespace = 'model_router'
 
     choices: Mapping[str, ModelChoice]
     """Named models available to the router."""
@@ -87,8 +96,11 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
 
     _router_agent: Agent[None, _Route] = field(init=False, repr=False, compare=False)
     _run_ctx: RunContext[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    _cached_choice: str | None = field(default=None, init=False, repr=False, compare=False)
     _router_error: UserError | None = field(default=None, init=False, repr=False, compare=False)
+
+    # Only the model selector reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _routing: ClassVar[CapabilityState[_Routing]] = CapabilityState(_Routing)
 
     def __post_init__(self) -> None:
         """Validate the routing menu and build the internal router agent."""
@@ -134,8 +146,14 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
         return create_model('ModelRoute', __base__=_Route, choice=(choice_type, ...))
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> ModelRouter[AgentDepsT]:
-        """Return a run-scoped router with its own selection cache."""
-        return replace_no_init(self, _run_ctx=None, _cached_choice=None)
+        """Return a run-scoped router, which `before_run` gives the run's context.
+
+        The model selector gets a `ModelSelectionContext`, which doesn't carry the run's context, so it reaches the
+        run, and the choice `once` mode keeps in per-run capability state, through the context this copy holds. The
+        agent-level instance never gets one, which is how the selector tells Pydantic AI's bootstrap selection from
+        the run's own.
+        """
+        return replace_no_init(self, _run_ctx=None)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Keep the run's context, whose capability registry is seeded by now, for the router request."""
@@ -154,20 +172,14 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
             # history ending in a response, when a run resumes with tool calls still to run: by the
             # run-scoped call, their results are the request being routed.
             return self.choices[self.default].model
-        if self.mode == 'once' and self._cached_choice is not None:
-            return self.choices[self._cached_choice].model
+        routing = self._routing(run_ctx)
+        if self.mode == 'once' and routing.choice is not None:
+            return self.choices[routing.choice].model
 
-        # The router's exception message can carry request content, so it follows `include_content`.
-        with (
-            run_ctx.tracer.start_as_current_span(
-                _SPAN_NAME, record_exception=False, set_status_on_exception=False
-            ) as span,
-            record_uncaught_errors(span, include_content=run_ctx.trace_include_content),
-        ):
-            attributes: dict[str, str | int | float] = {
-                'model_router.mode': self.mode,
-                'model_router.run_step': ctx.run_step,
-            }
+        with run_ctx.instrumentation.open_span(
+            _SPAN_NAME,
+            attributes={'pydantic_ai.model_router.mode': self.mode, 'pydantic_ai.model_router.run_step': ctx.run_step},
+        ) as span:
             try:
                 candidate, probability, error_type, user_error = await self._route(
                     replace(run_ctx, run_step=ctx.run_step), ctx.messages
@@ -176,22 +188,23 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
                 user_error = str(error) if isinstance(error, UserError) else None
                 candidate, probability, error_type = None, None, type(error).__name__
             if probability is not None:
-                attributes['model_router.probability'] = probability
+                span.set_attribute('pydantic_ai.model_router.probability', probability)
             if error_type is not None:
-                attributes['model_router.error.type'] = error_type
+                span.set_attribute('pydantic_ai.model_router.error.type', error_type)
                 if user_error is not None:
                     # A request the router can never make, such as files sent to a decision model,
                     # is a configuration problem, so it surfaces rather than routing to `default`.
-                    _record(span, attributes, None, 'error')
+                    span.set_attribute('pydantic_ai.model_router.fallback_reason', 'error')
                     # In process the original error is kept; across a durable boundary only its message is.
                     raise self._router_error or UserError(user_error)
-                if span.is_recording():
-                    span.set_status(Status(StatusCode.ERROR, 'Router request failed; used the default choice.'))
+            # A failed router request routes to `default`, so the span records it as the fallback, not as an error.
             picked, fallback_reason = self._accept(candidate, probability)
-            _record(span, attributes, picked, fallback_reason)
+            span.set_attributes(
+                {'pydantic_ai.model_router.fallback_reason': fallback_reason, 'pydantic_ai.model_router.choice': picked}
+            )
 
         if self.mode == 'once':
-            self._cached_choice = picked
+            routing.choice = picked
         return self.choices[picked].model
 
     def _accept(self, candidate: str | None, probability: float | None) -> tuple[str, str]:
@@ -234,13 +247,6 @@ class ModelRouter(AbstractCapability[AgentDepsT]):
     def get_serialization_name(cls) -> str | None:
         """Not spec-serializable because choices can hold live `Model` instances."""
         return None
-
-
-def _record(span: Span, attributes: dict[str, str | int | float], choice: str | None, fallback_reason: str) -> None:
-    if span.is_recording():
-        span.set_attributes({**attributes, 'model_router.fallback_reason': fallback_reason})
-        if choice is not None:
-            span.set_attribute('model_router.choice', choice)
 
 
 def _pick_probability(provider_details: Mapping[str, object] | None, pick: str) -> float | None:

@@ -268,7 +268,9 @@ async def main():
     print(result.output)
 ```
 
-The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an `MCPToolset` you construct yourself.
+The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an [`MCPToolset`][pydantic_ai.mcp.MCPToolset] you construct yourself. [`load_mcp_toolsets()`][pydantic_ai.mcp.load_mcp_toolsets] leaves server instructions out. To have the model read a server's instructions as data, construct [`MCPToolset`][pydantic_ai.mcp.MCPToolset] with `include_instructions=True` yourself, pass it to an [`MCP`](../capabilities/mcp.md) capability as `local=`, and [lower that capability](../capabilities/mcp.md#lowering-an-untrusted-server).
+
+An application that reads a server file from a user's repository decides what authority that file gets. [Pax](../harness/pax.md), for example, caps it at `'none'` in a folder you haven't trusted.
 
 ## Tool call customization
 

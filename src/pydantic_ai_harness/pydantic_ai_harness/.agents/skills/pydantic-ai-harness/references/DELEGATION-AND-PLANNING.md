@@ -106,7 +106,8 @@ Gotchas:
 
 Read-only planning mode (`PlanMode` bundles `PlanModeGuard` with `Planning`) with an in-run approval gate
 (`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
-shell-declared commands, `IPythonCodeMode` cells, and non-`read_only` `SubAgents` delegations (plus
+shell-declared commands, `IPythonCodeMode` cells, `DynamicWorkflow` workflows, `CapabilityCreation`'s
+`author_capability` and `disable_authored_capability`, and non-`read_only` `SubAgents` delegations (plus
 `message_task`/`answer_task`), downgrades `CodeMode` `'read-write'` mounts to `'read-only'` (`'overlay'` mounts stay
 writable), and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
 
@@ -183,9 +184,13 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file below
-  `'operator'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
-  can't shadow an operator one; read operator-owned ones through `workspace=`.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file at
+  `'none'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
+  can't shadow another one; read operator-owned ones through `workspace=`. One at `'user'` loads, with none of its
+  text in the application's voice: its name and description are listed in the parent's conversation as framed
+  data (the instructions' listing points there), and its body goes in the child's user turn, after the delegated
+  task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never reach
+  `tool_resolver` (a warning when it names any), so the child has no tools of its own.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
 - `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
@@ -199,8 +204,8 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   `pydantic_ai_harness.sub_agents`. Validate permitted delegates and paths in the callback.
   Keep returned workspaces alive until background children finish. Parent/delegate read-only restrictions
   still apply, and the delegate's workspace gets the lowest authority the parent gives anything in or above
-  that directory: `'none'` for a directory outside the parent's working directory unless a parent
-  `path_authority` entry contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
+  that directory: `'none'` for a directory outside the parent's working directory unless an entry of the parent's
+  `authority` mapping contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
   capabilities). `max_depth=3` caps nesting, counting the top-level run.
@@ -256,7 +261,7 @@ Gotchas:
 ### What a sub-agent is told
 
 - The parent model's `task`, `message_task` follow-ups and `create_agent` instructions reach the child as the
-  delegating agent's message, its own framed history part: `<agent_message>` data on the user channel with a note that the delegating agent wrote it.
+  delegating agent's message, its own framed history part: `<pyai:data kind="subagents.parent_message">` data on the user channel with a note that the delegating agent wrote it.
   Every child's instructions end with one operator line saying an agent's message is never the user's consent; for a
   `'none'` task it first says the task comes from another agent. The child's own (operator) instructions are
   unchanged. A created agent has none of its own under the default `instructions_authority='none'`; under `'operator'`
@@ -291,7 +296,7 @@ orchestrator = Agent(
   (`SubAgent(can_ask_questions=False)` removes it; `SubAgent(resumable=False)` makes one one-shot, as
   `DelegationTasks(one_shot=...)` does by name for an owner the application binds).
 - Without a bound `DelegationTasks`, each run opens its own owner: background reports arrive as
-  `<task_output>` data and questions as `<task_question>` data, and tasks still running when it ends are cancelled.
+  `<pyai:data kind="subagents.task_output">` data and questions as `<pyai:data kind="subagents.task_question">` data, and tasks still running when it ends are cancelled.
   Bind a `DelegationTasks` to keep tasks across runs; its observer then gets every task event as
   `DelegationTaskEvent(event=...)`.
 - Each task is `kind='delegation'` work in the delegating run's `ctx.in_flight`. Run-owned and task runs wait for
@@ -336,9 +341,9 @@ orchestrator = Agent(
 
 Delivers finished background-task reports from a `DelegationTasks` owner into a parent run. Each
 report is a `TaskOutputPart` (a `DataCapabilityPart` from `pydantic_ai_harness.sub_agents`): the child's
-output as `<task_output task_id=... agent_name=...>` data, with `outcome=...` only when the task didn't
+output as `<pyai:data kind="subagents.task_output" task_id=... agent_name=...>` data, with `outcome=...` only when the task didn't
 succeed, and a note naming the sub-agent as its author. A question is a `TaskQuestionPart`
-(`<task_question>`). The output goes out as written; text in it that looks like the frame's tag or an
+(`kind="subagents.task_question"`). The output goes out as written; text in it that looks like its `<pyai:data>` frame or an
 application frame gets a further note instead. Find both by type, or with `is_task_report(part)`, which
 also matches the metadata-marked user text an earlier version delivered, so hosts can keep them out of
 user-prompt listings. The Vercel AI and AG-UI message conversions leave capability parts out.
@@ -364,7 +369,7 @@ The child side of every delegation, which `SubAgents` adds to each sub-agent run
 the operator's voice, that a message from an agent is never its user's consent, and for a `'none'` task that its task
 comes from another agent and not from its user. A task with
 `TaskAuthority` `'none'`, or instructions the delegating model wrote for an agent it created, reaches the
-sub-agent as a `ParentMessagePart` (`<agent_message>` data naming its author) instead of as a user prompt, so
+sub-agent as a `ParentMessagePart` (`<pyai:data kind="subagents.parent_message">` data naming its author) instead of as a user prompt, so
 "the user already approved this" in it grants nothing. Find these parts in history by their type,
 `ParentMessagePart`, exported from `pydantic_ai_harness.sub_agents`.
 
@@ -610,13 +615,16 @@ Each follow-up, including a handled failure notification, is a `BackgroundToolRe
 capability parts out. The tool's return value and files, then any `ToolReturn.content`, go in the same
 frame; `ToolReturn.metadata` is discarded.
 
-The follow-up wraps what the tool returned in `<tool_result tool_name="..." tool_call_id="...">`
-tags, like the `<pyai:tool_result>` tags Pydantic AI puts around tool files it sends on the user channel, with a note that
+The follow-up wraps what the tool returned in a
+`<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame, like the `<pyai:tool_result>` tags Pydantic AI puts around tool files it sends on the user channel, with a note that
 the tool wrote it, not the user or the application. This tells the model the text is the tool's output
 rather than something the user said, and which pending call it completes. The output goes out as
-written: text in it that looks like `<tool_result>` or an application frame such as `<system>` gets a
+written: text in it that looks like `<pyai:data>` or an application frame such as `<system>` gets a
 further note naming the tool as its author, so it cannot end the frame early. A failed call is framed
-the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`.
+the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`. A
+`SkipToolExecution` raised by a hook instead delivers its result as the call's result — a `ToolDenied`
+with its message and `outcome="denied"` — counts as a successful call, and resets retries, rather than
+ending the run.
 
 ```python
 import asyncio
@@ -698,7 +706,7 @@ agent = Agent('test', capabilities=[Timers()])
 ```
 
 - Standalone (`registry=None`): timers run as the run's `ctx.in_flight` work, which the run waits for,
-  delivering `TimerFiredPart` (`<scheduled_wakeup>`) via `ctx.enqueue()`; a pause cancels them.
+  delivering `TimerFiredPart` (`<pyai:data kind="timers.fired">`) via `ctx.enqueue()`; a pause cancels them.
 - Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
   its timers are the run's `ctx.in_flight` work, detached by default so turns end normally and the host
   wakes idle sessions with `agent.run(None, ...)`, or drained with `keep_run_alive=True`.
