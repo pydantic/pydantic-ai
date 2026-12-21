@@ -243,9 +243,9 @@ class PrecisionRecallEvaluator(ReportEvaluator):
         # Start with anchor at (recall=0, precision=1) — the "no predictions" point.
         # Its threshold sits just above the max score, so applying it selects no case.
         # When no finite float lies above (a max of `+inf` or the largest float), it keeps the max score.
-        max_score = unique_thresholds[0]
-        above_max = nextafter(float(max_score), inf)
-        no_predictions_threshold = max_score if above_max == inf else above_max
+        float_max = float(unique_thresholds[0])
+        above_max = nextafter(float_max, inf)
+        no_predictions_threshold = float_max if above_max == inf else above_max
         all_points: list[PrecisionRecallPoint] = [
             PrecisionRecallPoint(threshold=no_predictions_threshold, precision=1.0, recall=0.0)
         ]
@@ -253,7 +253,7 @@ class PrecisionRecallEvaluator(ReportEvaluator):
             fn = total_positives - tp
             precision = tp / (tp + fp) if (tp + fp) > 0 else 1.0
             recall = tp / (fn + tp) if (fn + tp) > 0 else 0.0
-            all_points.append(PrecisionRecallPoint(threshold=threshold, precision=precision, recall=recall))
+            all_points.append(PrecisionRecallPoint(threshold=float(threshold), precision=precision, recall=recall))
 
         # Exact AUC from the full-resolution points (anchor included)
         auc_points = [(p.recall, p.precision) for p in all_points]

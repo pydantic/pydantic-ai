@@ -511,6 +511,36 @@ def test_curve_statistics_preserve_integer_ranking(score_from: Literal['scores',
             assert all(score < chart.curves[0].points[0].threshold for score in (2**53, 2**53 + 1))
 
 
+@pytest.mark.parametrize(
+    'rows',
+    [
+        pytest.param([(10**400, True), (0, False)], id='positive-huge'),
+        pytest.param([(0, True), (-(10**400), False)], id='negative-huge'),
+    ],
+)
+def test_curve_statistics_out_of_float_range_integers(rows: list[tuple[int, bool]]) -> None:
+    # Chart thresholds are finite floats, so evaluators that emit score thresholds raise
+    # OverflowError for integers beyond float range; ROC has no score sink and stays exact.
+    report = _make_report(
+        [
+            _make_report_case(str(index), expected_output=positive, metrics={'score': score})
+            for index, (score, positive) in enumerate(rows)
+        ]
+    )
+    ctx = ReportEvaluatorContext(name='test', report=report, experiment_metadata=None)
+    _, roc_scalar = ROCAUCEvaluator(score_key='score', score_from='metrics', positive_from='expected_output').evaluate(
+        ctx
+    )
+    assert isinstance(roc_scalar, ScalarResult)
+    assert roc_scalar.value == 1.0
+    with pytest.raises(OverflowError):
+        PrecisionRecallEvaluator(score_key='score', score_from='metrics', positive_from='expected_output').evaluate(ctx)
+    with pytest.raises(OverflowError):
+        KolmogorovSmirnovEvaluator(score_key='score', score_from='metrics', positive_from='expected_output').evaluate(
+            ctx
+        )
+
+
 def test_curve_threshold_counting_with_nan() -> None:
     nan = float('nan')
     report = _make_report(
