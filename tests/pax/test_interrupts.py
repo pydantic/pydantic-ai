@@ -665,3 +665,11 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
             shell.bind(None)
     await shell.close('eof')
     assert calls == 3
+    peers = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert peers == [('bob', 'peer hello')]
