@@ -49,7 +49,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 
 ### Errors and control flow
 
-- Deferrals, approvals, skips and `RetryModelRequest` are control flow, not errors: the span status stays unset (#4661 from version 5; `pydantic_ai.control_flow` on `ctx.instrumentation` spans, #13150). `ModelRetry` and `ToolFailed` are errors.
+- Deferrals, approvals, skips, `RetryModelRequest` and a durable engine's suspension (an error in its `control_flow_error_types`, at v5+) are control flow, not errors: the span status stays unset (#4661 from version 5; `pydantic_ai.control_flow` on `ctx.instrumentation` spans, #13150; #18786). `ModelRetry` and `ToolFailed` are errors.
 - Validation failures are observe-only: the validation span opens only after every other capability declined to recover, the same error is re-raised, and a recovered validation emits no span (#6601).
 - A failed `FallbackModel` request's span names the model that failed, not the `fallback:` wrapper (#7018).
 
@@ -75,7 +75,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - **Binary content leaking with `include_binary_content=False`**: #1739, #7131, #7273, #15306, #14043.
 - **Usage and cost counted twice or wrong**: #6244, #6796, #13025, #8417, #8456, #8689, #9389, #12756, #4277, #14664.
 - **Wrong or missing attributes on streaming and error paths**: #1147, #3170, #15203, #15209, #14608, #5487, #1740, #3131, #10911, #11772, #15547.
-- **Error vs. control-flow status**: #4661, #6601, #7018.
+- **Error vs. control-flow status**: #4661, #6601, #7018, #18786.
 - **Context lost across tasks, streams and durable engines**: #6572, #8428, #3224, #2545, #1527, #8706, #10199, #5422, #12756, #7006, #9698.
 - **Serialization cost**: #6635, #6073, #13813, #16778, #16271.
 - **Declared but never exported**: #8295.
@@ -86,7 +86,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - Exceptions follow content: `tests/test_logfire.py::test_exception_events_honor_include_content`, `::test_model_request_exception_events_honor_include_content`, `tests/realtime/test_instrumentation.py::test_error_events_honor_include_content`.
 - Binary content: `tests/test_include_binary_content.py`.
 - Versions: `tests/models/test_instrumented.py::test_instrumentation_settings_warns_for_deprecated_versions`, `::test_instrumentation_settings_rejects_removed_version`, `::test_request_part_renders_as_classified`, `::test_response_part_renders_as_classified`.
-- Control flow and validation: `tests/test_logfire.py::test_deferral_call_deferred_v5`, `::test_deferral_model_retry_still_errors_v5`, `::test_tool_argument_validation_failure_emits_span`, `::test_recovered_tool_validation_emits_no_error_span`; `tests/test_telemetry.py::test_a_deferral_skip_or_retry_is_not_an_error`, `::test_a_cancellation_is_not_an_error`.
+- Control flow and validation: `tests/test_logfire.py::test_deferral_call_deferred_v5`, `::test_deferral_model_retry_still_errors_v5`, `::test_tool_argument_validation_failure_emits_span`, `::test_recovered_tool_validation_emits_no_error_span`; `tests/test_telemetry.py::test_a_deferral_skip_or_retry_is_not_an_error`, `::test_a_cancellation_is_not_an_error`; durable suspension: `tests/harness/pgtask/test_pgtask.py::TestDurableSleep::test_a_suspending_attempt_is_not_an_error`, `tests/harness/absurd/test_absurd.py::TestDurableSleep::test_a_suspending_attempt_is_not_an_error`, `tests/harness/aws_lambda/test_aws_lambda.py::TestReplayTelemetry::test_a_suspending_attempt_is_not_an_error`.
 - Usage: `tests/test_logfire.py::test_run_span_reports_the_runs_own_usage_not_the_conversations`, `::test_run_span_excludes_an_uninstrumented_delegates_usage`, `::test_root_conversation_id_ignores_incoming_baggage`; `tests/test_usage_attribution.py`.
 - Capability spans: `tests/test_telemetry.py` (`::test_application_code_gets_a_user_error`, `::test_a_key_outside_the_namespace_raises`, `::test_content_is_left_out_without_include_content`).
 - Durable: `tests/durable_exec/temporal/test_durability.py::test_a_tool_activity_records_content_only_if_the_worker_allows_it`, `tests/durable_exec/test_replay_telemetry.py`.
@@ -101,7 +101,7 @@ A reviewer of a PR that touches the area verifies:
 1. **Content.** Every new attribute, event or status description that can quote run data (messages, tool arguments or results, instructions, settings, paths, errors) is gated on the span's content policy, and the content sweep covers the new channel. Anything recorded regardless of content is an id, count, size, name or outcome, and the PR says why.
 2. **Names.** New keys are released semconv names (the PR cites the semconv version) or start with `pydantic_ai.`; no new bare key. A rename keeps the old key, deprecated.
 3. **Versions.** A change to a value already emitted is behind a new, non-default version, with a test per version that differs.
-4. **Errors.** Control flow (deferral, approval, skip, retry request, cancellation) leaves the status unset; real errors record only the exception type with content off.
+4. **Errors.** Control flow (deferral, approval, skip, retry request, cancellation, a durable engine's suspension at v5+) leaves the status unset; real errors record only the exception type with content off.
 5. **Behavior.** With a recording tracer, a `NoOpTracer` and no instrumentation, the run returns the same result and raises the same error. Nothing is serialized for a span that isn't recording.
 6. **Usage.** New usage or cost attributes don't double count across the run span and its `chat` spans, or across a delegate's run.
 7. **All paths.** The change holds for `run()`, `run_stream()`, `InstrumentedModel` without an agent, realtime sessions and durable units, or the PR says which it doesn't apply to and why.

@@ -360,7 +360,7 @@ class Instrumentation(AbstractCapability[Any]):
             _record_uncaught_errors(
                 span,
                 include_content=settings.include_content,
-                skip_errors=lambda error: settings.version >= 5 and suspends_run(ctx, error),
+                is_control_flow=lambda error: self._is_control_flow_suspension(ctx, error),
             ),
             # Entered with the span and exited with it, so `_run_usage` ends up holding exactly
             # the usage this run recorded — nested runs report their own on their own spans.
@@ -857,6 +857,14 @@ class Instrumentation(AbstractCapability[Any]):
 
         return result
 
+    def _is_control_flow_suspension(self, ctx: RunContext[Any], error: BaseException) -> bool:
+        """Whether `error` is the one the run's durable engine suspends it with, at v5+.
+
+        A suspension is control flow, not a failure, as a deferral is at v5+: `suspends_run` decides.
+        Older versions keep the ERROR shape. This method is the one place the version is chosen.
+        """
+        return self.settings.version >= 5 and suspends_run(ctx, error)
+
     def _record_tool_failure(self, span: Span, error: BaseException, run_context: RunContext[Any]) -> None:
         """Record an unexpected tool/output failure on its span, unless the durable engine suspends the run with it.
 
@@ -864,7 +872,7 @@ class Instrumentation(AbstractCapability[Any]):
         and the span is left `UNSET` with nothing recorded. Older versions keep the ERROR shape.
         """
         settings = self.settings
-        if settings.version >= 5 and suspends_run(run_context, error):
+        if self._is_control_flow_suspension(run_context, error):
             return
         _record_retry(span, self._instrumentation_names, error, run_context)
         _record_exception(span, error, include_content=settings.include_content)
