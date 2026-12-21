@@ -10,7 +10,6 @@ from __future__ import annotations
 import math
 import site
 import stat
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -342,25 +341,27 @@ class TestAwsCli:
         assert not cli_home.exists()
 
     @pytest.mark.parametrize(
-        ('variable', 'expected'),
+        ('variable', 'under_home'),
         [
-            pytest.param('PYTHONUSERBASE', lambda home: site.getuserbase(), id='pip-user'),
-            pytest.param('ASDF_DATA_DIR', lambda home: str(home / '.asdf'), id='asdf'),
-            pytest.param('MISE_DATA_DIR', lambda home: str(home / '.local' / 'share' / 'mise'), id='mise-data'),
-            pytest.param('MISE_CONFIG_DIR', lambda home: str(home / '.config' / 'mise'), id='mise-config'),
+            # `None`: the user base this Python uses, which depends on the platform.
+            pytest.param('PYTHONUSERBASE', None, id='pip-user'),
+            pytest.param('ASDF_DATA_DIR', ('.asdf',), id='asdf'),
+            pytest.param('MISE_DATA_DIR', ('.local', 'share', 'mise'), id='mise-data'),
+            pytest.param('MISE_CONFIG_DIR', ('.config', 'mise'), id='mise-config'),
         ],
     )
     async def test_an_aws_installed_under_home_still_finds_it(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, expected: Callable[[Path], str]
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, under_home: tuple[str, ...] | None
     ) -> None:
         """A `pip --user` CLI or an asdf or mise shim starts from the real home, which the moved `HOME` hides."""
         home = tmp_path / 'home'
         monkeypatch.setenv('HOME', str(home))
         for name in (*_HOME_INSTALL_VARIABLES, 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'):
             monkeypatch.delenv(name, raising=False)
+        expected = site.getuserbase() if under_home is None else str(home.joinpath(*under_home))
         stub = _make_stub(tmp_path, f'printf "%s" "${variable}"')
 
-        assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == f'[stdout]\n{expected(home)}'
+        assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == f'[stdout]\n{expected}'
 
         # One the agent's environment sets is kept.
         monkeypatch.setenv(variable, '/opt/chosen')
