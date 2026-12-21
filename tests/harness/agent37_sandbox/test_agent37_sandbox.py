@@ -6,11 +6,14 @@ A cassette cannot exercise cancellation while the HTTP response stream is closin
 from __future__ import annotations
 
 import base64
+import json
+import os
 import shlex
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 import anyio
 import httpx2
@@ -33,6 +36,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness import Agent37Sandbox, Agent37SandboxBackend, FileSystem, Shell
+from pydantic_ai_harness.agent37_sandbox._runner import RUNNER
 from tests.clock_utils import LONG_TIMEOUT, Clock
 
 REF = WorkspaceRef(provider='agent37', id='ab12cd34ef')
@@ -615,3 +619,23 @@ class TestAgent37Sandbox:
     @pytest.mark.parametrize(('idle_timeout', 'auto_delete'), [(300, 3600), (259200, 31536000)])
     def test_accept_agent37_timeout_boundaries(self, idle_timeout: int, auto_delete: int) -> None:
         Agent37Sandbox(auto_sleep=True, idle_timeout_seconds=idle_timeout, auto_delete_seconds=auto_delete)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
+@pytest.mark.subprocess(reason="Runs the shipped supervisor's stop and launch as the two processes Agent37 runs")
+async def test_stop_before_the_supervisor_listens_keeps_the_command_from_starting(tmp_path: Path) -> None:
+    """A stop that arrives before the supervisor binds its socket still stops the command: it never starts.
+
+    A command that times out while its interpreter is still starting gets its stop first.
+    """
+    invocation = uuid4().hex
+    stop = await anyio.run_process(['python3', '-I', '-c', RUNNER, invocation])
+    assert stop.returncode == 0
+    ran = tmp_path / 'ran'
+    launch = await anyio.run_process(
+        ['python3', '-I', '-c', RUNNER, invocation, json.dumps([str(tmp_path), {}, ['touch', str(ran)]])],
+        check=False,
+    )
+    assert launch.returncode == 137
+    assert not ran.exists()
+    assert not Path(f'/tmp/.pyai-agent37-{invocation}.stopped').exists()
