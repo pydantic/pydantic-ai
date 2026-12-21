@@ -15662,8 +15662,10 @@ async def test_resent_run_input_run_id_fails_the_run():
 async def test_builtin_tool_search_return_from_previous_request() -> None:
     """A native tool return reported in a later request than its call is skipped, not a stream error.
 
-    Anthropic can report a server tool result in a response after the one that called it, so the second
-    AG-UI stream never announced the call and has no client tool call to attach the result to.
+    Run 1 emits a native `tool_search` call and then calls a frontend tool, so it ends on deferred
+    requests. The client sends the frontend result back together with the assistant message carrying
+    both calls; run 2's response opens with the search result, which run 2's stream never announced.
+    This is the cross-request boundary from https://github.com/pydantic/pydantic-ai/issues/18619.
 
     Not VCR-backed: this pins local AG-UI stream handling with a `FunctionModel` and makes no model request.
     """
@@ -15675,7 +15677,6 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
         nonlocal response_count
         response_count += 1
         if response_count == 1:
-            yield 'Searching.'
             yield {
                 0: NativeToolCallPart(
                     tool_name='tool_search',
@@ -15684,6 +15685,7 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
                     provider_name='anthropic',
                 )
             }
+            yield {1: DeltaToolCall(name='get_location', json_args='{}', tool_call_id='toolu_2')}
         else:
             yield {
                 0: NativeToolReturnPart(
@@ -15693,52 +15695,82 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
                     provider_name='anthropic',
                 )
             }
-            yield 'Found your chats.'
+            yield 'You are in Ghent.'
 
-    agent = Agent(model=FunctionModel(stream_function=stream_function))
-    run_input = create_input(UserMessage(id='msg_1', content='Find my earlier chats'))
+    agent = Agent(model=FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+    frontend_tool = Tool(
+        name='get_location',
+        description='Get the current location',
+        parameters={'type': 'object', 'properties': {}},
+    )
+    thread_id = uuid_str()
 
-    first_events = await run_and_collect_events(agent, run_input)
+    first_events = await run_and_collect_events(
+        agent,
+        create_input(UserMessage(id='msg_1', content='Where am I?'), tools=[frontend_tool], thread_id=thread_id),
+    )
     assert [event['type'] for event in first_events][-1] == 'RUN_FINISHED'
     assert 'pyd_ai_builtin|anthropic|srv_1' in [
         event.get('toolCallId') for event in first_events if event['type'] == 'TOOL_CALL_START'
     ]
 
-    second_events = await run_and_collect_events(agent, run_input)
-
-    second_types = [event['type'] for event in second_events]
-    assert 'RUN_ERROR' not in second_types
-    assert second_types[-1] == 'RUN_FINISHED'
-    assert ''.join(event['delta'] for event in second_events if event['type'] == 'TEXT_MESSAGE_CONTENT') == (
-        'Found your chats.'
+    second_events = await run_and_collect_events(
+        agent,
+        create_input(
+            UserMessage(id='msg_1', content='Where am I?'),
+            AssistantMessage(
+                id='msg_2',
+                tool_calls=[
+                    ToolCall(
+                        id='pyd_ai_builtin|anthropic|srv_1',
+                        type='function',
+                        function=FunctionCall(name='tool_search', arguments='{"query": "chats"}'),
+                    ),
+                    ToolCall(
+                        id='toolu_2',
+                        type='function',
+                        function=FunctionCall(name='get_location', arguments='{}'),
+                    ),
+                ],
+            ),
+            ToolMessage(id='msg_3', content='Ghent', tool_call_id='toolu_2'),
+            tools=[frontend_tool],
+            thread_id=thread_id,
+        ),
     )
-    # The call was announced by the previous run, so this stream emits no result frame for it.
-    assert [event for event in second_events if event['type'] == 'TOOL_CALL_RESULT'] == []
 
-
-async def test_builtin_tool_search_return_without_announced_call() -> None:
-    """A native tool return whose call this stream never announced completes without a stream error.
-
-    Not VCR-backed: this pins local AG-UI stream handling with a `FunctionModel` and makes no model request.
-    """
-
-    async def stream_function(
-        messages: list[ModelMessage], agent_info: AgentInfo
-    ) -> AsyncIterator[BuiltinToolCallsReturns | str]:
-        yield {
-            0: NativeToolReturnPart(
-                tool_name='tool_search',
-                tool_call_id='srv_unannounced',
-                content='search_chats',
-                provider_name='anthropic',
-            )
-        }
-        yield 'Here you go.'
-
-    agent = Agent(model=FunctionModel(stream_function=stream_function))
-    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg_1', content='Find my earlier chats')))
-
-    types = [event['type'] for event in events]
-    assert 'RUN_ERROR' not in types
-    assert types[-1] == 'RUN_FINISHED'
-    assert ''.join(event['delta'] for event in events if event['type'] == 'TEXT_MESSAGE_CONTENT') == ('Here you go.')
+    # No result frame for the search call: run 2's stream never announced it, so the return is skipped
+    # and the text still reaches the client.
+    assert second_events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': (run_id := IsSameStr()),
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+                'delta': 'You are in Ghent.',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+            },
+            {
+                'type': 'RUN_FINISHED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': run_id,
+            },
+        ]
+    )
