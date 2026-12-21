@@ -38,6 +38,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import (
+    CAPABILITY_EVENT_TYPES,
     CapabilityEvent,
     FinalResultEvent,
     ModelMessage,
@@ -73,6 +74,7 @@ from pydantic_ai_harness.sub_agents import (
     DynamicAgents,
     DynamicAgentSpec,
     InMemoryTransport,
+    ParentMessageEvent,
     RemoteSubAgent,
     SubAgent,
     SubAgentMessageEvent,
@@ -3228,6 +3230,22 @@ class TestSubAgentMessages:
         assert both.mailbox == 'agent:a'
         assert deserialize_message(serialize_message(both)) == both
         assert messages[6].mailbox == 'task:t:parent'
+
+    def test_a_message_kind_registered_after_a_round_trip_round_trips_as_itself(self) -> None:
+        started = TaskStartedEvent(task_id='t', agent_name='a')
+        assert deserialize_message(serialize_message(started)) == started
+
+        @dataclass(kw_only=True)
+        class LateMessage(ParentMessageEvent, name='late_message_test'):
+            note: str
+
+        late = LateMessage(task_id='t', agent_name='a', note='n')
+        try:
+            # An adapter built before the class registered would decode it as an unknown event and refuse it.
+            assert deserialize_message(serialize_message(late)) == late
+            assert deserialize_message(serialize_message(started)) == started
+        finally:
+            CAPABILITY_EVENT_TYPES.pop(late.kind, None)
 
     def test_deserialize_message_rejects_other_events(self) -> None:
         event = TaskBackgroundedEvent(task_id='t', agent_name='a', reason='auto')
