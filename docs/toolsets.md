@@ -449,6 +449,8 @@ print([t.name for t in test_model.last_model_request_parameters.function_tools])
 
 _(This example is complete, it can be run "as is")_
 
+Some model APIs accept only letters, digits, `_` and `-` in a tool name, while an MCP server's names can carry other characters, like the dots in `admin.tools.list`. Pydantic AI sends tool names to the model as they are, so such a name fails with the provider's own 400. For OpenAI, Anthropic and Amazon Bedrock models, that error's hint names the tools it rejected and how to rename them — with `name=` where the tool is defined, with [`renamed()`](#renaming-tools), or by changing the [prefix](#prefixing-tool-names) that adds the characters.
+
 ### Dynamic Tool Definitions {#preparing-tool-definitions}
 
 [`PreparedToolset`][pydantic_ai.toolsets.PreparedToolset] lets you modify the entire list of available tools ahead of each step of the agent run using a user-defined function that takes the agent [run context][pydantic_ai.tools.RunContext] and a list of [`ToolDefinition`s][pydantic_ai.tools.ToolDefinition] and returns the tool definitions to expose for that step.
