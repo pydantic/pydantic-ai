@@ -207,6 +207,7 @@ from ._usage_reservations import RequestReservation
 from .conversation import Conversation
 from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
+    _AFTER_MODEL_REQUEST_SKIPPED_KEY,  # pyright: ignore[reportPrivateUsage]
     _DEFERRED_PAUSE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     _clean_message_history,  # pyright: ignore[reportPrivateUsage]
@@ -429,16 +430,6 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
     """Apply captured task-context values to the current task."""
     for var, value in changes:
         var.set(value)
-
-
-_AFTER_MODEL_REQUEST_SKIPPED_KEY = 'after_model_request_skipped'
-"""Marks a response recorded without `after_model_request` seeing it, in the reserved metadata namespace.
-
-`_interrupted_stream_response` sets it on a streamed response the consumer stopped, and
-`ModelRequestNode._keep_over_limit_response` on a continued response a usage limit stopped mid-request, which the run
-keeps for its history and billing. A run resumed from that history doesn't act on it (see `UserPromptNode._continue_from_response`),
-since the hooks never passed a verdict on it.
-"""
 
 
 def _mark_after_model_request_skipped(response: _messages.ModelResponse) -> None:
