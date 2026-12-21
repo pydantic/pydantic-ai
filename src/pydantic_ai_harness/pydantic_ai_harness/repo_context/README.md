@@ -201,11 +201,17 @@ resolving symlinks, so a link such as
 skipped, while the directories above it are still surfaced. A directory holding
 a `.git` file is skipped as well: that's how Git marks a submodule (and a linked
 worktree), a separate repository whose instruction files aren't the project's.
+So is a directory that the working directory's `.gitmodules` lists as a submodule
+`path`, whatever its own `.git` entry is: an old-form submodule keeps its
+repository in a `.git` directory, and one checked out without its `.git` file
+has none. Only the working directory's `.gitmodules` is read, once per run, so
+below the repository root submodules are told apart by their `.git` entry
+alone; a missing or unreadable `.gitmodules` lists none.
 The working directory itself is never skipped, and `nested_exclude=()` leaves
-the `.git` check in place. A directory holding a `.git` directory, such as a
-repository cloned into the project, is surfaced, but only as data: its files
-are the workspace's, not necessarily the project's, so they never go out in the
-application's voice.
+the `.git` and `.gitmodules` checks in place. A directory holding a `.git`
+directory that `.gitmodules` doesn't list, such as a repository cloned into the
+project, is surfaced, but only as data: its files are the workspace's, not
+necessarily the project's, so they never go out in the application's voice.
 
 With nested traversal on, the instructions also tell the model how instruction
 files relate: each applies to its own directory and everything below it, the
@@ -399,6 +405,8 @@ Nested traversal no longer surfaces instruction files under `node_modules`, `.ve
 Nested traversal now sends a nested instruction file in the voice its own authority gives it, rather than always as data: a file at `'operator'` goes out as a `ContextFileInstructionPart`, in the application's voice, like the walk-up's files, and one below it stays a `ContextFilePart`. A conversation whose history holds a `ContextFilePart` for a directory doesn't get a second note for the same text. `nested_exclude` also skips `vendor` and `third_party` by default, and any directory holding a `.git` file, which marks a submodule or linked worktree; pass `nested_exclude=('node_modules', '.venv', 'venv', 'site-packages')`, the previous default, to surface `vendor` and `third_party` again (the `.git` check stays). Each nested file now costs three more workspace calls: a `realpath` of the file, the authority of the file it resolves to, and a `stat` of its directory's `.git`. A durable run recorded before the upgrade replays nested reads with the earlier calls and classification on Temporal, DBOS, AWS Lambda and Absurd, through a replay patch. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467).
 
 Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
+
+Nested traversal now also skips a directory the working directory's `.gitmodules` lists as a submodule, even when its `.git` entry is a directory or missing; before, such a directory was surfaced as data or, without a `.git` entry, as an ordinary directory. With nested traversal on, each run reads `.gitmodules` once as it starts, one more workspace call. A durable run recorded before the upgrade replays without that read on Temporal, DBOS, AWS Lambda and Absurd, through a replay patch. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use `RepoContext` before upgrading.
 
 ## Telemetry
 

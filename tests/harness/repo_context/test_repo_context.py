@@ -2533,6 +2533,68 @@ NESTED BODY
         notes = self._note_parts(result.all_messages())
         assert [(Path(note.directory).name, type(note)) for note in notes] == [('alias', ContextFilePart)]
 
+    async def test_a_submodule_the_gitmodules_records_without_a_git_entry_is_not_surfaced(self, tmp_path: Path) -> None:
+        # Checked out without its `.git` file, `pkg` reads as a plain directory but for the parent's record.
+        _write(tmp_path / '.gitmodules', '[submodule "pkg"]\n\tpath = pkg\n\turl = https://example.com/pkg.git\n')
+        _write(tmp_path / 'AGENTS.md', 'ROOT BODY')
+        _write(tmp_path / 'pkg' / 'AGENTS.md', 'PKG BODY')
+        _write(tmp_path / 'pkg' / 'one.py', 'one')
+        _write(tmp_path / 'pkg' / 'deep' / 'AGENTS.md', 'DEEP BODY')
+        _write(tmp_path / 'pkg' / 'deep' / 'x.py', 'x')
+        result = await self._read_files(tmp_path, ['pkg/one.py', 'pkg/deep/x.py'])
+        assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == [tmp_path.name]
+
+    async def test_an_old_form_submodule_the_gitmodules_records_is_not_surfaced(self, tmp_path: Path) -> None:
+        # An old-form submodule keeps its repository in a `.git` directory, as a clone does.
+        _write(tmp_path / '.gitmodules', '[submodule "pkg"]\n\tpath = pkg\n')
+        _write(tmp_path / 'pkg' / '.git' / 'HEAD', 'ref: refs/heads/main')
+        _write(tmp_path / 'pkg' / 'AGENTS.md', 'PKG BODY')
+        _write(tmp_path / 'pkg' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['pkg/one.py'])
+        assert self._note_parts(result.all_messages()) == []
+
+    async def test_a_clone_the_gitmodules_doesn_t_record_is_still_surfaced_as_data(self, tmp_path: Path) -> None:
+        _write(tmp_path / '.gitmodules', '[submodule "lib"]\n\tpath = lib\n')
+        _write(tmp_path / 'pkg' / '.git' / 'HEAD', 'ref: refs/heads/main')
+        _write(tmp_path / 'pkg' / 'AGENTS.md', 'PKG BODY')
+        _write(tmp_path / 'pkg' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['pkg/one.py'])
+        notes = self._note_parts(result.all_messages())
+        assert [(Path(note.directory).name, type(note)) for note in notes] == [('pkg', ContextFilePart)]
+
+    async def test_the_gitmodules_is_read_as_git_config(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path / '.gitmodules',
+            '# path = commented\n'
+            '[core]\n'
+            '\tpath = app\n'
+            '[submodule "first"]\n'
+            '\n'
+            '\t; path = also_commented\n'
+            '\tpath = "libs/first" # the first one\n'
+            '[Submodule "second"]\n'
+            '\tPATH=./libs/second/\n',
+        )
+        for name in ('app', 'commented', 'also_commented', 'libs/first', 'libs/second'):
+            _write(tmp_path / name / 'AGENTS.md', f'{name} BODY')
+            _write(tmp_path / name / 'x.py', 'x')
+        result = await self._read_files(
+            tmp_path, ['app/x.py', 'commented/x.py', 'also_commented/x.py', 'libs/first/x.py', 'libs/second/x.py']
+        )
+        # Only paths in a `submodule` section count, with comments, quotes and a `./` prefix read as Git reads them.
+        assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == [
+            'app',
+            'commented',
+            'also_commented',
+        ]
+
+    async def test_an_unreadable_gitmodules_records_no_submodules(self, tmp_path: Path) -> None:
+        (tmp_path / '.gitmodules').mkdir()
+        _write(tmp_path / 'pkg' / 'AGENTS.md', 'PKG BODY')
+        _write(tmp_path / 'pkg' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['pkg/one.py'])
+        assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == ['pkg']
+
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     async def test_a_file_the_model_edited_through_a_link_to_the_instruction_file_is_surfaced_at_its_folders_authority(
         self, tmp_path: Path
@@ -3940,8 +4002,12 @@ class TestDurableReplayPatch:
     async def test_patched_run_classifies_nested_files_by_authority(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        asked, _, notes = await self._run(tmp_path, monkeypatch, patched=True)
-        assert asked == ['pydantic_ai_harness:repo_context_nested_file_authority']
+        asked, calls, notes = await self._run(tmp_path, monkeypatch, patched=True)
+        assert asked == [
+            'pydantic_ai_harness:repo_context_nested_file_authority',
+            'pydantic_ai_harness:repo_context_gitmodules_submodules',
+        ]
+        assert ('read_bytes', './.gitmodules') in calls
         assert notes == snapshot(
             [
                 ('ContextFileInstructionPart', 'src/AGENTS.md'),
@@ -3950,6 +4016,47 @@ class TestDurableReplayPatch:
                 ('ContextFileInstructionPart', 'other/AGENTS.md'),
             ]
         )
+
+    async def test_run_recorded_before_gitmodules_was_read_tells_submodules_apart_by_their_git_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return patch_id == 'pydantic_ai_harness:repo_context_nested_file_authority'
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        root = tmp_path.resolve()
+        _write(root / '.gitmodules', '[submodule "pkg"]\n\tpath = pkg\n')
+        _write(root / 'pkg' / 'AGENTS.md', 'Pkg.')
+        _write(root / 'pkg' / 'x.py', 'x')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages):
+                yield 'done'
+            else:
+                yield {0: DeltaToolCall(name='read_file', json_args='{"path":"pkg/x.py"}', tool_call_id='read')}
+
+        workspace = _CallLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(), RepoContext(autoload_instructions=False)],
+        ).run('go', workspace=workspace)
+        assert asked == [
+            'pydantic_ai_harness:repo_context_nested_file_authority',
+            'pydantic_ai_harness:repo_context_gitmodules_submodules',
+        ]
+        # The run recorded no read of `.gitmodules`, so its replay makes none, and `pkg` has no `.git` entry.
+        assert ('read_bytes', './.gitmodules') not in workspace.calls
+        notes = [
+            (type(part).__name__, part.path)
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFilePart | ContextFileInstructionPart)
+        ]
+        assert notes == [('ContextFileInstructionPart', 'pkg/AGENTS.md')]
 
     async def test_run_recorded_before_the_patch_keeps_the_earlier_dedup_and_budget(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
