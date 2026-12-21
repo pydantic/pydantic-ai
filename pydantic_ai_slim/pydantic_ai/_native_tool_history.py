@@ -234,8 +234,9 @@ class HistoryToolCallPart(ToolCallPart):
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ToolCallPart):
             return NotImplemented
-        call: ToolCallPart = other  # Its arguments' type is the default, as on any call in history.
-        return all(getattr(self, f.name) == getattr(call, f.name) for f in fields(self) if f.compare)
+        # Read as a plain object: only the fields' values are compared, whatever its arguments' type parameter.
+        peer: object = other
+        return all(getattr(self, f.name) == getattr(peer, f.name) for f in fields(self) if f.compare)
 
 
 Converts: TypeAlias = Callable[[ModelResponse, NativeToolPart], bool]
