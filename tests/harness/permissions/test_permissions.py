@@ -900,10 +900,11 @@ class _WindowsBackend:
 
 
 class _WindowsRealpathBackend(_WindowsBackend):
-    """A `'windows'` workspace that records each path it follows symlinks in, and follows none."""
+    """A `'windows'` workspace that records each path it follows symlinks in, and follows only `links`."""
 
-    def __init__(self, root: str) -> None:
+    def __init__(self, root: str, links: Mapping[str, str] | None = None) -> None:
         self.root = root
+        self.links = links or {}
         self.looked_up: list[str] = []
 
     async def working_dir(self) -> str:
@@ -911,7 +912,7 @@ class _WindowsRealpathBackend(_WindowsBackend):
 
     async def realpath(self, path: str) -> str:
         self.looked_up.append(path)
-        return path
+        return self.links.get(path, path)
 
 
 class TestPermissionRules:
@@ -1912,6 +1913,31 @@ class TestProtectedPaths:
 
         assert result.output == 'saved'
         assert bool(backend.looked_up) is looked_up
+
+    async def test_a_link_into_a_protected_path_on_the_working_directorys_share_is_held(self) -> None:
+        root = '\\\\fileserver\\share\\project'
+        backend = _WindowsRealpathBackend(
+            root, links={f'{root}\\alias\\settings.json': f'{root}\\.pax\\settings.json'}
+        )
+        ran: list[str] = []
+
+        def save(path: str, content: str) -> str:
+            ran.append(path)
+            return 'saved'
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('save', {'path': f'{root}\\alias\\settings.json', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(save, tool_kind=WRITE_FILE_KIND)],
+            capabilities=[Permissions('auto', protected_paths=PROTECTED)],
+        )
+
+        result = await agent.run('go', workspace=Workspace(backend))
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [request.person_only for request in permission_requests(result.output)] == [True]
+        assert ran == []
 
     @pytest.mark.parametrize(('path', 'held'), [('notes\x00.md', False), ('.pax/settings\x00.json', True)])
     async def test_a_write_path_holding_a_nul_is_checked_as_written(
