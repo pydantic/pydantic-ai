@@ -39,9 +39,11 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
+    HostEvent,
     PluginHost,
     SessionEnd,
     SessionStart,
+    TurnStart,
     load_plugin,
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -481,6 +483,132 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
     assert received_wakeups[0].source == ModelSource('timers')
 
 
+async def test_timer_firing_before_the_run_starts_leaves_no_wake_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timer firing after a prompt's turn started, before its run took the wake-up, starts no empty turn after it.
+
+    The prompt's run delivers the wake-up in its first request. A wake turn after it would send an empty
+    request, which Anthropic rejects as assistant prefill.
+    """
+    clock = FakeClock()
+    seen: list[list[ModelMessage]] = []
+    first_turn_done = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        first_turn_done.set()
+        return ModelResponse(parts=[TextPart(f'reply-{len(seen)}')])
+
+    agent = Agent(_streaming_model(respond))
+    store = SettingsStore(tmp_path / 'settings.db')
+    timers_decl = PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers')
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(timers_decl,),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    shell.shown_in(None)
+    await shell.loader.load_all()
+    plugin = _timers_plugin(shell)
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    plugin.timers.schedule(prompt='Background check', delay_seconds=10, conversation_id=shell.session.summary.id)
+    fire = shell.loader.fire
+
+    async def fire_timer_at_turn_start(event: HostEvent) -> None:
+        await fire(event)
+        # The turn has started but its run has not, so the timer wakes the idle-looking session.
+        if isinstance(event, TurnStart) and event.text == 'user message':
+            await clock.advance(10)
+
+    monkeypatch.setattr(shell.loader, 'fire', fire_timer_at_turn_start)
+    shell.send_input('user message')
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await first_turn_done.wait()
+            await _wait_until_idle(shell)
+            # Yield so the prompt loop processes the leftover wake-up before /exit arrives.
+            for _ in range(5):
+                await anyio.lowlevel.checkpoint()
+            await _wait_until_idle(shell)
+            assert not plugin.timers.waiting(conversation_id=shell.session.summary.id)
+            shell.send_input('/exit')
+
+    reason = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert len(seen) == 1
+    requests = [msg for msg in shell.session.messages if isinstance(msg, ModelRequest)]
+    assert all(request.parts for request in requests)
+    received_wakeups = [part for request in requests for part in request.parts if isinstance(part, TimerFiredPart)]
+    assert [part.content for part in received_wakeups] == ['Background check']
+
+
+async def test_wake_while_waiting_for_the_first_response_starts_a_turn(tmp_path: Path) -> None:
+    """A plugin's wake-up after the run started, while its first response is still pending, gets its own turn."""
+    calls = 0
+    woken_turn_done = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert plugin.host.wake()
+        else:
+            woken_turn_done.set()
+        return ModelResponse(parts=[TextPart(f'reply-{calls}')])
+
+    agent = Agent(_streaming_model(respond))
+    store = SettingsStore(tmp_path / 'settings.db')
+    timers_decl = PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers')
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(timers_decl,),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    shell.shown_in(None)
+    await shell.loader.load_all()
+    plugin = _timers_plugin(shell)
+    shell.send_input('user message')
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await woken_turn_done.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert calls == 2
+
+
 async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> None:
     """A wake-up turn failing with a `UserError` starts no other: the wake-up waits for the next prompt.
 
@@ -566,7 +694,8 @@ async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> Non
     await shell.close(reason)
     assert attempts == 2
     assert not plugin.timers.waiting(conversation_id=conversation_id)
-    # The run of the prompt that followed is sent it, as the run that failed did not take it.
+    # The run that failed took the wake-up into its request, which the session kept, so the run of the
+    # prompt that followed is sent it from there and not a second time.
     messages = shell.session.messages
     prompted = next(
         index
@@ -574,13 +703,15 @@ async def test_a_wake_turn_that_fails_does_not_wake_again(tmp_path: Path) -> Non
         if isinstance(message, ModelRequest)
         and any(isinstance(part, UserPromptPart) and part.content == 'carry on' for part in message.parts)
     )
-    assert [
-        part.content
-        for message in messages[prompted:]
+    wakeups = [
+        (index, part.content)
+        for index, message in enumerate(messages)
         if isinstance(message, ModelRequest)
         for part in message.parts
         if isinstance(part, TimerFiredPart)
-    ] == ['Morning check']
+    ]
+    assert [content for _, content in wakeups] == ['Morning check']
+    assert wakeups[0][0] < prompted
 
 
 async def _failing_shell(tmp_path: Path, agent: Agent[None, str], output: StringIO) -> SessionRuntime[None, str]:
@@ -813,3 +944,113 @@ async def test_a_registry_that_fails_to_open_fails_session_start(monkeypatch: py
     with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(RuntimeError, match='cannot open'):
         await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
     await plugin.on_session_end(SessionEnd(reason='exit'))
+
+
+async def test_timer_and_peer_wakes_are_held_after_user_interrupt_until_next_prompt(tmp_path: Path) -> None:
+    """After Esc/interrupt, timers and peer messages do not restart the agent until the user sends input.
+
+    Not a VCR test: `FunctionModel` streams locally and `FakeClock` drives timer scheduling with no provider request.
+    """
+    clock = FakeClock()
+    streaming = anyio.Event()
+    resumed = anyio.Event()
+    after_resume = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        if calls == 2:
+            yield 'resumed'
+            resumed.set()
+            return
+        yield 'later-timer'
+        after_resume.set()
+
+    output = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers'),),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    shell.shown_in(None)
+    await shell.loader.load_all()
+    plugin = _timers_plugin(shell)
+    plugin.timers.clock = clock
+    plugin.timers.sleep = clock.sleep
+    conversation_id = shell.session.summary.id
+
+    def fired() -> list[str]:
+        return [
+            part.content
+            for message in shell.session.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, TimerFiredPart)
+        ]
+
+    def peers() -> list[tuple[str, str]]:
+        return [
+            (part.sender, part.content)
+            for message in shell.session.messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, PeerMessagePart)
+        ]
+
+    async def drive() -> None:
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            shell.send_input('start')
+            await streaming.wait()
+            plugin.timers.schedule(prompt='Check status', delay_seconds=10, conversation_id=conversation_id)
+            assert shell.interrupts.cancel(exit_on_repeat=False)
+            await _wait_until_idle(shell)
+            # Timer firing after Esc must NOT restart the agent.
+            await clock.advance(10)
+            # Peer message after Esc is queued rather than starting an unsolicited turn.
+            assert shell.send_message('peer ping', sender='alice') == 'queued'
+            for _ in range(200):
+                await anyio.lowlevel.checkpoint()
+            shell.wake()
+            for _ in range(200):
+                await anyio.lowlevel.checkpoint()
+            assert calls == 1
+            # Without an editor only a prompt resumes, and later wakes don't repeat the line.
+            assert output.getvalue().count('Send a prompt to continue.') == 2
+            assert 'Enter continues' not in output.getvalue()
+            assert plugin.timers.waiting(conversation_id=conversation_id)
+            # Next user prompt delivers held items and lifts the interrupt hold.
+            shell.send_input('carry on')
+            await resumed.wait()
+            await _wait_until_idle(shell)
+            assert fired() == ['Check status']
+            assert peers() == [('alice', 'peer ping')]
+            # After user resumed, a new timer wakes normally again.
+            plugin.timers.schedule(prompt='Later check', delay_seconds=5, conversation_id=conversation_id)
+            await clock.advance(5)
+            await after_resume.wait()
+            await _wait_until_idle(shell)
+            shell.send_input('/exit')
+
+    reason = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drive)
+        reason = await shell.loop()
+
+    assert reason == 'exit'
+    await shell.close(reason)
+    assert calls == 3
+    assert fired() == ['Check status', 'Later check']
+    assert peers() == [('alice', 'peer ping')]

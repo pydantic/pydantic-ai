@@ -275,6 +275,9 @@ def format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> st
 
     `terms=None` keeps content full-length so the BM25 index matches terms past the display
     cutoff; otherwise each part is clipped for display around the first of `terms` it contains.
+
+    A message's text is its parts' lines joined, with nothing rendered for the message as a whole:
+    `SqliteIndexedHistorySource` caches words part by part and relies on it.
     """
     lines: list[str] = []
 
@@ -403,8 +406,10 @@ def rank_windows(
     return bool(ranked), windows
 
 
-def _searched_note(searched: int, total: int) -> str:
+def _searched_note(searched: int, total: int | None) -> str:
     """Say the corpus was cut, so the model never reads "no matches" as "never said"."""
+    if total is None:
+        return f'the newest {searched} persisted messages the search reached; older messages were not searched'
     return f'the newest {searched} of {total} persisted messages; older messages were not searched'
 
 
@@ -614,7 +619,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             context_lines=self._context_lines,
         )
         cut: str | None = None
-        if isinstance(matches, HistoryMatches) and matches.searched_messages < matches.total_messages:
+        if isinstance(matches, HistoryMatches) and (
+            matches.total_messages is None or matches.searched_messages < matches.total_messages
+        ):
             cut = _searched_note(matches.searched_messages, matches.total_messages)
         # Drop matches the source labeled with a conversation or run the search did not ask for.
         matches = [

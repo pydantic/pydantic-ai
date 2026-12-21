@@ -8,6 +8,7 @@ from functools import cached_property
 
 import anyio
 
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
@@ -19,7 +20,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
-from pydantic_ai_harness._workspace_provider import check_timeout
+from pydantic_ai_harness._workspace_provider import check_env_names, check_timeout, env_setting_script
 from pydantic_ai_harness.bubblewrap_sandbox._seccomp import NETWORK_FILTER_BASE64
 
 __all__ = ('BubblewrapWorkspace',)
@@ -196,6 +197,23 @@ same way `_CANONICAL_HOME` resolves `$HOME`, so `_login_path_mounts` can protect
 _PROBE_TIMEOUT = 30.0
 """Seconds to wait for the check that `bwrap` can start a sandbox at all."""
 
+_CARRIED_ENV_PREFIX = '__PYDANTIC_AI_BWRAP_ENV_'
+"""Names a command's variables have in the launcher's environment, before the sandbox renames them."""
+
+
+def _carrying_env(argv: list[str], env: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
+    """`argv` set to first give `env`'s values their names, and those values under the names that carry them.
+
+    The values reach the launcher in its environment, which only this user can read, not on the `bwrap` command
+    line, which every local user can (`ps`). They travel under names of our own, so a call `env` cannot set `PATH`
+    and swap out the `bwrap` the launcher picks, and `bwrap` passes them on to the sandbox, where they get their
+    real names.
+    """
+    carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate(env.values())}
+    if not carried:
+        return argv, carried
+    return ['sh', '-c', env_setting_script(list(env), list(carried)), 'sh', *argv], carried
+
 
 def _contains(root: str, path: str) -> bool:
     """Whether the normalized absolute `path` is `root` or inside it."""
@@ -282,7 +300,8 @@ class BubblewrapWorkspace(WrapperWorkspace):
             socket connection.
         bwrap_args: Extra `bwrap` arguments, placed after the defaults so they can override them,
             such as `['--bind', path, path]` for another writable directory or `['--tmpfs', secrets_dir]`
-            to hide one.
+            to hide one. A command's `env` reaches the sandbox through `bwrap`'s environment, so a command
+            run with `env` raises `UserError` when these include `--clearenv`.
     """
 
     def __init__(self, wrapped: Workspace, *, network: bool = False, bwrap_args: Sequence[str] = ()):
@@ -340,6 +359,7 @@ class BubblewrapWorkspace(WrapperWorkspace):
         cwd: str | None = None,
     ) -> CommandResult:
         check_timeout(timeout)
+        self._check_env(env or {})
         if isinstance(command, str):
             if not shell:
                 raise TypeError('a string command requires shell=True; pass an argv sequence otherwise')
@@ -354,11 +374,10 @@ class BubblewrapWorkspace(WrapperWorkspace):
         if cwd is not None:
             argv = [*await self._command_in(cwd, argv, shell=False)]
         sandbox = await self._sandbox()
-        # Set inside the sandbox, not on the host launcher, so a call `env` cannot swap out `bwrap`.
-        env_args = [arg for name, value in (env or {}).items() for arg in ('--setenv', name, value)]
+        argv, carried = _carrying_env(argv, env or {})
         working_dir = await self.wrapped.working_dir()
         result = await self.wrapped.run(
-            self._launch([*sandbox, *env_args, '--', *argv], working_dir=working_dir), timeout=timeout
+            self._launch([*sandbox, '--', *argv], working_dir=working_dir), env=carried, timeout=timeout
         )
         if result.exit_code != 0 and not self._sandbox_works:
             # `bwrap` exits like the command when it can't start one, so tell the two apart once.
@@ -373,6 +392,15 @@ class BubblewrapWorkspace(WrapperWorkspace):
                 )
         self._sandbox_works = True
         return result
+
+    def _check_env(self, env: Mapping[str, str]) -> None:
+        check_env_names(env, reserved_prefix=_CARRIED_ENV_PREFIX)
+        if env and '--clearenv' in self._bwrap_args:
+            # `--clearenv` would clear the variables `bwrap` passes on to the sandbox, which carry `env`.
+            raise UserError(
+                "`bwrap_args` includes '--clearenv', which would drop the command's `env`; "
+                'remove it or run the command without `env`'
+            )
 
     def _launch(self, bwrap: list[str], *, working_dir: str) -> list[str]:
         # A private network namespace doesn't cover Unix sockets, so without the network a filter blocks those too.

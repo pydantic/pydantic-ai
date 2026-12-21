@@ -758,6 +758,16 @@ def test_pasted_shortcuts_are_literal_and_history_search_is_disabled() -> None:
     assert menu.choose('enter') == 'first\nsecond'
 
 
+def test_enter_right_after_an_ignored_paste_picks_nothing() -> None:
+    """A message pasted into the terminal and sent, as a peer agent's delivery does, neither approves nor answers."""
+    menu = QuestionMenu(question=APPROACH, position=1, total=1)
+    assert menu.choose(Paste(text='a status update from another agent')) is None
+    assert menu.choose('enter') is None
+    assert not menu.editing_custom
+    # A deliberate Enter after that still picks the highlighted choice.
+    assert menu.choose('enter') == ('Refactor',)
+
+
 def test_typed_other_answer_wraps_at_word_boundaries() -> None:
     """Typing the Other answer wraps it whole-word at the terminal edge."""
     answer = 'Best pick for persistence layer in a multi-agent app'

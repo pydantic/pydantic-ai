@@ -54,6 +54,7 @@ from .messages import (
     TextContent,
     UnknownCapabilityPart,
     UserPromptPart,
+    _held_text_origin,  # pyright: ignore[reportPrivateUsage]
     _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -183,7 +184,9 @@ def capability_statements(
 
     A value may be a `StatePart`, which gives its key its own source and class: its authority is the lower of its
     source's and the capability's, so a key can be stated with less authority than the capability, never more. It may
-    leave out its `key`, which is the one it's returned under, and its `source`, to take the capability's.
+    leave out its `key`, which is the one it's returned under, and its `source`, to take the capability's. A value
+    holding text read from a workspace (an `OperatorText`) has no more authority than that workspace, as a part holding
+    it doesn't: serializing the value drops where the text came from, so it's asked first.
     """
     statements: list[StateStatement] = []
     for key, value in state.items():
@@ -195,10 +198,20 @@ def capability_statements(
                 f'The state {key!r} holds a `BinaryContent`, which state would send as base64 text. Send the file '
                 'to the model as user content, and state its name or URL instead.'
             )
+        content = statement_content(value)
+        if (
+            template is None
+            and content is not None
+            and (origin := _held_text_origin(value)) is not None
+            and _lower_authority(origin.authority, authority) != authority
+        ):
+            # Stated from the workspace when that lowers it, as a part holding the text is, so the note names the file's
+            # author. A workspace with the capability's authority leaves the statement as it was.
+            template = StatePart(key=key, content=content, source=origin, on_change=on_change)
         statements.append(
             StateStatement(
                 key=key,
-                content=statement_content(value),
+                content=content,
                 authority=authority
                 if template is None or _is_unsourced(template)
                 else _lower_authority(template.source.authority, authority),
@@ -275,8 +288,10 @@ milliseconds. Each change is computed once per process: `_stored_change_holds` r
 def default_change(previous: StatePart, content: str | StructuredContent) -> str | None:
     """The change from `previous`'s text to `content`'s, a JSON Patch for two JSON values and a unified diff otherwise.
 
-    `None` when either text has more than `_DIFF_MAX_LINES` lines, or a JSON Patch would be longer than the new value's
-    text, for the full value to be stated instead.
+    `None` when either text has more than `_DIFF_MAX_LINES` lines, a JSON Patch would be longer than the new value's
+    text, or it would be empty, for the full value to be stated instead. An empty patch means the two values are equal
+    while their texts differ, as for `0.0` and `-0.0` or reordered keys: the model would be told the value changed and
+    have nothing to apply.
 
     Its output is a compatibility surface: it's stored on each statement as its `change`, and every request recomputes
     it to check the stored one still holds (`_stored_change_holds`), sending the full value when it doesn't. Changing the
@@ -286,7 +301,8 @@ def default_change(previous: StatePart, content: str | StructuredContent) -> str
     old, new = _jsonable(previous.content), _jsonable(content)
     if old is not _NOT_JSON and new is not _NOT_JSON:
         text = content if isinstance(content, str) else content.content
-        return _state.json_patch(old, new, limit=len(text) + _PATCH_ALLOWANCE)
+        patch = _state.json_patch(old, new, limit=len(text) + _PATCH_ALLOWANCE)
+        return None if patch == '[]' else patch
     before, after = previous.text, content if isinstance(content, str) else content.content
     assert before is not None
     before_lines, after_lines = before.split('\n'), after.split('\n')
