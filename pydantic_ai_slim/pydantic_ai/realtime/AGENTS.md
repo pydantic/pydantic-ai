@@ -139,8 +139,9 @@ live tool result as failed on the wire; elsewhere the model learns of it from th
 - Connect and handshake failures become `ModelAPIError` / `ModelHTTPError`. A recoverable error in a session becomes
   `RealtimeSessionErrorEvent` and leaves the session usable. A failed send raises `RealtimeError`, never a raw SDK or
   `websockets` exception.
-- Every WebSocket dial goes through `_websocket.RealtimeConnect`, which refuses a redirect to another scheme, host or
-  port, never `websockets.connect` directly (#18176).
+- Every WebSocket dial the library opens itself (the OpenAI-protocol providers, the OpenAI and GPT-Live sidebands,
+  GPT-Live and ElevenLabs Agents) goes through `_websocket.RealtimeConnect`, which refuses a redirect to another
+  scheme, host or port, never `websockets.connect` directly (#18176). Gemini Live dials through `google-genai`.
 - A connection advertises `model_request_parameters.declared_function_tools`, never `function_tools`, so tools that
   are withheld or offered through history don't reach the provider from a direct `connect()` (#19001).
 - On the OpenAI-protocol providers, GPT-Live and ElevenLabs Agents, a frame that can't be parsed is reported as a
