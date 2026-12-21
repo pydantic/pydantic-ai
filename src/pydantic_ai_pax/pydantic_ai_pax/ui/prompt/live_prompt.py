@@ -754,8 +754,12 @@ class LivePrompt:
         if self._editing is not None:
             self.stop_editing()
         elif self.interrupts.active:
+            already = self.interrupts.interrupting
             cancelled = self.interrupts.cancel(exit_on_repeat=False)
             telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
+            if already:
+                stage = self.interrupts.stage
+                self.notice = f'Still interrupting ({stage})...' if stage else 'Still interrupting...'
         elif self.buffer.search is not None:
             self.search('escape')
         elif self._completions or self._completion_pending:
@@ -1192,7 +1196,7 @@ class LivePrompt:
             # Keep the non-runnable state visible even when the queue preview is capped.
             rows.insert(0, muted + truncate("Editing - won't send while you edit it", width) + reset)
         rows += _capped(queued, limit=limit, room=room - len(rows), more=muted + '+{} more queued' + reset)
-        title = self._working_title(width, muted=muted) if self.interrupts.active else ''
+        title = self._working_title(width, muted=muted) if self.interrupts.visible else ''
         rows.append(muted + title + '─' * max(0, width - visible_length(title)) + reset)
         # The box has no side borders: the draft and the suggestions are rows between the top and
         # bottom rules, so no row can drift out of alignment with the corners. The draft wraps two
@@ -1232,27 +1236,10 @@ class LivePrompt:
 
         The first of the candidate rows that fits wins; a draft's own keys outrank the Esc hint and the time.
         """
-        head, glyph, reset = '─ Working ', self.spinner().frame(self.clock()), '\x1b[0m'
-        controls = self.control_hints()
-        interrupt = controls.hint('interrupt').render(separator=' to ')
-        stop_editing = controls.hint('stop-editing').render(separator=' to ')
-        elapsed = format_duration(self.interrupts.elapsed)
-        if self._editing is not None:
-            # Esc stops the edit rather than interrupting, so the edit's keys replace the Esc hint.
-            keys = self.working_keys()
-            candidates = [[elapsed, *keys], keys, [stop_editing]]
-        else:
-            # Esc, unlike Ctrl+C, never counts toward the double press that quits.
-            candidates = [[elapsed, interrupt]]
-            # Queue and steer hints only matter once there is something to send.
-            if keys := self.working_keys():
-                candidates = [[elapsed, interrupt, *keys], [elapsed, *keys], keys]
-                if self.queued_messages and self.questions.menu is None:
-                    # Ctrl+N is the first hint to give way when the row is full.
-                    candidates.insert(
-                        0, [elapsed, interrupt, *keys, controls.hint('steer-next').render(separator=' to ')]
-                    )
-            candidates.append([interrupt])
+        interrupting = self.interrupts.interrupting
+        head = '─ Interrupting ' if interrupting else '─ Working '
+        glyph, reset = self.spinner().frame(self.clock()), '\x1b[0m'
+        candidates = self._interrupting_title_candidates() if interrupting else self._working_title_candidates()
         title = truncate(head + glyph, width)
         for parts in candidates:
             candidate = f'{head}{glyph} {" · ".join(parts)} '
@@ -1262,6 +1249,40 @@ class LivePrompt:
         if title.startswith(head + glyph):
             title = f'{head}{theme.sgr(theme.ACCENT)}{glyph}{reset}{muted}{title[len(head + glyph) :]}'
         return title
+
+    def _interrupting_title_candidates(self) -> list[list[str]]:
+        """Candidate fragments for the Interrupting rule; names the cleanup stage once it passes a second."""
+        elapsed = format_duration(self.interrupts.elapsed)
+        stage = self.interrupts.stage if self.interrupts.interrupted_elapsed >= 1.0 else ''
+        detail = [elapsed, stage] if stage else [elapsed]
+        if self._editing is not None:
+            keys = self.working_keys()
+            stop_editing = self.control_hints().hint('stop-editing').render(separator=' to ')
+            return [[*detail, *keys], keys, [stop_editing]]
+        if keys := self.working_keys():
+            return [[*detail, *keys], [elapsed, *keys], keys, *([[stage]] if stage else ()), [elapsed]]
+        return [detail, [stage], [elapsed]] if stage else [detail]
+
+    def _working_title_candidates(self) -> list[list[str]]:
+        """Candidate fragments for the Working rule while work runs normally."""
+        controls = self.control_hints()
+        interrupt = controls.hint('interrupt').render(separator=' to ')
+        stop_editing = controls.hint('stop-editing').render(separator=' to ')
+        elapsed = format_duration(self.interrupts.elapsed)
+        if self._editing is not None:
+            # Esc stops the edit rather than interrupting, so the edit's keys replace the Esc hint.
+            keys = self.working_keys()
+            return [[elapsed, *keys], keys, [stop_editing]]
+        # Esc, unlike Ctrl+C, never counts toward the double press that quits.
+        candidates = [[elapsed, interrupt]]
+        # Queue and steer hints only matter once there is something to send.
+        if keys := self.working_keys():
+            candidates = [[elapsed, interrupt, *keys], [elapsed, *keys], keys]
+            if self.queued_messages and self.questions.menu is None:
+                # Ctrl+N is the first hint to give way when the row is full.
+                candidates.insert(0, [elapsed, interrupt, *keys, controls.hint('steer-next').render(separator=' to ')])
+        candidates.append([interrupt])
+        return candidates
 
     def working_keys(self) -> list[str]:
         """The working title's keys: queue edits and question routing come before generic sending.
@@ -1352,7 +1373,7 @@ class LivePrompt:
         existing loop, without adding periodic polling.
         """
         now = self.clock()
-        if self.interrupts.active or self._panel_shown:
+        if self.interrupts.visible or self._panel_shown:
             self._animated_at = now
         expired = self.images.expire_notice()
         if not self._suspended and (
@@ -1366,7 +1387,7 @@ class LivePrompt:
         else:
             # Output written too soon after the last frame waits for this, idle or not.
             self.output.refresh()
-        if self.interrupts.active:
+        if self.interrupts.visible:
             return min(ANIMATED_REPAINT, self.spinner().interval, self.images.notice_remaining())
         # The frame just painted may have found the panel's first fork or task.
         if self._panel_shown or now - self._animated_at < IDLE_REPAINT:

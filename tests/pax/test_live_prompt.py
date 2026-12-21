@@ -1814,3 +1814,71 @@ async def test_send_describes_answering_a_question_and_a_checkpoint_delivery() -
             live.buffer.replace('steer me')
             assert live.send_route() == 'next-checkpoint'
             release.set()
+
+
+async def test_escape_switches_working_rule_to_interrupting_and_second_escape_reports_notice() -> None:
+    now = [100.0]
+    async with editor() as (live, _, _):
+        live.interrupts = Interrupts(clock=lambda: now[0])
+        started, release_cleanup, done = anyio.Event(), anyio.Event(), anyio.Event()
+
+        async def operation() -> None:
+            started.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await release_cleanup.wait()
+
+        async def run() -> None:
+            assert not await live.interrupts.run(operation())
+            done.set()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(run)
+            await started.wait()
+            now[0] = 105.0
+            assert any('─ Working ' in Text.from_ansi(row).plain for row in live.frame())
+
+            live.feed('escape')
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert '─ Interrupting ' in rule
+            assert 'Esc to interrupt' not in rule
+            assert live.notice == ''
+
+            live.feed('escape')
+            assert live.notice == 'Still interrupting...'
+
+            live.interrupts.set_stage('saving turn')
+            now[0] = 106.5
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'saving turn' in rule
+            live.feed('escape')
+            assert live.notice == 'Still interrupting (saving turn)...'
+
+            # Draft and edit states keep their keys in the Interrupting rule as well.
+            live.buffer.replace('next')
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'Interrupting' in rule and 'to queue' in rule
+            live.submit('queued')
+            live.edit_queue_entry(live.queued_prompts()[0])
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Interrupting' in row)
+            assert 'Interrupting' in rule and 'to save' in rule
+            live.stop_editing()
+            live.buffer.reset()
+
+            release_cleanup.set()
+            await done.wait()
+
+        # Invisible runs (such as TurnEnd hooks) do not render the Working rule.
+        hidden_started, hidden_done = anyio.Event(), anyio.Event()
+
+        async def hidden() -> None:
+            hidden_started.set()
+            await hidden_done.wait()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(lambda: live.interrupts.run(hidden(), visible=False))
+            await hidden_started.wait()
+            assert not any('Working' in Text.from_ansi(row).plain for row in live.frame())
+            hidden_done.set()

@@ -5,11 +5,37 @@ import signal
 import socket
 import sys
 import threading
+from collections.abc import AsyncIterator
+from io import StringIO
+from pathlib import Path
 
 import anyio
 import pytest
+from rich.console import Console
+from rich.text import Text
 
+from pydantic_ai import Agent, ModelMessage, PartStartEvent, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_pax.config import PluginSettings, Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import Plugin, TurnEnd
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts, _drain  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.ui.rendering.status import Status
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_live_prompt import editor
+
+_TURN_END_HOOK_STATE: list[tuple[anyio.Event, anyio.Event, SessionRuntime[None, str], list[str]]] = []
+
+
+class _SlowTurnEndPlugin(Plugin):
+    async def on_turn_end(self, event: TurnEnd) -> None:
+        entered, release, shell, frames = _TURN_END_HOOK_STATE[0]
+        entered.set()
+        assert shell.editor is not None
+        frames.extend(Text.from_ansi(row).plain for row in shell.editor.frame())
+        await release.wait()
 
 
 def wakeup_fd() -> int:
@@ -433,3 +459,152 @@ async def test_escape_cancellation_does_not_arm_exit() -> None:
     assert not interrupts.active
     assert not interrupts.exit_requested
     assert not interrupts.press()
+
+
+async def test_interrupt_tracks_interrupting_state_stage_and_visibility() -> None:
+    now = 10.0
+    changes: list[tuple[bool, str]] = []
+    interrupts = Interrupts(clock=lambda: now)
+    interrupts.on_change = lambda: changes.append((interrupts.interrupting, interrupts.stage))
+    started, release_cleanup = asyncio.Event(), asyncio.Event()
+
+    async def operation() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                interrupts.set_stage('saving turn')
+                await release_cleanup.wait()
+            raise
+
+    task = asyncio.create_task(interrupts.run(operation()))
+    await started.wait()
+    assert interrupts.active and interrupts.visible and not interrupts.interrupting
+    assert interrupts.interrupted_elapsed == 0
+
+    now = 12.0
+    assert interrupts.cancel(exit_on_repeat=False)
+    assert interrupts.interrupting
+    assert interrupts.interrupted_elapsed == 0
+    await anyio.lowlevel.checkpoint()
+    now = 13.5
+    assert interrupts.stage == 'saving turn'
+    assert interrupts.interrupted_elapsed == 1.5
+    assert changes == [(True, ''), (True, 'saving turn')]
+
+    release_cleanup.set()
+    assert not await task
+    assert not interrupts.active and not interrupts.visible and not interrupts.interrupting
+    assert interrupts.stage == ''
+    assert changes[-1] == (False, '')
+
+    hidden_started, hidden_done = asyncio.Event(), asyncio.Event()
+
+    async def hidden() -> None:
+        hidden_started.set()
+        await hidden_done.wait()
+
+    hidden_task = asyncio.create_task(interrupts.run(hidden(), visible=False))
+    await hidden_started.wait()
+    assert interrupts.active
+    assert not interrupts.visible
+    # Redundant or inactive set_stage calls are no-ops.
+    before = len(changes)
+    interrupts.set_stage('')
+    assert len(changes) == before
+    hidden_done.set()
+    assert await hidden_task
+    interrupts.set_stage('after')
+    assert interrupts.stage == ''
+
+
+async def test_session_interrupt_updates_status_activity_and_hides_turn_end_working_rule(tmp_path: Path) -> None:
+    """Esc switches `status.activity` to `interrupting` immediately and `TurnEnd` does not flash `Working`."""
+    streaming = anyio.Event()
+    turn_end_entered = anyio.Event()
+    release_turn_end = anyio.Event()
+    observed_activities: list[str] = []
+    turn_end_frames: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'working...'
+        streaming.set()
+        await anyio.sleep_forever()
+
+    transcript = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=transcript, force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(PluginSettings(id='slow-turn-end', factory=f'{__name__}:{_SlowTurnEndPlugin.__name__}'),),
+        project=ProjectSettings(),
+    )
+    _TURN_END_HOOK_STATE[:] = [(turn_end_entered, release_turn_end, shell, turn_end_frames)]
+    await shell.loader.load_all()
+
+    def record_activity() -> None:
+        observed_activities.append(shell.status.activity)
+
+    unsub = shell.process.live.subscribe(record_activity)
+    try:
+        async with editor() as (live, _, _):
+            live.interrupts = shell.interrupts
+            live.images = shell.images
+            live.commands = shell.commands
+            shell.bind(live)
+            try:
+                async with anyio.create_task_group() as tasks:
+                    tasks.start_soon(shell.loop)
+                    live.buffer.replace('go')
+                    live.feed('enter')
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await streaming.wait()
+                    live.feed('escape')
+                    # Status immediately reflects interrupting before cleanup finishes.
+                    assert shell.status.activity.startswith('interrupting')
+                    # Late stream events must not overwrite `interrupting`.
+                    shell.status.observe(PartStartEvent(index=0, part=TextPart('late')))
+                    assert shell.status.activity.startswith('interrupting')
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await turn_end_entered.wait()
+                    assert shell.interrupts.active
+                    assert not shell.interrupts.visible
+                    assert not any('Working' in row for row in turn_end_frames)
+                    release_turn_end.set()
+                    live.submit(EOFError())
+            finally:
+                shell.bind(None)
+    finally:
+        unsub()
+        _TURN_END_HOOK_STATE.clear()
+    await shell.close('eof')
+
+    assert any(activity == 'interrupting' for activity in observed_activities)
+    assert any(activity == 'interrupting: saving turn' for activity in observed_activities)
+    assert any(activity == 'interrupting: closing model' for activity in observed_activities)
+    assert shell.status.activity == 'ready'
+
+    # Cancelling an operation outside `_run_prompt` (which has no `finally` resetting activity) still resets to `ready`.
+    started = anyio.Event()
+
+    async def plain_op() -> None:
+        started.set()
+        await anyio.sleep_forever()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.interrupts.run, plain_op())
+        await started.wait()
+        shell.interrupts.cancel(exit_on_repeat=False)
+        assert shell.status.activity == 'interrupting'
+    assert shell.status.activity == 'ready'
+
+
+def test_status_observe_preserves_interrupting_activity() -> None:
+    status = Status(activity='interrupting')
+    status.observe(PartStartEvent(index=0, part=TextPart('chunk')))
+    assert status.activity == 'interrupting'

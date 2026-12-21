@@ -223,13 +223,17 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
+    def _set_live_activity(self, activity: str) -> None:
+        if not self.activity.startswith('interrupting'):
+            self.activity = activity
+
     def _observe_part_start(self, part: ModelResponsePart) -> None:
         if isinstance(part, (TextPart, ThinkingPart)):
             self.streamed_chars += len(part.content)
-            self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
+            self._set_live_activity('thinking' if isinstance(part, ThinkingPart) else 'responding')
         elif isinstance(part, ToolCallPart):
             self.streamed_chars += len(part.args_as_json_str())
-            self.activity = f'tool: {part.tool_name}'
+            self._set_live_activity(f'tool: {part.tool_name}')
         elif isinstance(part, NativeToolCallPart):
             if part.tool_call_id not in self._seen_native_calls:
                 self._seen_native_calls.add(part.tool_call_id)
@@ -237,7 +241,7 @@ class Status:
                     self.streamed_chars += len(part.args)
                 elif part.args is not None:
                     self.streamed_chars += len(part.args_as_json_str())
-            self.activity = f'tool: {native_call(part).tool_name}'
+            self._set_live_activity(f'tool: {native_call(part).tool_name}')
 
     def _settle_native_replacement(self, event: AgentStreamEvent) -> None:
         if self._native_replacement is None:
@@ -266,9 +270,9 @@ class Status:
         elif isinstance(event, FunctionToolCallEvent):
             if event.part.tool_call_id in self._seen_native_calls:
                 self._native_replacement = event.part.tool_call_id
-            self.activity = f'running: {event.part.tool_name}'
+            self._set_live_activity(f'running: {event.part.tool_name}')
         elif isinstance(event, FunctionToolResultEvent):
-            self.activity = 'working'
+            self._set_live_activity('working')
 
     def segments(self, frame: str = '') -> tuple[str, ...]:
         """The configured visible fields, sharing the toolbar's boundaries and conditional visibility."""

@@ -17,7 +17,13 @@ import anyio
 class Interrupts:
     """Cancel one operation, or request exit on a second press within two seconds."""
 
-    def __init__(self, *, signals: bool = True, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        signals: bool = True,
+        clock: Callable[[], float] = time.monotonic,
+        on_change: Callable[[], None] | None = None,
+    ) -> None:
         """Use a monotonic clock so wall-clock changes cannot alter the window.
 
         With `signals`, as for the session the terminal shows, Ctrl+C cancels the operation `run` awaits.
@@ -26,10 +32,11 @@ class Interrupts:
         """
         self.signals = signals
         self._clock = clock
+        self.on_change = on_change
         self._last: float | None = None
         self.exit_requested = False
-        self._runs: list[tuple[Callable[[bool], None], float, _Handler]] = []
-        """How to cancel each operation `run` awaits, when it started, and its Ctrl+C handler, newest last.
+        self._runs: list[_Run] = []
+        """Operations `run` awaits now, newest last.
 
         Runs can end in any order; the newest still running is the one `cancel`, `elapsed` and `focus` act on.
         """
@@ -47,25 +54,55 @@ class Interrupts:
         return bool(self._runs)
 
     @property
+    def visible(self) -> bool:
+        """Whether the newest active operation should show the working/interrupting rule."""
+        return bool(self._runs) and self._runs[-1].visible
+
+    @property
+    def interrupting(self) -> bool:
+        """Whether the newest active operation has been interrupted and is finishing cleanup."""
+        return bool(self._runs) and self._runs[-1].interrupted
+
+    @property
+    def interrupted_elapsed(self) -> float:
+        """Seconds since the newest active operation was interrupted; `0` when none is interrupting."""
+        if not self._runs or (interrupted_at := self._runs[-1].interrupted_at) is None:
+            return 0
+        return self._clock() - interrupted_at
+
+    @property
+    def stage(self) -> str:
+        """What cleanup step the newest active operation is waiting on; empty when none is reported."""
+        return self._runs[-1].stage if self._runs else ''
+
+    def set_stage(self, stage: str) -> None:
+        """Report the cleanup step the newest active operation is waiting on."""
+        if not self._runs or self._runs[-1].stage == stage:
+            return
+        self._runs[-1].stage = stage
+        if self.on_change is not None:
+            self.on_change()
+
+    @property
     def elapsed(self) -> float:
         """Seconds the operation `run` awaits now has been running; `0` when none is."""
-        return self._clock() - self._runs[-1][1] if self._runs else 0
+        return self._clock() - self._runs[-1].started if self._runs else 0
 
     def cancel(self, *, exit_on_repeat: bool = True) -> bool:
         """Interrupt active work from an editor key without sending a process signal."""
         if not self._runs:
             return False
-        self._runs[-1][0](exit_on_repeat)
+        self._runs[-1].cancel(exit_on_repeat)
         return True
 
     def focus(self, *, signals: bool) -> None:
         """Take Ctrl+C, or give it up, also for the operation `run` awaits now: the terminal moved to or from it."""
         self.signals = signals
         if self._runs:
-            handler = self._runs[-1][2]
+            handler = self._runs[-1].handler
             self._take(handler) if signals else self._give(handler)
 
-    async def run(self, operation: Awaitable[None]) -> bool:
+    async def run(self, operation: Awaitable[None], *, visible: bool = True) -> bool:
         """Return false for user cancellation; propagate external task cancellation."""
         loop = asyncio.get_running_loop()
 
@@ -73,15 +110,16 @@ class Interrupts:
             await operation
 
         task = asyncio.create_task(invoke())
-        interrupted = False
 
         def cancel(exit_on_repeat: bool) -> None:
-            nonlocal interrupted
             if exit_on_repeat:
                 self.press()
-            if not interrupted:
-                interrupted = True
+            if not entry.interrupted:
+                entry.interrupted = True
+                entry.interrupted_at = self._clock()
                 task.cancel()
+                if self.on_change is not None:
+                    self.on_change()
 
         def on_signal(signum: int, frame: FrameType | None) -> None:
             # A Python signal handler can run between any two bytecodes, including inside asyncio's
@@ -90,7 +128,7 @@ class Interrupts:
             loop.call_soon_threadsafe(cancel, True)
 
         handler = _Handler(handle=on_signal, loop=loop)
-        entry = (cancel, self._clock(), handler)
+        entry = _Run(cancel=cancel, started=self._clock(), handler=handler, visible=visible)
         self._runs.append(entry)
         try:
             self._take(handler)
@@ -107,13 +145,15 @@ class Interrupts:
                         with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.wait({task})
                 raise
-            if interrupted and task.cancelled():
+            if entry.interrupted and task.cancelled():
                 return False
             await task  # Re-raise the operation's failure, or a cancellation that was not ours.
             return True
         finally:
             self._runs.remove(entry)
             self._give(handler)
+            if entry.interrupted and self.on_change is not None:
+                self.on_change()
 
     def _take(self, handler: '_Handler') -> None:
         global _stop_waking
@@ -145,6 +185,17 @@ class Interrupts:
         if not _TAKEN:
             stop, _stop_waking = _stop_waking, _no_wakeup
             stop()
+
+
+@dataclass(kw_only=True, eq=False)
+class _Run:
+    cancel: Callable[[bool], None]
+    started: float
+    handler: '_Handler'
+    visible: bool = True
+    interrupted: bool = False
+    interrupted_at: float | None = None
+    stage: str = ''
 
 
 @dataclass(kw_only=True, eq=False)

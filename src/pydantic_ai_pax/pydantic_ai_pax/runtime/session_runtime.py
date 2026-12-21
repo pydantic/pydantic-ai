@@ -1539,6 +1539,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.session.on_unread_steering = self._report_unread_steering
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
+        self.session.on_cancel_stage = self.interrupts.set_stage
+        self.interrupts.on_change = self._interrupt_changed
         self.refresh_cost()
         plan_database = (
             self.process.store.path.with_name(PLAN_DATABASE) if self.session.conversations is not None else None
@@ -2571,6 +2573,29 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
         return completed
 
+    def _interrupt_changed(self) -> None:
+        if self.interrupts.interrupting:
+            stage = self.interrupts.stage
+            self.status.activity = f'interrupting: {stage}' if stage else 'interrupting'
+        elif self.status.activity.startswith('interrupting'):
+            self.status.activity = 'ready'
+        self.live_session.changed()
+        if self.editor is not None:
+            self.editor.paint()
+
+    async def _cancel_foreground_tasks(self, previous_tasks: set[tuple[str, int]]) -> None:
+        to_cancel = [
+            record.id
+            for record in self.tasks.records()
+            if (record.id, record.generation) not in previous_tasks
+            and not record.background
+            and record.outcome == 'cancelled'
+        ]
+        if to_cancel:
+            async with create_task_group() as cancel_tasks:
+                for task_id in to_cancel:
+                    cancel_tasks.start_soon(self.tasks.owner.cancel, task_id)
+
     async def _turn(
         self,
         text: str | None,
@@ -2597,13 +2622,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if not completed:
             # An interrupt is the final answer to a waiting approval or question; closing the session is not.
             await self.session.settle_pending_checkpoint()
-            for record in self.tasks.records():
-                if (
-                    (record.id, record.generation) not in previous_tasks
-                    and not record.background
-                    and record.outcome == 'cancelled'
-                ):
-                    await self.tasks.owner.cancel(record.id)
+            await self._cancel_foreground_tasks(previous_tasks)
         self.sessions.namer.submit(self.session.summary.id, client=self.sessions.naming)
         if self.editor is not None:
             await self.editor.output.drain()
@@ -2619,7 +2638,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 style=theme.color(theme.MUTED),
             )
             self.console.print()
-        await self.interrupts.run(self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')))
+        await self.interrupts.run(
+            self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')),
+            visible=False,
+        )
         self._run_ended = False
         self._batch_after_interrupt = (
             not completed and not self.interrupts.exit_requested and bool(self._runnable_queued())
