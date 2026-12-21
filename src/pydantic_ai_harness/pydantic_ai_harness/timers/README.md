@@ -52,11 +52,11 @@ async def run_session() -> None:
         await agent.run('Check CI in 5 minutes.')
 ```
 
-When an external `TimerRegistry` is passed, its timers are listed as the run's in-flight work: detached by default, so the turn finishes cleanly, or drained with `keep_run_alive=True` so the run waits for them. When a timer fires between turns, `TimerRegistry` queues its `TimerFiredPart` and calls `on_wakeup(conversation_id)`. When the host starts the automated wake-up turn (`agent.run(None, ...)`), `Timers` automatically enqueues the queued `TimerFiredPart` with `'asap'` priority so it enters the first model request with no synthetic user prompt. If a timer fires while a run is already active, `Timers` delivers it into that run via `ctx.enqueue(..., priority='when_idle')`. Cancelling a timer drops any queued or unacknowledged wake-up for it as well.
+When an external `TimerRegistry` is passed, its timers are listed as the run's in-flight work: detached by default, so the turn finishes cleanly, or drained with `keep_run_alive=True` so the run waits for them. When a timer fires between turns, `TimerRegistry` queues its `TimerFiredPart` and calls `on_wakeup(conversation_id)`. When the host starts the automated wake-up turn (`agent.run(None, ...)`), `Timers` automatically enqueues the queued `TimerFiredPart` with `'asap'` priority so it enters the first model request with no synthetic user prompt. If a timer fires while a run is already active, `Timers` delivers it into that run via `ctx.enqueue(..., priority='when_idle')`. Cancelling a timer drops any queued or unacknowledged wake-up for it as well. A run that fails before it acknowledges a wake-up hands it back to the queue, but a later run whose `message_history` already holds that wake-up, as the failed run's saved request does, doesn't take it again.
 
 ## Wake-up framing
 
-Fired timers are delivered as `TimerFiredPart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) on the user channel wrapped in `<scheduled_wakeup timer_id="..." fire_count="..." schedule="...">...</scheduled_wakeup>` with `ModelSource('timers')`. Because the model authored the prompt text, it carries no user or application authority and cannot grant tool approval.
+Fired timers are delivered as `TimerFiredPart`, a [capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) on the user channel wrapped in `<pyai:data kind="timers.fired" timer_id="..." fire_count="..." schedule="...">...</pyai:data>` with `ModelSource('timers')`. Because the model authored the prompt text, it carries no user or application authority and cannot grant tool approval.
 
 ## Limits and scope
 

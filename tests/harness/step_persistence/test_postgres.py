@@ -50,7 +50,13 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectStatus,
 )
 from tests.harness._postgres_sqlite import SqlitePool
-from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
+from tests.harness.step_persistence._histories import (
+    assert_record_less_tool_files_loaded,
+    growing_histories,
+    history_with_unordered_keys,
+    record_less_json,
+    tool_files_history,
+)
 
 
 class _UnusedPool:
@@ -552,6 +558,27 @@ class TestPostgresStepStoreStoresEachMessageOnce:
             assert snap is not None
             assert snap.messages == history
             assert [s.messages for s in await store.list_snapshots(run_id=run_id)] == [history]
+
+    async def test_row_saved_before_file_records_loads_tool_files_by_the_default_rules(self, pool: SqlitePool) -> None:
+        store = PostgresStepStore(pool, table='steps', media_store=None)
+        # The first read creates the tables.
+        assert await store.latest_snapshot(run_id='r1') is None
+        async with pool.acquire() as connection:
+            # A row a version before v2.66.0 wrote: its history inline, without the tool results' file records.
+            await connection.execute(
+                'INSERT INTO steps_snapshots (run_id, step_index, timestamp, state, messages) VALUES ($1, $2, $3, $4, $5)',
+                'r1',
+                0,
+                '2026-01-01T00:00:00+00:00',
+                'complete',
+                record_less_json(tool_files_history()),
+            )
+
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert_record_less_tool_files_loaded(snap.messages)
+        [listed] = await store.list_snapshots(run_id='r1')
+        assert_record_less_tool_files_loaded(listed.messages)
 
     async def test_missing_message_raises_on_latest_and_is_skipped_by_list(
         self, pool: SqlitePool, caplog: pytest.LogCaptureFixture

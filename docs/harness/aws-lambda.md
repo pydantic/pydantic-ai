@@ -258,6 +258,11 @@ Questions from Pydantic AI Harness's [`AskUser`](ask-user.md) wait the same way:
 step, and an answerer that takes a resume token can hand the question on and let the answer arrive
 through the callback.
 
+Treat the callback ID as a bearer credential: anyone allowed to call `SendDurableExecutionCallbackSuccess` with it
+can resolve the wait and decide the pending calls without going through your approval endpoint. Keep it out of client
+responses and logs, restrict IAM permission for `lambda:SendDurableExecutionCallbackSuccess`, and authorize the
+approver in your endpoint.
+
 Outside a durable handler, as in local development, the same agent waits in process instead, and
 `resolve_external_event` from `pydantic_ai.external_events` resolves its token: see
 [A round trip in one process](../capabilities/handle-deferred-tool-calls.md#a-round-trip-in-one-process). A handler without a token
@@ -318,6 +323,14 @@ already in flight that used stateless `OpenAICompaction` and hits either case ca
 with extra steps; deploy under a new published version and let in-flight executions drain on the
 previous one. Without `ModelFallback`, a hook that raises `RetryModelRequest`, or an overflow, a
 step makes one attempt and compacts once, as before.
+
+With [`ModelFallback`](../capabilities/model-fallback.md) and a response handler in `fallback_on`, a
+streamed response the handlers reject makes another attempt instead of being accepted, which adds
+steps to the run. An execution already in flight across the upgrade keeps accepting such a response,
+with the warning it gave then, once it has recorded a step after the response, so it resumes with
+the steps it recorded; an execution that starts after the upgrade, or that stopped right after the
+response, makes the other attempt. Let an execution that streams with such a `ModelFallback` reach
+its next step on the previous version before upgrading.
 
 Upgrading Pydantic AI to a version in which `run_stream()` hands a streamed call to a tool that
 requires approval or is external to a capability that resolves deferred tool calls, such as
@@ -387,6 +400,12 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   `for_run` of the toolset it returns (for an `MCPToolset`, its `auth` or `headers` function), run in
   the handler on every invocation, so keep them deterministic given the run's `deps` and leave their
   I/O to the steps.
+- **Per-run capabilities need bound operations.** Inside a durable execution, a capability passed to
+  `run(capabilities=[...])` or added by `override(capabilities=...)` whose
+  [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods the agent didn't bind
+  raises a `UserError`. Attach it to the agent instead; a replacement that keeps the `id` of one of
+  the agent's own capabilities and its implementation of each operation dispatches through that
+  capability's operations. See the [wrapper rules](../capabilities/custom.md#durable-capability-operations).
 - **Step results must survive the SDK serializer.** Results are checkpointed through the Lambda
   SDK's serializer. Tool results are encoded by Pydantic first, so structured returns such as
   `ToolReturn` and `BinaryContent` round-trip; a value Pydantic cannot serialize does not.

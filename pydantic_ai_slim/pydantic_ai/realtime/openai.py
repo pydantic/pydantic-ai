@@ -36,6 +36,8 @@ try:
     )
     from openai.types.realtime.realtime_audio_config_output import VoiceID
     from websockets.asyncio.client import ClientConnection
+
+    from . import _websocket
 except ImportError as _import_error:  # pragma: no cover
     raise ImportError(
         'Please install the `websockets` package to use the OpenAI Realtime model, '
@@ -1922,7 +1924,7 @@ class OpenAIRealtimeModel(RealtimeModel):
         handshake_timeout = settings.get('handshake_timeout', 30.0)
         instructions = session_instructions(messages, model_request_parameters)
         session_config = self._session_config(
-            instructions, model_request_parameters.function_tools, model_settings=settings
+            instructions, model_request_parameters.declared_function_tools, model_settings=settings
         )
         transcription_enabled = settings.get('input_transcription_model', 'auto') is not None
         seed = await seed_items(messages, profile=self.profile, provider_name=self.system)
@@ -1937,7 +1939,7 @@ class OpenAIRealtimeModel(RealtimeModel):
                 await previous.__aexit__(None, None, None)
             headers = await self._auth_headers()
             inject_trace_context(headers)
-            opening = websockets.connect(url, additional_headers=headers)
+            opening = _websocket.RealtimeConnect(url, additional_headers=headers)
             ws = await opening.__aenter__()
             cm = opening
             # Existing WebRTC calls do not emit `session.created`; configure immediately and wait
@@ -2008,7 +2010,7 @@ class OpenAIRealtimeModel(RealtimeModel):
         handshake_timeout = settings.get('handshake_timeout', 30.0)
         instructions = session_instructions(messages, model_request_parameters)
         session_config = self._session_config(
-            instructions=instructions, tools=model_request_parameters.function_tools, model_settings=settings
+            instructions=instructions, tools=model_request_parameters.declared_function_tools, model_settings=settings
         )
 
         async def dial_headers() -> dict[str, str]:

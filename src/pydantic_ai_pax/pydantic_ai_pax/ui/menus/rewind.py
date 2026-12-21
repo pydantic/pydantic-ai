@@ -8,8 +8,10 @@ from termflow.tui.menu import Menu
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai_pax.plugins import Conversation
 from pydantic_ai_pax.runtime.rewind import RewindPoint, rewind_points
+from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
+from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
@@ -17,7 +19,7 @@ from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
 def build_rewind_menu(messages: Sequence[ModelMessage]) -> Menu:
-    """Offer the `rewind_points` of `messages`, newest first."""
+    """Offer the `rewind_points` of `messages`, newest first, with `/`-to-search."""
     items = [
         MenuItem(
             f'{number}. '
@@ -29,15 +31,13 @@ def build_rewind_menu(messages: Sequence[ModelMessage]) -> Menu:
         )
         for number, point in enumerate(rewind_points(messages), start=1)
     ]
-    return (
+    builder = (
         MenuBuilder('Rewind conversation')
         .style(markdown_style())
         .items(list(reversed(items)) or [MenuItem('No earlier prompts to rewind to.', disabled=True)])
         .preview(_preview)
-        .footer_hint('Up/Down select - Enter rewind - Esc cancel - does NOT undo files')
-        .key_source(menu_key)
-        .build()
     )
+    return slash_search(builder, footer='Enter rewind - Esc cancel', key_source=menu_key)
 
 
 def _preview(item: MenuItem) -> str:
@@ -50,11 +50,8 @@ def _preview(item: MenuItem) -> str:
             'Remove this prompt and all\nlater messages, then edit it again.\n\n'
             'Replaces your current draft\nand its attachments.\n\n'
         )
-    return (
-        header
-        + 'Files and tool side effects\nare NOT undone.\n\n'
-        + f'{terminal_text(item.value.text)}\n\nAttachments: {len(item.value.images)}'
-    )
+    text = f'{header}Files and tool side effects\nare NOT undone.\n\n{item.value.text}\n\nAttachments: {len(item.value.images)}'
+    return '\n'.join(wrap(text, preview_width()))
 
 
 async def rewind(conversation: Conversation, editor: LivePrompt, *, runners: Runners = TERMINAL) -> str:

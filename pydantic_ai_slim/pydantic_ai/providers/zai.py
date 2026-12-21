@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 from pydantic import SecretStr
@@ -45,6 +44,8 @@ class ZaiProvider(_OpenAISDKProvider):
     Z.AI provides GLM models with support for thinking/reasoning mode
     and preserved thinking across turns.
     """
+
+    credential_env_vars = ('ZAI_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -112,7 +113,7 @@ class ZaiProvider(_OpenAISDKProvider):
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('ZAI_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `ZAI_API_KEY` environment variable or pass it via `ZaiProvider(api_key=...)` '

@@ -3,7 +3,7 @@
 Harness capabilities that touch files or run commands (`Coder`, `FileSystem`, `Shell`, `RepoContext`,
 `Macroscope`) act in the run's **workspace**, never on a path they pick themselves. Attach the
 workspace as its own capability: `LocalWorkspace` for this machine, or `ModalSandbox` / `E2BSandbox` /
-`RenderSandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
+`RenderSandbox` / `Agent37Sandbox` / `SpritesSandbox` / `DaytonaSandbox` / `BoxdSandbox` / `BedrockAgentCoreSandbox` for an isolated cloud machine, `KubernetesSandbox` for a pod on your own cluster, or `SmolSandbox` / `BoxLiteSandbox` for a microVM on this machine, or `DockerContainer` for a container on this machine (it shares your kernel, so it is not a security boundary), or `OpenSandbox` for a sandbox on your own OpenSandbox server. Core workspace semantics (refs, `workspace=`
 precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 `building-pydantic-ai-agents` skill's WORKSPACES.md reference; this file covers the harness side.
 
@@ -14,7 +14,7 @@ precedence, `ReadOnlyWorkspace`, continuing from message history) are in the
 | General coding agent: investigate, edit, test, delegate | `Coder()` + a workspace |
 | Narrower agent: file tools and/or commands with policy (allowlists, patterns, read-only) | `FileSystem()` and/or `Shell()` + a workspace |
 | Files and commands start in a specific directory | `FileSystem` / `Shell` / `Coder(working_dir='./repo')`, `LocalWorkspace('./repo')` (for `env`, `read_only`, `authority`), or `working_dir=` on a sandbox |
-| Untrusted model or repo, or no access to this machine | Swap `LocalWorkspace` for `ModalSandbox()` / `E2BSandbox()` / `RenderSandbox()` / `SpritesSandbox()` / `DaytonaSandbox()` / `BoxdSandbox()` / `BedrockAgentCoreSandbox()`; tool capabilities stay the same. For a repo the operator didn't write, add `authority='none'` (every sandbox and `SSHWorkspace` takes `authority` and `path_authority`, like `LocalWorkspace`) |
+| Untrusted model or repo, or no access to this machine | Swap `LocalWorkspace` for `ModalSandbox()` / `E2BSandbox()` / `RenderSandbox()` / `SpritesSandbox()` / `DaytonaSandbox()` / `BoxdSandbox()` / `BedrockAgentCoreSandbox()`; tool capabilities stay the same. For a repo the operator didn't write, add `authority='none'` (every sandbox and `SSHWorkspace` takes `authority`, a level or a mapping of paths to levels, like `LocalWorkspace`) |
 | Isolation without a cloud account | `SmolSandbox()`: a smolvm microVM on this machine (macOS Apple silicon, Linux x86_64/aarch64 with KVM) |
 | Local microVM with an egress allow-list, or host mounts/ports/secrets | `BoxLiteSandbox(allow_internet_access=True, allowed_hosts=[...])`: a BoxLite micro-VM; `box_options` passes other `boxlite.BoxOptions` |
 | A disposable environment on this machine with Docker or Podman, not a security boundary | `DockerContainer(image='python:3.13-slim')`: a local container on your kernel |
@@ -53,7 +53,7 @@ except UserError as e:
   model's commands). Under `uv run`, `python`/`pytest` resolve from the agent's venv via `PATH`.
 - For a token the sandbox's commands can use but not read (such as `GH_TOKEN` for `git push`/`gh`), use the
   provider's proxy option, which only shapes a new sandbox. Each provider's docs page has a section on it:
-  - E2B: `E2BSandbox(network={'rules': {host: [{'transform': {'headers': {...}}}]}})`; HTTPS only.
+  - E2B: `E2BSandbox(network_options={'rules': {host: [{'transform': {'headers': {...}}}]}})`; HTTPS only.
   - boxd: `BoxdSandbox(secrets=['GH_TOKEN'])`, naming a secret made beforehand with
     `secrets.set(name, value, scope='private-unattached', domains=[...], replace_in=['headers'])`; without
     `domains` the real value is set. Without `replace_in`, boxd also substitutes the URL and body, so a command
@@ -70,12 +70,40 @@ except UserError as e:
   `.pydantic-ai-harness/` under the working directory, with a `.gitignore` of `*`. Spills are never
   pruned. `FileSystem` keeps that directory read-only.
 
+## Freehand
+
+Minimal coding-agent alternative to `Coder` with zero extra dependencies: a short descriptive prompt, one
+`Shell(denied_commands=[], tools=['shell'])` tool, self-managed `transcript.json` inside `ctx.workspace`
+(`.pydantic-ai-harness/freehand/<conversation_id>/transcript.json`, git-ignored by default; custom paths are not
+git-ignored and should include `{conversation_id}` when multiple conversations share a workspace), a per-turn
+`FreehandMeterPart` status meter, spill-on-overflow `ToolOutputLimits` (40,000 chars, no extra spill-query tool), and
+prompt caching (`cache=True`). Automatic compaction is off by default.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import Freehand
+
+agent = Agent(
+    'test',  # e.g. 'anthropic:claude-opus-5-5'
+    capabilities=[LocalWorkspace('.'), Freehand()],
+)
+```
+
+Keyword-only options: `working_dir=None`, `instructions=None`, `transcript_path=None`,
+`default_timeout=MAX_FOREGROUND_WAIT`, `max_output_chars=40_000`, `meter=True`, `context_window=None`,
+`caching=True`, `strict=False`. Also ships as an opt-in Pax built-in plugin (`freehand`, off by default;
+enabling it replaces `coder` and `compaction`).
+
 ## Coder
 
 Combined capability: default instructions + `FileSystem` + `Shell` + `RepoContext` + `SubAgents` +
 `ClearToolResults()` behind a private compaction threshold at 70% of the model's context window (of
 200,000 tokens when the window is unknown), a `ToolOutputLimits`
-that truncates any tool result to 64,000 chars (no `read_tool_result`), `RepairToolArguments`, and
+that spills any tool result over 64,000 chars to `.pydantic-ai-harness/tool-output/` in the workspace, for the model to
+read with `read_file` and `grep` (no `read_tool_result`; truncated to 64,000 chars, with a warning, when the workspace
+can't take the file), `RepairToolArguments`, and
 prompt caching (unified `cache=True`).
 
 ```bash
@@ -117,12 +145,18 @@ the type is `Autonomy`),
 `unrestricted_filesystem=False` (`True` sets `FileSystem(root_dir='/', read_only_patterns=[])`),
 `repo_context=True` (`RepoContext` walking up to the repository root and surfacing nested instruction
 files as the agent reads, inlining up to 32,000 characters of them per conversation before switching to pointers; pass a
-`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `sub_agents=True` (pass a
+`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `skills=True` (`Skills` over
+the workspace's `.agents/skills` then `.claude/skills`; personal `~/` folders are not read, and a skill below `'operator'`
+authority is offered as data through `list_skills`/`load_skill`, and one at `'user'` is also listed in the conversation
+with its instructions arriving as framed data; pass a `Skills` to use it in place of the bundled one, or
+`False` to leave it out; an explicit `Skills` with the same ID takes precedence), `sub_agents=True` (pass a
 `SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`
 is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`
 are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
 `strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
+
+- **From a spec:** `Agent.from_file(..., custom_capability_types=[Coder])` sets the same options, lists a workspace capability next to `Coder`, and only turns `repo_context`, `sub_agents`, `detect_loops` and `wrap_up_at_limits` on or off. A configured part or a `task_control` needs Python.
 
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
@@ -171,11 +205,11 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
   own threshold. Compaction handlers are asked in capability order and the first to compact wins, so
-  `Coder`'s `ClearToolResults` goes first; list a `TieredCompaction` or `SummarizingCompaction` of your own to
-  take over when it declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  `Coder`'s `ClearToolResults` answers whenever it has old tool results to clear. List a `TieredCompaction` or
+  `SummarizingCompaction` of your own before `Coder`, or it runs only where `ClearToolResults` declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
-  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
-  result. For `shell`, bands must sit under ~16,000 chars.
+  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
+  marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
 
 `pydantic_ai_harness.coder:coder_agent` is a model-less `Agent(name='coder')` with
 `LocalWorkspace('.')` (cwd at import) and `Coder()`:
@@ -249,6 +283,7 @@ downscaled first, in its own format; the header adds a `Shown downscaled from Wx
 and keeps the file's own size and hash; one over 25 megapixels at its decoding scale is described as too
 large. It needs Pillow (the `coder` extra); setting `max_image_side` without it raises `ImportError`. A
 file over 64 MiB is described by its size instead of read: find the lines with `search_files` or `grep`.
+`edit_file` refuses such a file, and an `expected_hash` for one is refused.
 
 `read_file` has the tool kind `READ_FILE_KIND` (`file_system.read_file`). `ToolOutputLimits`'
 `read_tool_result` and `grep_tool_result`, `Memory`'s `read_memory` and `RepoContext`'s inventory tool step aside for it when
@@ -270,7 +305,7 @@ descendants; denied and read-only patterns ignore case), `read_only=False` (`Tru
 - Veto writes with `@agent.on_event(FileChangeRequestedEvent)` (not `FileChangeRequestEvent`) +
   `event.cancel(reason)` (from `pydantic_ai_harness.file_system`); the event carries a unified `diff`.
 - Recognize the file tools by kind, never by name: each declares `tool_kind` `file_system.<tool>`
-  (`READ_FILE_KIND`, `WRITE_FILE_KIND`, ... from `pydantic_ai_harness.file_system`), and its calls
+  (`READ_FILE_KIND`, `WRITE_FILE_KIND`, ... from `pydantic_ai_harness.file_system`; the ACP editor's `write_file` carries `WRITE_FILE_KIND` too), and its calls
   become typed parts (`isinstance(part, ReadFileCallPart)`; `part.typed_args` is `None` until the
   arguments validate). Only `read_file` has a typed return part (`ReadFileReturnPart`, successful
   returns only).
@@ -331,7 +366,7 @@ Shell(
 Shell(tools=['shell'], default_timeout=270)  # persistent commands
 ```
 
-Tool arguments: `run_command(command, timeout_seconds=None)`, `start_command(command)`,
+Tool arguments: `run_command(command, timeout=None)`, `start_command(command)`,
 `check_command(command_id)`, `stop_command(command_id)`; `shell(command, mode='foreground', timeout=None)`.
 
 Parameters: `denied_commands` (default `rm`, `rmdir`, `mkfs`, `dd`, `format`, `shutdown`, `reboot`,
@@ -356,10 +391,38 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
+- Host background-job watching (`pydantic_ai_harness.shell`): `Shell` emits `CommandBackgroundedEvent` (with an in-process `BackgroundShellJob` handle) and `CommandCollectedEvent`. Attach `ShellJobWatcher` (opened around session turns) and `watcher.reports()` to deliver `ShellJobFinishedPart` notices and wake an idle host. `wake()` takes no arguments, is called synchronously, and must schedule a run for the active conversation; `can_wake()` reports whether the host may schedule one now (the watcher calls `wake()` only when it returns `True`). Keep the session loop inside `async with watcher.opened():` and add `watcher.reports()` to each run's capabilities; a notice queued while idle wakes the host and the woken run receives it as `'asap'`. The run's `conversation_id` must match what the watcher's `conversation_id` callable returns, or jobs are not watched.
+
+```python
+from pydantic_ai_harness.shell import ShellJobWatcher
+
+conversation_id = ''  # the host's active conversation id
+
+
+def schedule_run() -> None:
+    """Schedule a run for the active conversation; never start one inline."""
+
+
+watcher = ShellJobWatcher(
+    conversation_id=lambda: conversation_id,
+    can_wake=lambda: True,
+    wake=schedule_run,
+)
+```
+
+| Export (`pydantic_ai_harness.shell`) | Role |
+| --- | --- |
+| `CommandBackgroundedEvent` | Stream event emitted when `shell` or `start_command` leaves a job running (carries in-process `job`). |
+| `CommandCollectedEvent` | Stream event emitted when `check_command` collects a finished job or `stop_command` stops one. |
+| `BackgroundShellJob` | Protocol for a watched job (`job_id`, `command`, `pid`, `launch_tool`, `tool_call_id`, `conversation_id`, `output_path`, `status_path`, `status()`, `is_alive()`). |
+| `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
+| `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
+| `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
 
 ## AnnounceWorkingDirectory
 
-`AnnounceWorkingDirectory()` adds one instruction line naming the workspace's working directory (The working directory is `/repo`.), so the model uses relative paths. `Shell` and `FileSystem` bring it themselves (not when `defer_loading=True`), and copies merge by its fixed `id`, so the line appears once. Add it yourself when your own tools work in `ctx.workspace`. Asking the workspace starts a sandbox that isn't running before the first request; without a workspace, or with one that is gone, the line is left out.
+`AnnounceWorkingDirectory()` adds one instruction line naming the workspace's working directory (The working directory is `/repo`.), so the model uses relative paths. `Shell` and `FileSystem` bring it themselves (not when `defer_loading=True`: a deferred one names the directory in its own loaded instructions, starting the workspace at the load (at the run's start under durable execution), and leaves the line out when an always-on announcer is active), and copies merge by its fixed `id`, so the line appears once. Add it yourself when your own tools work in `ctx.workspace`. Asking the workspace starts a sandbox that isn't running before the first request; without a workspace, or with one that is gone, the line is left out.
 
 ```python
 from pydantic_ai import Agent
@@ -376,10 +439,10 @@ agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirector
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Extra | `[modal]` | `[e2b]` | `[render]` | `[sprites]` | `[daytona]` | `[boxd]` | `[bedrock-agentcore]` |
 | Credentials | `modal token new`, or `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` | `E2B_API_KEY` | `RENDER_API_KEY` + `RENDER_WORKSPACE_ID` | `SPRITE_TOKEN` | `DAYTONA_API_KEY` | `BOXD_API_KEY` | AWS credentials and region, as boto3 finds them |
-| Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=3_600` (up to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `idle_timeout` idle seconds (default 15 minutes), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `idle_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
+| Lifetime | `sandbox_timeout=86_400` (10 to 86,400), optional `idle_timeout`; then terminated | `sandbox_timeout=3_600` (Pro: up to 86,400), optional `idle_timeout`; then **paused**, resumed on attach | `sandbox_timeout=86_400` (1 to 86,400); then terminated | Unlimited: sleeps when idle, persists until deleted | Unlimited: stopped after `idle_timeout` idle seconds (default 15 minutes), started again on attach; archived after 7 days stopped, never deleted | Unlimited: suspended, then hibernated, when idle (organization defaults; `idle_timeout` seconds), woken by the next command; a stopped machine is started on attach; no delete timer unless the organization sets one | `session_timeout=900` (up to 28,800) from the start, not idle time; then ended with its files, never resumed |
 | Default cwd / user | `/root`, `root` | `/home/user`, `user` | home directory, `root` | `/home/sprite`, `sprite` | `/home/daytona`, `daytona` | `/home/boxd`, `boxd` | `/opt/amazon/genesis1p-tools/var`, `genesis1ptools` |
 | `rg` preinstalled | Yes | No | Not documented | No | Yes | Yes | Yes (no git; S3 but no internet on `aws.codeinterpreter.v1`) |
-| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name` |
+| New-sandbox options | `image`, `app_name`, `create_app_if_missing`, `allow_internet_access`, `client` | `template`, `allow_internet_access`, `network`, `client` | `allow_internet_access`, `client` | `runtime`, `client` | `snapshot`, `idle_timeout`, `allow_internet_access`, `secrets`, `client` | `org`, `snapshot`, `vcpu`, `idle_timeout`, `secrets`, `client` | `code_interpreter`, `session_timeout`; also `region_name`, `session` |
 
 `idle_timeout=None` means no idle limit on Modal and E2B (both reject `0`), but the provider default on Daytona
 (15 minutes) and boxd (the organization's), where `0` turns the limit off.
@@ -513,6 +576,16 @@ async def end_conversation(conv: Conversation) -> None:  # or on a TTL sweep
 - `SpritesSandbox(desktop=True)` gives the Sprite a 1280x800 screen for `ComputerUse()`, with a window manager, a
   panel and a terminal, whose programs the first use installs with `apt-get`. A cold wake closes the agent's windows. Within the same run, the display restarts on the next screenshot or action, and
   until then a program started from the shell can't open a window; a later run's first command starts it.
+
+### Agent37Sandbox
+
+Use [`Agent37Sandbox`](https://pydantic.dev/docs/ai/harness/agent37-sandbox/) with
+`AGENT37_API_KEY` or `api_key=`. It creates an `agent37-base` instance on first use.
+Save the ref to reattach and call `destroy(ref)` when finished. Set `metadata` at creation
+to label application-owned instances. See [Agent37 auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep)
+and [auto-delete](https://www.agent37.com/docs/agents-api/instance-auto-delete)
+before setting `auto_sleep` or `auto_delete_seconds`. Inspect timed-out commands
+before rerunning them. See [Agent37 exec timeout behavior](https://www.agent37.com/docs/agents-api/exec#response).
 
 ### KubernetesSandbox
 
@@ -667,7 +740,7 @@ so keys, ports and jump hosts come from `~/.ssh/config` and `ssh-agent`. No extr
 
 ### BubblewrappedWorkspace
 
-`BubblewrappedWorkspace(wrapped_capability, *, network=False, bwrap_args=())` runs the wrapped workspace
+`BubblewrappedWorkspace(wrapped_capability, *, allow_internet_access=False, bwrap_args=())` runs the wrapped workspace
 capability's commands in a Linux `bwrap` wrapper on that workspace's host:
 `BubblewrappedWorkspace(SSHWorkspace('dev@box', working_dir='/srv/app'))` or
 `BubblewrappedWorkspace(LocalWorkspace('.'))`. The host needs `bwrap` and user namespaces.
@@ -678,10 +751,10 @@ capability's commands in a Linux `bwrap` wrapper on that workspace's host:
   microVM-backed sandbox).
 - Read-only host, writable working dir, private `/tmp`, empty `/run` (no daemon sockets), required user
   namespace, no capabilities. `bwrap_args` come after the defaults (`['--bind', p, p]`, `['--tmpfs', p]`).
-- `network=False` (default): no network, plus a Codex-style seccomp filter: no socket connect/bind/listen
+- `allow_internet_access=False` (default): no network, plus a Codex-style seccomp filter: no socket connect/bind/listen
   (host Unix sockets and the wrapper's own loopback included), no Unix datagram sockets, no
   `ptrace`/`io_uring`. Tests that start a local server, and Python 3.14's default `forkserver`
-  multiprocessing (use `get_context('spawn')`), need `network=True`: host network and ports, no filter.
+  multiprocessing (use `get_context('spawn')`), need `allow_internet_access=True`: host network and ports, no filter.
 - File methods (and the `FileSystem`/`Coder` file tools) run in the wrapper as shell commands, so a
   swapped-in symlink can't lead a write outside the working dir.
 - Do **not** set `working_dir` to `~` (or a directory containing it): only the default startup locations
@@ -719,7 +792,7 @@ every activity reattaches to that environment.
 
 Loads one instruction file per directory (the first of `filenames`, `AGENTS.md` then `CLAUDE.md`) into
 instructions at run start (stable within a run; a change between runs of a conversation is appended
-rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_agent_context()`
+rather than rewritten). With `tools=['inventory_agent_context']` it exposes `inventory_agent_context()`
 (locates `.claude`/`.agents`/`.codex`/`.grok` skills, agents, hooks), which is left out when
 `FileSystem` is on the agent and its asset roots are inside the working directory (the defaults are;
 `unless_tool_kind=READ_FILE_KIND`).
@@ -727,14 +800,15 @@ rather than rewritten). With `expose_inventory_tool=True` it exposes `inventory_
 ```python
 from pydantic_ai_harness import RepoContext
 
-RepoContext(walk_up='repo_root')  # also load the ancestors up to the nearest `.git`
+RepoContext()  # loads the ancestors up to the nearest `.git` too
 ```
 
-`walk_up=None` (the default) scans only the working directory; `'repo_root'` walks up to the nearest
-directory holding one of `root_markers` (`('.git',)`; `Coder` uses this); `'all'` walks every ancestor.
-`home_dir` walks up to that ancestor (and stops `'all'` there); it cannot be combined with
-`walk_up='repo_root'`. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
+`walk_up='repo_root'` (the default) walks up to the nearest directory holding one of `root_markers`
+(`('.git',)`); `None` scans only the working directory; `'all'` walks every ancestor.
+`home_dir` walks up to that ancestor, in place of `walk_up`'s stopping point. It is a workspace path (on E2B, `/home/user`, not `Path.home()`); `~` raises
 `UserError`.
+`exclude_files` names workspace files the walk-up and nested traversal skip (after symlinks), such as a home's
+`.claude/CLAUDE.md` that the application loads as a user-global file instead.
 Use keyword-only `autoload_symlink_roots=()` to authorize shared instruction
 targets for autoload only; the default is empty. Authorize only a directory of
 trusted instructions, not `/` or all of home; repository links can select readable
@@ -742,7 +816,7 @@ files beneath it. See
 [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks)
 for resolution, labels, and backend requirements.
 Below `'operator'` workspace authority, each walk-up or extra-source file is read at `authority_of(path)` (an
-ancestor or out-of-workspace extra source: its `path_authority` entry's level, else the workspace's), and only
+ancestor or out-of-workspace extra source: its `authority` mapping entry's level, else the workspace's), and only
 `'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
 file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
 (again when it changes).
@@ -756,18 +830,23 @@ display labels.
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the
 conversation, and again on a run's first traversal after the file a note inlined changed
 (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
-prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
-(`<context_file_path>`) or `ContextFilePart` (`<context_file path="...">`), from
-`pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the
+prefix stays stable. Notes are workspace-sourced capability parts from `pydantic_ai_harness.repo_context`:
+`ContextFilePathPart` (`<pyai:data kind="repo_context.context_file_path">`) for a pointer, and for contents a
+kind that follows the file's own authority (`Workspace.authority_of`), as the walk-up's does:
+`ContextFileInstructionPart` (a mid-conversation system message holding the walk-up's `<context-file path="...">`
+block) for a file at `'operator'`, else `ContextFilePart` (`<pyai:data kind="repo_context.context_file" path="...">`),
+which a file whose text looks like a framework frame also falls back to; find them by type, and their `directory`
+field. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.
 `nested_max_chars` (32,000 by default) caps the `'contents'` inlined per conversation, counting the
 inlined notes still in history, so a compaction frees room: a file that would go past it becomes a pointer;
 `None` removes the cap. It doesn't apply with
 `nested_inject='pointer'`.
-`nested_exclude` (`('node_modules', '.venv', 'venv', 'site-packages')` by default) lists `fnmatch` patterns for
-directory names below the working directory whose instruction files nested traversal never surfaces, nor
-anything beneath them.
+`nested_exclude` (`('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')` by default) lists
+`fnmatch` patterns for directory names below the working directory whose instruction files nested traversal never
+surfaces, nor anything beneath them; a directory holding a `.git` file (a submodule or linked worktree) is skipped
+too, and the working directory never is.
 
 To pin files a user accepted (instruction files, `SKILL.md`, sub-agent definitions), record
 `file_digest(workspace, path)` at acceptance and pass the digests to
@@ -825,7 +904,7 @@ and write host files (`file://`, `s3 cp`), but gets its own empty AWS config and
 - https://pydantic.dev/docs/ai/harness/shell/
 - https://pydantic.dev/docs/ai/harness/modal-sandbox/
 - https://pydantic.dev/docs/ai/harness/e2b-sandbox/
-- https://pydantic.dev/docs/ai/harness/render-sandbox/
+- https://pydantic.dev/docs/ai/harness/render-sandboxes/
 - https://pydantic.dev/docs/ai/harness/sprites-sandbox/
 - https://pydantic.dev/docs/ai/harness/daytona-sandbox/
 - https://pydantic.dev/docs/ai/harness/boxd-sandbox/

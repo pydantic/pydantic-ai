@@ -45,7 +45,7 @@ class _RecordingConfig:
         tool: object | None,
         tool_name: str,
     ) -> None | Literal[False]:
-        return None  # pragma: no cover - protocol stub; these tests do not wrap tools
+        return None
 
 
 class _RecordingBackend(CallableOperationBackend[None]):
@@ -111,8 +111,9 @@ class RecordingDurability(BaseDurabilityCapability[object]):
         journal: Mapping[str, object] | None = None,
         failure: type[Exception] = RuntimeError,
         models: Mapping[str, Model] | None = None,
+        name: str | None = None,
     ) -> None:
-        super().__init__(models=models)
+        super().__init__(models=models, name=name)
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.results: list[tuple[str, object]] = []
         """Each completed operation's result, as an engine would journal it."""

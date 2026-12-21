@@ -33,7 +33,7 @@ from _pytest.fixtures import SubRequest
 from pydantic_ai import BinaryContent
 from pydantic_ai._file_input import SendableFile, unsupported_file_input
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelFeatureUnsupportedError, ModelHTTPError, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
@@ -226,6 +226,9 @@ async def _probe(
             # A one-off server fault says nothing about the file; re-record rather than pin it as a verdict.
             raise  # pragma: no cover
         return 'rejected_by_provider'
+    except ModelFeatureUnsupportedError:
+        # The adapter refused a file it can't send; checked first, as it's also a `ModelAPIError`.
+        return 'rejected_by_adapter'
     except ModelAPIError:
         # Any other API error, such as Pydantic AI refusing the request for a reason that isn't the file, needs a look.
         raise  # pragma: no cover
@@ -315,24 +318,7 @@ async def test_probe(
     assert outcomes == load_support()[key]
 
 
-KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
-    # The Gemini API reads TIFF now; it rejected it when the profile was written (2026-11-04).
-    'google_gemini3': {'image.tiff'},
-    'google_interactions': {'image.tiff'},
-    # Vertex AI rejects Office documents for `gemini-3-flash-preview`; over Interactions, text documents too.
-    'google_vertex': {'document.docx', 'document.xlsx', 'document.pptx'},
-    'google_vertex_interactions': {
-        'image.tiff',
-        'document.txt',
-        'document.md',
-        'document.html',
-        'document.docx',
-        'document.xlsx',
-        'document.pptx',
-    },
-    # OpenAI Chat Completions rejects Office documents.
-    'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
-}
+KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {}
 """Files the probe and the model's profile disagree on today, each to be fixed in the profile and removed from here.
 
 The test fails both on a new disagreement and on one that went away, so the list stays exact."""

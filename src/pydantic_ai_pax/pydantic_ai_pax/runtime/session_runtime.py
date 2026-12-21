@@ -17,7 +17,7 @@ from contextlib import (
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Generic, TypeVar, cast
+from typing import Generic, TypeAlias, TypeVar, cast
 
 from anyio import (
     CancelScope,
@@ -35,18 +35,33 @@ from rich.console import Console, RenderableType
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
+from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.exceptions import SkipModelRequest, UserError
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ModelResponse,
+    TextPart,
+)
 from pydantic_ai.models import Model, infer_model_profile
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.plan_mode import plan_approval_ask
+from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
-from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
+from pydantic_ai_harness.sub_agents import DelegationTask, SubAgents, TaskQuestionAskedEvent
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
+from pydantic_ai_pax.builtin_plugins.coder import CoderSettings, operator_paths
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
+from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, delete_work_logs
 from pydantic_ai_pax.cli.command_context import CommandContext, CommandProvider
 from pydantic_ai_pax.cli.effort import effort_command, effort_completions
 from pydantic_ai_pax.cli.self_update import Relaunch, Updates, WebHandoff, running
@@ -59,7 +74,6 @@ from pydantic_ai_pax.cli.shell_passthrough import (
 from pydantic_ai_pax.commands import (
     Command,
     Commands,
-    config_command,
     config_completions,
     expand_bare_command,
     is_command_input,
@@ -85,29 +99,37 @@ from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
     ConversationDeleted,
+    HistoryReplaced,
     InstallProgress,
+    MessageDelivery,
+    PluginError,
     QueuedInput,
     Renderer,
     SessionEndReason,
     SessionStart,
     TaskProgress,
+    TranscriptBlock,
+    TranscriptSelection,
     TurnEnd,
     TurnStart,
     bare_screen,
 )
 from pydantic_ai_pax.plugins.compatibility import agent_included, agent_yielded
-from pydantic_ai_pax.plugins.loader import PluginError, SessionPlugins
+from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import LiveRuntime, handling
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
+from pydantic_ai_pax.runtime.diff_review import delete_checkpoint
 from pydantic_ai_pax.runtime.footer_activity import FooterActivity
 from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, peer_message
 from pydantic_ai_pax.runtime.permissions import (
     has_approval_handler,
+    is_capability,
     permissions_command,
     session_permissions,
     unattended_only,
@@ -119,17 +141,27 @@ from pydantic_ai_pax.runtime.plan_mode import (
     has_plan_panels,
     has_planning_capability,
 )
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
+from pydantic_ai_pax.runtime.prompt_overrides import (
+    InlineEffortError,
+    PromptOverrideError,
+    PromptOverrides,
+    parse_prompt_overrides,
+)
 from pydantic_ai_pax.runtime.question_status import QuestionStatus
 from pydantic_ai_pax.runtime.session import (
+    SESSION_CLOSED_TOOL_REASON,
     Session,
     StockAgent,
     agent_capabilities,
+    attach_conversation_workspace,
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
     supplies_workspace,
+    unknown_outcome_notice,
+    unreachable_workspace,
     wrapped_shell_line_workspace,
 )
 from pydantic_ai_pax.runtime.session_settings import SessionSettings
@@ -137,7 +169,7 @@ from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
-from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
+from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, PickerRequest, Tasks, question_row, resume_prompt
 from pydantic_ai_pax.runtime.workspace_trust import (
     WorkspaceTrust,
     folder_pax_picked,
@@ -162,7 +194,7 @@ from pydantic_ai_pax.ui.menus.theme_picker import theme_command
 from pydantic_ai_pax.ui.menus.update_menu import update_menu
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.interrupts import STILL_INTERRUPTING, Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
 from pydantic_ai_pax.ui.prompt.prompt_queue import (
@@ -173,25 +205,40 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     find_queued,
     input_kind,
 )
+from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
+from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.history import render_history
-from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, print_prompt
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, linkify_text, print_prompt
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import one_line, terminal_plain_text, terminal_text
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
+_MidTurnAction: TypeAlias = str | Callable[[], Awaitable[None]]
 _PLUGIN_ACTIONS = ('list', 'add', 'enable', 'disable', 'remove', 'reload', 'configure')
 _PLUGINS_OFF = 'Plugins are off for this session; saved plugin settings are unchanged.'
 _PLUGINS_WAIT = 'Plugin changes wait for delegated tasks. Stop them in /tasks or wait for completion.'
+
+
+def _operator_paths(loader: SessionPlugins[DepsT]) -> list[str]:
+    """Your home files an untrusted folder keeps at `'operator'`, from the `coder` settings in use now."""
+    coder = loader.loaded_settings(CoderSettings)
+    return operator_paths(coder if coder is not None else CoderSettings(), home=Path.home())
+
+
+def _delegate_tool(capabilities: Sequence[AgentCapability[DepsT]]) -> str:
+    """The delegate tool name of the first `SubAgents` in `capabilities`, else the default."""
+    found = capabilities_of_type((cap for cap in capabilities if is_capability(cap)), SubAgents)
+    return found[0].tool_name if found else SubAgents.tool_name
 
 
 async def _default_model(
@@ -218,16 +265,16 @@ async def _default_model_name(*, store: SettingsStore, fallback: Model | str | N
 
 def _process(
     *,
-    process: ClaiProcess[DepsT] | None,
+    process: PaxProcess[DepsT] | None,
     store: SettingsStore | None,
     builtin_plugins: Sequence[PluginSettings],
     only_plugins: Collection[str] | None,
     launch_plugins: Sequence[str],
-) -> ClaiProcess[DepsT]:
+) -> PaxProcess[DepsT]:
     """The process a session joins: `process`, else a new one over `store` with `builtin_plugins` and `launch_plugins`."""
     if process is not None and store is not None:
         raise TypeError('create_shell takes `store` or `process`, not both: the process holds its store.')
-    return process or ClaiProcess[DepsT].open(
+    return process or PaxProcess[DepsT].open(
         store,
         builtin_plugins=tuple(PluginSettings.model_validate(plugin.model_dump()) for plugin in builtin_plugins),
         only_plugins=only_plugins,
@@ -238,7 +285,7 @@ def _process(
 def _check_launch(
     names: Sequence[str],
     *,
-    process: ClaiProcess[DepsT],
+    process: PaxProcess[DepsT],
     project: ProjectSettings,
     load_plugins: bool,
     console: Console,
@@ -298,7 +345,7 @@ def _attach_trust(
     session: Session[DepsT, OutputT],
     trust: WorkspaceTrust | None,
     *,
-    process: ClaiProcess[DepsT],
+    process: PaxProcess[DepsT],
     status: Status,
     commands: Commands,
 ) -> None:
@@ -349,7 +396,7 @@ PINNED_TRUST_NOTE = (
 )
 
 
-async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
+async def _trust_command(session: Session[DepsT, OutputT], process: PaxProcess[DepsT], args: list[str]) -> str:
     """`/trust` for `session`: its folder's decision, or for a pinned-root session, the one its derived workspaces get."""
     if session.trust is None:
         assert session.folder_trust is not None, '`_attach_trust` gives every session one or the other'
@@ -357,6 +404,14 @@ async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[
         return f'{reply}\n{PINNED_TRUST_NOTE}'
     folder = trust_folder(session.configured_capabilities, Path(session.workspace), agent_folder=session.agent_folder)
     return await process.run_trust_command(session.trust, folder, args)
+
+
+async def _delete_conversation_files(event: ConversationDeleted, *, settings_database: Path, workspace: Path) -> None:
+    """Delete a conversation's work logs and `/diffs` checkpoint ref, whether or not their plugins are loaded."""
+    await delete_work_logs(settings_database.with_name(WORK_LOGS), event.conversation_id)
+    for folder in {event.directory, event.repository, workspace}:
+        if folder is not None:
+            await delete_checkpoint(folder, event.conversation_id)
 
 
 def create_shell(
@@ -376,8 +431,9 @@ def create_shell(
     transcript: TranscriptBuffer | None = None,
     headless: bool = False,
     load_plugins: bool = True,
+    kept_plugins: frozenset[str] = frozenset(),
     workspace: Path | None = None,
-    process: ClaiProcess[DepsT] | None = None,
+    process: PaxProcess[DepsT] | None = None,
     signals: bool = True,
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
     only_plugins: Collection[str] | None = None,
@@ -395,6 +451,7 @@ def create_shell(
     `settings_for` gives the settings Pax starts with beside a project file, which `/project` applies from.
     A `launch_plugins` name that no plugin has, or one only `project` declares, raises `ValueError`, as does
     `launch_plugins` with `load_plugins=False`.
+    `kept_plugins` stay listed with `load_plugins=False` and never come from an unapproved project declaration.
     `trust` is whether you trust the session's directory; by default, what you decided before, else untrusted.
     """
     settings = (
@@ -420,13 +477,21 @@ def create_shell(
         conversations=conversations,
         summary=summary,
         workspace=workspace,
+        search_index=process.search_index,
     )
     session.agent_folder = agent_folder
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
-    models = ModelResolver(console=console, store=store, codex_providers=process.codex_providers)
+    session.interrupt_note = settings.interrupt_note
+    models = ModelResolver(
+        console=console,
+        store=store,
+        codex_providers=process.codex_providers,
+        hold_codex_provider=process.hold_codex_provider,
+        release_codex_provider=process.release_codex_provider,
+    )
     session.resolve_model = models.resolve
     session.expand_model = models.expand
     session.saved_context_window = partial(saved_context_window, store)
@@ -450,15 +515,10 @@ def create_shell(
         workspace=lambda: Path(session.workspace),
     )
     session.project_instructions = lambda: ProjectInstructions[DepsT].pending(context.project)
+    session.saved_model_settings = context.live_model_overrides
+    session.saved_model_defaults = context.model_defaults
     models.settings = lambda: context.settings
     models.select_default = partial(_select_default, context)
-
-    def effort_menu() -> SettingsMenu:
-        # Model settings load provider SDKs; keep them off the startup path.
-        from pydantic_ai_pax.ui.menus.model_menu import model_settings_menu
-
-        model = session.model or _model_label(agent)
-        return model_settings_menu(store, model, settings_as=context.settings_model(model))
 
     sessions = Sessions(
         session=session,
@@ -466,235 +526,24 @@ def create_shell(
         context=context,
         launched=launched,
         namer=process.namer,
-        tasks=process.tasks.owner,
+        tasks=process.tasks,
     )
     commands = Commands(workspace=lambda: Path(session.workspace))
-    commands.register_many(git_commands(workspace=lambda: Path(session.workspace), model=session.resolved_model))
-    commands.register(
-        Command(
-            name='effort',
-            description='View or set reasoning effort: /effort [VALUE|reset]',
-            handler=lambda args: effort_command(context, args, model=session.model or _model_label(agent)),
-            complete=lambda args: effort_completions(context, args, model=session.model or _model_label(agent)),
-            during_turn=True,
-            args_during_turn=True,
-            menu=effort_menu,
-        )
-    )
-    commands.register(
-        Command(
-            name='fast',
-            description='Set the Codex speed: /fast [on|off|ultrafast] (faster uses more ChatGPT credits)',
-            handler=partial(_fast_command, session=session, agent=agent, context=context, store=store),
-            complete=lambda args: ('on', 'off', 'ultrafast') if len(args) <= 1 else (),
-            available=lambda: (
-                provider_of(context.settings_model(session.model or _model_label(agent))) == 'openai-codex'
-            ),
-            during_turn=True,
-            args_during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='resume',
-            description='Browse or restore a saved session; claude or codex imports theirs',
-            handler=sessions.command,
-            complete=lambda args: IMPORT_SOURCES if len(args) <= 1 else (),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='keys', description='Manage saved API keys', handler=keys_command, during_turn=True, menu=keys_menu
-        )
-    )
-    commands.register(
-        Command(
-            name='login',
-            description=(
-                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
-            ),
-            handler=models.login,
-            complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),
-            during_turn=True,
-            menu=models.accounts_menu,
-        )
-    )
-    commands.register(
-        Command(
-            name='accounts',
-            description='Add, rename, reorder, and sign out of accounts; MODEL@* tries them all in order',
-            handler=models.accounts,
-            during_turn=True,
-            menu=models.accounts_menu,
-        )
-    )
-    set_ = Command(
-        name='set',
-        description='Change settings; no arguments opens the menu',
-        handler=lambda args: set_command(context, args),
-        complete=lambda args: set_completions(args, plugin_models=context.plugin_models()),
-        during_turn=True,
-        menu=lambda: settings_menu(context),
-    )
-    commands.register(set_)
-    commands.register(replace(set_, name='settings', description='Alias of /set'))
-    commands.register(
-        Command(
-            name='project',
-            description='Review what .pax/settings.json sets: /project [approve NAME...|all | revoke NAME...|all]',
-            handler=context.project_command,
-            complete=context.project_completions,
-            during_turn=True,
-            during_turn_subcommands=('list',),
-        )
-    )
-    commands.register(
-        Command(
-            name='theme',
-            description='Select a Termflow palette; no arguments opens the picker',
-            handler=lambda args: theme_command(context, args),
-            complete=lambda args: theme.names() if len(args) <= 1 else (),
-            during_turn=True,
-            menu=lambda: settings_menu(context, keys=('display.theme',), title='Theme'),
-            args_during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='permissions',
-            description='Choose what runs without asking: /permissions [full|auto|read-only]',
-            handler=lambda args: permissions_command(context, args),
-            complete=lambda args: PERMISSION_MODES if len(args) <= 1 else (),
-            during_turn=True,
-            args_during_turn=True,
-            menu=lambda: settings_menu(context, keys=(PERMISSIONS,), title='Permissions'),
-        )
-    )
-    commands.register(
-        Command(
-            name='system_prompt',
-            description='View the system prompt and edit your own instructions, sent after the built-in ones',
-            handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
-            during_turn=True,
-            menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
-        )
-    )
-    commands.register(
-        Command(
-            name='model',
-            description=(
-                'Select any model or fallback chain, or open the picker; also /model add [NAME], '
-                '/model settings [NAME], and /model chains'
-            ),
-            handler=lambda args: model_command(context, args, console=console),
-            complete=lambda args: model_completions(context, args),
-            during_turn=True,
-            during_turn_subcommands=MODEL_SUBCOMMANDS,
-            menu=lambda: models_menu(context),
-        )
-    )
-    # Deprecated spellings of `/model add`, `/model settings`, and `/model chains`, kept working for existing habits.
-    commands.register(
-        Command(
-            name='add_model',
-            description='Deprecated: use /model add',
-            handler=lambda args: model_command(context, ['add', *args], console=console),
-            complete=lambda args: model_completions(context, ['add', *args]),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='model_settings',
-            description='Deprecated: use /model settings',
-            handler=lambda args: model_command(context, ['settings', *args], console=console),
-            complete=lambda args: model_completions(context, ['settings', *args]),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='chain',
-            description='Alias of /model chains: fallback chains live in the /model picker',
-            handler=lambda args: model_command(context, ['chains', *args], console=console),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='help',
-            description='Show commands',
-            handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}',
-            during_turn=True,
-            args_during_turn=True,
-        )
-    )
 
     def reset_screen() -> None:
-        console.clear()
-        # Forget the old output too, or a resize or the exit printout would show it again.
-        if shell.terminal is not None:
-            shell.terminal.transcript.clear()
+        _clear_screen(console, shell.transcript)
         print_welcome(project, console)
 
-    async def clear(_: list[str]) -> str:
-        await session.clear()
-        reset_screen()
-        return ''
-
-    clear_ = Command(
-        name='clear',
-        description='Start a new session on a clear screen; the previous session stays saved',
-        handler=clear,
-    )
-    commands.register(clear_)
-    commands.register(replace(clear_, name='new', description='Alias of /clear'))
-    commands.register(
-        Command(
-            name='usage',
-            description='Show tokens and cost per turn',
-            handler=lambda _: sessions.usage(console=console),
-            during_turn=True,
-        )
-    )
-    commands.register(
-        Command(
-            name='cost',
-            description='Show retained history and auxiliary cost and tokens',
-            handler=lambda _: sessions.cost(),
-            during_turn=True,
-        )
-    )
-    commands.register(Command(name='exit', description='Quit Pax', handler=lambda _: 'Goodbye.'))
-    updates = Updates(channel=lambda: context.settings.update_channel, current=running())
-
-    commands.register(
-        Command(
-            name='update',
-            description='Show whether a newer Pax is out on updates.channel (stable or main); /update now installs it',
-            handler=lambda args: shell.update(args),
-            complete=lambda args: ('now',) if len(args) <= 1 else (),
-            menu=lambda: update_menu(
-                context,
-                updates,
-                # Whichever session's page asks, the install runs in the session Pax restarts from.
-                run=lambda text: shell.restarter().send_input(text),
-                refusal=lambda: shell.restarter().restart_refusal(),
-                # Every `host.command_menu('update')` caller is a remote UI; the terminal builds its own menu.
-                raise_refusal=True,
-            ),
-        )
-    )
-    commands.register(
-        Command(
-            name='config',
-            description='show|get|set|reset settings',
-            handler=lambda args: config_command(store, args),
-            complete=config_completions,
-            during_turn=True,
-            args_during_turn=True,
-        )
+    updates = _register_builtin_commands(
+        commands,
+        session=session,
+        sessions=sessions,
+        context=context,
+        models=models,
+        agent=agent,
+        console=console,
+        reset_screen=reset_screen,
+        shell=lambda: shell,
     )
     screen = Screen()
 
@@ -705,7 +554,8 @@ def create_shell(
 
     status = Status(
         fields=lambda: context.settings.footer_fields,
-        permissions=lambda: context.settings.permissions,
+        permissions=context.effective_permissions,
+        permissions_managed=lambda: context.effective_permissions() != context.settings.permissions,
         unwrapped=lambda: shell.runs_unwrapped(),
     )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
@@ -721,6 +571,8 @@ def create_shell(
         session_id=lambda: shell.session_id,
         status=status,
         enabled=load_plugins,
+        kept=kept_plugins,
+        supplied=plugins,
         agent_includes=agent_included(agent_capabilities(agent) or ()),
         agent_yields=agent_yielded(agent_capabilities(agent) or ()),
         submit_prompt=lambda text: shell.submit_prompt(text),
@@ -740,8 +592,10 @@ def create_shell(
         model_settings=context.model_settings,
         composer=ask_in_composer,
         append_to_draft=lambda text: shell.append_to_draft(text),
+        transcript_blocks=lambda: shell.transcript_blocks(),
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
+        title_state=lambda: shell.terminal.title_state if shell.terminal is not None else None,
     )
     footer = _ConversationFooter(
         status=status,
@@ -751,6 +605,7 @@ def create_shell(
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
     )
     session.on_change = footer.changed
+    session.on_history_replaced = lambda: loader.fire(HistoryReplaced(conversation_id=session.conversation_id))
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
@@ -759,6 +614,8 @@ def create_shell(
     updates.resume = lambda: saved_id(shell.session)
     models.plugins = loader.model_providers
     models.logins = loader.logins
+    # Your home's own files stay at `'operator'` authority in a folder you do not trust.
+    session.operator_paths = partial(_operator_paths, loader)
     context.plugin_models = loader.model_names
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
@@ -816,15 +673,297 @@ def create_shell(
 
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
+        shell.shell_jobs.wake_if_waiting()
+        await shell.tasks.reconcile()
+        shell.tasks.wake_if_waiting()
         await shell.speculation.close()
 
     footer.on_switch = on_conversation_switch
 
     async def on_delete(event: ConversationDeleted) -> None:
         await shell.plan_mode.clear_conversation(event.conversation_id)
+        shell.shell_jobs.clear(conversation_id=event.conversation_id)
+        await shell.tasks.clear_tools(conversation_id=event.conversation_id)
+        # Plugins first, so `compaction` stops a running task writing to a log being deleted.
         await loader.fire(event)
+        await _delete_conversation_files(event, settings_database=store.path, workspace=Path(session.workspace))
 
     session.on_delete = on_delete
+    _register_session_commands(commands, shell)
+
+    async def show_resumed(messages: Sequence[ModelMessage]) -> None:
+        # The live panel swaps to the restored conversation; startup output above it stays.
+        if shell.editor is not None:
+            reset_screen()
+        renderer = _stream_renderer(console, settings=context.settings, renderers=loader.renderers(), smooth=False)
+        await render_history(messages, console=console, renderer=renderer)
+
+    sessions.on_resume = show_resumed
+    sessions.show_live = shell.show_live
+    shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
+    if not headless:
+        shell.session.running_calls = lambda: shell.tasks.calls if shell.can_wake else None
+        shell.session.tool_reports = shell.tasks.tool_reports
+        shell.session.resolve_background_tools = shell.tasks.draining_tools
+    _go_live(shell, transcript=transcript, headless=headless, settings_for=settings_for)
+    return shell
+
+
+def _register_builtin_commands(
+    commands: Commands,
+    *,
+    session: Session[DepsT, OutputT],
+    sessions: Sessions[DepsT, OutputT],
+    context: CommandContext,
+    models: ModelResolver,
+    agent: AbstractAgent[DepsT, OutputT],
+    console: Console,
+    reset_screen: Callable[[], None],
+    shell: Callable[[], 'SessionRuntime[DepsT, OutputT]'],
+) -> Updates:
+    """Register the commands that need no session runtime yet (`shell` returns it later); return `/update`'s `Updates`."""
+    store = context.store
+
+    def effort_menu() -> SettingsMenu:
+        # Model settings load provider SDKs; keep them off the startup path.
+        from pydantic_ai_pax.ui.menus.model_menu import model_settings_menu
+
+        model = session.model or _model_label(agent)
+        return model_settings_menu(store, model, settings_as=context.settings_model(model))
+
+    commands.register_many(
+        git_commands(workspace=lambda: Path(session.workspace), conversation=session, record_usage=session.record_usage)
+    )
+    commands.register(
+        Command(
+            name='effort',
+            description='View or set reasoning effort: /effort [VALUE|reset]',
+            handler=lambda args: effort_command(context, args, model=session.model or _model_label(agent)),
+            complete=lambda args: effort_completions(context, args, model=session.model or _model_label(agent)),
+            during_turn=True,
+            args_during_turn=True,
+            menu=effort_menu,
+        )
+    )
+    commands.register(
+        Command(
+            name='fast',
+            description='Set the Codex speed: /fast [on|off|ultrafast] (faster uses more ChatGPT credits)',
+            handler=partial(_fast_command, session=session, agent=agent, context=context, store=store),
+            complete=lambda args: ('on', 'off', 'ultrafast') if len(args) <= 1 else (),
+            available=lambda: (
+                provider_of(context.settings_model(session.model or _model_label(agent))) == 'openai-codex'
+            ),
+            during_turn=True,
+            args_during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='resume',
+            description='Browse or restore a saved session; claude or codex imports theirs',
+            handler=sessions.command,
+            complete=lambda args: IMPORT_SOURCES if len(args) <= 1 else (),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='keys',
+            description='Manage saved API keys',
+            handler=partial(keys_command, store=store),
+            during_turn=True,
+            menu=partial(keys_menu, store=store),
+        )
+    )
+    commands.register(
+        Command(
+            name='login',
+            description=(
+                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
+            ),
+            handler=models.login,
+            complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),
+            during_turn=True,
+            menu=models.accounts_menu,
+        )
+    )
+    commands.register(
+        Command(
+            name='accounts',
+            description='Add, rename, reorder, and sign out of accounts; MODEL@* tries them all in order',
+            handler=models.accounts,
+            during_turn=True,
+            menu=models.accounts_menu,
+        )
+    )
+    set_ = Command(
+        name='set',
+        description='Change settings; no arguments opens the menu',
+        handler=lambda args: set_command(context, args),
+        complete=lambda args: set_completions(
+            args, plugin_models=context.plugin_models(), saved_models=context.models()
+        ),
+        during_turn=True,
+        menu=lambda: settings_menu(context),
+    )
+    commands.register(set_)
+    commands.register(replace(set_, name='settings', description='Alias of /set'))
+    commands.register(
+        Command(
+            name='project',
+            description='Review what .pax/settings.json sets: /project [approve NAME...|all | revoke NAME...|all]',
+            handler=context.project_command,
+            complete=context.project_completions,
+            during_turn=True,
+            during_turn_subcommands=('list',),
+        )
+    )
+    commands.register(
+        Command(
+            name='theme',
+            description='Select a Termflow palette; no arguments opens the picker',
+            handler=lambda args: theme_command(context, args),
+            complete=lambda args: theme.names() if len(args) <= 1 else (),
+            during_turn=True,
+            menu=lambda: settings_menu(context, keys=('display.theme',), title='Theme'),
+            args_during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='permissions',
+            description='Choose what runs without asking: /permissions [full|auto|read-only]',
+            handler=lambda args: permissions_command(context, args),
+            complete=lambda args: PERMISSION_MODES if len(args) <= 1 else (),
+            during_turn=True,
+            args_during_turn=True,
+            menu=lambda: settings_menu(context, keys=(PERMISSIONS,), title='Permissions'),
+        )
+    )
+    system_prompt = Command(
+        name='system-prompt',
+        description='View the system prompt and edit your own instructions, sent after the built-in ones',
+        handler=lambda args: system_prompt_command(context, args, history=lambda: session.messages),
+        during_turn=True,
+        menu=lambda: system_prompt_menu(context, history=lambda: session.messages),
+    )
+    commands.register(system_prompt)
+    commands.register(replace(system_prompt, name='system_prompt', description='Deprecated: use /system-prompt'))
+    commands.register(
+        Command(
+            name='model',
+            description=(
+                'Select any model or fallback chain, or open the picker; also /model add [NAME], '
+                '/model settings [NAME], and /model chains'
+            ),
+            handler=lambda args: model_command(context, args, console=console),
+            complete=lambda args: model_completions(context, args),
+            during_turn=True,
+            during_turn_subcommands=MODEL_SUBCOMMANDS,
+            menu=lambda: models_menu(context),
+        )
+    )
+    # Deprecated spellings of `/model add`, `/model settings`, and `/model chains`, kept working for existing habits.
+    commands.register(
+        Command(
+            name='add_model',
+            description='Deprecated: use /model add',
+            handler=lambda args: model_command(context, ['add', *args], console=console),
+            complete=lambda args: model_completions(context, ['add', *args]),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='model_settings',
+            description='Deprecated: use /model settings',
+            handler=lambda args: model_command(context, ['settings', *args], console=console),
+            complete=lambda args: model_completions(context, ['settings', *args]),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='chain',
+            description='Alias of /model chains: fallback chains live in the /model picker',
+            handler=lambda args: model_command(context, ['chains', *args], console=console),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='help',
+            description='Show commands',
+            handler=lambda args: f'{commands.help(args)}\n{SHELL_HELP}',
+            during_turn=True,
+            args_during_turn=True,
+        )
+    )
+
+    async def clear(_: list[str]) -> str:
+        await session.clear()
+        reset_screen()
+        return ''
+
+    clear_ = Command(
+        name='clear',
+        description='Start a new session on a clear screen; the previous session stays saved',
+        handler=clear,
+    )
+    commands.register(clear_)
+    commands.register(replace(clear_, name='new', description='Alias of /clear'))
+    commands.register(
+        Command(
+            name='usage',
+            description='Show tokens and cost per turn',
+            handler=lambda _: sessions.usage(console=console),
+            during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='cost',
+            description='Show retained history and auxiliary cost and tokens',
+            handler=lambda _: sessions.cost(),
+            during_turn=True,
+        )
+    )
+    commands.register(Command(name='exit', description='Quit Pax', handler=lambda _: 'Goodbye.'))
+    updates = Updates(channel=lambda: context.settings.update_channel, current=running())
+
+    commands.register(
+        Command(
+            name='update',
+            description='Show whether a newer Pax is out on updates.channel (stable or main); /update now installs it',
+            handler=lambda args: shell().update(args),
+            complete=lambda args: ('now',) if len(args) <= 1 else (),
+            menu=lambda: update_menu(
+                context,
+                updates,
+                # Whichever session's page asks, the install runs in the session Pax restarts from.
+                run=lambda text: shell().restarter().send_input(text),
+                refusal=lambda: shell().restarter().restart_refusal(),
+                # Every `host.command_menu('update')` caller is a remote UI; the terminal builds its own menu.
+                raise_refusal=True,
+            ),
+        )
+    )
+    commands.register(
+        Command(
+            name='config',
+            description='show|get|set|reset settings',
+            handler=context.config_command,
+            complete=config_completions,
+            during_turn=True,
+            during_turn_subcommands=('show',),
+        )
+    )
+    return updates
+
+
+def _register_session_commands(commands: Commands, shell: 'SessionRuntime[DepsT, OutputT]') -> None:
+    """Register the commands `shell` handles itself."""
     commands.register(
         Command(
             name='plan',
@@ -850,7 +989,7 @@ def create_shell(
     commands.register(
         Command(
             name='fork',
-            description='Fork this session from a chosen point, or run a copy in the background: /fork [@model] PROMPT',
+            description='Fork this session from a chosen point, or run a copy in the background: /fork [$model] PROMPT',
             handler=shell.forks.fork_command,
             complete=shell.forks.complete,
             raw=True,
@@ -877,22 +1016,24 @@ def create_shell(
         )
     )
 
-    async def show_resumed(messages: Sequence[ModelMessage]) -> None:
-        # The live panel swaps to the restored conversation; startup output above it stays.
-        if shell.editor is not None:
-            reset_screen()
-        renderer = _stream_renderer(console, settings=context.settings, renderers=loader.renderers(), smooth=False)
-        await render_history(messages, console=console, renderer=renderer)
 
-    sessions.on_resume = show_resumed
-    sessions.show_live = shell.show_live
-    _follow_imports(shell, headless=headless, settings_for=settings_for)
-    shell.session.claim = lambda conversation_id: process.live.claim(conversation_id, holder=shell.live_session)
-    process.live.add(shell)
-    # Headless, a session still edits prompts in a terminal console, but reads no lines from a pipe.
-    if not headless or console.is_terminal:
-        _show_in_terminal(shell, transcript=transcript, shows_others=not headless)
-    return shell
+def _go_live(
+    shell: 'SessionRuntime[DepsT, OutputT]',
+    *,
+    transcript: TranscriptBuffer | None,
+    headless: bool,
+    settings_for: Callable[[ProjectSettings], Settings] | None,
+) -> None:
+    """Count `shell` among its process's live sessions and show it in the terminal; failing, it leaves them again."""
+    try:
+        _follow_imports(shell, headless=headless, settings_for=settings_for)
+        shell.process.live.add(shell)
+        # Headless, a session still edits prompts in a terminal console, but reads no lines from a pipe.
+        if not headless or shell.console.is_terminal:
+            _show_in_terminal(shell, transcript=transcript, shows_others=not headless)
+    except BaseException:
+        shell.leave()
+        raise
 
 
 def _follow_imports(
@@ -954,13 +1095,27 @@ def _refresh_status_cost(status: Status, messages: Sequence[ModelMessage], sessi
 
 
 _DROPPED_SHOWN = 20
-_PREVIEW_CHARS = 200
+
+_FAILED_TURNS_BEFORE_HOLDING_WAKES = 3
+"""Turns failing in a row after which wake-ups wait for a prompt; a `UserError` holds them after one."""
+
+_WAKES_HELD = (
+    'Automatic wake-ups are paused after this error, so it does not repeat. '
+    'What woke this turn waits for your next prompt.'
+)
 
 
-def _preview(text: str) -> str:
-    """One line of dropped input, cut to `_PREVIEW_CHARS`."""
-    line = ' '.join(terminal_text(text[: _PREVIEW_CHARS * 4]).split())
-    return line if len(line) <= _PREVIEW_CHARS else f'{line[: _PREVIEW_CHARS - 3]}...'
+def _clear_screen(console: Console, transcript: TranscriptBuffer | None) -> None:
+    """Clear the screen and forget `transcript`, or a resize or the exit printout would show the old output again.
+
+    Rich's clear controls never reach the terminal through the live panel, so it clears itself.
+    """
+    if isinstance(console.file, PromptSurface):
+        console.file.clear()
+        return
+    console.clear()
+    if transcript is not None:
+        transcript.clear()
 
 
 async def _no_switch() -> None:
@@ -1019,7 +1174,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     not a terminal; otherwise it reads only what `send_input` gives it.
     """
 
-    process: ClaiProcess[DepsT]
+    process: PaxProcess[DepsT]
     agent: AbstractAgent[DepsT, OutputT]
     session: Session[DepsT, OutputT]
     plugins: tuple[AgentCapability[DepsT], ...]
@@ -1056,13 +1211,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
     tasks: Tasks = field(init=False)
+    shell_jobs: ShellJobWatcher = field(init=False)
+    """Per-session watcher for background shell jobs launched by this conversation's runs."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
-    _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
+    _mid_turn_commands: MemoryObjectSendStream['_MidTurnAction'] | None = field(default=None, init=False, repr=False)
+    _picker_pending: bool = field(default=False, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
+    _run_ended: bool = field(default=False, init=False, repr=False)
+    """Whether the running turn's run has ended while the turn still finishes."""
+    _closing: bool = field(default=False, init=False, repr=False)
+    _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
@@ -1072,12 +1234,33 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _wake_requested: bool = field(default=False, init=False, repr=False)
     """Whether a plugin requested an automated wake-up turn via `wake()`."""
+    _peer_wake_requested: bool = field(default=False, init=False, repr=False)
+    """Whether a peer message told its sender a turn started, waking through failure holds (not an interrupt hold)."""
+    _failed_turns: int = field(default=0, init=False, repr=False)
+    """Turns that failed in a row, since the last one that completed."""
+    _wakes_held: bool = field(default=False, init=False, repr=False)
+    """Whether wake-ups wait for the next prompt, as failing turns would fail the same way again.
+
+    A wake-up a failed run leaves, like a timer's it did not deliver, wakes the session again straight away.
+    """
+    _interrupted_conversation: str | None = field(default=None, init=False, repr=False)
+    """The conversation whose automated wake-ups wait for the user after its turn was interrupted."""
+    _held_wake: str | None = field(default=None, init=False, repr=False)
+    """The conversation a plugin wake-up was held for while its interrupt hold was on."""
+    _held_notice: str = field(default='', init=False, repr=False)
+    """The held-wake line last printed without an editor, so a later wake does not repeat it."""
     turning: bool = field(default=False, init=False)
     """Whether a turn runs: from its `TurnStart` until its run ends, before plugins hear `TurnEnd`."""
     _handling: bool = field(default=False, init=False, repr=False)
     """Whether input, a turn or a command, is being handled."""
     _reading: CancelScope | None = field(default=None, init=False, repr=False)
     """Cancelled to read again from where input comes now, as when the terminal starts or stops showing it."""
+    _batch_after_interrupt: bool = field(default=False, init=False, repr=False)
+    """Whether the next read may batch consecutive plain queued follow-ups after an interrupted turn."""
+    _unsaved_prompts: list[tuple[str, Sequence[BinaryContent]]] = field(
+        default_factory=list[tuple[str, Sequence[BinaryContent]]], init=False, repr=False
+    )
+    """Prompts popped for the active turn until `Session.prompt()` takes ownership of saving them."""
 
     @property
     def prompt(self) -> PromptSession[str] | None:
@@ -1094,6 +1277,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """This session as `host.live` lists it."""
         return self.loader.live_session
 
+    def _end_run(self) -> None:
+        self._run_ended = True
+
+    @property
+    def run_ending(self) -> bool:
+        """Whether the active turn's run has no checkpoint left, so the next prompt is the earliest delivery."""
+        return self._run_ended or self.session.steering_closed
+
     @property
     def queued(self) -> int:
         """How many inputs wait for the running turn or command to end."""
@@ -1102,6 +1293,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _queued_prompts(self) -> list[QueuedPrompt]:
         """What waits where input comes from now: the terminal's editor while it shows this session, else the inbox."""
         return self.editor.queued_prompts() if self.editor is not None else self._inbox.entries
+
+    def _runnable_queued(self) -> list[QueuedPrompt]:
+        """Queued prompts that can run now, leaving out any entry currently held for editing."""
+        return self.editor.runnable_prompts() if self.editor is not None else self._inbox.entries
 
     @property
     def queue(self) -> list[QueuedInput]:
@@ -1138,9 +1333,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return self._handling
 
     @property
+    def _wakes_held_by_interrupt(self) -> bool:
+        """Whether the conversation shown now is the one held after its turn was interrupted."""
+        return self._interrupted_conversation == self.session.summary.id
+
+    @property
     def idle(self) -> bool:
-        """Whether nothing runs or waits: no turn, command, queued input, background fork, or delegated task."""
-        return not (self._handling or self.session.running or self.queued or self.background_running())
+        """Whether nothing runs or waits: no turn, command, input, fork, task, or peer message held after Esc."""
+        return not (
+            self._handling
+            or self.session.running
+            or self.queued
+            or self.background_running()
+            # A peer message held after Esc was promised to the session: closing it would drop it.
+            or (self._wakes_held_by_interrupt and bool(self.session.peer_input.pending))
+        )
 
     async def serve(self, *, resume: str | None, ready: Callable[[], None]) -> SessionEndReason:
         """Run as a session with no terminal of its own, as one the browser opened, until it ends or is cancelled.
@@ -1169,23 +1376,56 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def join(self) -> None:
         """Count this session among the process's live sessions, as again after a failed `/reload`; `close` leaves them."""
+        self._closing = False
         self.sessions.join()
         self.tasks.join()
         self.process.live.add(self)
 
-    async def close(self, reason: SessionEndReason) -> None:
-        """Name the input this drops, end this session's plugins, and leave the process's live sessions."""
-        dropped = [
-            *((text, ' (steering)') for text in self.session.unread_steering),
-            *((entry.text, '') for entry in self._queued_prompts()),
-        ]
+    def _dropped_console(self) -> tuple[Console, str]:
         shown = self.process.live.shown_console
         out = self.console if self.terminal is not None or shown is None else shown
         where = '' if out is self.console else f' in session {self.session.conversation_id}'
+        return out, where
+
+    def _report_unread_steering(self, unread: Sequence[str]) -> bool:
+        out, where = self._dropped_console()
+        preview = ', '.join(one_line(text) for text in unread[:_DROPPED_SHOWN])
+        if len(unread) > _DROPPED_SHOWN:
+            preview += f' (+{len(unread) - _DROPPED_SHOWN} more)'
+        with suppress(UnicodeError, OSError):
+            out.print(
+                f'Steering not delivered{where}: {preview}',
+                style=theme.color(theme.WARNING),
+                markup=False,
+                highlight=False,
+            )
+            # Keep the divider until the next prompt. Only suppress a repeat at close after a successful print.
+            return True
+        return False
+
+    async def _close_tools(self) -> None:
+        """Persist any running or undelivered detached tool outcomes into history, then close the handle."""
+        await self.session.flush_background_tools()
+        await self.tasks.aclose_tools(reason=SESSION_CLOSED_TOOL_REASON)
+
+    async def close(self, reason: SessionEndReason) -> None:
+        """Name the input this drops, end this session's plugins, and leave the process's live sessions.
+
+        A new selection is refused until `join` brings the session back, and a plugin's selection handler still running
+        is cancelled and awaited first: a handler that swallows its cancellation holds `close` up.
+        """
+        self._closing = True
+        unread = () if self.session.steering_reported else self.session.unread_steering
+        dropped = [
+            *((text, ' (steering)') for text in unread),
+            *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
+            *((entry.text, '') for entry in self._queued_prompts()),
+        ]
+        out, where = self._dropped_console()
         if dropped:
             lines = [
                 f'Input that never ran{where} is dropped:',
-                *(f'  {_preview(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
+                *(f'  {one_line(text)}{label}' for text, label in dropped[:_DROPPED_SHOWN]),
             ]
             if len(dropped) > _DROPPED_SHOWN:
                 lines.append(f'  ... and {len(dropped) - _DROPPED_SHOWN} more')
@@ -1197,6 +1437,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             try:
                 try:
                     try:
+                        await cancel_and_drain(*self._selections)
+                        await self._close_tools()
                         await self.session.save_unsaved_turn()
                     finally:
                         await self.session.close_models()
@@ -1205,9 +1447,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             finally:
                 await self.loader.close(reason)
         finally:
-            self.sessions.close()
-            self.tasks.close()
-            self.process.live.remove(self)
+            self.leave()
+
+    def leave(self) -> None:
+        """Leave the process's live sessions, naming and tasks, as `close` does last; `join` rejoins them."""
+        self.sessions.close()
+        self.tasks.close()
+        self.process.live.remove(self)
 
     @contextmanager
     def _handling_input(self) -> Generator[None]:
@@ -1267,8 +1513,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._redrawn = Event()
         self._redrawn.set()
         self._question_status = QuestionStatus(self.live_session)
+        if self.session.write_diffs is None:
+            self.session.track_write_diffs()
         # Stable capability identity keeps the stock agent bound across turns and layout edits.
         self._footer_activity = FooterActivity(status=self.status, run_id=lambda: self.session.summary.run_id)
+
+        def wake() -> None:  # the watcher schedules only; `can_wake` below is the gate
+            self.wake()
+
         self.tasks = Tasks(
             console=self.console,
             conversation_id=lambda: self.session.summary.id,
@@ -1279,15 +1531,24 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
             task_renderers=self.loader.task_renderers,
+            delegate_tool=lambda: _delegate_tool(self._existing_capabilities()),
+            detach_tools=True,
+            can_wake=lambda: self.can_wake,
+            wake_session=self._wake_prompt,
+            request_picker=self._request_background_picker,
         )
-        self.status.subagent = self.tasks.focused
+
+        self.shell_jobs = ShellJobWatcher(
+            conversation_id=lambda: self.session.summary.id,
+            can_wake=lambda: self.can_wake,
+            wake=wake,
+        )
+        self.status.sub_agent = self.tasks.focused
+        self.session.runs_task = self.tasks.runs
 
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
-        def runnable() -> list[QueuedPrompt]:
-            return self.editor.runnable_prompts() if self.editor is not None else self._queued_prompts()
-
-        self.status.queued = lambda: len(runnable())
-        self.status.queued_at = lambda: next((entry.queued_at for entry in runnable()), None)
+        self.status.queued = lambda: len(self._runnable_queued())
+        self.status.queued_at = lambda: next((entry.queued_at for entry in self._runnable_queued()), None)
         self.status.updates = self.updates.segment
         self.status.live = self._live_segment
         self.forks = Forks(
@@ -1297,10 +1558,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             fire=self.loader.fire,
             models=self.context.store.models,
             branch=lambda: fork_conversation(self.session),
+            model_word=self._fork_model,
         )
         self.sessions.quiet = self.forks.quiet
+        self.session.on_unread_steering = self._report_unread_steering
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
+        self.session.on_cancel_stage = self.interrupts.set_stage
+        self.interrupts.on_change = self._interrupt_changed
         self.refresh_cost()
         plan_database = (
             self.process.store.path.with_name(PLAN_DATABASE) if self.session.conversations is not None else None
@@ -1314,7 +1579,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions,
+            conversation_id=lambda: self.session.summary.id,
+            typed_prompt=lambda: self.session.typed_prompt,
+            record_usage=lambda conversation_id, messages: self.session.record_usage(
+                'permissions_review', messages, conversation_id=conversation_id
+            ),
+            plan_mode=lambda: self.plan_mode.active,
             store=self.context.store,
+            managed=self.context.managed,
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
@@ -1380,6 +1652,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Report that a failing settings-built capability is left out of later turns."""
         self.console.print(self.loader.suspend(error), style=theme.color(theme.WARNING), markup=False)
 
+    async def _fork_model(self, word: str) -> str | None:
+        """The model a `/fork $MODEL` word names, resolved as in a prompt; `/fork` has no `+EFFORT`."""
+        found = await parse_prompt_overrides(
+            word,
+            session_model=self.session.model or _model_label(self.agent),
+            expand_model=self.session.expand_model,
+            resolve_model=self.session.resolve_model,
+            settings_model=self.context.settings_model,
+            known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+        )
+        if found.effort is not None:
+            raise ValueError("/fork takes no +EFFORT: a fork runs at its model's saved effort.")
+        return found.model
+
     async def fork_session(self, model: str | None, history: Sequence[ModelMessage]) -> Session[DepsT, OutputT]:
         """A separately saved session configured like the foreground one, seeded with `history`."""
         child = Session(
@@ -1390,17 +1676,28 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             usage_limits=self.session.usage_limits,
             conversations=self.session.conversations,
             workspace=Path(self.session.workspace),
+            search_index=self.process.search_index,
         )
         child.model = model or self.session.model
         child.model_chosen = model is not None or self.session.model_chosen
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
+        child.interrupt_note = self.session.interrupt_note
         child.trust = self.session.trust
+        child.resolve_trust = self.session.resolve_trust
         child.folder_trust = self.session.folder_trust
+        child.track_write_diffs(self.session.write_diff_entries())
         child.agent_folder = self.session.agent_folder
+        # Your own files are kept no higher than in the parent: the same paths, capped by the same untrusted paths.
+        child.operator_paths = self.session.operator_paths
+        child.untrusted_paths = self.session.untrusted_paths
+        child.global_instruction_files = self.session.global_instruction_files
+        child.project_instructions = self.session.project_instructions
         child.resolve_model = self.session.resolve_model
         child.expand_model = self.session.expand_model
         child.saved_context_window = self.session.saved_context_window
+        child.saved_model_settings = self.session.saved_model_settings
+        child.saved_model_defaults = self.session.saved_model_defaults
         child.model_settings = self.context.live_model_overrides(child.model or _model_label(self.agent))
         child.model_defaults = self.context.model_defaults(child.model or _model_label(self.agent))
         child.on_setup_error = self.capability_failed
@@ -1469,7 +1766,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await open_tasks(self.tasks)
         if len(args) != 2 or args[0] not in ('stop', 'background', 'resume'):
             raise ValueError('Usage: /tasks [stop|background|resume ID]')
-        record = self.tasks.resolve(args[1])
+        target = self.tasks.resolve_target(args[1])
+        if isinstance(target, BackgroundToolRecord):
+            name = terminal_text(target.tool_name, keep='')
+            short_id = terminal_text(target.id[:8], keep='')
+            if args[0] == 'stop':
+                self.tasks.stop_tool(target.id)
+                return f'Stopped tool `{name}` [{short_id}].'
+            if args[0] == 'background':
+                raise ValueError(f'Tool `{name}` [{short_id}] is already running in the background.')
+            raise ValueError(f'Tool `{name}` [{short_id}] cannot be resumed.')
+        record = target
         if args[0] == 'stop':
             await self.tasks.stop(record.id)
             return f'Stopping task {record.id[:8]} and its descendants.'
@@ -1478,8 +1785,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return f'Task {record.id[:8]} moved to background.'
         await self.tasks.owner.allow_resume(record.id)
         if self.editor is None:
-            return f'Task {record.id} may now be resumed with delegate_task(resume={record.id!r}).'
-        self.editor.submit(resume_prompt(record))
+            return f'Task {record.id} may now be resumed with {self.tasks.delegate_tool()}(resume={record.id!r}).'
+        self.editor.submit(resume_prompt(record, tool=self.tasks.delegate_tool()))
         return f'Resume requested for task {record.id[:8]}.'
 
     async def prompt_task(self, record: DelegationTask, text: str) -> None:
@@ -1489,7 +1796,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """
         if not self.turning:
             self.session.plugins = self.run_plugins()
-        await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
+        with handling(self.loader.live_session):
+            await self.session.prompt_task(agent_name=record.agent_name, task_id=record.id, text=text)
 
     def append_to_draft(self, text: str) -> bool:
         """Append `text` to the editor's draft; `False` without an editor or when the draft is a command line."""
@@ -1554,15 +1862,40 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._inbox.put(QueuedPrompt(text), runs_ahead=self.commands.runs_ahead)
         self.live_session.changed()
 
+    def send_message(self, text: str, *, sender: str, steer: bool = False) -> MessageDelivery:
+        """Hold `text` from the peer `sender` for this session's run, starting one when it is idle.
+
+        Typed input, its queue, and an open question or approval are never touched: the run reads it as peer data.
+        """
+        accepts = self.context.settings.session_accept_messages and self.can_wake and not self._closing
+        if not (accepts and self.session.reads_peer_input):
+            raise RuntimeError(NO_MESSAGES)
+        running = self.turning
+        held = self._wakes_held_by_interrupt
+        self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
+        if not running:
+            self._peer_wake_requested = True
+            self.wake()
+        self.live_session.changed()
+        return 'started' if not running and not held else 'steered' if running and steer else 'queued'
+
     @property
     def can_wake(self) -> bool:
-        """Whether this runtime can wake an idle prompt loop (`False` when reading a line-mode prompt)."""
+        """Whether this runtime can wake an idle prompt loop (`False` for a line-mode or headless prompt)."""
         if self.terminal is not None and self.terminal.lines:
             return False
         return not (self.prompt is not None and self.editor is None)
 
+    def _wake_prompt(self) -> None:
+        """Wake the idle prompt loop, the attached editor's or the inbox, without requesting a turn.
+
+        Callers check `can_wake`. A turn then runs only if something still waits, so a report the open run read
+        starts none.
+        """
+        (self.tasks.wake or self._inbox.wake)()
+
     def wake(self) -> bool:
-        """Wake an idle prompt loop for an automated turn; `False` when reading a line-mode prompt."""
+        """Wake an idle prompt loop for an automated turn; `False` for a line-mode or headless prompt."""
         if not self.can_wake:
             return False
         self._wake_requested = True
@@ -1602,7 +1935,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if (refusal := self.restart_refusal()) is not None:
             raise ValueError(refusal)
 
-    def restarts_clai(self) -> bool:
+    def restarts_pax(self) -> bool:
         """Whether Pax restarts from this session: the one the terminal shows, or with no terminal, the one it started with."""
         return self.terminal is not None or (
             not self.served and self.process.live.focused in (None, self.live_session.id)
@@ -1614,7 +1947,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def restart_refusal(self) -> str | None:
         """Why `/reload` and `/update` cannot restart Pax from this session now; `None` when they can."""
-        if not self.restarts_clai():
+        if not self.restarts_pax():
             return _RESTART_ELSEWHERE
         home = self.terminal.home if self.terminal is not None else None
         if home is not None and home is not self and self.session.workspace != home.session.workspace:
@@ -1644,12 +1977,12 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             # Commands and turns run here: a process-scoped plugin's host follows this session meanwhile.
             with handling(self.loader.live_session):
-                async with self.process.tasks.opened(view=self.tasks) as owner:
+                async with self.process.tasks.opened(view=self.tasks) as owner, self.shell_jobs.opened():
                     if isinstance(self.agent, StockAgent):
                         self.session.delegations = owner
+                    self.session.shell_jobs = self.shell_jobs
                     # Reports a task left while no Pax ran are known once the owner opened.
-                    if self.editor is not None and self.tasks.waiting(self.session.summary.id):
-                        self.editor.wake()
+                    self.tasks.wake_if_waiting()
                     # The first window lookup imports the model's provider SDK, a fifth of a second for OpenAI's.
                     # Done here on a worker thread, keys typed at the new prompt echo meanwhile.
                     if (profiled := self._window_model()) is not None:
@@ -1658,6 +1991,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     return reason
         finally:
             self.session.delegations = None
+            self.session.shell_jobs = None
+            with CancelScope(shield=True):
+                await self._close_tools()
             await self.forks.close()
             if self.terminal is not None:
                 self.terminal.ended(self, reason)
@@ -1695,9 +2031,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # Question focus never outlives the screen it was taken on: a key read later must not answer unseen.
         self.questions.focused = self.questions.routing = False
         if self.editor is not None and editor is None:
-            # Prompts queued for this session stay its own while the terminal shows another.
-            for entry in self.editor.take_queued():
+            self.editor.on_empty_enter = None
+            self.editor.clear_escape_guard()
+            # Prompts queued for this session, and its wakeup, stay its own while the terminal shows another.
+            queued, woken = self.editor.hand_off()
+            for entry in queued:
                 self._inbox.put(entry)
+            if woken:
+                self._inbox.wake()
         self.editor = editor
         self.screen.editor = editor.suspended if editor is not None else None
         self.tasks.wake = editor.wake if editor is not None else None
@@ -1710,13 +2051,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     def _attach_editor(self, editor: LivePrompt) -> None:
         editor.questions = self.questions
+        editor.on_empty_enter = self._continue_held_wakes
         if not self._redrawing:
             self._editor_bound.set()
         # Input a plugin entered while the editor read for another session, or did not exist yet.
         for entry in self._inbox.take():
             editor.submit(entry)
-        if self._inbox.take_wake() or self._wake_requested or self.tasks.waiting(self.session.summary.id):
+        if (
+            self._inbox.take_wake()
+            or self._wake_requested
+            or self.tasks.waiting(self.session.summary.id)
+            or self.shell_jobs.waiting(self.session.summary.id)
+        ):
             editor.wake()
+        if self._wakes_held_by_interrupt:
+            self._show_held_wakes()
 
     async def show_live(self, conversation_id: str) -> str | None:
         """Show in the terminal the other live session holding `conversation_id`; `None` when none does.
@@ -1767,8 +2116,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self._steering is not None:
             self._steering.send_nowait(text)
         else:
-            # Direct session users have no active stream renderer to serialize against.
-            print_prompt(self.console, text)
+            # The session already accepted the correction. A failed echo must not invite a duplicate retry.
+            with suppress(UnicodeError, OSError):
+                print_prompt(self.console, text)
         return True
 
     def _released(self) -> AbstractAsyncContextManager[None]:
@@ -1786,14 +2136,87 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._mid_turn_commands.send_nowait(text)
         return True
 
-    async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream[str]) -> None:
+    def select(self, spans: Callable[[], Sequence[SelectedSpan]]) -> None:
+        """Tell plugins which assistant text the user selected; see `Plugin.on_transcript_selection`.
+
+        `spans` is only called when a plugin handles the selection.
+
+        Called from the input reader callback, so it spawns a task, with or without a turn running.
+        """
+        if self._closing or not self.loader.handles(TranscriptSelection):
+            return
+        events = [
+            TranscriptSelection(block=block, start=start, end=end)
+            for part, start, end in spans()
+            if (block := self._block_of(part))
+        ]
+        if events:
+            # One task per selection, so a drag over several answers reaches the plugin in transcript order.
+            task = asyncio.create_task(self._fire_in_order(events))
+            self._selections.add(task)
+            task.add_done_callback(self._selections.discard)
+
+    async def _fire_in_order(self, events: Sequence[TranscriptSelection]) -> None:
+        async with self.loader.hold():
+            for event in events:
+                if self._closing:
+                    return
+                await self.loader.fire(event)
+
+    def _block_of(self, part: TextPart) -> TranscriptBlock | None:
+        located = self.session.locate_part(part)
+        return None if located is None else TranscriptBlock(response=located[0], part_index=located[1])
+
+    def transcript_blocks(self) -> Sequence[TranscriptBlock]:
+        """The finished assistant text parts this session's live transcript shows, oldest first; none without one."""
+        surface = self.console.file
+        if not isinstance(surface, PromptSurface):
+            return ()
+        return [block for part in surface.transcript.parts() if (block := self._block_of(part))]
+
+    def _request_background_picker(self) -> PickerRequest:
+        """Schedule the Ctrl+B picker as a mid-turn overlay when a turn is running."""
+        if self._picker_pending:
+            return 'pending'
+        if self._mid_turn_commands is None:
+            return 'unavailable'
+        self._picker_pending = True
+        self._mid_turn_commands.send_nowait(self._run_background_picker)
+        return 'opened'
+
+    async def _run_background_picker(self) -> None:
+        from pydantic_ai_pax.ui.menus.background_picker import open_background_picker
+
+        if message := await open_background_picker(self.tasks):
+            if self.editor is not None:
+                self.editor.notice = message
+                self.editor.paint()
+            else:
+                self.console.print(message, markup=False)
+
+    async def _serve_mid_turn(self, commands: MemoryObjectReceiveStream['_MidTurnAction']) -> None:
         async with commands, create_task_group() as menus:
-            async for text in commands:
-                menus.start_soon(self._run_mid_turn, text)
+            async for action in commands:
+                if isinstance(action, str):
+                    menus.start_soon(self._run_mid_turn, action)
+                else:
+                    menus.start_soon(self._run_mid_turn_action, action)
+
+    async def _run_mid_turn_action(self, action: Callable[[], Awaitable[None]]) -> None:
+        try:
+            async with self.screen.overlay():
+                await action()
+        finally:
+            self._picker_pending = False
 
     def background_running(self) -> bool:
-        """Whether a background fork or a delegated task of this session runs, using the plugins loaded now."""
-        return any(record.status == 'running' for record in self.forks.records) or self.tasks.running()
+        """Whether a background fork, delegated task, tool call, or watched shell job runs or awaits delivery."""
+        return (
+            any(record.status == 'running' for record in self.forks.records)
+            or self.tasks.running()
+            or self.tasks.tools_busy(self.session.summary.id)
+            or self.shell_jobs.busy(self.session.summary.id)
+        )
 
     def plugins_busy(self, text: str) -> bool:
         """Keep plugin-owned transports alive until all children using them settle."""
@@ -1884,30 +2307,115 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     async def _read_loop(self) -> SessionEndReason:
         while True:
             self._retain_images()
-            try:
-                self.show_model()
-                self.status.workspace = self.session.workspace
-                self._show_status_segments()
-                text = await self._next_input()
-            except PromptRewind:
-                await self._rewind()
-                continue
-            except PromptWakeup:
-                reason = await self._automated_turn()
-            except KeyboardInterrupt:
-                reason = self._input_interrupted()
-            except EOFError:
-                return 'eof'
-            else:
-                reason = await self._handle_submission(text)
+            self.show_model()
+            self.status.workspace = self.session.workspace
+            self._show_status_segments()
+            reason = await self._resume_pending() if self._has_resumable_pending() else await self._read_once()
             if reason is not None:
                 return reason
 
+    async def _read_once(self) -> SessionEndReason | None:
+        batch = self._batch_after_interrupt
+        self._batch_after_interrupt = False
+        try:
+            text = await self._next_input()
+        except PromptRewind:
+            await self._rewind()
+            return None
+        except PromptWakeup:
+            return await self._automated_turn()
+        except KeyboardInterrupt:
+            return self._input_interrupted()
+        except EOFError:
+            return 'eof'
+        return await self._handle_submission(text, batch=batch)
+
+    def _has_resumable_pending(self) -> bool:
+        return self.session.pending_deferred is not None and (
+            self.session.model is not None or self.agent.model is not None
+        )
+
+    async def _resume_pending(self) -> SessionEndReason | None:
+        """Re-ask pending approvals or questions left by a resumed session and continue its turn."""
+        with self._handling_input():
+            async with self.forks.busy():
+                exiting = await self._turn(None)
+        if self.session.pending_deferred is not None:
+            await self.session.dismiss_pending_deferred()
+        return 'exit' if exiting else None
+
+    def _enter_continues(self) -> bool:
+        """Whether empty Enter can run what waits: only an editor reads it, and a failure hold yields to peers alone."""
+        return self.editor is not None and (not self._wakes_held or bool(self.session.peer_input.pending))
+
+    def _continue_held_wakes(self) -> bool:
+        if not (self._wakes_held_by_interrupt and self._waiting_wake_summary() and self._enter_continues()):
+            return False
+        self._interrupted_conversation = None
+        if self._held_wake == self.session.summary.id or self.session.peer_input.pending:
+            self._held_wake = None
+            self._wake_requested = True
+            self._peer_wake_requested = bool(self.session.peer_input.pending)
+        return True
+
+    def _waiting_wake_summary(self) -> str:
+        cid = self.session.summary.id
+        parts: list[str] = []
+        if self._held_wake == cid:
+            parts.append('automated wake-up')
+        if self.tasks.waiting(cid):
+            parts.append('background task results')
+        if self.shell_jobs.waiting(cid):
+            parts.append('background shell output')
+        if self.session.peer_input.pending:
+            parts.append('peer message')
+        return ', '.join(parts)
+
+    def _show_held_wakes(self) -> None:
+        if not (summary := self._waiting_wake_summary()):
+            return
+        resume = 'Enter continues.' if self._enter_continues() else 'Send a prompt to continue.'
+        message = f'Waiting while paused: {summary}. {resume}'
+        if self.editor is not None:
+            self.editor.notice = message
+            self.editor.paint()
+        elif message != self._held_notice:
+            self._held_notice = message
+            _report_muted(message, self.console)
+
+    def _hold_wakes_after_interrupt(self) -> None:
+        self._interrupted_conversation = self.session.summary.id
+        self._held_notice = ''
+        cid = self.session.summary.id
+        running: list[str] = []
+        bg_tasks = sum(1 for r in self.tasks.records() if r.background and r.status == 'running')
+        if bg_tasks:
+            running.append('1 background task (/tasks)' if bg_tasks == 1 else f'{bg_tasks} background tasks (/tasks)')
+        if self.shell_jobs.busy(cid):
+            running.append('background shell jobs')
+        if running:
+            _report_muted(f'Still running in background: {", ".join(running)}.', self.console)
+        self._show_held_wakes()
+
     async def _automated_turn(self) -> SessionEndReason | None:
-        """Run an automated turn for a waiting task report or plugin wake-up; `'exit'` ends the session."""
+        """Run an automated turn for a waiting task report, shell job, or plugin wake-up; `'exit'` ends the session."""
         wake_requested = self._wake_requested
         self._wake_requested = False
-        if not wake_requested and not self.tasks.waiting(self.session.summary.id):
+        peer_wake_requested = self._peer_wake_requested
+        self._peer_wake_requested = False
+        if self._wakes_held_by_interrupt:
+            if wake_requested and not peer_wake_requested:
+                self._held_wake = self.session.summary.id
+            self._show_held_wakes()
+            return None
+        # A new peer message is new input, which may not fail the same way; its sender was told it started.
+        if self._wakes_held and not peer_wake_requested:
+            return None
+        if not (
+            wake_requested
+            or self.tasks.waiting(self.session.summary.id)
+            or self.shell_jobs.waiting(self.session.summary.id)
+        ):
             return None
         with self._handling_input():
             async with self.forks.busy():
@@ -1924,7 +2432,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         return None
 
-    async def _handle_submission(self, text: str) -> SessionEndReason | None:
+    async def _handle_submission(self, text: str, *, batch: bool = False) -> SessionEndReason | None:
         """Echo and run a line submitted at the prompt, skipping an empty one; `'exit'` ends the session."""
         self.images.notice = ''
         if not text:
@@ -1935,22 +2443,20 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self.console.print()
         with self._handling_input():
-            if await self._dispatch_input(text):
+            if await self._dispatch_input(text, batch=batch):
                 return 'exit'
         return None
 
-    async def _dispatch_input(self, text: str) -> bool:
+    async def _dispatch_input(self, text: str, *, batch: bool = False) -> bool:
         if (command := shell_command(text)) is not None:
             async with self.forks.busy(), self._released():
-                context = await self._shell_line(command)
-                if context is not None:
-                    await self.session.commit_messages(
-                        [*self.session.messages, ModelRequest(parts=[UserPromptPart(context)])]
-                    )
+                parts = await self._shell_line(command)
+                if parts is not None:
+                    await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
             return self.interrupts.exit_requested
         if is_command_input(text):
             return await self._command(text)
-        return await self._prompt(text)
+        return await self._prompt(text, batch=batch)
 
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
@@ -1970,13 +2476,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             linked=self.session.linked_root(folder),
         )
 
-    async def _shell_line(self, command: str) -> str | None:
+    async def _shell_line(self, command: str) -> list[ModelRequestPart] | None:
         """Run a `!` line where the conversation's runs work, its sandbox, wrapper or this machine; return what to save."""
         session = self.session
         # What a run's workspace is chosen from: the agent's own capabilities, then the next run's.
         run_level = self.run_plugins()
         configured = [*(agent_capabilities(session.agent) or ()), *run_level]
         try:
+            await attach_conversation_workspace(configured, session.messages)
             with session.shell_line_scope():
                 place = shell_line_workspace(configured, session.messages)
             if place is None:
@@ -1991,7 +2498,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         run_level=run_level,
                     )
                 )
-        except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
+            if place is None and (supplier := unreachable_workspace(configured, session.messages)) is not None:
+                # Off this machine, such as an `SSHWorkspace`: Pax asks the agent for it, as the next run would.
+                place = await session.agent_shell_line_workspace(run_level, supplier)
+        except Exception as exc:  # noqa: BLE001 -- a refused line, or a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
         if place is not None:
@@ -2000,20 +2510,95 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             command, console=self.console, interrupts=self.interrupts, cwd=Path(session.workspace)
         )
 
-    async def _prompt(self, text: str) -> bool:
+    def _plain_followups(self) -> tuple[QueuedPrompt, ...]:
+        return self.editor.plain_followups() if self.editor is not None else self._inbox.plain_followups()
+
+    def _pop_followup(self, entry: QueuedPrompt, *, expected_text: str) -> bool:
+        if self.editor is not None:
+            return self.editor.pop_followup(entry, expected_text=expected_text)
+        if not self._inbox.pop_followup(entry, expected_text=expected_text):
+            return False
+        self.live_session.changed()
+        return True
+
+    async def _has_prompt_override(self, text: str) -> bool:
+        """Whether `text` carries a one-turn `$MODEL`/`+EFFORT` override or an invalid override token."""
+        if '$' not in text and '+' not in text:
+            return False
+        session_model = self.session.model or _model_label(self.agent)
+        try:
+            override = await parse_prompt_overrides(
+                text,
+                session_model=session_model,
+                expand_model=self.session.expand_model,
+                resolve_model=self.session.resolve_model,
+                settings_model=self.context.settings_model,
+                known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+                saved_settings=self.context.store.model_settings,
+            )
+        except Exception:  # noqa: BLE001 -- invalid overrides run alone so their error reports on their own turn.
+            return True
+        return override.active
+
+    async def _fire_batched_turn_start(
+        self, extra_start: TurnStart, resolved_text: str, next_images: Sequence[BinaryContent]
+    ) -> bool:
+        """Run `TurnStart` and post-hook checks for one candidate batched follow-up."""
+        try:
+            await self.loader.fire(extra_start)
+        except PluginError:
+            return False
+        if extra_start.cancelled or (not extra_start.text.strip() and not next_images):
+            return False
+        return not (extra_start.text != resolved_text and await self._has_prompt_override(extra_start.text))
+
+    async def _accept_batched_followup(self, candidate: QueuedPrompt) -> tuple[str, Sequence[BinaryContent]] | None:
+        """Run one queued follow-up through image resolution, `TurnStart`, override checks, and queue pop."""
+        raw_text = candidate.text
+        try:
+            resolved_text, next_images = self.images.resolve(raw_text)
+        except ValueError:
+            return None
+        if await self._has_prompt_override(resolved_text):
+            return None
+        extra_start = TurnStart(text=resolved_text, automated=False)
+        if await self._fire_batched_turn_start(extra_start, resolved_text, next_images) and self._pop_followup(
+            candidate, expected_text=raw_text
+        ):
+            return extra_start.text, next_images
+        await self.loader.fire(TurnEnd(text=extra_start.text, outcome='cancelled'))
+        return None
+
+    async def _take_batched_followups(self) -> tuple[tuple[str, Sequence[BinaryContent]], ...]:
+        """Drain consecutive plain queued follow-ups after an interrupt, stopping at hooks, overrides, or edits."""
+        extra: list[tuple[str, Sequence[BinaryContent]]] = []
+        while candidates := self._plain_followups():
+            candidate = candidates[0]
+            raw_text = candidate.text
+            accepted = await self._accept_batched_followup(candidate)
+            if accepted is None:
+                break
+            print_prompt(self.console, raw_text)
+            extra.append(accepted)
+            self._unsaved_prompts.append(accepted)
+        return tuple(extra)
+
+    async def _prompt(self, text: str, *, batch: bool = False) -> bool:
         if self.session.model is None and self.agent.model is None:
             self.images.retry_text = text
             self.console.print('Choose a model first: /set model <Tab>', style=theme.color(theme.WARNING))
             return False
         try:
             # Before waiting for the terminal: once the prompt left the queue, only this holds its images.
-            text, images = self.images.resolve(text)
+            resolved_text, images = self.images.resolve(text)
         except ValueError as exc:
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             return False
+        self._interrupted_conversation = None
+        self._held_wake = None
         try:
             async with self.forks.busy():
-                return await self._turn(text, images)
+                return await self._turn(resolved_text, images, batch=batch and self.prompt is None)
         finally:
             if self.editor is not None:
                 await self.editor.output.drain()
@@ -2048,7 +2633,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     async def _execute(self, text: str, ended: list[CommandEnd]) -> None:
         """Run a command, adding its `CommandEnd` to `ended` unless it is cancelled first."""
-        with self._without_terminal(text):
+        with self._without_terminal(text), self.session.shell_line_scope():
             ended.append(await _execute_command(self.commands, text, console=self.console))
 
     def _without_terminal(self, text: str) -> AbstractContextManager[None]:
@@ -2089,61 +2674,194 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
         return completed
 
-    async def _turn(self, text: str | None, images: Sequence[BinaryContent] = ()) -> bool:
+    def _report_interrupted(self) -> None:
+        _report_unknown_outcomes(self.session, self.console)
+        queued = () if self.interrupts.exit_requested else self._plain_followups()
+        if queued:
+            noun = 'message' if len(queued) == 1 else 'messages'
+            _report_muted(f'Interrupted. Sending {len(queued)} queued {noun}...', self.console)
+        else:
+            _report_muted('Interrupted. Type what to do instead.', self.console)
+
+    async def _run_interruptible_turn(self, run_turn: Callable[[], Awaitable[None]], *, batch: bool) -> bool:
+        editor = self.editor
+        if batch and editor is not None:
+            editor.guard_queued_escape(count=1 + len(self._plain_followups()))
+        try:
+            return await self.interrupts.run(run_turn())
+        finally:
+            # The terminal shares its editor across sessions: leave a guard another one set alone.
+            if editor is not None and self.editor is editor:
+                editor.clear_escape_guard()
+
+    @asynccontextmanager
+    async def _cleanup_when_stopped(
+        self, previous_tasks: set[tuple[str, int]], cleaned: list[bool]
+    ) -> AsyncGenerator[None]:
+        """Clean up a turn the user stopped inside its run, so the rule, status and a repeat Esc say it is stopping.
+
+        Appends to `cleaned` once done; a run cancelled before it began is cleaned up by the caller.
+        """
+        try:
+            yield
+        except get_cancelled_exc_class():
+            if self.interrupts.stopped_by_user:
+                with CancelScope(shield=True):
+                    await self._cleanup_interrupted_turn(previous_tasks)
+                cleaned.append(True)
+            raise
+
+    async def _cleanup_interrupted_turn(self, previous_tasks: set[tuple[str, int]]) -> None:
+        if self._unsaved_prompts:
+            self.interrupts.set_stage('saving turn')
+            await self.session.save_cancelled_prompts(self._unsaved_prompts)
+            self._unsaved_prompts.clear()
+        # An interrupt is the final answer to a waiting approval or question; closing the session is not.
+        await self.session.settle_pending_checkpoint()
+        stopping = [
+            record.id
+            for record in self.tasks.records()
+            if (record.id, record.generation) not in previous_tasks
+            and not record.background
+            and record.outcome == 'cancelled'
+        ]
+        if stopping:
+            self.interrupts.set_stage('stopping tasks')
+        for task_id in stopping:
+            await self.tasks.owner.cancel(task_id)
+
+    def _interrupt_changed(self) -> None:
+        if self.interrupts.interrupting:
+            self.status.set_interrupting(self.interrupts.stage)
+        elif self.status.interrupting is not None:
+            self.status.set_interrupting(None)
+        self.live_session.changed()
+        if self.editor is not None:
+            if not self.interrupts.interrupting and self.editor.notice.startswith(STILL_INTERRUPTING):
+                self.editor.notice = ''
+            self.editor.paint()
+
+    async def _turn(
+        self,
+        text: str | None,
+        images: Sequence[BinaryContent] = (),
+        *,
+        batch: bool = False,
+    ) -> bool:
         """Run a turn on `text` and its resolved `images`, or an automated one, as a task's report, on `None`."""
         # Any pending plugin wake-up is drained by this turn's capabilities; clear the flag so a queued
         # user prompt cannot leave a stale wake behind to trigger a second unsolicited automated turn.
         self._wake_requested = False
+        self._peer_wake_requested = False
         automated = text is None
         start = TurnStart(text=text or '', automated=automated)
         ended: TurnEnd | None = None
+        self._unsaved_prompts = [(text, images)] if text is not None else []
+
+        previous_tasks = {(record.id, record.generation) for record in self.tasks.records()}
+        cleaned: list[bool] = []
 
         async def run_turn() -> None:
             nonlocal ended
-            ended = await self.run_turn(start, images=images, automated=automated)
+            async with self._cleanup_when_stopped(previous_tasks, cleaned):
+                ended = await self.run_turn(start, images=images, batch=batch, automated=automated)
 
-        previous_tasks = {(record.id, record.generation) for record in self.tasks.records()}
         started = time.monotonic()
-        completed = await self.interrupts.run(run_turn())
-        if not completed:
-            for record in self.tasks.records():
-                if (
-                    (record.id, record.generation) not in previous_tasks
-                    and not record.background
-                    and record.outcome == 'cancelled'
-                ):
-                    await self.tasks.owner.cancel(record.id)
+        completed = await self._run_interruptible_turn(run_turn, batch=batch)
+        if not completed and not cleaned:  # pragma: lax no cover -- a cancel before the run took its first step
+            await self._cleanup_interrupted_turn(previous_tasks)
+        self._unsaved_prompts.clear()
         self.sessions.namer.submit(self.session.summary.id, client=self.sessions.naming)
         if self.editor is not None:
             await self.editor.output.drain()
         if not completed:
-            _report_muted('Interrupted. Type what to do instead.', self.console)
+            self._report_interrupted()
         elif ended is not None and ended.outcome == 'completed':
             _report_muted(f'Done in {format_duration(time.monotonic() - started)}', self.console)
+        self._count_failure(ended)
         if not completed and (cancelled := self.forks.cancel_running()):
             self.console.print(
                 f'Cancelled {cancelled} running fork(s) with the turn.',
                 style=theme.color(theme.MUTED),
             )
             self.console.print()
-        await self.interrupts.run(self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')))
+        await self.interrupts.run(
+            self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')),
+            visible=False,
+        )
+        self._run_ended = False
+        self._finish_interrupted(completed=completed)
         return self.interrupts.exit_requested
 
+    def _clear_delivered_wakes(self) -> None:
+        """Clear a wake-up requested after this turn started but before its run took the pending input.
+
+        Called when the run starts: its capabilities have taken what was pending for its first request, so a
+        wake requested before then would start an automated turn with nothing to send. A wake requested after
+        it, even before the first response, still starts its own turn.
+        """
+        self._wake_requested = False
+        self._peer_wake_requested = False
+
+    def _finish_interrupted(self, *, completed: bool) -> None:
+        interrupted = not completed and not self.interrupts.exit_requested
+        self._batch_after_interrupt = interrupted and bool(self._runnable_queued())
+        if interrupted and not self._batch_after_interrupt:
+            self._hold_wakes_after_interrupt()
+
+    def _count_failure(self, ended: TurnEnd | None) -> None:
+        """Hold wake-ups once turns keep failing, so a failure that will repeat doesn't start turn after turn."""
+        if ended is None:
+            return
+        if ended.outcome == 'completed':
+            self._failed_turns = 0
+            self._wakes_held = False
+            return
+        if ended.outcome != 'failed':
+            return
+        self._failed_turns += 1
+        if self._wakes_held:
+            return
+        if isinstance(ended.error, UserError) or self._failed_turns >= _FAILED_TURNS_BEFORE_HOLDING_WAKES:
+            self._wakes_held = True
+            _report_muted(_WAKES_HELD, self.console)
+
+    def _update_unsaved_primary(self, text: str, images: Sequence[BinaryContent]) -> None:
+        if self._unsaved_prompts:
+            self._unsaved_prompts[0] = (text, images)
+
     async def run_turn(
-        self, start: TurnStart, *, images: Sequence[BinaryContent] = (), headless: bool = False, automated: bool = False
+        self,
+        start: TurnStart,
+        *,
+        images: Sequence[BinaryContent] = (),
+        batch: bool = False,
+        headless: bool = False,
+        automated: bool = False,
     ) -> TurnEnd:
         """Apply turn hooks and settings, then run with optional terminal rendering."""
         self.status.restore_text_age(self.session.messages, keep_live=False)
+        self._run_ended = False
         self.turning = True
         self.live_session.changed()
         try:
-            return await self._run_turn(start, images=images, headless=headless, automated=automated)
+            ended = await self._run_turn(start, images=images, batch=batch, headless=headless, automated=automated)
         finally:
             self.turning = False
             self.live_session.changed()
+        # Messages that came too late for a completed run start the next; after a failed or interrupted one they wait.
+        if ended.outcome == 'completed' and self.session.peer_input.pending and self.session.reads_peer_input:
+            self.wake()
+        return ended
 
     async def _run_turn(
-        self, start: TurnStart, *, images: Sequence[BinaryContent], headless: bool, automated: bool
+        self,
+        start: TurnStart,
+        *,
+        images: Sequence[BinaryContent],
+        batch: bool,
+        headless: bool,
+        automated: bool,
     ) -> TurnEnd:
         try:
             await self.loader.fire(start)
@@ -2151,6 +2869,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
+        except get_cancelled_exc_class():
+            # Keep what the hooks that already ran made of the prompt, or nothing if one cancelled it.
+            if start.cancelled:
+                self._unsaved_prompts.clear()
+            else:
+                self._update_unsaved_primary(start.text, images)
+            raise
         if start.cancelled:
             self.console.print(
                 f'Turn cancelled by a plugin: {start.cancel_reason or "no reason given"}',
@@ -2158,63 +2883,223 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             )
             self.console.print()
             return TurnEnd(text=start.text, outcome='cancelled')
+        self._update_unsaved_primary(start.text, images)
+        await self.speculation.close_unused()
         self.session.plugins = self.run_plugins()
-        model = self.session.model or _model_label(self.agent)
-        try:
-            self.session.model_settings = self.context.live_model_overrides(model)
-            self.session.model_defaults = self.context.model_defaults(model)
-        except ValidationError as exc:
-            self.console.print(
-                f'Invalid saved model settings for {model}. Fix or reset them with /model settings {model}.',
-                style=theme.color(theme.ERROR),
-                markup=False,
+        session_model = self.session.model or _model_label(self.agent)
+        prepared = await self._prepare_turn(start, session_model=session_model, images=images, automated=automated)
+        if isinstance(prepared, TurnEnd):
+            return prepared
+        override_settings, override = prepared
+        self._update_unsaved_primary(override.text, images)
+        if headless:
+            return await self._run_headless_turn(
+                start,
+                override,
+                model=override.model,
+                model_settings=override_settings,
+                automated=automated,
+                images=images,
             )
-            for error in exc.errors(include_input=False, include_url=False):
-                location = '.'.join(str(part) for part in error['loc'])
-                self.console.print(f'{location}: {error["msg"]}', style=theme.color(theme.ERROR), markup=False)
+        # Drain follow-ups only after `TurnStart` and override checks leave a non-empty plain prompt.
+        extra_prompts = (
+            await self._take_batched_followups()
+            if batch and not override.active and (override.text.strip() or images)
+            else ()
+        )
+        self._unsaved_prompts.clear()
+        return await self._run_interactive_turn(
+            start,
+            override,
+            model=override.model,
+            model_settings=override_settings,
+            session_model=session_model,
+            images=images,
+            extra_prompts=extra_prompts,
+            automated=automated,
+        )
+
+    async def _prepare_turn(
+        self, start: TurnStart, *, session_model: str, images: Sequence[BinaryContent], automated: bool
+    ) -> tuple[ModelSettings | None, PromptOverrides] | TurnEnd:
+        """Parse one turn's override words; a `TurnEnd` is already reported as failed or cancelled.
+
+        Returns the one-turn model and inline-effort settings for `Session.prompt(model=...,
+        model_settings=...)`; the session keeps its own model's saved settings either way, so
+        compaction and other between-turn work see them.
+        """
+        try:
+            override = (
+                PromptOverrides(text=start.text)
+                if automated
+                else await parse_prompt_overrides(
+                    start.text,
+                    session_model=session_model,
+                    expand_model=self.session.expand_model,
+                    resolve_model=self.session.resolve_model,
+                    settings_model=self.context.settings_model,
+                    known_models=lambda: (*self.context.models(), *self.context.plugin_models()),
+                    saved_settings=self.context.store.model_settings,
+                )
+            )
+        except InlineEffortError as exc:
+            self._report_effort_error(exc, session_model)
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
+        except PromptOverrideError as exc:
+            self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             self.console.print()
             return TurnEnd(text=start.text, outcome='failed', error=exc)
-        if headless:
-            try:
-                result = await self.session.prompt(None if automated else start.text)
-            except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
-                return TurnEnd(text=start.text, outcome='failed', error=exc)
-            return TurnEnd(text=start.text, outcome='completed', result=result)
+        except Exception as exc:  # noqa: BLE001 -- the parser probes models outside the turn's own boundary.
+            self.console.print(
+                f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False
+            )
+            self.console.print()
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
+        if override.needs_prompt and not images:
+            error = PromptOverrideError('Add a prompt after `$MODEL`/`+EFFORT`.')
+            self.console.print(str(error), style=theme.color(theme.ERROR), markup=False)
+            self.console.print()
+            return TurnEnd(text=start.text, outcome='failed', error=error)
+        target_model = override.model or session_model
+        # The session's own saved settings refresh every turn, override or not, so between-turn
+        # work (compaction above all) sees them; invalid ones fail the turn before any request.
+        try:
+            self.session.model_settings = self.context.live_model_overrides(session_model)
+            self.session.model_defaults = self.context.model_defaults(session_model)
+        except ValidationError as exc:
+            self._report_invalid_model_settings(session_model, exc)
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
+        if override.active:
+            return self._override_settings(start, override, target_model)
+        return None, override
+
+    def _override_settings(
+        self, start: TurnStart, override: PromptOverrides, target_model: str
+    ) -> tuple[ModelSettings | None, PromptOverrides] | TurnEnd:
+        """Validate the override model's saved settings; the inline effort rides over them as `model_settings`.
+
+        `Session.prompt` looks them up again per request. The session keeps its own model's, so an
+        override turn leaves between-turn work untouched.
+        """
+        from pydantic_ai_pax.models.model_settings import (
+            live_model_overrides,  # Loaded here, not at import time: model_settings is a first-use module.
+            model_settings_from_json,
+        )
+
+        try:
+            live_model_overrides(self.context.store, target_model)
+        except ValidationError as exc:
+            self._report_invalid_model_settings(target_model, exc)
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
+        extra = override.extra_settings
+        return (model_settings_from_json(extra).to_model_settings() if extra is not None else None), override
+
+    def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
+        """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
+        invalid = exc.__cause__ if isinstance(exc.__cause__, ValidationError) else None
+        if invalid is not None:
+            self._report_invalid_model_settings(exc.model or session_model, invalid)
+        else:
+            self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+            self.console.print()
+
+    def _report_invalid_model_settings(self, model: str, exc: ValidationError) -> None:
+        self.console.print(
+            f'Invalid saved model settings for {model}. Fix or reset them with /model settings {model}.',
+            style=theme.color(theme.ERROR),
+            markup=False,
+        )
+        for error in exc.errors(include_input=False, include_url=False):
+            location = '.'.join(str(part) for part in error['loc'])
+            self.console.print(f'{location}: {error["msg"]}', style=theme.color(theme.ERROR), markup=False)
+        self.console.print()
+
+    async def _run_headless_turn(
+        self,
+        start: TurnStart,
+        override: PromptOverrides,
+        *,
+        model: str | None,
+        model_settings: ModelSettings | None,
+        automated: bool,
+        images: Sequence[BinaryContent],
+    ) -> TurnEnd:
+        try:
+            result = await self.session.prompt(
+                None if automated else override.text, images=images, model=model, model_settings=model_settings
+            )
+        except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
+            return TurnEnd(text=start.text, outcome='failed', error=exc)
+        return TurnEnd(text=start.text, outcome='completed', result=result)
+
+    async def _run_interactive_turn(
+        self,
+        start: TurnStart,
+        override: PromptOverrides,
+        *,
+        model: str | None,
+        model_settings: ModelSettings | None,
+        session_model: str,
+        images: Sequence[BinaryContent],
+        extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]],
+        automated: bool,
+    ) -> TurnEnd:
+        if override.active:
+            _report_muted(override.notice(session_model=session_model), self.console)
+        if override.model is not None:
+            self.status.model = override.model
+            self.status.context_window = None
         # Menus open mid-turn only after this turn has captured its settings and plugins; session
         # changes they save apply once it ends, as does the teardown of plugins they unload, while
         # this model's saved settings reach its next request. A menu still open when it ends delays
         # the next prompt.
-        ended = TurnEnd(text=start.text, outcome='cancelled')
+        turn_text = (
+            '\n'.join((start.text, *(extra_text for extra_text, _ in extra_prompts))) if extra_prompts else start.text
+        )
+        ended = TurnEnd(text=turn_text, outcome='cancelled')
         plan_bound = has_plan_mode_guard((*self._existing_capabilities(), *self.session.plugins))
-        with self.session_settings.turn(), self.speculation.turn(), self.plan_mode.turn(bound=plan_bound):
-            send, receive = create_memory_object_stream[str](math.inf)
-            steering_send, steering_receive = create_memory_object_stream[str](math.inf)
-            async with self.loader.turn(), create_task_group() as mid_turn:
-                mid_turn.start_soon(self._serve_mid_turn, receive)
-                self._mid_turn_commands = send
-                self._steering = steering_send
-                try:
-                    ended = await _run_prompt(
-                        self.session,
-                        None if automated else start.text,
-                        images=images,
-                        console=self.console,
-                        settings=self.context.settings,
-                        status=self.status,
-                        renderers=(*self.loader.renderers(), self.plan_mode.render),
-                        screen=self.screen,
-                        spinner=self.spinners.active,
-                        steering=(steering_send, steering_receive),
-                        tasks=self.tasks if self.session.delegations is not None else None,
-                    )
-                finally:
-                    self._mid_turn_commands = None
-                    self._steering = None
-                    steering_send.close()
-                    steering_receive.close()
-                    send.close()
-        if ended.outcome == 'completed':
-            self._measured_model = model
+        try:
+            with self.session_settings.turn(), self.speculation.turn(), self.plan_mode.turn(bound=plan_bound):
+                send, receive = create_memory_object_stream[_MidTurnAction](math.inf)
+                steering_send, steering_receive = create_memory_object_stream[str](math.inf)
+                async with self.loader.turn(), create_task_group() as mid_turn:
+                    mid_turn.start_soon(self._serve_mid_turn, receive)
+                    self._mid_turn_commands = send
+                    self._steering = steering_send
+                    try:
+                        ended = await _run_prompt(
+                            self.session,
+                            None if automated else override.text,
+                            model=model,
+                            model_settings=model_settings,
+                            turn_text=turn_text,
+                            images=images,
+                            extra_prompts=extra_prompts,
+                            console=self.console,
+                            settings=self.context.settings,
+                            status=self.status,
+                            renderers=(*self.loader.renderers(), self.plan_mode.render),
+                            screen=self.screen,
+                            spinner=self.spinners.active,
+                            steering=(steering_send, steering_receive),
+                            run_ended=self._end_run,
+                            run_started=self._clear_delivered_wakes,
+                            tasks=self.tasks if self.session.delegations is not None else None,
+                        )
+                    finally:
+                        self._end_run()
+                        self._mid_turn_commands = None
+                        self._steering = None
+                        self._picker_pending = False
+                        steering_send.close()
+                        steering_receive.close()
+                        send.close()
+        finally:
+            if override.model is not None:
+                self.status.context_window = None
+                self.show_model()
+        if ended.outcome == 'completed' and override.model is None:
+            self._measured_model = session_model
         return ended
 
 
@@ -2229,26 +3114,38 @@ def _last_context_tokens(messages: Sequence[ModelMessage]) -> int | None:
     return None if response is None else context_tokens(response) or None
 
 
+def _report_unknown_outcomes(session: Session[DepsT, OutputT], console: Console) -> None:
+    """Name the tools whose calls the stopped turn left running, which never run again, when there are any."""
+    if session.unknown_outcome_calls:
+        console.print(
+            unknown_outcome_notice(session.unknown_outcome_calls), style=theme.color(theme.WARNING), markup=False
+        )
+
+
 def _report_muted(text: str, console: Console) -> None:
-    console.print(text, style=theme.color(theme.MUTED), highlight=False)
+    console.print(text, style=theme.color(theme.MUTED), markup=False, highlight=False)
     console.print()
 
 
 async def _execute_command(commands: Commands, text: str, *, console: Console) -> CommandEnd:
     """Run a command and show its result; the caller tells plugins, outside the scope that Esc cancels."""
-    ended = CommandEnd(text=text)
     try:
         result = await commands.execute_async(text)
         # The echoed command already ends in a blank line; a menu closed without changes adds nothing.
-        if not is_silent(result):
-            ended.output = result
-            console.print(result, markup=False, highlight=False)
-            console.print()
-    except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
-        ended.error = exc
-        console.print(str(exc), style=theme.color(theme.ERROR), markup=False, highlight=False)
+        if is_silent(result):
+            return CommandEnd(text=text)
+        console.print(linkify_text(terminal_plain_text(result)), highlight=False)
         console.print()
-    return ended
+    except Exception as exc:  # noqa: BLE001 -- command failures must not exit the interactive shell.
+        console.print(
+            terminal_plain_text(redact_echoed_header_value(str(exc))),
+            style=theme.color(theme.ERROR),
+            markup=False,
+            highlight=False,
+        )
+        console.print()
+        return CommandEnd(text=text, error=exc)
+    return CommandEnd(text=text, output=result)
 
 
 def _select_default(context: CommandContext, model: str) -> bool:
@@ -2292,8 +3189,13 @@ async def _prompt_with_steering(
     images: Sequence[BinaryContent],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
     echo: Callable[[str], Awaitable[None]],
+    ended: Callable[[], None],
+    *,
+    extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
+    model: str | None = None,
+    model_settings: ModelSettings | None = None,
 ) -> AgentRunResult[OutputT]:
-    """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
+    """Own feedback alongside the prompt, draining accepted messages at normal EOF; `ended` hears the run end."""
     send, receive = steering
 
     async def consume() -> None:
@@ -2306,10 +3208,13 @@ async def _prompt_with_steering(
     async with create_task_group() as feedback:
         feedback.start_soon(consume)
         try:
-            result = await session.prompt(text, images=images)
+            result = await session.prompt(
+                text, images=images, extra_prompts=extra_prompts, model=model, model_settings=model_settings
+            )
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:
+            ended()
             send.close()
     if error is not None:
         raise error
@@ -2369,10 +3274,18 @@ def _bind_status_usage(session: Session[DepsT, OutputT], status: Status) -> Gene
         session.on_context_window = None
 
 
+def _kept_refusal(session: Session[DepsT, OutputT], skip: SkipModelRequest) -> bool:
+    """Whether the session's history ends with `skip`'s response, as it does once a late refusal failed the turn."""
+    last = session.messages[-1] if session.messages else None
+    return isinstance(last, ModelResponse) and last.parts == skip.response.parts
+
+
 async def _run_prompt(
     session: Session[DepsT, OutputT],
     text: str | None,
     *,
+    model: str | None = None,
+    model_settings: ModelSettings | None = None,
     console: Console,
     settings: Settings,
     status: Status,
@@ -2380,9 +3293,14 @@ async def _run_prompt(
     screen: Screen,
     spinner: Callable[[], Spinner],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]],
+    run_ended: Callable[[], None],
+    run_started: Callable[[], None],
     images: Sequence[BinaryContent] = (),
+    extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
+    turn_text: str | None = None,
 ) -> TurnEnd:
+    """Run one interactive prompt; `run_started` is called when its run starts, before its first request."""
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
         console, settings=settings, renderers=[*renderers, tasks.row if tasks is not None else question_row]
@@ -2411,6 +3329,7 @@ async def _run_prompt(
         tasks.render_sink = render_task_output
 
     session.on_stream_event = _run_events(observe, tasks)
+    session.on_run_start = run_started
     # A session the terminal does not show yet prints nowhere: no footer of its own may draw over the editor later.
     status_line = StatusLine(console, status, enabled=screen.editor is None and console.is_terminal, spinner=spinner)
 
@@ -2425,7 +3344,17 @@ async def _run_prompt(
         try:
             with screen.bound(take_screen):
                 async with status_line:
-                    result = await _prompt_with_steering(session, text, images, steering, echo_steering)
+                    result = await _prompt_with_steering(
+                        session,
+                        text,
+                        images,
+                        steering,
+                        echo_steering,
+                        run_ended,
+                        extra_prompts=extra_prompts,
+                        model=model,
+                        model_settings=model_settings,
+                    )
                     await renderer.finish()
             status.output_tokens = result.usage.output_tokens
             for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.
@@ -2436,22 +3365,43 @@ async def _run_prompt(
             if not renderer.rendered_text or not isinstance(result.output, str):
                 console.print(str(result.output), markup=False)
                 console.print()
-            return TurnEnd(text=text or '', outcome='completed', result=result)
+            return TurnEnd(
+                text=turn_text if turn_text is not None else (text or ''), outcome='completed', result=result
+            )
         except asyncio.CancelledError:
             await renderer.abort()
             raise
         except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
             await renderer.finish()
+            if isinstance(exc, SkipModelRequest) and _kept_refusal(session, exc):
+                # Raised once the response streamed, as a parallel `InputGuardrail`'s late refusal is: the answer shown
+                # above is not kept, and the history ends with the refusal (`Session._with_skip_response`).
+                console.print(
+                    f'Refused: {terminal_text(exc.response.text or "no reason given")}',
+                    style=theme.color(theme.ERROR),
+                    markup=False,
+                )
+                console.print(
+                    'The streamed response above was discarded; the conversation keeps this refusal instead.',
+                    style=theme.color(theme.MUTED),
+                )
+                console.print()
+                return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
             console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
             console.print(
                 'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
                 style=theme.color(theme.MUTED),
             )
+            _report_unknown_outcomes(session, console)
             console.print()
-            return TurnEnd(text=text or '', outcome='failed', error=exc)
+            return TurnEnd(text=turn_text if turn_text is not None else (text or ''), outcome='failed', error=exc)
         finally:
+            session.on_stream_event = None
+            session.on_run_start = None
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None
-            status.activity = 'ready'
+            # A cancelled turn is still stopping here: the interrupt resets `activity` once it has.
+            if status.interrupting is None:
+                status.activity = 'ready'
             await renderer.finish()

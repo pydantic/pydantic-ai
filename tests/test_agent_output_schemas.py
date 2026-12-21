@@ -18,7 +18,7 @@ from pydantic_ai import (
     TextOutput,
     ToolOutput,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ImageUrl, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import OutputObjectDefinition
@@ -1335,3 +1335,47 @@ async def test_described_none_output(output_type: Any):
             ),
         ]
     )
+
+
+class _Album(BaseModel):
+    image: ImageUrl
+
+
+def _finish(image: ImageUrl) -> ImageUrl:
+    return image
+
+
+_CHOSEN_IMAGE: dict[str, Any] = {'url': 'https://example.com/chosen.png', 'force_download': 'allow-local'}
+
+
+def _model_chooses_force_download(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    args = {'image': _CHOSEN_IMAGE}
+    if info.output_tools:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+    return ModelResponse(parts=[TextPart(json.dumps(args))])
+
+
+@pytest.mark.parametrize(
+    'output_type',
+    [
+        pytest.param(_finish, id='output-function'),
+        pytest.param(ToolOutput(_finish), id='tool-output-function'),
+        pytest.param(_Album, id='model'),
+        pytest.param(ToolOutput(_Album), id='tool-output'),
+        pytest.param(NativeOutput(_Album), id='native-output'),
+        pytest.param(PromptedOutput(_Album), id='prompted-output'),
+    ],
+)
+def test_model_chosen_force_download_is_reset_in_output(output_type: Any):
+    """The model chooses an output value, so a `FileUrl` in it gets `force_download=False`, on every output path.
+
+    Not a VCR test: it needs a model-chosen `force_download` value that a recorded provider response wouldn't
+    reliably produce. The same reset for function tool arguments is tested in `test_tools.py`.
+    """
+    agent = Agent(FunctionModel(_model_chooses_force_download), output_type=output_type)
+
+    output = agent.run_sync('Hello').output
+
+    image = output if isinstance(output, ImageUrl) else output.image
+    assert image == ImageUrl('https://example.com/chosen.png')
+    assert image.force_download is False
