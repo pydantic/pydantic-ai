@@ -1458,18 +1458,19 @@ def _contains_bytes(value: Any) -> bool:
         item = stack.pop()
         if isinstance(item, bytes | bytearray):
             return True
-        if id(item) in seen:
+        item_id = id(item)
+        if item_id in seen:
             continue
         if type(item) is dict:
-            seen.add(id(item))
+            seen.add(item_id)
             mapping = cast(Mapping[Any, Any], item)
             stack.extend(mapping.keys())
             stack.extend(mapping.values())
         elif type(item) in (list, tuple, set, frozenset):
-            seen.add(id(item))
+            seen.add(item_id)
             stack.extend(cast(Iterable[Any], item))
         elif hasattr(item, '__dict__'):
-            seen.add(id(item))
+            seen.add(item_id)
             stack.extend(item.__dict__.values())
     return False
 
