@@ -48,9 +48,9 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, HostEvent, Plugin, TurnEnd, TurnStart
+from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, HostEvent, Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime import forks as forks_module
-from pydantic_ai_pax.runtime.forks import USAGE, Forks, parse_fork_args
+from pydantic_ai_pax.runtime.forks import USAGE, ForkRecord, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -60,6 +60,7 @@ from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering.spinners import BUILTIN_SPINNERS, DEFAULT_SPINNER
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.menu_script import Script as MenuScript, pick
 from tests.pax.test_sessions import saved_session
 
@@ -657,6 +658,21 @@ async def test_cancelled_turn_takes_forks_down(tmp_path: Path, monkeypatch: pyte
 
 async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     model, output = Model(), io.StringIO()
+    # Events, not timed polling: on a slow runner the fork had not finished, or announced, within the polls (#19259).
+    finished, announced = asyncio.Event(), asyncio.Event()
+    finish, announce = Forks._finish, Forks._announce  # pyright: ignore[reportPrivateUsage]
+
+    def finishing(self: Forks[None, str], fork_id: int, status: ForkStatus, session: Session[None, str]) -> ForkRecord:
+        record = finish(self, fork_id, status, session)
+        finished.set()
+        return record
+
+    async def announcing(self: Forks[None, str], record: ForkRecord, output: str) -> None:
+        await announce(self, record, output)
+        announced.set()
+
+    monkeypatch.setattr(Forks, '_finish', finishing)
+    monkeypatch.setattr(Forks, '_announce', announcing)
 
     async def after_fork_started() -> str:
         await model.started.wait()
@@ -667,8 +683,10 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
     ) -> list[UserPromptPart]:
         # The fork finishes while the command owns the terminal; its output must wait.
         model.release.set()
-        for _ in range(20):
-            await asyncio.sleep(0.01)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await finished.wait()
+        # Every other task has gone as far as it can: the fork waits for the terminal.
+        await anyio.wait_all_tasks_blocked()
         assert 'FORK #1' not in output.getvalue()
         console.print(f'ran {command}')
         return [UserPromptPart(f'ran {command}')]
@@ -677,10 +695,8 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
 
     async def after_command() -> str:
         # Idle again: the held banner prints before the next prompt returns.
-        for _ in range(20):  # pragma: no branch
-            if 'FORK #1' in output.getvalue():
-                break
-            await asyncio.sleep(0.01)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await announced.wait()
         return '/exit'
 
     Script(['/fork block', after_fork_started, after_command]).install(monkeypatch)
