@@ -105,13 +105,11 @@ class AnthropicModelProfile(ModelProfile, total=False):
     anthropic_supports_fast_speed: bool
     """Whether the model supports fast inference speed (`anthropic_speed='fast'`). Default: `False`.
 
-    Currently Claude Opus 4.6, 4.7, 4.8, 5, 5.5, and 5.6, Fable 5.2, and Mythos 5.2 support fast mode. Claude Opus
-    5.6 rejects `speed: 'fast'` on the Claude API itself (verified live, with and without the
-    `fast-mode-2026-02-01` beta), where Anthropic documents fast mode for it on Claude Models on Google Cloud
-    first; `AnthropicModel._instance_profile_defaults` turns the flag off for the plain `AsyncAnthropic`
-    client only, not through the Gateway. The Bedrock, Vertex AI, and Foundry clients never send `speed` for
-    any model, Opus 5.5 included, whatever this flag says; the Gateway and OpenRouter surfaces keep the
-    flag's value as they have it for Opus 5.5. See the Anthropic docs for the latest list.
+    Currently Claude Opus 4.6, 4.7, 4.8, 5, and 5.5, Fable 5.2, and Mythos 5.2 support fast mode. Claude Opus
+    5.6 is excluded: the Claude API rejects `speed: 'fast'` on it (verified live), and Anthropic documents
+    fast mode for it on Claude Models on Google Cloud first, where the Google Cloud client enables it.
+    The Bedrock, Vertex AI, and Foundry clients never send `speed` for any model, Opus 5.5 included,
+    whatever this flag says. See the Anthropic docs for the latest list.
     """
 
     anthropic_supports_adaptive_thinking: bool
@@ -297,6 +295,16 @@ class AnthropicModelProfile(ModelProfile, total=False):
     [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before it's sent.
     """
 
+    anthropic_enforces_raised_strict_schema_limits: bool
+    """Whether the API enforces Claude 5.6's raised strict-schema limits instead of the standard ones. Default: `False`.
+
+    On Claude Opus 5.6 and Sonnet 5.6, the Claude API allows up to 256 strict tools and doesn't apply the
+    optional-parameter or union-parameter limits; recursive schemas are still rejected. `AnthropicProvider`
+    sets it for the 5.6 models on the Messages API transports it serves (the Claude API and the Bedrock
+    Messages API, which follows Anthropic-hosted rules); Bedrock Converse keeps the standard limits, its 5.6
+    limits being unverified.
+    """
+
     anthropic_supports_strict_tool_definition: bool
     """Whether a tool can be sent with `strict`, where `supports_json_schema_output` is on. Default: `True`.
 
@@ -447,6 +455,17 @@ def resolve_anthropic_thinking_display(
     return 'summarized' if thinking_summary else 'omitted'
 
 
+# Fast mode is documented for these models on Claude Models on Google Cloud but not on the Claude API,
+# where the API rejects `speed: 'fast'`; the Google Cloud client opts them back in.
+# https://platform.claude.com/docs/en/build-with-claude/fast-mode
+_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS = ('claude-opus-5-6',)
+
+
+def anthropic_google_cloud_supports_fast_speed(model_name: str) -> bool:
+    """Whether fast mode is documented for `model_name` on Claude Models on Google Cloud."""
+    return model_name.startswith(_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS)
+
+
 def anthropic_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Anthropic model."""
     models_that_support_json_schema_output = (
@@ -469,6 +488,11 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
     # https://docs.claude.com/en/docs/build-with-claude/structured-outputs#example-usage
 
     supports_json_schema_output = model_name.startswith(models_that_support_json_schema_output)
+    # Claude Opus 5.6 is excluded from the `claude-opus-5` prefix: the Claude API rejects `speed: 'fast'`
+    # on it (verified live, with and without the `fast-mode-2026-02-01` beta), where Anthropic documents
+    # fast mode for it on Claude Models on Google Cloud first; the Google Cloud client opts it back in
+    # (see `anthropic_google_cloud_supports_fast_speed`).
+    # https://platform.claude.com/docs/en/build-with-claude/fast-mode
     anthropic_supports_fast_speed = model_name.startswith(
         (
             'claude-opus-4-6',
@@ -478,7 +502,7 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
             'claude-fable-5-2',
             'claude-mythos-5-2',
         )
-    )
+    ) and not model_name.startswith('claude-opus-5-6')
 
     # Sonnet 4.6+, Opus 4.6+, and Haiku 5.5 support adaptive thinking; older models use budget-based.
     supports_adaptive = model_name.startswith(

@@ -19,7 +19,8 @@ from anthropic.types.beta import (
 from ... import usage
 from ..._context_size import mark_context_input_tokens, marked_context_input_tokens
 from ..._instrumentation import add_input_transformations_event
-from ...messages import FinishReason, ModelMessage, ModelResponse
+from ...exceptions import UnexpectedModelBehavior
+from ...messages import FinishReason, ModelMessage, ModelResponse, ModelResponsePart, ThinkingPart
 from .. import StreamedResponse
 
 # Keyed by string, not `BetaStopReason`: Claude Opus 5.6 and Sonnet 5.6 can end a structured-output response
@@ -37,6 +38,30 @@ FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'pause_turn': None,
     'refusal': 'content_filter',
 }
+
+
+def is_schema_enforcement_failed(stop_reason: str | None) -> bool:
+    """Whether a stop reason is `schema_enforcement_failed`, which the SDK's stop-reason literal doesn't list yet."""
+    return stop_reason == 'schema_enforcement_failed'
+
+
+def discard_schema_enforcement_failed_parts(
+    parts: Sequence[ModelResponsePart], *, structured: bool, model_name: str
+) -> list[ModelResponsePart]:
+    """The parts of a `schema_enforcement_failed` response that may be kept, per Anthropic's recovery guidance.
+
+    Anthropic says to discard the response: don't run its tool calls, and leave it out of the conversation
+    history. A structured-output request keeps only its thinking parts, so output validation fails on the
+    missing output and retries as any invalid output does. Any other request raises, since its text or tool
+    calls would otherwise reach the user or run as if the response had matched.
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
+    """
+    if not structured:
+        raise UnexpectedModelBehavior(
+            f'{model_name} ended the response with `schema_enforcement_failed`, so its output was discarded '
+            'rather than returned or run. Retry the request.'
+        )
+    return [part for part in parts if isinstance(part, ThinkingPart)]
 
 
 def report_input_transformations(

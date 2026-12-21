@@ -1243,9 +1243,10 @@ def test_model_profile_opus_5_6():
     `between_tools` thinking, and a forced `tool_choice`, and both accept adaptive thinking at every effort
     level (`low` to `max`), task budgets, json-schema output, strict tools, tool search, the advisor tool,
     code execution `20260120`, and web search `20260209`. Opus 5.6 rejects `speed: 'fast'` on the Claude API
-    where Opus 5.5 accepts it; that is a fact about the Claude API client, not the model, so the shared profile
-    keeps fast mode and `AnthropicModel._instance_profile_defaults` turns it off for the plain `AsyncAnthropic`
-    client only (see `test_opus_5_6_fast_speed_by_client_kind`). Both bind thinking blocks on every account: a replay after the `system`
+    where Opus 5.5 accepts it, and the Gateway relays the same rejection (both verified live), so the shared
+    profile excludes fast mode for it; Anthropic documents fast mode for Opus 5.6 on Claude Models on Google
+    Cloud first, where the Google Cloud client opts it back in (see `test_opus_5_6_fast_speed_by_client_kind`).
+    Both bind thinking blocks on every account: a replay after the `system`
     prompt changes returns a 400 with the behavior unset and explicit, and the `drop_block` retry shape
     (`adaptive` plus `block_binding`) drops the block.
 
@@ -1262,6 +1263,7 @@ def test_model_profile_opus_5_6():
         'anthropic_disallows_top_effort_when_thinking_disabled': False,
         'supports_forced_tool_choice': False,
         'anthropic_binds_thinking_blocks': True,
+        'anthropic_supports_fast_speed': False,
     }
 
 
@@ -1292,28 +1294,40 @@ def test_model_profile_sonnet_5_6():
 
 
 def test_opus_5_6_fast_speed_by_client_kind():
-    """Fast mode for Claude Opus 5.6 is off only on the direct Claude API client.
+    """Fast mode for Claude Opus 5.6 is off in the shared profile and on only for the Google Cloud client.
 
-    The shared profile keeps `anthropic_supports_fast_speed` for Opus 5.6, as for Opus 5.5, because the 400
-    for `speed: 'fast'` is a fact about the Claude API endpoint: Anthropic documents fast mode for Opus 5.6
-    on Claude Models on Google Cloud first. `AnthropicModel._instance_profile_defaults` turns the flag off
-    for the plain `AsyncAnthropic` client (not through the Gateway), so the Google Cloud, Bedrock (both
-    transports), Gateway, and OpenRouter surfaces each keep what they get for Opus 5.5.
+    The Claude API rejects `speed: 'fast'` on Opus 5.6 (400, verified live), and the Pydantic AI Gateway
+    relays the same rejection (verified live; Opus 5.5 through the Gateway still accepts fast mode), so
+    `anthropic_model_profile` excludes `claude-opus-5-6` from the `claude-opus-5` prefix. Anthropic
+    documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so the Google Cloud client
+    opts it back in; Bedrock (both transports) and OpenRouter surfaces read the shared profile's `False`.
     """
     shared = anthropic_model_profile('claude-opus-5-6')
     assert shared is not None
-    assert shared.get('anthropic_supports_fast_speed') is True
+    assert shared.get('anthropic_supports_fast_speed') is False
 
     direct = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(api_key='test'))
     assert direct.profile.get('anthropic_supports_fast_speed') is False
     direct_5_5 = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test'))
     assert direct_5_5.profile.get('anthropic_supports_fast_speed') is True
 
+    # Explicit stub credentials, so constructing the client never falls back to ADC / the metadata server.
+    from google.auth.credentials import Credentials
+
+    class _StubCredentials(Credentials):
+        token = 'test-token'
+
+        @property
+        def expired(self) -> Literal[False]:
+            return False
+
+        def refresh(self, request: Any) -> None: ...
+
     google_cloud = AnthropicModel(
         'claude-opus-5-6',
         provider=AnthropicProvider(
             anthropic_client=AsyncAnthropicGoogleCloud(
-                project='test-project', location='us-east5', workspace_id='ws-test', skip_auth=True
+                project='test-project', location='us-east5', workspace_id='ws-test', credentials=_StubCredentials()
             )
         ),
     )
@@ -1321,23 +1335,23 @@ def test_opus_5_6_fast_speed_by_client_kind():
 
     bedrock_messages = AnthropicModel(
         'global.anthropic.claude-opus-5-6',
-        provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(aws_region='us-east-1')),
+        provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(api_key='test', aws_region='us-east-1')),
     )
-    assert bedrock_messages.profile.get('anthropic_supports_fast_speed') is True
+    assert bedrock_messages.profile.get('anthropic_supports_fast_speed') is False
 
     bedrock_converse = BedrockProvider(region_name='us-east-1').model_profile('global.anthropic.claude-opus-5-6')
     assert bedrock_converse is not None
-    assert bedrock_converse.get('anthropic_supports_fast_speed') is True
+    assert bedrock_converse.get('anthropic_supports_fast_speed') is False
 
     gateway = AnthropicModel(
         'claude-opus-5-6',
         provider=gateway_provider('anthropic', api_key='x', base_url='https://gateway.example.com/proxy'),
     )
-    assert gateway.profile.get('anthropic_supports_fast_speed') is True
+    assert gateway.profile.get('anthropic_supports_fast_speed') is False
 
     openrouter = OpenRouterProvider(api_key='api-key').model_profile('anthropic/claude-opus-5.6')
     assert openrouter is not None
-    assert openrouter.get('anthropic_supports_fast_speed') is True
+    assert openrouter.get('anthropic_supports_fast_speed') is False
 
 
 def test_model_profile_haiku_5_5():

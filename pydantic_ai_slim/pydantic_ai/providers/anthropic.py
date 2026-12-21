@@ -227,7 +227,13 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # same models. Only the transport verified to serve the role opts in; everywhere else the
             # flag stays `False` and `Model.prepare_messages` keeps applying the `<system>`-tagged
             # rendering, as it did before this was supported anywhere.
+            # Claude 5.6's raised strict-schema limits are a fact about Anthropic's hosted Messages API
+            # (verified live: 25 strict tools and 30 optional parameters accepted where Opus 5.5 is rejected),
+            # so they are set here rather than in the shared profile; Bedrock Converse keeps the standard limits.
             AnthropicModelProfile(
+                anthropic_enforces_raised_strict_schema_limits=model_name.startswith(
+                    ('claude-opus-5-6', 'claude-sonnet-5-6')
+                ),
                 supports_inline_system_prompts=model_name.startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES),
                 supports_request_scoped_system_prompts=model_name.startswith(
                     _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES

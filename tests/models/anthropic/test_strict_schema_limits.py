@@ -428,6 +428,7 @@ class CountCase:
     tools: list[dict[str, Any]]
     output: dict[str, Any] | None
     exceeded: str | None
+    raised: bool = False
 
 
 # Each schema was sent to the Messages API in strict mode on 2026-10-26, and the API's own count decided `exceeded`.
@@ -501,6 +502,19 @@ COUNT_CASES = {
     ),
     'strict-tools-at-limit': CountCase([_LOOKUP] * 20, None, None),
     'strict-tools-over-limit': CountCase([_LOOKUP] * 21, None, '21 strict tools, over the limit of 20'),
+    # Claude 5.6's raised limits, verified live on the Claude API (2026-12-21): 25 strict tools and 30 optional
+    # parameters accepted where Opus 5.5 is rejected; recursive schemas still rejected.
+    'raised-strict-tools-fit': CountCase([_LOOKUP] * 25, None, None, raised=True),
+    'raised-strict-tools-over-limit': CountCase(
+        [_LOOKUP] * 257, None, '257 strict tools, over the limit of 256', raised=True
+    ),
+    'raised-optional-dont-count': CountCase([], _optional(30), None, raised=True),
+    'raised-recursive-still-rejected': CountCase(
+        [_object({'children': {'type': 'array', 'items': {'$ref': '#'}}}, ['children'])],
+        None,
+        'a recursive schema, which strict mode does not support',
+        raised=True,
+    ),
     'counted-across-schemas': CountCase([_optional(13)], _optional(12), '25 optional parameters, over the limit of 24'),
     'recursive-definition': CountCase(
         [],
@@ -548,7 +562,7 @@ def test_exceeded_limit(case: CountCase):
 
     A unit test, as the cases pin the counting rules themselves.
     """
-    assert exceeded_limit(case.tools, case.output) == case.exceeded
+    assert exceeded_limit(case.tools, case.output, raised=case.raised) == case.exceeded
 
 
 @pytest.mark.parametrize(

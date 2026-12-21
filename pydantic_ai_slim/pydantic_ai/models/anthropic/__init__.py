@@ -86,6 +86,7 @@ from ...profiles.anthropic import (
     AnthropicEffort,
     AnthropicModelProfile,
     AnthropicThinkingDisplay,
+    anthropic_google_cloud_supports_fast_speed,
     resolve_anthropic_effort,
     resolve_anthropic_thinking_display,
 )
@@ -150,6 +151,7 @@ try:
         AsyncAnthropicBedrock,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicBedrockMantle,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,  # pyright: ignore[reportPrivateImportUsage]
         AsyncStream,
         Omit,
@@ -334,6 +336,8 @@ try:
     from ._response import (
         FINISH_REASON_MAP,
         compaction_provider_details,
+        discard_schema_enforcement_failed_parts,
+        is_schema_enforcement_failed,
         last_pass_input_tokens,
         map_usage,
         mark_continuation_context_input_tokens,
@@ -1182,12 +1186,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         does a provider whose profile sets another transformer. `profile` drops it again when the resolved
         `supports_json_schema_output` is off.
 
-        `anthropic_supports_fast_speed` is turned off for Claude Opus 5.6 on the plain `AsyncAnthropic` client
-        itself, not through the Gateway: Anthropic documents fast mode for Opus 5.6 on Claude Models on Google
-        Cloud first, and the Claude API rejects `speed: 'fast'` on it (400, verified live, with and without the
-        `fast-mode-2026-02-01` beta), where Opus 5.5 accepts it. Every other client class, the Google Cloud
-        subclass included, keeps the shared profile's value, as do the Bedrock and OpenRouter surfaces that
-        share `anthropic_model_profile()` and never pass through here.
+        `anthropic_supports_fast_speed` is off for Claude Opus 5.6 in the shared profile, because the Claude
+        API rejects `speed: 'fast'` on it (400, verified live, with and without the `fast-mode-2026-02-01`
+        beta), where Opus 5.5 accepts it; the Pydantic AI Gateway relays the same rejection (verified live).
+        Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so the Google
+        Cloud client opts the models listed there back in; every other client keeps the profile's value.
         """
         client = self._provider.client
         if 'deprecation' in profile and isinstance(client, _OWN_DEPRECATION_SCHEDULE_CLIENTS):
@@ -1199,7 +1202,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 and not is_gateway_provider(self._provider)
             ),
         )
-        profile = self._without_fast_mode_for_opus_5_6(profile)
+        profile = self._with_google_cloud_fast_speed(profile)
         if 'anthropic_count_tokens_accepts_server_tools' not in profile:
             profile = merge_profile(
                 profile,
@@ -1279,20 +1282,17 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             )
         return profile
 
-    def _without_fast_mode_for_opus_5_6(self, profile: ModelProfile) -> ModelProfile:
-        """Turn fast mode off for Claude Opus 5.6 on the direct Claude API client only.
+    def _with_google_cloud_fast_speed(self, profile: ModelProfile) -> ModelProfile:
+        """Opt fast mode back in for the models Anthropic documents it for on Claude Models on Google Cloud.
 
-        The Claude API rejects `speed: 'fast'` on Opus 5.6 (verified live) where it accepts it on Opus 5.5,
-        while Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first. The plain
-        `AsyncAnthropic` client not routed through the Gateway is the direct Claude API; every other client
-        class, the Google Cloud subclass included, keeps the shared profile's value.
+        The shared profile excludes Claude Opus 5.6 because the Claude API rejects `speed: 'fast'` on it;
+        Anthropic documents fast mode for it on Claude Models on Google Cloud first, so the Google Cloud
+        client enables it for the listed models. Every other client keeps the profile's value.
         """
-        if (
-            type(self.client) is AsyncAnthropic
-            and not is_gateway_provider(self._provider)
-            and self._model_name.startswith('claude-opus-5-6')
+        if isinstance(self.client, AsyncAnthropicGoogleCloud) and anthropic_google_cloud_supports_fast_speed(
+            self._model_name
         ):
-            return merge_profile(profile, AnthropicModelProfile(anthropic_supports_fast_speed=False))
+            return merge_profile(profile, AnthropicModelProfile(anthropic_supports_fast_speed=True))
         return profile
 
     def _classifies_schema_too_complex(self) -> bool:
@@ -2757,6 +2757,23 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             return await count_tokens_via_bedrock(client, max_tokens=prepared.max_tokens, **params)
         return await client.beta.messages.count_tokens(**params)
 
+    def _discard_schema_enforcement_failed(
+        self,
+        items: list[ModelResponsePart],
+        raw_finish_reason: str | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> list[ModelResponsePart]:
+        """Discard a `schema_enforcement_failed` response's parts, per Anthropic's recovery guidance."""
+        if not is_schema_enforcement_failed(raw_finish_reason):
+            return items
+        return discard_schema_enforcement_failed_parts(
+            items,
+            structured=model_request_parameters.output_mode != 'text'
+            or model_request_parameters.output_object is not None
+            or bool(model_request_parameters.output_tools),
+            model_name=self._model_name,
+        )
+
     def _process_response(  # noqa: C901
         self,
         response: BetaMessage,
@@ -2870,6 +2887,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     )
 
         raw_finish_reason = response.stop_reason
+        items = self._discard_schema_enforcement_failed(items, raw_finish_reason, model_request_parameters)
         finish_reason = FINISH_REASON_MAP.get(raw_finish_reason) if raw_finish_reason else None
         model_response = ModelResponse(
             parts=items,

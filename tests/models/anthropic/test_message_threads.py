@@ -544,6 +544,37 @@ async def test_refusal_starts_a_new_thread(allow_model_requests: None):
     assert api.bodies[1]['thread'] == {'type': 'create'}
 
 
+async def test_schema_enforcement_failed_starts_a_new_thread(allow_model_requests: None):
+    """A discarded `schema_enforcement_failed` response isn't continued: its output never reaches the thread."""
+    failed = {
+        'id': 'msg_failed',
+        'type': 'message',
+        'role': 'assistant',
+        'model': 'claude-sonnet-5-6',
+        'content': [{'type': 'text', 'text': 'not json'}],
+        'stop_reason': 'schema_enforcement_failed',
+        'usage': {'input_tokens': 5, 'output_tokens': 1},
+    }
+    valid = {
+        'id': 'msg_valid',
+        'type': 'message',
+        'role': 'assistant',
+        'model': 'claude-sonnet-5-6',
+        'content': [{'type': 'text', 'text': '{"response": {"x": 1}}'}],
+        'stop_reason': 'end_turn',
+        'usage': {'input_tokens': 5, 'output_tokens': 1},
+    }
+    api = _Api(
+        replies=[httpx2.Response(200, json=failed), httpx2.Response(200, json=valid), httpx2.Response(200, json=valid)]
+    )
+    async with _model(api) as model:
+        agent = Agent(model, model_settings=_SETTINGS, output_type=dict[str, int])
+        first = await agent.run('Hi')
+        await agent.run('Again', message_history=first.all_messages())
+
+    assert api.bodies[1]['thread'] == {'type': 'create'}
+
+
 async def test_paused_turn_is_resumed_in_a_full_history_create(allow_model_requests: None):
     """A resume after `pause_turn` sends the paused turn back with the full history, in a new thread."""
     paused = {

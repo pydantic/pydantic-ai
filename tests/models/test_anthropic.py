@@ -154,6 +154,7 @@ with try_import() as imports_successful:
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,
         AsyncStream,
         omit as OMIT,
@@ -206,6 +207,7 @@ with try_import() as imports_successful:
         BetaServerToolUseBlock,
         BetaTextBlock,
         BetaTextDelta,
+        BetaThinkingBlock,
         BetaToolUseBlock,
         BetaUsage,
         BetaWebFetchBlock,
@@ -4202,8 +4204,6 @@ async def test_anthropic_opus_5_6_speed_fast_sent_on_google_cloud_client(allow_m
     The Google Cloud client builds its own transport, so the request is captured at `messages.create`
     instead of on the wire.
     """
-    from anthropic import AsyncAnthropicGoogleCloud
-
     c = completion_message([BetaTextBlock(text='hi', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
     client = AsyncAnthropicGoogleCloud(
         project='test-project', location='us-east5', workspace_id='ws-test', skip_auth=True
@@ -7107,7 +7107,10 @@ async def test_anthropic_schema_enforcement_failed_maps_to_error(allow_model_req
     mock_client = MockAnthropic.create_mock(
         BetaMessage.model_construct(
             id='msg_schema_failed',
-            content=[BetaTextBlock(text='{"x": }', type='text')],
+            content=[
+                BetaThinkingBlock(signature='sig', thinking='hmm', type='thinking'),
+                BetaTextBlock(text='{"x": }', type='text'),
+            ],
             model='claude-opus-5-6',
             role='assistant',
             stop_reason='schema_enforcement_failed',
@@ -7121,11 +7124,26 @@ async def test_anthropic_schema_enforcement_failed_maps_to_error(allow_model_req
     response = await m.request(
         [ModelRequest(parts=[UserPromptPart(content='give me an x')])],
         {},
-        ModelRequestParameters(),
+        ModelRequestParameters(
+            output_mode='tool',
+            output_tools=[
+                ToolDefinition(
+                    name='final_result',
+                    parameters_json_schema={
+                        'type': 'object',
+                        'properties': {'x': {'type': 'integer'}},
+                        'required': ['x'],
+                        'additionalProperties': False,
+                    },
+                )
+            ],
+        ),
     )
 
     assert response.finish_reason == 'error'
     assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
+    # Anthropic's recovery guidance is to discard the response: the text is dropped, thinking kept.
+    assert [type(part).__name__ for part in response.parts] == ['ThinkingPart']
 
 
 async def test_anthropic_schema_enforcement_failed_maps_to_error_streaming(allow_model_requests: None):
@@ -7151,13 +7169,39 @@ async def test_anthropic_schema_enforcement_failed_maps_to_error_streaming(allow
         ),
         BetaRawMessageStopEvent(type='message_stop'),
     ]
+    stream.insert(
+        1,
+        BetaRawContentBlockStartEvent(
+            type='content_block_start', index=0, content_block=BetaTextBlock(type='text', text='')
+        ),
+    )
+    stream.insert(
+        2,
+        BetaRawContentBlockDeltaEvent(
+            type='content_block_delta', index=0, delta=BetaTextDelta(type='text_delta', text='{"x": }')
+        ),
+    )
+    stream.insert(3, BetaRawContentBlockStopEvent(type='content_block_stop', index=0))
     mock_client = MockAnthropic.create_stream_mock(stream)
     m = AnthropicModel('claude-sonnet-5-6', provider=AnthropicProvider(anthropic_client=mock_client))
 
     async with m.request_stream(
         [ModelRequest(parts=[UserPromptPart(content='give me an x')])],
         {},
-        ModelRequestParameters(),
+        ModelRequestParameters(
+            output_mode='tool',
+            output_tools=[
+                ToolDefinition(
+                    name='final_result',
+                    parameters_json_schema={
+                        'type': 'object',
+                        'properties': {'x': {'type': 'integer'}},
+                        'required': ['x'],
+                        'additionalProperties': False,
+                    },
+                )
+            ],
+        ),
     ) as streamed:
         async for _ in streamed:  # pragma: no branch
             pass
@@ -7165,13 +7209,14 @@ async def test_anthropic_schema_enforcement_failed_maps_to_error_streaming(allow
 
     assert response.finish_reason == 'error'
     assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
+    assert response.parts == []
 
 
 async def test_anthropic_schema_enforcement_failed_output_is_retried(allow_model_requests: None):
     """A structured run whose first response ends `schema_enforcement_failed` retries and never returns the broken output.
 
-    The `error` finish still goes through the normal output validation, so the invalid JSON is a retry
-    prompt like any other invalid output, and the run only returns the second, valid response.
+    The failed response's text is discarded, so output validation fails on the missing output and retries
+    as any invalid output does, and the run only returns the second, valid response.
     """
 
     class Answer(BaseModel):
@@ -7197,15 +7242,146 @@ async def test_anthropic_schema_enforcement_failed_output_is_retried(allow_model
     result = await agent.run('give me an x')
 
     assert result.output == Answer(x=1)
-    assert [type(m).__name__ for m in result.all_messages()] == [
-        'ModelRequest',
-        'ModelResponse',
-        'ModelRequest',
-        'ModelResponse',
-    ]
+    assert [isinstance(msg, ModelResponse) for msg in result.all_messages()] == [False, True, False, True]
     first = message(result.all_messages(), ModelResponse, index=1)
     assert first.finish_reason == 'error'
     assert first.provider_details == {'finish_reason': 'schema_enforcement_failed'}
+    assert first.parts == []
+
+
+async def test_anthropic_schema_enforcement_failed_tool_call_is_not_executed(allow_model_requests: None):
+    """A non-structured run never runs the failed response's tool calls: it raises instead of discarding.
+
+    Anthropic's recovery guidance is to discard the response outright; with no output schema to validate
+    against there's nothing to retry into, so the run raises `UnexpectedModelBehavior` and the tool the
+    failed response asked for is not executed.
+    """
+    calls: list[str] = []
+
+    failed = BetaMessage.model_construct(
+        id='msg_schema_failed',
+        content=[BetaToolUseBlock(id='toolu_1', input={'value': 'x'}, name='lookup', type='tool_use')],
+        model='claude-opus-5-6',
+        role='assistant',
+        stop_reason='schema_enforcement_failed',
+        stop_sequence=None,
+        type='message',
+        usage=BetaUsage(input_tokens=8, output_tokens=0),
+    )
+    mock_client = MockAnthropic.create_mock(failed)
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(m)
+
+    @agent.tool_plain
+    def lookup(value: str) -> str:
+        calls.append(value)
+        return 'found'
+
+    with pytest.raises(UnexpectedModelBehavior, match='schema_enforcement_failed'):
+        await agent.run('look up x')
+
+    assert calls == []
+
+
+@pytest.mark.parametrize('model_name', ['claude-opus-5-6', 'claude-sonnet-5-6'])
+async def test_anthropic_schema_enforcement_failed_live(
+    allow_model_requests: None, anthropic_api_key: str, model_name: str
+):
+    """A schema the API can't enforce ends the response `schema_enforcement_failed`, and its text is discarded.
+
+    The recursive schema is the published trigger; recorded against the live API.
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
+    """
+    from pydantic_ai.models import OutputObjectDefinition
+
+    # The client-side limit check would reject this schema before sending, so opt out of it to record
+    # the API's own response to a schema it accepts but cannot enforce.
+    m = AnthropicModel(
+        model_name,
+        provider=AnthropicProvider(api_key=anthropic_api_key),
+        profile=AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False),
+    )
+    recursive = {
+        'type': 'object',
+        'properties': {'next': {'$ref': '#'}},
+        'required': ['next'],
+        'additionalProperties': False,
+    }
+    params = ModelRequestParameters(
+        output_mode='native', output_object=OutputObjectDefinition(json_schema=recursive, strict=True)
+    )
+
+    response = await m.request(
+        [ModelRequest(parts=[UserPromptPart(content='Extract anything you like as JSON.')])],
+        {'max_tokens': 1024},
+        params,
+    )
+
+    assert response.finish_reason == 'error'
+    assert response.provider_details == {'finish_reason': 'schema_enforcement_failed'}
+    assert not any(isinstance(part, TextPart) for part in response.parts)
+
+
+async def test_anthropic_schema_enforcement_failed_live_streaming(allow_model_requests: None, anthropic_api_key: str):
+    """The streaming form of the live trigger discards its text too."""
+    from pydantic_ai.models import OutputObjectDefinition
+
+    m = AnthropicModel(
+        'claude-sonnet-5-6',
+        provider=AnthropicProvider(api_key=anthropic_api_key),
+        profile=AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False),
+    )
+    recursive = {
+        'type': 'object',
+        'properties': {'next': {'$ref': '#'}},
+        'required': ['next'],
+        'additionalProperties': False,
+    }
+    params = ModelRequestParameters(
+        output_mode='native', output_object=OutputObjectDefinition(json_schema=recursive, strict=True)
+    )
+
+    async with m.request_stream(
+        [ModelRequest(parts=[UserPromptPart(content='Extract anything you like as JSON.')])],
+        {'max_tokens': 1024},
+        params,
+    ) as streamed:
+        async for _ in streamed:  # pragma: no branch
+            pass
+        response = streamed.get()
+
+    assert response.finish_reason == 'error'
+    assert not any(isinstance(part, TextPart) for part in response.parts)
+
+
+async def test_claude_opus_5_6_raised_strict_tool_limit_live(allow_model_requests: None, anthropic_api_key: str):
+    """25 strict tools fit Claude Opus 5.6's raised limit of 256, where Opus 5.5 rejects over 20.
+
+    Recorded against the live API; the raised limit is wired through the provider's profile.
+    """
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+    tools = [
+        ToolDefinition(
+            name=f'tool_{i}',
+            description=f'Use {i}',
+            strict=True,
+            parameters_json_schema={
+                'type': 'object',
+                'properties': {'x': {'type': 'string'}},
+                'required': ['x'],
+                'additionalProperties': False,
+            },
+        )
+        for i in range(25)
+    ]
+
+    response = await m.request(
+        [ModelRequest(parts=[UserPromptPart(content='Call tool_0 with x set to hello.')])],
+        {'max_tokens': 256},
+        ModelRequestParameters(function_tools=tools),
+    )
+
+    assert response.finish_reason != 'error'
 
 
 @pytest.mark.parametrize(

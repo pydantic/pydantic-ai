@@ -218,7 +218,8 @@ def thread_continuation(
 
     Only the most recent response counts, as each response ID can be continued once: a later response from
     another model (say, through `FallbackModel`) wasn't stored in the thread. A refusal isn't continued, and
-    neither is a paused turn, which pydantic-ai resumes by sending it back.
+    neither is a paused turn, which pydantic-ai resumes by sending it back. An error finish isn't continued
+    either: a `schema_enforcement_failed` response's output is discarded, so there is nothing to continue from.
 
     The thread holds the response and the history before it as they were sent, so if a history processor or the
     application has changed either since (trimmed, redacted or rewritten them), the digest no longer matches and a
@@ -237,7 +238,7 @@ def thread_continuation(
         and details.get(_THREAD_FINGERPRINT_KEY) == fingerprint
         and response.history_digest
         == thread_digest(history_hasher(messages[:index], history_digest_key), response, fingerprint)
-        and response.finish_reason != 'content_filter'
+        and response.finish_reason not in ('content_filter', 'error')
         and response.state == 'complete'
         and new_messages
     ):
