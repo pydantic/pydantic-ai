@@ -1583,7 +1583,10 @@ def test_instrument_all():
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_capability_needing_approval_to_load_is_recorded_as_deferred(capfire: CaptureLogfire) -> None:
-    """A `defer_loading='require_approval'` capability is deferred, so the run span's capability record says so."""
+    """A `defer_loading='require_approval'` capability is deferred, so the run span's capability record says so.
+
+    This is not a VCR test: it checks which attributes the run's spans carry, which no provider response changes.
+    """
     browser = Capability[object](id='browser', description='A browser.', defer_loading='require_approval')
     agent = Agent(
         model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
