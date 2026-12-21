@@ -3060,7 +3060,7 @@ async def test_workspace_text_held_in_a_state_value_keeps_the_workspaces_authori
         'get_state frozenset': lambda: States(id='states', value=frozenset({text})),
         'get_state dataclass': lambda: States(id='states', value=Note(body=text)),
         'get_state model': lambda: States(id='states', value=Page(body=text)),
-        'get_state model extra': lambda: States(id='states', value=Loose(body=text)),
+        'get_state model extra': lambda: States(id='states', value=Loose.model_validate({'body': text})),
         # The lowest of several workspaces' authorities wins.
         'get_state mixed authorities': lambda: States(id='states', value=[trusted, {'deeper': text}, 'plain']),
     }[how]()

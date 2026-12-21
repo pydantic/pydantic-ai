@@ -198,13 +198,14 @@ def capability_statements(
                 f'The state {key!r} holds a `BinaryContent`, which state would send as base64 text. Send the file '
                 'to the model as user content, and state its name or URL instead.'
             )
-        if template is None and (origin := _held_text_origin(value)) is not None:
+        content = statement_content(value)
+        if template is None and content is not None and (origin := _held_text_origin(value)) is not None:
             # Stated from the workspace, as a part holding the text is, so the note names the file's author.
-            template = StatePart(key=key, content=statement_content(value) or '', source=origin, on_change=on_change)
+            template = StatePart(key=key, content=content, source=origin, on_change=on_change)
         statements.append(
             StateStatement(
                 key=key,
-                content=statement_content(value),
+                content=content,
                 authority=authority
                 if template is None or _is_unsourced(template)
                 else _lower_authority(template.source.authority, authority),
