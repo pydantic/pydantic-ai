@@ -114,6 +114,7 @@ from pydantic_ai.messages import (
     ToolReturnContent,
     UserSource,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
+    _exclude_computed_fields_info_reliable,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     _forward_selection,  # pyright: ignore[reportPrivateUsage]
     _has_callable_selection,  # pyright: ignore[reportPrivateUsage]
@@ -5293,7 +5294,9 @@ def test_tool_return_excluded_computed_fields_are_not_evaluated_by_the_walk():
 
     dumped_default = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
     assert dumped_default[0]['parts'][0]['content'] == {'x': 2, 'doubled': 4}
-    assert calls == [2, 2]
+    # Where nested `info.exclude_computed_fields` is unreliable (older pydantic), computed-bearing
+    # dumps keep the handler form and skip the walk, so the property evaluates only for the dump.
+    assert calls == ([2, 2] if _exclude_computed_fields_info_reliable() else [2])
 
 
 def test_tool_return_round_trip_dump_does_not_evaluate_computed_fields():
