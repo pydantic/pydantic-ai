@@ -304,6 +304,69 @@ _SAME_TURN_TOOL_SEARCH_RESULT_HISTORY: list[ModelMessage] = [
         provider_name='anthropic',
     ),
 ]
+# The same late result after text in the same response
+# (https://github.com/pydantic/pydantic-ai/issues/16040): everything up to and including the
+# result goes out ahead of the carried thinking, so no user turn sits between the
+# `server_tool_use` and its result.
+_LATE_TOOL_SEARCH_RESULT_AFTER_TEXT_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='Find the weather tool, and also call get_time.')]),
+    ModelResponse(
+        parts=[
+            NativeToolSearchCallPart(
+                args={'queries': ['weather']},
+                tool_call_id='srvtoolu_01',
+                provider_name='anthropic',
+                provider_details={'strategy': 'regex'},
+            ),
+            ToolCallPart('get_time', {}, 'toolu_01'),
+        ],
+        provider_name='anthropic',
+    ),
+    ModelRequest(parts=[ToolReturnPart('get_time', '12:00', 'toolu_01')]),
+    ModelResponse(
+        parts=[
+            TextPart(content='Checking.'),
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'get_weather'}]},
+                tool_call_id='srvtoolu_01',
+                provider_name='anthropic',
+            ),
+            ThinkingPart(content=_REASONING, provider_name='anthropic'),
+            TextPart(content='It is 12:00, and I found get_weather.'),
+        ],
+        provider_name='anthropic',
+    ),
+]
+# Without carried thinking there is no user turn to keep out from between the call and its
+# result, so the response renders as one assistant turn, as on `main`.
+_LATE_TOOL_SEARCH_RESULT_AFTER_TEXT_NO_THINKING_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='Find the weather tool, and also call get_time.')]),
+    ModelResponse(
+        parts=[
+            NativeToolSearchCallPart(
+                args={'queries': ['weather']},
+                tool_call_id='srvtoolu_01',
+                provider_name='anthropic',
+                provider_details={'strategy': 'regex'},
+            ),
+            ToolCallPart('get_time', {}, 'toolu_01'),
+        ],
+        provider_name='anthropic',
+    ),
+    ModelRequest(parts=[ToolReturnPart('get_time', '12:00', 'toolu_01')]),
+    ModelResponse(
+        parts=[
+            TextPart(content='Checking.'),
+            NativeToolSearchReturnPart(
+                content={'discovered_tools': [{'name': 'get_weather'}]},
+                tool_call_id='srvtoolu_01',
+                provider_name='anthropic',
+            ),
+            TextPart(content='It is 12:00, and I found get_weather.'),
+        ],
+        provider_name='anthropic',
+    ),
+]
 # A late result of another native tool: late results are found by id, not by result type, so a
 # `bash_code_execution_tool_result` opening the response splits off like the tool-search result above.
 _LATE_BASH_CODE_EXECUTION_RESULT_HISTORY: list[ModelMessage] = [
@@ -997,6 +1060,128 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
                             'content': {'type': 'tool_search_tool_search_result', 'tool_references': []},
                         },
                         {'text': 'I found get_weather.', 'type': 'text'},
+                    ],
+                },
+            ]
+        ),
+        marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+    ),
+    Case(
+        'anthropic-late-tool-search-result-after-text',
+        _anthropic_outbound,
+        _LATE_TOOL_SEARCH_RESULT_AFTER_TEXT_HISTORY,
+        carrying_roles={'user'},
+        native_tools=[ToolSearchTool(strategy='regex')],
+        expected=snapshot(
+            [
+                {
+                    'role': 'user',
+                    'content': [
+                        {'text': 'Find the weather tool, and also call get_time.', 'type': 'text'},
+                    ],
+                },
+                {
+                    'role': 'assistant',
+                    'content': [
+                        {
+                            'id': 'srvtoolu_01',
+                            'type': 'server_tool_use',
+                            'name': 'tool_search_tool_regex',
+                            'input': {'pattern': 'weather'},
+                        },
+                        {'id': 'toolu_01', 'type': 'tool_use', 'name': 'get_time', 'input': {}},
+                    ],
+                },
+                {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'toolu_01',
+                            'type': 'tool_result',
+                            'content': [{'text': '12:00', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+                {
+                    'role': 'assistant',
+                    'content': [
+                        {'text': 'Checking.', 'type': 'text'},
+                        {
+                            'tool_use_id': 'srvtoolu_01',
+                            'type': 'tool_search_tool_result',
+                            'content': {'type': 'tool_search_tool_search_result', 'tool_references': []},
+                        },
+                    ],
+                },
+                {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'text': """\
+<assistant_thinking>
+Interest-rate risk scales with duration, and duration rises with maturity, so the 10-year moves more per unit change in rates.
+</assistant_thinking>\
+""",
+                            'type': 'text',
+                        }
+                    ],
+                },
+                {
+                    'role': 'assistant',
+                    'content': [{'text': 'It is 12:00, and I found get_weather.', 'type': 'text'}],
+                },
+            ]
+        ),
+        marks=(pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed'),),
+    ),
+    Case(
+        'anthropic-late-tool-search-result-after-text-no-thinking',
+        _anthropic_outbound,
+        _LATE_TOOL_SEARCH_RESULT_AFTER_TEXT_NO_THINKING_HISTORY,
+        carrying_roles=set(),
+        native_tools=[ToolSearchTool(strategy='regex')],
+        expected=snapshot(
+            [
+                {
+                    'role': 'user',
+                    'content': [
+                        {'text': 'Find the weather tool, and also call get_time.', 'type': 'text'},
+                    ],
+                },
+                {
+                    'role': 'assistant',
+                    'content': [
+                        {
+                            'id': 'srvtoolu_01',
+                            'type': 'server_tool_use',
+                            'name': 'tool_search_tool_regex',
+                            'input': {'pattern': 'weather'},
+                        },
+                        {'id': 'toolu_01', 'type': 'tool_use', 'name': 'get_time', 'input': {}},
+                    ],
+                },
+                {
+                    'role': 'user',
+                    'content': [
+                        {
+                            'tool_use_id': 'toolu_01',
+                            'type': 'tool_result',
+                            'content': [{'text': '12:00', 'type': 'text'}],
+                            'is_error': False,
+                        }
+                    ],
+                },
+                {
+                    'role': 'assistant',
+                    'content': [
+                        {'text': 'Checking.', 'type': 'text'},
+                        {
+                            'tool_use_id': 'srvtoolu_01',
+                            'type': 'tool_search_tool_result',
+                            'content': {'type': 'tool_search_tool_search_result', 'tool_references': []},
+                        },
+                        {'text': 'It is 12:00, and I found get_weather.', 'type': 'text'},
                     ],
                 },
             ]
