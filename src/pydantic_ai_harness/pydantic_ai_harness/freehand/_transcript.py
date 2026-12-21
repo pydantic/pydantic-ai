@@ -193,7 +193,7 @@ def _strip_request_scoped_parts(messages: Sequence[ModelMessage]) -> list[ModelM
 
 def _leading_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
     """Trusted `SystemPromptPart`s on the conversation's opening request, preserved across model transcript edits."""
-    if not messages or not isinstance(messages[0], ModelRequest):  # pragma: no cover
+    if not messages or not isinstance(messages[0], ModelRequest):
         return []
     return [part for part in messages[0].parts if isinstance(part, SystemPromptPart)]
 
@@ -594,7 +594,7 @@ def _match_parts_key(raw: bytes, start: int, end: int) -> bool:
     if b'\\' in token and len(token) <= 32:
         try:
             return json.loads(token) == 'parts'
-        except ValueError:  # pragma: no cover
+        except ValueError:
             return False
     return False
 
@@ -662,7 +662,7 @@ def _dump_message_lines(messages: Sequence[ModelMessage]) -> bytes:
 
 def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
     cleaned = _strip_request_scoped_parts(messages)
-    if not cleaned:  # pragma: no cover
+    if not cleaned:
         return b'[]\n'
     return b'[\n' + _dump_message_lines(cleaned) + b'\n]\n'
 
@@ -672,7 +672,7 @@ def _find_response_index(
     turn_tool_call_ids: tuple[str, ...] | None,
 ) -> int | None:
     """Locate the current turn's `ModelResponse` by its tool-call IDs, surviving prior history rewrites."""
-    if turn_tool_call_ids is not None:  # pragma: no branch
+    if turn_tool_call_ids is not None:
         for index in range(len(messages) - 1, -1, -1):
             message = messages[index]
             if (
@@ -701,13 +701,8 @@ def _extract_tail(
 ) -> tuple[list[ModelMessage], list[ModelMessage]]:
     """Split `messages` into `(trusted_prefix, current_turn_tail)`, surviving prior history rewrites."""
     resolved_anchor = anchor if anchor is not None else _find_response_index(messages, turn_tool_call_ids)
-    if resolved_anchor is not None:  # pragma: no branch
-        return _strip_request_scoped_parts(messages[:resolved_anchor]), _strip_request_scoped_parts(
-            messages[resolved_anchor:]
-        )
-    return _strip_request_scoped_parts(messages[:saved_len]), _strip_request_scoped_parts(
-        messages[saved_len:]
-    )  # pragma: no cover
+    split = resolved_anchor if resolved_anchor is not None else saved_len
+    return _strip_request_scoped_parts(messages[:split]), _strip_request_scoped_parts(messages[split:])
 
 
 def _tool_return_ids(request: ModelRequest) -> set[str]:
@@ -761,7 +756,7 @@ def _validate_tool_pairs(messages: Sequence[ModelMessage]) -> str | None:
             pending_calls = None
             remaining_calls.clear()
             saw_request = False
-    if pending_calls:  # pragma: no cover
+    if pending_calls:
         return 'transcript ends with unanswered tool call(s)'
     return None
 
@@ -771,7 +766,7 @@ def _validate_edited_messages(edited: Sequence[ModelMessage], tail: Sequence[Mod
     if any(not message.parts for message in edited):
         return 'each message must contain at least one part'
     combined = [*edited, *tail]
-    if not combined:  # pragma: no cover
+    if not combined:
         return 'transcript must contain at least one message'
     if not isinstance(combined[0], ModelRequest):
         return 'transcript must start with a request message'
@@ -853,8 +848,8 @@ async def _prepare_transcript_path(
         segment = safe_segment(conversation_id)
         await restrict_metadata_dir(workspace, file=(DEFAULT_TRANSCRIPT_SUBDIR, segment, TRANSCRIPT_FILENAME))
         return workspace.paths.join(base, segment, TRANSCRIPT_FILENAME)
-    await restrict_metadata_dir(workspace, file=(DEFAULT_TRANSCRIPT_SUBDIR, TRANSCRIPT_FILENAME))  # pragma: no cover
-    return workspace.paths.join(base, TRANSCRIPT_FILENAME)  # pragma: no cover
+    await restrict_metadata_dir(workspace, file=(DEFAULT_TRANSCRIPT_SUBDIR, TRANSCRIPT_FILENAME))
+    return workspace.paths.join(base, TRANSCRIPT_FILENAME)
 
 
 def _with_revert_note(messages: Sequence[ModelMessage], display_path: str, error_text: str) -> list[ModelMessage]:
@@ -867,10 +862,8 @@ def _with_revert_note(messages: Sequence[ModelMessage], display_path: str, error
         scope='request',
     )
     reverted = list(messages)
-    if reverted and isinstance(reverted[-1], ModelRequest):
-        reverted[-1] = replace(reverted[-1], parts=[*reverted[-1].parts, note])
-    else:  # pragma: no cover
-        reverted.append(ModelRequest(parts=[note]))
+    assert reverted and isinstance(reverted[-1], ModelRequest)
+    reverted[-1] = replace(reverted[-1], parts=[*reverted[-1].parts, note])
     return reverted
 
 
@@ -1253,8 +1246,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state = self._state(ctx)
         if state.turn_tool_call_ids is None:
             anchor = _pending_tool_turn_anchor(ctx.messages)
-            if anchor is None:  # pragma: no cover
-                return args
+            assert anchor is not None
             anchor_response = ctx.messages[anchor]
             assert isinstance(anchor_response, ModelResponse)
             state.turn_tool_call_ids = tuple(tool_call.tool_call_id for tool_call in anchor_response.tool_calls)
@@ -1262,8 +1254,8 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             return args
         state.checked_turn_ids = state.turn_tool_call_ids
         anchor = _find_response_index(ctx.messages, state.turn_tool_call_ids)
-        if anchor is not None:  # pragma: no branch
-            prefix = _strip_request_scoped_parts(ctx.messages[:anchor])
-            if tuple(prefix) != state.synced_messages:
-                await self._persist_transcript(ctx, state, prefix)
+        assert anchor is not None
+        prefix = _strip_request_scoped_parts(ctx.messages[:anchor])
+        if tuple(prefix) != state.synced_messages:
+            await self._persist_transcript(ctx, state, prefix)
         return args

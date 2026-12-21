@@ -37,7 +37,7 @@ class _TurnMeter(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
         if not request_context.messages or not isinstance(request_context.messages[-1], ModelRequest):
-            return request_context  # pragma: no cover
+            return request_context
         used = estimate_context_tokens(
             list(request_context.messages),
             model_request_parameters=request_context.model_request_parameters,

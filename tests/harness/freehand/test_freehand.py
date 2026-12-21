@@ -27,6 +27,7 @@ from pydantic_ai import (
     DeferredToolResults,
     ModelHTTPError,
     ModelMessagesTypeAdapter,
+    ModelRetry,
     RunContext,
     RunUsage,
 )
@@ -35,6 +36,7 @@ from pydantic_ai.capabilities import (
     CompactionThreshold,
     Instrumentation,
     LocalWorkspace,
+    ProcessHistory,
     ValidatedToolArgs,
     WindowsWorkspace,
 )
@@ -612,7 +614,16 @@ class TestFreehandEditableTranscript:
         assert attrs['pydantic_ai.freehand.tail_messages'] == 2
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
-    async def test_invalid_json_keeps_previous_transcript(self, tmp_path: Path, capfire: CaptureLogfire) -> None:
+    @pytest.mark.parametrize(
+        'edited_raw',
+        [
+            pytest.param('{broken', id='truncated'),
+            pytest.param('[{"kind":"request","pa\\qrts":[]}]', id='invalid-escape-in-key'),
+        ],
+    )
+    async def test_invalid_json_keeps_previous_transcript(
+        self, tmp_path: Path, capfire: CaptureLogfire, edited_raw: str
+    ) -> None:
         transcript_rel = 'transcript.json'
         step = 0
 
@@ -620,7 +631,7 @@ class TestFreehandEditableTranscript:
             nonlocal step
             step += 1
             if step == 1:
-                (tmp_path / transcript_rel).write_text('{broken', encoding='utf-8')
+                (tmp_path / transcript_rel).write_text(edited_raw, encoding='utf-8')
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo corrupt'})])
             if step == 2:
                 return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo noop'})])
@@ -827,6 +838,140 @@ class TestFreehandEditableTranscript:
         assert 'dropped reply' not in str(messages)
         kept = [m for m in messages if isinstance(m, ModelRequest) and 'SAME' in str(m.parts)]
         assert [m.metadata for m in kept] == [kept_metadata]
+
+    @pytest.mark.parametrize(
+        ('history', 'prompt'),
+        [
+            pytest.param(
+                [
+                    ModelRequest(parts=[UserPromptPart('start')]),
+                    ModelResponse(parts=[TextPart('partial')], state='suspended'),
+                ],
+                None,
+                id='continues-suspended-response',
+            ),
+            pytest.param(
+                [
+                    ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo x'}, tool_call_id='x')]),
+                    ModelRequest(parts=[ToolReturnPart('shell', 'ok', tool_call_id='x')]),
+                ],
+                'hi',
+                id='opens-with-a-tool-turn',
+            ),
+        ],
+    )
+    async def test_unusual_history_shapes_run(
+        self, tmp_path: Path, history: list[ModelMessage], prompt: str | None
+    ) -> None:
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json')],
+        )
+        assert (await agent.run(prompt, message_history=history)).output.endswith('done')
+
+    @pytest.mark.moves_cache_prefix(reason='The edit replaces the history.')
+    async def test_edit_of_history_opening_with_a_response_is_adopted(self, tmp_path: Path) -> None:
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                edited: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('EDITED')])]
+                (tmp_path / 'transcript.json').write_bytes(ModelMessagesTypeAdapter.dump_json(edited))
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo t1'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        result = await agent.run('hi', message_history=[ModelResponse(parts=[TextPart('prior')])])
+        assert result.output == 'done'
+        assert 'EDITED' in str(result.all_messages())
+
+    async def test_empty_conversation_id_uses_the_shared_default_path(self, tmp_path: Path) -> None:
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')])),
+            capabilities=[_workspace_cap(tmp_path), Freehand(meter=False)],
+        )
+        assert (await agent.run('hi', conversation_id='')).output == 'done'
+        [transcript] = tmp_path.rglob('transcript.json')
+        assert transcript.parent.name == 'freehand'
+
+    @pytest.mark.parametrize(
+        ('trim', 'edited_json', 'reason'),
+        [
+            pytest.param(
+                False,
+                json.dumps(
+                    [
+                        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'start'}]},
+                        {
+                            'kind': 'response',
+                            'parts': [
+                                {'part_kind': 'tool-call', 'tool_name': 'shell', 'args': {}, 'tool_call_id': 'x'}
+                            ],
+                        },
+                    ]
+                ),
+                'transcript ends with unanswered tool call(s)',
+                id='unanswered-call',
+            ),
+            pytest.param(True, '[]', 'transcript must contain at least one message', id='emptied'),
+        ],
+    )
+    async def test_bad_edit_between_output_retries_keeps_previous_transcript(
+        self, tmp_path: Path, trim: bool, edited_json: str, reason: str
+    ) -> None:
+        capabilities: list[AbstractCapability[object]] = [
+            _workspace_cap(tmp_path),
+            Freehand(transcript_path='transcript.json', meter=False),
+        ]
+        if trim:
+            capabilities.insert(0, ProcessHistory[object](lambda messages: messages[-1:]))
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('answer')])), capabilities=capabilities
+        )
+        retried = False
+
+        @agent.output_validator
+        def edit_then_retry(output: str) -> str:
+            nonlocal retried
+            if not retried:
+                retried = True
+                (tmp_path / 'transcript.json').write_text(edited_json, encoding='utf-8')
+                raise ModelRetry('again')
+            return output
+
+        result = await agent.run('start')
+        assert result.output == 'answer'
+        assert any(reason in note for note in _note_texts(result.all_messages()))
+
+    @pytest.mark.moves_cache_prefix(reason='The edit rewrites the opening prompt.')
+    async def test_edit_between_output_retries_is_adopted_without_a_tool_turn(self, tmp_path: Path) -> None:
+        transcript_file = tmp_path / 'transcript.json'
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('answer')])),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        retried = False
+
+        @agent.output_validator
+        def edit_then_retry(output: str) -> str:
+            nonlocal retried
+            if not retried:
+                retried = True
+                data = json.loads(transcript_file.read_text(encoding='utf-8'))
+                data[0]['parts'][0]['content'] = 'EDITED'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                raise ModelRetry('again')
+            return output
+
+        result = await agent.run('original')
+        assert result.output == 'answer'
+        edited = [p for m in result.all_messages() for p in m.parts if isinstance(p, FreehandEditedTranscriptPart)]
+        assert [p.content for p in edited] == ['EDITED']
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     async def test_rejected_edit_restores_disk_before_following_tool_turn(self, tmp_path: Path) -> None:

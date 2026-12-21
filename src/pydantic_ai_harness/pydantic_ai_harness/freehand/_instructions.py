@@ -90,7 +90,7 @@ def resolve_transcript_path(transcript_path: str | None, conversation_id: str | 
         return transcript_path
     if conversation_id:
         return f'{METADATA_DIR}/{DEFAULT_TRANSCRIPT_SUBDIR}/{safe_segment(conversation_id)}/{TRANSCRIPT_FILENAME}'
-    return f'{METADATA_DIR}/{DEFAULT_TRANSCRIPT_SUBDIR}/{TRANSCRIPT_FILENAME}'  # pragma: no cover
+    return f'{METADATA_DIR}/{DEFAULT_TRANSCRIPT_SUBDIR}/{TRANSCRIPT_FILENAME}'
 
 
 @dataclass
