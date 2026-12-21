@@ -635,7 +635,7 @@ def tool_value(name: str) -> Callable[..., object]:
     """
 
     def placeholder(*args: object, **kwargs: object) -> object:
-        raise AssertionError(f'sandbox tool placeholder {name!r} was called on the host')
+        raise AssertionError(name)  # pragma: no cover - Monty never calls the placeholder on the host
 
     placeholder.__name__ = name
     placeholder.__qualname__ = name
@@ -666,7 +666,7 @@ def _shown(value: object) -> str:
 
 
 async def _answer_in_turn(
-    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses, tool_names: tuple[str, ...]
+    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses, tool_names: Container[str]
 ) -> AsyncFunctionSnapshot | AsyncFutureSnapshot | MontyComplete:
     """Answer the pauses CodeMode answers the same way every time, without leaving the turn.
 

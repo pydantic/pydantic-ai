@@ -334,7 +334,7 @@ class MontyRunState:
     async_sequential: bool | None = None
     """Whether `sequential` tools are `async def` for this run, decided at its first step (see `CodeModeToolset`)."""
     binds_tool_values: bool | None = None
-    """Whether a tool name used as a value binds for this run, decided at its first feed (see `CodeModeToolset`)."""
+    """Whether a tool name used as a value binds for this run, decided at its first `get_tools` (see `CodeModeToolset`)."""
     stored_state: str | None = None
     """The server's record of the session when each turn runs as a durable operation (see `TurnFeed`)."""
     stores_sessions: bool = True
@@ -540,7 +540,7 @@ class TurnFeed:
     read_only_mounts: bool = False
     escaped: bool = False
     """Size turns with non-ASCII text escaped, as the engine sends them; see `wire_bytes`."""
-    valid_names: Collection[str] = field(default_factory=frozenset[str])
+    tool_names: Collection[str] = field(default_factory=frozenset[str])
     """The session's tool names, carried on each request so a turn binds one used as a value."""
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
@@ -555,7 +555,7 @@ class TurnFeed:
             read_only_mounts=self.read_only_mounts,
             escaped=self.escaped,
             # Sorted: a set's order varies per process, and a replay rebuilds this request.
-            tool_names=tuple(sorted(self.valid_names)),
+            tool_names=tuple(sorted(self.tool_names)),
         )
         return await self._turn(request)
 
@@ -575,7 +575,7 @@ class TurnFeed:
             resume=resume,
             read_only_mounts=self.read_only_mounts,
             escaped=self.escaped,
-            tool_names=tuple(sorted(self.valid_names)),
+            tool_names=tuple(sorted(self.tool_names)),
         )
         return await self._turn(request)
 
@@ -695,9 +695,9 @@ class MontyExecutor:
 
     dispatch: DispatchFn
     valid_names: Container[str]
-    # Whether a name in `valid_names` used as a value binds as that callable; off keeps it undefined.
-    # CodeMode passes its replay-gated answer; every other caller keeps the undefined behaviour.
-    bind_tool_values: bool = False
+    # The `valid_names` a lookup may bind as callable values; empty keeps every name undefined.
+    # CodeMode passes its replay-gated session tools; every other caller binds nothing.
+    tool_value_names: Container[str] = field(default_factory=frozenset[str])
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
     # Functions resolved inline like sync module functions: a call returns at once instead of a future.
@@ -756,10 +756,8 @@ class MontyExecutor:
             while not isinstance(state, MontyComplete | TurnComplete):
                 if isinstance(state, AsyncNameLookupSnapshot):
                     if (
-                        self.bind_tool_values
-                        and (value := bound_tool_value(state.variable_name, state.object_id, self.valid_names))
-                        is not None
-                    ):
+                        value := bound_tool_value(state.variable_name, state.object_id, self.tool_value_names)
+                    ) is not None:
                         # Bind a tool name used as a value, so a call through it suspends as a direct call.
                         state = await call_monty(self.portal, partial(state.resume, value=value))
                     else:
