@@ -644,3 +644,11 @@ def test_status_observe_preserves_interrupting_activity(stage: str, activity: st
     status.set_interrupting(None)
     status.observe(PartStartEvent(index=2, part=TextPart('more')))
     assert status.activity == 'responding'
+
+
+def test_footer_shows_the_interrupt_over_a_settling_sub_agent() -> None:
+    child = Status(activity='running: shell')
+    status = Status(sub_agent=lambda: child)
+    assert 'running: shell' in ''.join(status.segments())
+    status.set_interrupting('closing model')
+    assert 'interrupting: closing model' in ''.join(status.segments())

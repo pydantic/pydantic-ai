@@ -291,7 +291,8 @@ class Status:
 
         Also returns the shorter form of each field a `FIT_STEPS` step shortens.
         """
-        shown = self.sub_agent() or self
+        # A stopping turn speaks for itself, even while a sub-agent it waited on still settles.
+        shown = self if self.interrupting is not None else (self.sub_agent() or self)
         estimated = '~' if shown.context_estimated else ''
         context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'
