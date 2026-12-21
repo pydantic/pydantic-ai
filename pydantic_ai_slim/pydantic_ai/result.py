@@ -518,10 +518,11 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         # yields tuples of (text_content, part_index)
         # we don't currently make use of the part_index, but in principle this may be useful
         # so we retain it here for now to make possible future refactors simpler
-        msg = self.response
-        for i, part in enumerate(msg.parts):
-            if isinstance(part, _messages.TextPart) and part.content:
-                yield part.content, i
+        if self._events_iterator is not None or isinstance(self._raw_stream_response, models.CompletedStreamedResponse):
+            msg = self.response
+            for i, part in enumerate(msg.parts):
+                if isinstance(part, _messages.TextPart) and part.content:
+                    yield part.content, i
 
         last_text_index: int | None = None
         async for event in self:

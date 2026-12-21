@@ -91,6 +91,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     HandleDeferredToolCalls,
     Hooks,
+    ModelFallback,
     WrapModelRequestHandler,
     WrapperCapability,
 )
@@ -8941,3 +8942,47 @@ async def test_part_ends_read_only_the_part_that_ended(tool_calls: int, special_
 
     assert get_parts.call_count == 0
     assert restore_part_so_far.call_count == PART_END_RESTORE_CALLS[(tool_calls, special_tokens)]
+
+
+@pytest.mark.parametrize('delta', [True, False])
+async def test_node_stream_text_with_primed_stream_does_not_duplicate_first_chunk(delta: bool):
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'hello'
+        yield ' world'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function, model_name='a'),
+        capabilities=[ModelFallback(FunctionModel(stream_function=stream_function, model_name='b'))],
+    )
+    expected = ['hello', ' world'] if delta else ['hello', 'hello world']
+
+    async with agent.iter('x') as run:
+        async for node in run:
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    texts = [t async for t in stream.stream_text(delta=delta, debounce_by=None)]
+                    assert texts == expected
+
+    async with agent.run_stream('x') as result:
+        texts = [t async for t in result.stream_text(delta=delta, debounce_by=None)]
+        assert texts == expected
+
+
+async def test_node_stream_text_after_manual_first_event_preserves_initial_text():
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'hello'
+        yield ' world'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function, model_name='a'),
+        capabilities=[ModelFallback(FunctionModel(stream_function=stream_function, model_name='b'))],
+    )
+
+    async with agent.iter('x') as run:
+        async for node in run:
+            if Agent.is_model_request_node(node):
+                async with node.stream(run.ctx) as stream:
+                    first = await anext(aiter(stream))
+                    assert isinstance(first, PartStartEvent)
+                    texts = [t async for t in stream.stream_text(delta=True, debounce_by=None)]
+                    assert texts == ['hello', ' world']
