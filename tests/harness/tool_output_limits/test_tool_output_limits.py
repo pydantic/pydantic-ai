@@ -2225,5 +2225,5 @@ class TestActionTypeAdapter:
 
     def test_rebuild_truncate_adapter(self) -> None:
         adapter = TypeAdapter(Truncate)
-        adapter.rebuild()
+        assert adapter.rebuild(force=True) is True
         assert adapter.validate_python({'max_chars': 100}) == Truncate(max_chars=100)
