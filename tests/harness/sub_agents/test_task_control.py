@@ -7,8 +7,10 @@ history.
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
@@ -3231,21 +3233,42 @@ class TestSubAgentMessages:
         assert deserialize_message(serialize_message(both)) == both
         assert messages[6].mailbox == 'task:t:parent'
 
-    def test_a_message_kind_registered_after_a_round_trip_round_trips_as_itself(self) -> None:
-        started = TaskStartedEvent(task_id='t', agent_name='a')
-        assert deserialize_message(serialize_message(started)) == started
+    def test_a_message_kind_registered_later_round_trips_and_drops_the_old_adapter(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        built: list[weakref.ref[TypeAdapter[Any]]] = []
+
+        def build(type_hint: Any) -> TypeAdapter[Any]:
+            adapter = TypeAdapter[Any](type_hint)
+            built.append(weakref.ref(adapter))
+            return adapter
+
+        monkeypatch.setattr('pydantic_ai_harness.sub_agents._transport.TypeAdapter', build)
 
         @dataclass(kw_only=True)
-        class LateMessage(ParentMessageEvent, name='late_message_test'):
+        class EarlyMessage(ParentMessageEvent, name='early_message_test'):
             note: str
 
-        late = LateMessage(task_id='t', agent_name='a', note='n')
+        early = EarlyMessage(task_id='t', agent_name='a', note='e')
+        kinds = [early.kind]
         try:
+            assert deserialize_message(serialize_message(early)) == early
+
+            @dataclass(kw_only=True)
+            class LateMessage(ParentMessageEvent, name='late_message_test'):
+                note: str
+
+            late = LateMessage(task_id='t', agent_name='a', note='n')
+            kinds.append(late.kind)
             # An adapter built before the class registered would decode it as an unknown event and refuse it.
             assert deserialize_message(serialize_message(late)) == late
-            assert deserialize_message(serialize_message(started)) == started
+            assert deserialize_message(serialize_message(early)) == early
+            gc.collect()
+            # One adapter per registry version, and only the newest is kept.
+            assert [ref() is None for ref in built] == [True, False]
         finally:
-            CAPABILITY_EVENT_TYPES.pop(late.kind, None)
+            for kind in kinds:
+                CAPABILITY_EVENT_TYPES.pop(kind, None)
 
     def test_deserialize_message_rejects_other_events(self) -> None:
         event = TaskBackgroundedEvent(task_id='t', agent_name='a', reason='auto')
