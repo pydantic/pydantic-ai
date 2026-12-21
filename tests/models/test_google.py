@@ -7,6 +7,7 @@ import os
 import random
 import re
 import tempfile
+import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import date
@@ -84,6 +85,7 @@ from pydantic_ai.exceptions import (
     ModelRetry,
     OutputTokenLimitExceeded,
     UnexpectedModelBehavior,
+    UnsupportedSettingWarning,
     UserError,
 )
 from pydantic_ai.messages import (
@@ -7959,6 +7961,53 @@ async def test_google_non_json_response_body_raises_model_api_error(
     cause = errors.UnknownApiResponseError if call == 'stream' else json.JSONDecodeError
     assert isinstance(exc_info.value.__cause__, cause)
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'sent'),
+    [
+        ('gemini-3.8-flash', False),
+        ('gemini-3.6-pro', True),
+    ],
+)
+async def test_google_sampling_params_omitted_on_documented_models(
+    allow_model_requests: None, model_name: str, sent: bool
+):
+    """`temperature`, `top_p` and `top_k` reach the wire only when the model doesn't ignore them.
+
+    A mock transport stands in for a cassette, since replay matches by method and URL only and would
+    not show what the request omitted.
+    """
+    bodies: list[dict[str, Any]] = []
+
+    async def handler(request: HTTPX2Request) -> HTTPX2Response:
+        bodies.append(cast(dict[str, Any], json.loads(request.content)))
+        return HTTPX2Response(
+            200,
+            json={
+                'candidates': [{'content': {'parts': [{'text': 'ok'}], 'role': 'model'}, 'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 1, 'candidatesTokenCount': 1, 'totalTokenCount': 2},
+            },
+        )
+
+    async with HTTPX2AsyncClient(transport=HTTPX2MockTransport(handler)) as http_client:
+        model = GoogleModel(
+            model_name,
+            provider=GoogleProvider(api_key='test-key', http_client=http_client, base_url='http://localhost'),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UnsupportedSettingWarning)
+            await Agent(model, model_settings={'temperature': 0.5, 'top_p': 0.9, 'top_k': 40}).run('Hello')
+
+    generation_config = bodies[0]['generationConfig']
+    if sent:
+        assert generation_config['temperature'] == 0.5
+        assert generation_config['topP'] == 0.9
+        assert generation_config['topK'] == 40
+    else:
+        assert 'temperature' not in generation_config
+        assert 'topP' not in generation_config
+        assert 'topK' not in generation_config
 
 
 @pytest.mark.parametrize('stream', [False, True])

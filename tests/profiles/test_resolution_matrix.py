@@ -3650,6 +3650,7 @@ def test_litellm_openai_gpt():
                     'google_web_search_billed_per_prompt': False,
                     'google_supports_penalties': False,
                     'google_supports_computer_use': False,
+                    'google_ignores_sampling_params': True,
                     'supported_image_media_types': frozenset(
                         {
                             'image/avif',
@@ -3692,6 +3693,7 @@ def test_litellm_openai_gpt():
                     'google_web_search_billed_per_prompt': False,
                     'google_supports_penalties': False,
                     'google_supports_computer_use': False,
+                    'google_ignores_sampling_params': True,
                     'supported_image_media_types': frozenset(
                         {
                             'image/avif',

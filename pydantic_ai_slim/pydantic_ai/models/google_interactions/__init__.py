@@ -148,6 +148,7 @@ class GoogleInteractionsModelSettings(ModelSettings, total=False):
 
     Sampling settings unsupported by this API (`top_k`, penalties, `logit_bias` and
     `parallel_tool_calls`) are ignored, and so is `max_retries`: the SDK has no per-request retry option.
+    On the models `google_ignores_sampling_params` covers, `temperature` and `top_p` are ignored too.
     Explicit caching and token counting are unavailable.
     Models that use thinking budgets retain their default effort: Interactions exposes only thinking levels.
 

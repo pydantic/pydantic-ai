@@ -579,6 +579,8 @@ agent = Agent(model, model_settings=settings)
 
 `presence_penalty` and `frequency_penalty` aren't sent through the Gemini API, which rejects them for every model, or on Google Cloud for Gemini 3.5 Flash-Lite, Gemini 3.6 Flash and newer, and the Gemini 3 image models, which reject them too.
 
+`temperature`, `top_p` and `top_k` aren't sent for Gemini 3.5 Flash, Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3.7 Flash, Gemini 3.8 Flash or Gemini 4 models, which Google documents as ignoring them. Pass `google_ignores_sampling_params` with `profile=` to override this for a model you have checked.
+
 `gemini-nano-banana-2.1` and `gemini-nano-banana-3` don't support function tools, so `GoogleModel` raises a
 `UserError` when the agent has one. A structured `output_type` works only through
 [`PromptedOutput`](../output.md#prompted-output).

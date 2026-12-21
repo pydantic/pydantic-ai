@@ -404,9 +404,9 @@ _OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
 
 _SAMPLING_PARAM_IGNORING_MODEL_PREFIXES = (
     'gemini-3.5-flash',
-    'gemini-3.6',
-    'gemini-3.7',
-    'gemini-3.8',
+    'gemini-3.6-flash',
+    'gemini-3.7-flash',
+    'gemini-3.8-flash',
     'gemini-4-',
 )
 """Model name prefixes whose generation config Google documents as ignoring `temperature`, `top_p` and `top_k`.

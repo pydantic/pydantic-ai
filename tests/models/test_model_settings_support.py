@@ -864,7 +864,11 @@ def _google_decisions(client: httpx2.AsyncClient) -> Model:
 
 
 def _google_interactions(client: httpx2.AsyncClient) -> Model:
-    return GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client))
+    # An uncovered model, so the probe exercises the class's full capability: on the covered models
+    # `temperature` and `top_p` are no longer forwarded.
+    return GoogleInteractionsModel(
+        'gemini-3-flash-preview', provider=GoogleProvider(api_key=PROBE_KEY, http_client=client)
+    )
 
 
 def _typesafe(client: httpx2.AsyncClient) -> Model:
@@ -1554,42 +1558,3 @@ async def test_max_retries_keeps_the_bedrock_client_aws_profile(
 
     assert len(authorizations) == 2
     assert all('Credential=AKIAPROBEPROFILE/' in authorization for authorization in authorizations)
-
-
-def test_google_sampling_params_ignored_on_documented_models():
-    from pydantic_ai.profiles.google import google_model_profile
-
-    for model_name in (
-        'gemini-3.5-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-3.6-flash',
-        'gemini-3.7-flash',
-        'gemini-3.8-flash',
-        'gemini-4-argon',
-    ):
-        profile = google_model_profile(model_name)
-        assert profile is not None
-        assert profile.get('google_ignores_sampling_params') is True
-
-
-def test_google_sampling_params_sent_on_uncovered_models():
-    from pydantic_ai.profiles.google import google_model_profile
-
-    for model_name in (
-        'gemini-2.0-flash',
-        'gemini-2.5-flash',
-        'gemini-3.0-flash',
-        'gemini-3.1-flash',
-        'brand-new-model-name',
-    ):
-        profile = google_model_profile(model_name)
-        assert profile is not None
-        assert profile.get('google_ignores_sampling_params', False) is False
-
-
-def test_google_interactions_declares_sampling_params_on_documented_models():
-    from pydantic_ai.profiles.google import google_interactions_model_profile
-
-    profile = google_interactions_model_profile('gemini-3.8-flash')
-    assert profile.get('google_ignores_sampling_params') is True
-    assert google_interactions_model_profile('gemini-2.5-flash').get('google_ignores_sampling_params', False) is False

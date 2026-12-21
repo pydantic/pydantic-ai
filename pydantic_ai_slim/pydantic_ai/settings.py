@@ -206,7 +206,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (not sent with thinking, unless it is `1`)
-    * Google (not sent for Gemini 3.5 Flash, Gemini 3.6–3.8 or Gemini 4 models — ignored, per Google's
+    * Google (not sent for Gemini 3.5 Flash, 3.6 Flash, 3.7 Flash, 3.8 Flash or Gemini 4 models — ignored, per Google's
       migration guides)
     * Groq
     * Cohere
@@ -241,7 +241,7 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI
     * Anthropic (not sent below `0.95` with thinking, nor together with a temperature on Claude Haiku 4.5,
       Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6)
-    * Google (not sent for Gemini 3.5 Flash, Gemini 3.6–3.8 or Gemini 4 models — ignored, per Google's
+    * Google (not sent for Gemini 3.5 Flash, 3.6 Flash, 3.7 Flash, 3.8 Flash or Gemini 4 models — ignored, per Google's
       migration guides)
     * Groq
     * Cohere
@@ -272,7 +272,7 @@ class ModelSettings(TypedDict, total=False):
 
     * Anthropic (not sent with thinking)
     * Google GenerateContent
-      (not sent for Gemini 3.5 Flash, Gemini 3.6–3.8 or Gemini 4 models — ignored, per Google's
+      (not sent for Gemini 3.5 Flash, 3.6 Flash, 3.7 Flash, 3.8 Flash or Gemini 4 models — ignored, per Google's
       migration guides)
     * Cohere
     * Bedrock (Anthropic and Amazon Nova models only, and not with thinking on Claude)

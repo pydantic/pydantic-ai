@@ -17,6 +17,7 @@ from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.profiles.google import (
     GoogleJsonSchemaTransformer,
     GoogleOpenAPISchemaTransformer,
+    google_interactions_model_profile,
     google_model_profile,
 )
 
@@ -389,3 +390,38 @@ def test_gemma_thinking_support(model_name: str, supports_thinking: bool):
     assert profile.get('google_supports_thinking_level') is supports_thinking
     assert profile.get('thinking_always_enabled') is False
     assert profile.get('google_supports_strict_tool_definition') is False
+
+
+def test_google_sampling_params_ignored_on_documented_models():
+    for model_name in (
+        'gemini-3.5-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3.6-flash',
+        'gemini-3.7-flash',
+        'gemini-3.8-flash',
+        'gemini-4-argon',
+    ):
+        profile = google_model_profile(model_name)
+        assert profile is not None
+        assert profile.get('google_ignores_sampling_params') is True
+
+
+def test_google_sampling_params_sent_on_uncovered_models():
+    for model_name in (
+        'gemini-2.0-flash',
+        'gemini-2.5-flash',
+        'gemini-3.0-flash',
+        'gemini-3.1-flash',
+        # A non-Flash Gemini 3.6 name is outside Google's documented list.
+        'gemini-3.6-pro',
+        'brand-new-model-name',
+    ):
+        profile = google_model_profile(model_name)
+        assert profile is not None
+        assert profile.get('google_ignores_sampling_params', False) is False
+
+
+def test_google_interactions_declares_sampling_params_on_documented_models():
+    profile = google_interactions_model_profile('gemini-3.8-flash')
+    assert profile.get('google_ignores_sampling_params') is True
+    assert google_interactions_model_profile('gemini-2.5-flash').get('google_ignores_sampling_params', False) is False
