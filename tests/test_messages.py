@@ -4943,6 +4943,36 @@ def test_tool_return_aliases_survive_dump_python_json_roundtrip():
     assert 'order_id' not in restored_parts[0].model_response_str()
 
 
+def test_tool_return_alias_round_trip_preserves_outcome_and_tool_call_id():
+    """A denied tool return with aliased model content keeps its outcome and `tool_call_id`
+    across a JSON history round trip, with alias-keyed text.
+    """
+
+    class Order(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        order_id: int
+        customer_name: str
+
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='get_order',
+                    content=Order(order_id=1, customer_name='Ann'),
+                    tool_call_id='call-9',
+                    outcome='denied',
+                )
+            ]
+        )
+    ]
+    reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    part = reloaded[0].parts[0]
+    assert isinstance(part, ToolReturnPart)
+    assert part.outcome == 'denied'
+    assert part.tool_call_id == 'call-9'
+    assert part.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
+
+
 def test_tool_return_python_dump_keeps_python_representation():
     """A `dump_python(mode='python')` history dump keeps the content's Python form: field-name
     keys and values such as `datetime` stay objects, unlike the JSON-mode dump that stores the

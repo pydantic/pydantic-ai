@@ -1977,6 +1977,9 @@ async def test_replay_patch_recording_that_failed_fails_the_attempt(
 def test_tool_return_alias_keys_survive_absurd_raw_checkpoint():
     """An aliased model tool return checkpoints its raw value with alias keys and reloads with
     alias text; a legacy field-name raw checkpoint still loads.
+
+    The raw checkpoint payload shape has no public surface, so this drives the codec
+    boundary directly instead of through an `AbsurdDurability` run.
     """
 
     class Order(BaseModel):
