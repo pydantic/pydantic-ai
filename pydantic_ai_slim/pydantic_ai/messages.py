@@ -6854,9 +6854,10 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         if self.description is None:
             # Stored on the statement, so a process that hasn't imported the kind still tells the model what it is.
             self.description = self._kind_description
-        if _is_unsourced(self) and (origin := _held_text_origin(self.content)) is not None:
+        content = self.content
+        if _is_unsourced(self) and isinstance(content, OperatorText) and content._source is not None:  # pyright: ignore[reportPrivateUsage]
             # Text read from a workspace never has more authority than the workspace, whoever states it.
-            self.source = origin
+            self.source = content._source  # pyright: ignore[reportPrivateUsage]
         super().__post_init__()
         # Empty until it's recorded, on a part a `get_state()` mapping gives its key; `ctx.enqueue` refuses it.
         if self.key:

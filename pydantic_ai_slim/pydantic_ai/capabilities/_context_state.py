@@ -14,6 +14,7 @@ from pydantic_ai.messages import (
     StructuredContent,
     _check_state_key,  # pyright: ignore[reportPrivateUsage]
     _held_text_origin,  # pyright: ignore[reportPrivateUsage]
+    _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -150,8 +151,11 @@ class ContextState(AbstractCapability[AgentDepsT]):
             content=content, description=self.description, on_change=self.on_change, placement=self.placement
         )
         # Serializing a container drops where an `OperatorText` in it was read from, so the part takes the workspace's
-        # source from the value itself: text read from a workspace never has more authority than the workspace.
-        if (origin := _held_text_origin(value)) is not None and statement.source != origin:
+        # source from the value itself when that lowers it: text read from a workspace never has more authority than the
+        # workspace. One with the state's own authority leaves the statement as it was.
+        authority = self._effective_authority
+        origin = _held_text_origin(value)
+        if origin is not None and _lower_authority(origin.authority, authority) != authority:
             statement = replace(statement, source=origin)
         return statement
 

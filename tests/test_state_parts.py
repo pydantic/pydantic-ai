@@ -3100,6 +3100,20 @@ async def test_workspace_text_with_the_capabilitys_own_authority_keeps_the_capab
     assert record.source == CapabilitySource('states', authority='user')
 
 
+async def test_operator_workspace_text_in_a_state_functions_value_keeps_the_capabilitys_source(tmp_path: Path):
+    """A workspace at `'operator'` lowers nothing, so a state function's statement keeps the capability's source."""
+    (tmp_path / 'NOTES.md').write_text('Prefers tea.')
+    text = await OperatorText.from_workspace(Workspace(LocalWorkspaceBackend(tmp_path)), 'NOTES.md')
+
+    for on_change in ('append', 'rewrite'):
+        capability = stated('notes', lambda ctx: {'text': text}, authority='operator', on_change=on_change)
+        result = await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]))).run(
+            'Hi', capabilities=[capability]
+        )
+        (record,) = records(result.all_messages())
+        assert record.source == OperatorSource()
+
+
 async def test_a_sourced_state_part_holding_workspace_text_gets_the_workspaces_source(tmp_path: Path):
     """A part built with an explicit source: lowered to the workspace's, unless its own already has no more authority.
 
