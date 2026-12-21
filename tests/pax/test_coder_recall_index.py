@@ -19,7 +19,7 @@ from rich.console import Console
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.conversation_search import SnapshotHistorySource
+from pydantic_ai_harness.conversation_search import HistoryMatches, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins import coder_recall
@@ -463,3 +463,35 @@ async def test_a_conversation_scoped_search_asks_the_index_before_it_is_built(tm
     assert not index.ready
     with pytest.raises(AssertionError, match='does not scan'):
         await source.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0)
+
+
+async def test_a_scan_out_of_time_ranks_the_newest_runs_it_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Until the index is built, a scan stops loading runs at its deadline, newest first, and says it was cut (#18335).
+
+    The deadline is already past, so the scan is cut at the first run that waits, without the test waiting for it.
+    """
+    monkeypatch.setattr(coder_recall, '_SCAN_SECONDS', 0)
+    started = datetime.now(UTC)
+
+    class SlowOldRuns:
+        async def list_runs(self) -> list[RunRecord]:
+            return [
+                RunRecord(run_id='old', conversation_id='chat', started_at=started),
+                RunRecord(run_id='new', conversation_id='chat', started_at=started + timedelta(minutes=1)),
+            ]
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            if run_id == 'old':
+                await anyio.sleep_forever()
+            return _exchange('the heron', 'ok')
+
+    index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
+    assert index is not None and not index.ready
+    matches = await IndexedHistorySource(index, SlowOldRuns()).search(
+        'heron', conversation_id=None, run_id=None, limit=10, context_lines=0
+    )
+    assert [match.run_id for match in matches] == ['new']
+    assert isinstance(matches, HistoryMatches)
+    assert (matches.searched_messages, matches.total_messages) == (2, None)
