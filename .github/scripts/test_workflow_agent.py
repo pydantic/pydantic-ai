@@ -263,22 +263,19 @@ async def test_safe_output_past_its_limit_is_answered_and_no_longer_offered(
         result = await agent.run('Sweep', toolsets=[safe_outputs], usage_limits=UsageLimits(request_limit=400))
     assert result.output == 'done'
     assert noop_returns[0] == 'ok'
-    assert (
-        noop_returns[1:]
-        == [
-            'error: calling "tools/call": E002: noop limit reached. '
-            'The earlier calls are already recorded, so do not call this tool again.'
-        ]
-        * 2
-    )
-    # A call from memory is still answered after the first rejection stops offering the tool.
+    assert noop_returns[1:] == [
+        'error: calling "tools/call": E002: noop limit reached. '
+        'The earlier calls are already recorded, so do not call this tool again.',
+        # Once the first rejection stops offering the tool, a call from memory is refused as withdrawn.
+        "Tool 'safeoutputs_noop' is no longer available, so it wasn't run.",
+    ]
     assert noop_offered == [True, True, False, False]
 
 
 @pytest.mark.parametrize(
     ('noop_in_reserve', 'offered_last', 'probe_return'),
     [
-        (True, set[str](), 'error: the time budget is nearly spent; finish the task from what you already have'),
+        (True, set[str](), "Tool 'safeoutputs_probe' is no longer available, so it wasn't run."),
         (False, {'safeoutputs_probe'}, 'nothing new'),
     ],
 )

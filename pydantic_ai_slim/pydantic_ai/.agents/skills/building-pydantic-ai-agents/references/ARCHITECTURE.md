@@ -94,6 +94,15 @@ Several agents that each extract a different fact from the same input is the mos
 ### Choosing a Multi-Agent Pattern
 
 ```
+Workflow writes business data (refunds, record updates)?
+└── Yes → Use extract, decide, write: read-only agents return typed findings,
+          code (or one agent) turns them into a typed plan, code applies it
+          with a lock, a staleness check and an idempotency key
+
+Later steps need earlier delegates' results?
+└── Yes → Keep a typed case file in deps: each delegation tool stores the
+          delegate's typed output on it and returns a short summary to the parent
+
 Child agent returns result to parent?
 ├── Yes → Use agent delegation via tools
 └── No → Permanent hand-off to specialist?
@@ -103,6 +112,8 @@ Child agent returns result to parent?
         └── Complex state machine?
             └── Yes → Use Graph-based control
 ```
+
+See [extract, decide, write](https://pydantic.dev/docs/ai/guides/multi-agent-applications/#extract-decide-write) and [shared typed state](https://pydantic.dev/docs/ai/guides/multi-agent-applications/#shared-typed-state) for worked examples.
 
 ### Choosing How to Extend Agent Behavior
 
@@ -191,15 +202,16 @@ Need deterministic, fast tests?
 |----------|--------|---------|
 | OpenAI | `openai:` | `openai:gpt-5.2` |
 | Anthropic | `anthropic:` | `anthropic:claude-sonnet-4-6` |
+| Your own Claude account, through Claude Code (your own use only) | `claude-agent:` | `claude-agent:claude-sonnet-5-5` |
 | Google (Gemini API) | `google:` | `google:gemini-3-pro-preview` |
 | Google Interactions | `google-interactions:` | `google-interactions:gemini-4-hydrogen` |
 | Google Cloud | `google-cloud:` | `google-cloud:gemini-3-pro-preview` |
 | Groq | `groq:` | `groq:llama-3.3-70b-versatile` |
 | Mistral | `mistral:` | `mistral:mistral-large-latest` |
 | Cohere | `cohere:` | `cohere:command-r-plus-08-2024` |
-| TypeSafe (Jev, structured output only) | `typesafe:` | `typesafe:jev-latest` |
+| TypeSafe (Jev, text and image input; structured output only) | `typesafe:` | `typesafe:jev-latest` |
 | OpenAI Decisions API (text and image input; structured output only) | `openai-decisions:` | `openai-decisions:gpt-6-luna` |
-| Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-1` |
+| Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-2` |
 | Decision models on the `/v1/systemone` API (CLM, Laya; structured output only; needs `SYSTEM_ONE_BASE_URL`) | `system-one:` | `system-one:clm-latest` |
 | Cloudflare Workers AI Clef (text and image input; structured output only; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare-decisions:` | `cloudflare-decisions:@cf/cloudflare/clef-flash` |
 | OpenRouter's decision models (text input only in Pydantic AI; structured output only; needs `OPENROUTER_API_KEY`) | `openrouter-decisions:` | `openrouter-decisions:liquid/d1.2` |
@@ -222,9 +234,11 @@ Need deterministic, fast tests?
 | Crusoe | `crusoe:` | `crusoe:zai/GLM-5.2` |
 | Meta (Muse; Responses API) | `meta:` | `meta:muse-spark-1.3` |
 
-**Additional prefixes:** `litellm:`, `nebius:`, `otari:`, `ovhcloud:`, `alibaba:`, `sambanova:`, `stav:`, `vercel:`, `moonshotai:`. For any other OpenAI-compatible endpoint, point `OpenAIChatModel` at it with `provider=OpenAICompatibleProvider('<service-name>', base_url=..., api_key=...)` from `pydantic_ai.providers.openai_compatible`; keep `OpenAIProvider(base_url=...)` for OpenAI itself or a transparent proxy to it. A server whose responses deviate from the OpenAI schema can be repaired by overriding `OpenAIChatModel.validate_completion` (and `OpenAIStreamedResponse.validate_chunks` with `streamed_response_cls` for streams). For anything that isn't OpenAI-compatible, subclass `Model`. After `prepare_messages` (which `Agent` runs), its requests hold `SystemPromptPart`, `UserPromptPart` and `ToolReturnPart`, plus a request-side `CompactionPart` where a local compaction stored its summary: map each request's parts through `pydantic_ai.models.sendable_request_parts` so that summary goes out as framed user text, as the built-in adapters send it; see [Custom Models](https://pydantic.dev/docs/ai/models/overview/#custom-models). For a backend that answers typed yes/no, pick-one and rubric questions rather than writing text, like TypeSafe's Jev, subclass `DecisionModel` from `pydantic_ai.models.decision` and implement `decide`; see the [Decision models guide](https://pydantic.dev/docs/ai/models/decision/).
+**Additional prefixes:** `litellm:`, `nebius:`, `otari:`, `ovhcloud:`, `alibaba:`, `sambanova:`, `stav:`, `vercel:`, `moonshotai:`. For any other OpenAI-compatible endpoint, point `OpenAIChatModel` at it with `provider=OpenAICompatibleProvider('<service-name>', base_url=..., api_key=...)` from `pydantic_ai.providers.openai_compatible`; keep `OpenAIProvider(base_url=...)` for OpenAI itself or a transparent proxy to it. A server whose responses deviate from the OpenAI schema can be repaired by overriding `OpenAIChatModel.validate_completion` (and `OpenAIStreamedResponse.validate_chunks` with `streamed_response_cls` for streams). For anything that isn't OpenAI-compatible, subclass `Model`. After `prepare_messages` (which `Agent` runs), its requests hold `SystemPromptPart`, `UserPromptPart` and `ToolReturnPart`, and a local compaction's summary arrives already rendered, as a framed `UserPromptPart` followed by a note; on a direct `Model.request` call, which skips `prepare_messages`, map each request's parts through `pydantic_ai.models.sendable_request_parts` so a `CompactionPart` goes out as framed user text, as the built-in adapters send it; see [Custom Models](https://pydantic.dev/docs/ai/models/overview/#custom-models). For a backend that answers typed yes/no, pick-one and rubric questions rather than writing text, like TypeSafe's Jev, subclass `DecisionModel` from `pydantic_ai.models.decision` and implement `decide`; see the [Decision models guide](https://pydantic.dev/docs/ai/models/decision/).
 
 For GitHub Copilot device login, use `GitHubCopilotOAuthFlow(client_id=...)` from `pydantic_ai.providers.github_copilot`. Call `start()`, display the returned `verification_uri` and `user_code`, then await `wait_for_authorization()`. Pass its `access_token` to `GitHubCopilotProvider(api_key=...)`. The application must have device flow enabled; GitHub authorization does not establish Copilot entitlement or acceptance of that application's token. Browser opening, credential storage, and renewal stay application-owned. See the [Copilot provider guide](https://pydantic.dev/docs/ai/models/github-copilot/#device-login).
+
+To run an agent on your own Claude subscription instead of an API key, use the `claude-agent:` prefix or `ClaudeAgentModel` from `pydantic_ai.models.claude_agent`, with the `claude-agent` extra. You sign in to Claude Code once with `claude auth login`; Pydantic AI never reads, stores or forwards those credentials. It is for your own use only: Anthropic doesn't let developers offer Claude subscription login in their products, so use `anthropic:` with an API key for anything you offer to other people. See the [Claude Agent guide](https://pydantic.dev/docs/ai/models/claude-agent/).
 
 For an OpenAI Codex (ChatGPT subscription) login on a machine without a browser, use `OpenAICodexDeviceOAuthFlow()` from `pydantic_ai.providers.openai_codex`: call `start()`, show the returned `verification_uri` and `user_code`, then await `wait_for_authorization()` and pass the credentials to `OpenAICodexProvider(credentials=...)`. With a browser, `OpenAICodexOAuthFlow` runs the redirect login.
 
@@ -249,7 +263,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models, but with domain filters set on `WebFetch` only `local=True` does (see [Restrictions and `native=`](https://pydantic.dev/docs/ai/capabilities/overview/#restrictions-and-native)) | Yes |
 | `ImageGeneration` | Image generation — native when supported, direct fallback via an image model name or `ImageGenerator` | Yes |
 | `MCP` | MCP server — runs the server locally by default; `native=True` uses the provider's MCP tool where supported | Yes |
-| `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `path_authority={path: level}` per directory or file | Yes |
+| `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `authority={path: level}` per directory or file | Yes |
 | `FileUnderstanding` | Replaces files the serving model's profile rejects with descriptions written by `fallback_subagent_model`, judged per attempt (each `ModelFallback` candidate by its own profile) | Yes |
 | `PrepareTools` | Filters or modifies tool definitions per step | No |
 | `PrefixTools` | Wraps a capability and prefixes its tool names | Yes |
@@ -266,7 +280,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `ResolveModelId` | Turns application-specific model IDs into `Model` instances, e.g. per tenant from deps | No |
 | `HandleDeferredToolCalls` | Resolves deferred tool calls (approvals, external tools, `CallDeferred`) inside the run with a handler, instead of ending it with `DeferredToolRequests` | No |
 | `ToolSearch` | Lets the model discover tools marked `defer_loading=True` (native search where supported, a local `search_tools` tool elsewhere); added automatically when such tools exist | Yes |
-| `ReinjectSystemPrompt` | Puts the agent's configured `system_prompt` back at the head of the first request when the history has none; `replace_existing=True` replaces the history's system prompts (for untrusted histories) | Yes |
+| `ReinjectSystemPrompt` | Puts the agent's configured `system_prompt` back at the head of the first request when the history has none; `replace_existing=True` replaces the agent's own prompts in the history and removes its other system prompts, or lowers them to framed user-level data with `forward_foreign_prompts=True` (for untrusted histories) | Yes |
 | `ProcessEventStream` | Forwards the run's stream of agent events to a handler; `agent.run()` then streams automatically | No |
 | `UseThreadExecutor` | Runs sync tools and other sync callbacks in a custom `Executor`, e.g. a bounded pool in a long-running server | No |
 | `IncludeToolReturnSchemas` | Sends tool return-type schemas to the model, natively where supported, otherwise in the tool description | Yes |

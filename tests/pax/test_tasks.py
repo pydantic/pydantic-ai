@@ -1,4 +1,7 @@
-"""Task rendering, live inspection, and stock-agent integration."""
+"""Task rendering, live inspection, and stock-agent integration.
+
+Not VCR tests: they drive local task state with `FunctionModel` and make no provider request.
+"""
 
 import asyncio
 import io
@@ -20,6 +23,7 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from pydantic import TypeAdapter
 from rich.console import Console
 from rich.text import Text
 from termflow.live import LiveApp
@@ -75,6 +79,7 @@ from pydantic_ai_pax.ui.rendering.history import turn_starts
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.live_script import press
+from tests.pax.live_tools import live_tools, tasks_with
 from tests.pax.test_forks import Model as ForkModel, shell_for
 
 
@@ -180,7 +185,7 @@ async def test_partial_stream_and_lifecycle_routing() -> None:
     await ui.observe(DelegationTaskEvent(task=record, event=PartEndEvent(index=0, part=TextPart('first second'))))
     assert ui.snapshots()[0].messages == []
     assert task_row(start) is None
-    event = DelegationStartedEvent(agent_name='self', task='hello', truncated=False, model=None)
+    event = DelegationStartedEvent(agent_name='self', task='hello', truncated=False, inherits_tools=True, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     assert 'general-purpose' not in output.getvalue()
@@ -223,7 +228,9 @@ async def test_task_start_row_waits_for_model_unless_hidden(show_model: bool) ->
         show_task_models=lambda: show_model,
     )
     record = task()
-    event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
+    event = DelegationStartedEvent(
+        agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
+    )
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     assert ('worker [aaaaaaaa] inspect' in output.getvalue()) is not show_model
@@ -245,7 +252,9 @@ async def test_task_ending_or_asking_before_its_model_gets_its_start_row_without
     output = io.StringIO()
     ui = Tasks(console=Console(file=output), conversation_id=lambda: 'root', directory=None)
     record = task()
-    event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
+    event = DelegationStartedEvent(
+        agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
+    )
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     released: AgentStreamEvent = (
@@ -275,7 +284,9 @@ async def test_resumed_task_ending_before_its_model_does_not_show_the_earlier_mo
     record = task()
 
     def start() -> DelegationTaskEvent:
-        event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
+        event = DelegationStartedEvent(
+            agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
+        )
         event.task_id = record.id
         return DelegationTaskEvent(task=record, event=event)
 
@@ -956,7 +967,11 @@ def task_texts(request: ModelMessage) -> list[str]:
         for part in request.parts
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
     ]
-    return [text for text in texts if text.startswith(('<task_output ', '<task_question '))]
+    return [
+        text
+        for text in texts
+        if text.startswith(('<pyai:data kind="subagents.task_output" ', '<pyai:data kind="subagents.task_question" '))
+    ]
 
 
 @pytest.mark.parametrize('timing', ['idle', 'active'])
@@ -1005,10 +1020,12 @@ async def test_a_background_task_question_reaches_the_parent_which_answers_it(
             else:
                 answer = next(part.content for part in last.parts if isinstance(part, ToolReturnPart))
                 yield f'Chose {answer}'
-        elif any(text.startswith('<task_output ') for text in task_texts(last)):
+        elif any(text.startswith('<pyai:data kind="subagents.task_output" ') for text in task_texts(last)):
             yield 'Report read.'
             continued.set()
-        elif question := next((text for text in task_texts(last) if text.startswith('<task_question ')), None):
+        elif question := next(
+            (text for text in task_texts(last) if text.startswith('<pyai:data kind="subagents.task_question" ')), None
+        ):
             match = re.search(r'task_id="([0-9a-f]{32})"', question)
             assert match is not None
             arguments = f'{{"task_id":"{match[1]}","answer":"cheddar"}}'
@@ -1164,11 +1181,13 @@ async def test_a_question_asked_after_a_turns_last_read_starts_the_next_turn(
                 yield {0: DeltaToolCall(name='ask_parent', json_args='{"question":"Which flavour?"}')}
             else:
                 yield f'Chose {next(part.content for part in last.parts if isinstance(part, ToolReturnPart))}'
-        elif question := next((text for text in task_texts(last) if text.startswith('<task_question ')), None):
+        elif question := next(
+            (text for text in task_texts(last) if text.startswith('<pyai:data kind="subagents.task_question" ')), None
+        ):
             match = re.search(r'task_id="([0-9a-f]{32})"', question)
             assert match is not None
             yield {0: DeltaToolCall(name='answer_task', json_args=f'{{"task_id":"{match[1]}","answer":"cheddar"}}')}
-        elif any(text.startswith('<task_output ') for text in task_texts(last)):
+        elif any(text.startswith('<pyai:data kind="subagents.task_output" ') for text in task_texts(last)):
             yield 'Report read.'
             continued.set()
         elif len(messages) == 1:
@@ -1366,3 +1385,217 @@ async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_c
     assert cancelled == [stuck.id, other.id]
     assert left == ['first', 'last']
     assert f'Delegated task {stuck.id} did not cancel cleanly' in caplog.text
+
+
+async def test_promote_single_tool_and_delegate_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with live_tools(('c1', 'run_command'), ('d1', 'delegate_task')) as (calls, _):
+        ui, picker_calls = tasks_with(calls, request_picker=True)
+
+        # `delegate_task` is ignored by `_foreground_tools`, so only `run_command` counts -> direct background, no picker.
+        assert ui.promote() == 'Moved `run_command` to background.'
+        assert [c.call_id for c in calls.live() if c.backgrounded] == ['c1']
+        assert picker_calls == []
+
+        # Pressing Ctrl+B again once already backgrounded finds nothing left in foreground.
+        assert ui.promote() == 'No foreground tasks. /tasks opens the task inspector.'
+
+    # A single foreground tool that raced with completion reports that tool already finished (with control bytes escaped).
+    def _reject_background(_call: object) -> bool:
+        return False
+
+    async with live_tools(('c2', 'run_\x1b[31mcommand')) as (raced_calls, _):
+        monkeypatch.setattr(raced_calls, 'background', _reject_background)
+        ui_raced, _ = tasks_with(raced_calls)
+        assert ui_raced.promote() == r'`run_\x1b[31mcommand` already finished.'
+
+    # Non-backgroundable foreground task + single foreground tool -> backgrounds that single tool directly.
+    async with live_tools(('c3', 'run_command')) as (calls3, _):
+        ui3, picker_calls3 = tasks_with(calls3, request_picker=True)
+        record = task()
+        record.backgroundable = False
+        ui3.owner.records[record.id] = record
+        assert ui3.promote() == 'Moved `run_command` to background.'
+        assert picker_calls3 == []
+
+
+async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> None:
+    # Two foreground tools with `request_picker` -> opens picker (returns empty notice synchronously).
+    async with live_tools(('c1', 'run_command'), ('c2', 'run_code')) as (calls, _):
+        ui, picker_calls = tasks_with(calls, request_picker=True)
+        assert ui.promote() == ''
+        assert picker_calls == [True]
+        assert all(not c.backgrounded for c in calls.live())
+
+        # Without `request_picker`, falls back to backgrounding all eligible tools.
+        ui_no_picker, _ = tasks_with(calls, request_picker=None)
+        assert ui_no_picker.promote() == 'Moved `run_command`, `run_code` to background.'
+        assert {c.call_id for c in calls.live() if c.backgrounded} == {'c1', 'c2'}
+
+    # Mixed foreground task + foreground tool without picker backgrounds both.
+    async with live_tools(('c1', 'run_command')) as (mixed_calls, _):
+        ui_mixed, _ = tasks_with(mixed_calls, request_picker=False)
+        started = asyncio.Event()
+
+        async def child(record: DelegationTask) -> str:
+            started.set()
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+
+        async with ui_mixed.owner.opened():
+            pending = asyncio.create_task(
+                ui_mixed.owner.delegate(
+                    agent_name='worker',
+                    prompt='inspect logs',
+                    conversation_id='root',
+                    model=None,
+                    background=False,
+                    resume=None,
+                    run=child,
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert ui_mixed.promote() == 'Moved 1 task(s) and 1 tool(s) to background. /tasks to inspect.'
+            assert 'not a result' in await pending
+
+
+async def test_wake_if_waiting_wakes_for_exit_cancelled_reports_and_pending_questions(tmp_path: Path) -> None:
+    """Restart settles orphaned background tasks, and `wake_if_waiting` wakes for both pending reports and questions."""
+    owner_dir = tmp_path / 'tasks'
+    owner_dir.mkdir(parents=True)
+    dead_record = DelegationTask(
+        id='dead1234' + '0' * 24,
+        agent_name='self',
+        prompt='background work',
+        conversation_id='conv-restart',
+        status='running',
+        background=True,
+        owner_pid=999_999_999,
+    )
+    (owner_dir / f'{dead_record.id}.json').write_bytes(TypeAdapter(DelegationTask).dump_json(dead_record))
+
+    editor_wokes = 0
+    session_wokes = 0
+
+    def wake_editor() -> None:
+        nonlocal editor_wokes
+        editor_wokes += 1
+
+    def wake_session() -> None:
+        nonlocal session_wokes
+        session_wokes += 1
+
+    active_id = 'other-conv'
+    tasks = Tasks(
+        console=Console(file=io.StringIO()),
+        conversation_id=lambda: active_id,
+        directory=owner_dir,
+        can_wake=lambda: True,
+        wake_session=wake_session,
+    )
+    async with tasks.router.opened(view=tasks):
+        settled = tasks.owner.records[dead_record.id]
+        assert settled.status == 'finished' and settled.outcome == 'cancelled'
+        assert 'Execution interrupted by process exit' in settled.output
+        assert editor_wokes == 0 and session_wokes == 0
+
+        # Switching to the resumed conversation without an editor wakes via `wake_session` (served/web mode).
+        active_id = 'conv-restart'
+        tasks.wake_if_waiting()
+        assert session_wokes == 1 and editor_wokes == 0
+
+        # With an attached terminal editor, `wake_if_waiting` wakes the editor directly.
+        tasks.wake = wake_editor
+        tasks.wake_if_waiting()
+        assert editor_wokes == 1
+
+        # A pending unqueued task question in another conversation also triggers `wake_if_waiting` when switched to.
+        asking = task(task_id='a5123456' + '0' * 24, conversation_id='conv-question')
+        tasks.owner.records[asking.id] = asking
+        question_task = asyncio.create_task(tasks.owner.ask(task_id=asking.id, question_id='q1', question='Which env?'))
+        await anyio.lowlevel.checkpoint()
+        assert tasks.owner.questions(conversation_id='conv-question') == [asking]
+        tasks.wake = None
+        active_id = 'conv-question'
+        tasks.wake_if_waiting()
+        assert session_wokes == 2 and editor_wokes == 1
+        tasks.wake = wake_editor
+        tasks.wake_if_waiting()
+        assert editor_wokes == 2
+        tasks.owner.answer(asking.id, question_id='q1', answer='staging')
+        assert await question_task == 'staging'
+
+
+async def test_resume_switch_and_loop_startup_wake_for_pending_delegation_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both `/resume` (`on_conversation_switch`) and `SessionRuntime.loop()` wake served sessions for pending reports."""
+    woke_on_loop = asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Noted the report.'
+
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=[Coder(repo_context=False)],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=100, height=24),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    conv_id = shell.session.summary.id
+    owner_dir = shell.process.tasks.owner.directory
+    assert owner_dir is not None
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    dead_record = DelegationTask(
+        id='10091234' + '0' * 24,
+        agent_name='self',
+        prompt='interrupted task',
+        conversation_id=conv_id,
+        status='running',
+        background=True,
+        owner_pid=999_999_999,
+    )
+    (owner_dir / f'{dead_record.id}.json').write_bytes(TypeAdapter(DelegationTask).dump_json(dead_record))
+
+    # 1. `on_conversation_switch` (`/resume` hook) wakes even with no attached editor when `can_wake` allows it.
+    switch_wokes = 0
+    monkeypatch.setattr(shell.tasks, '_can_wake', lambda: True)
+    monkeypatch.setattr(shell.tasks, '_wake_session', lambda: woke_on_loop.set())
+
+    async def fake_read_loop() -> Literal['exit']:
+        assert shell.tasks.wake is None
+        assert woke_on_loop.is_set()
+        nonlocal switch_wokes
+
+        def count_wake() -> None:
+            nonlocal switch_wokes
+            switch_wokes += 1
+
+        monkeypatch.setattr(shell.tasks, '_wake_session', count_wake)
+        # Save a turn on `conv_id` (which delivers `dead_record`), switch away, then register a fresh undelivered
+        # report on `conv_id` and `/resume` back into it so `on_conversation_switch` wakes the served session.
+        await shell.session.prompt('seed')
+        assert switch_wokes == 0
+        await shell.session.clear()
+        assert switch_wokes == 0
+        resumed_report = DelegationTask(
+            id='20091234' + '0' * 24,
+            agent_name='self',
+            prompt='later task',
+            conversation_id=conv_id,
+            status='finished',
+            outcome='cancelled',
+            output='Execution interrupted by process exit.',
+            background=True,
+        )
+        shell.tasks.owner.records[resumed_report.id] = resumed_report
+        await shell.session.resume(conv_id)
+        assert switch_wokes == 1
+        return 'exit'
+
+    monkeypatch.setattr(shell, '_read_loop', fake_read_loop)
+    assert await shell.loop() == 'exit'

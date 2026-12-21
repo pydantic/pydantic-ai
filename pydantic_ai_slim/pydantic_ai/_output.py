@@ -29,7 +29,7 @@ from pydantic_ai._utils import get_function_type_hints
 
 from . import _function_schema, _utils, messages as _messages
 from ._json_schema_validation import VALIDATING_PARTIAL_OUTPUT
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, tool_function_scope
 from .exceptions import ModelRetry, ToolRetryError, UnexpectedModelBehavior, UserError
 from .output import (
     DEFAULT_OUTPUT_TOOL_NAME,
@@ -581,7 +581,10 @@ async def execute_output_function(
         ModelRetry: When `wrap_validation_errors` is False and a `ModelRetry` occurs
     """
     try:
-        return await function_schema.call(args, run_context)
+        # A run the function starts, such as a handoff to another agent, isn't asked about by this run's
+        # `resolve_model_settings`, as with a tool function.
+        with tool_function_scope():
+            return await function_schema.call(args, run_context)
     except ModelRetry as r:
         if wrap_validation_errors:
             # Only text, native and prompted output wrap here: an output *tool* call reaches this
@@ -1103,11 +1106,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
 
     def _function_json_schema(self, output: FunctionType | MethodType) -> ObjectJsonSchema:
         """Validate the arguments the output function `output` takes, and return their JSON schema."""
-        # Like a structured output value, an output function's arguments keep the `force_download` the model chose:
-        # resetting it is for function tool arguments only.
-        self._function_schema = _function_schema.function_schema(
-            output, GenerateToolJsonSchema, resets_file_url_force_download=False
-        )
+        self._function_schema = _function_schema.function_schema(output, GenerateToolJsonSchema)
         self.validator = self._function_schema.validator
         json_schema = self._function_schema.json_schema
         json_schema['description'] = self._function_schema.description
@@ -1148,8 +1147,11 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
             )
             validation_type_adapter = TypeAdapter(response_validation_typed_dict)
 
-        # Really a PluggableSchemaValidator, but it's API-compatible
-        self.validator = cast(SchemaValidator, validation_type_adapter.validator)
+        # Really a PluggableSchemaValidator, but it's API-compatible. The model chose the value, so a `FileUrl` in it
+        # gets the `force_download` that `sanitize_messages` gives one a client submits.
+        self.validator = _function_schema.resetting_file_url_force_download(
+            cast(SchemaValidator, validation_type_adapter.validator)
+        )
         raw_json_schema = json_schema_type_adapter.json_schema(schema_generator=GenerateToolJsonSchema)
         # `Annotated[Model, Field(...)]` renders as a `$ref` to the model with the annotation's own keywords (`title`,
         # `description`, `examples`, ...) beside it, so keep them when `check_object_json_schema` swaps the `$ref`

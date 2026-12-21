@@ -72,6 +72,7 @@ MOVED_FACTORIES = {
     'pydantic_ai_pax.sessions': 'pydantic_ai_pax.runtime.sessions',
     'pydantic_ai_pax.ask_user_menu:activate': 'pydantic_ai_pax.builtin_plugins.ask_user_menu',
     'pydantic_ai_pax.builtin_plugins.ask_user_menu:activate': 'pydantic_ai_pax.builtin_plugins.ask_user_menu',
+    'pydantic_ai_pax.builtin_plugins.browser': 'pydantic_ai_pax.builtin_plugins.cdp_browser',
     **{
         f'pydantic_ai_pax.{name}': f'pydantic_ai_pax.builtin_plugins.{name}'
         for name in (
@@ -93,6 +94,9 @@ MOVED_FACTORIES = {
         )
     },
 }
+# Moved factories whose replacement has broader capabilities (e.g. Playwright `browser` -> session-long CDP `browser`
+# with workspace uploads in `full` mode), so an upgraded declaration starts disabled until the user enables it.
+_DISABLE_ON_FACTORY_UPGRADE = frozenset({'pydantic_ai_pax.builtin_plugins.browser'})
 RETIRED_BUILTINS: dict[str, PluginSettings] = {
     'google_workspace': PluginSettings(
         id='google_workspace', factory='pydantic_ai_harness.google_workspace:GoogleWorkspace', enabled=False
@@ -596,12 +600,20 @@ class ProcessPlugins(Generic[DepsT]):
     def upgrade(self, saved: PluginSettings) -> PluginSettings:
         """Resolve moved plugin paths and retired harness built-ins in stored declarations.
 
-        Preserve custom settings when a local database uses an old Pax module path.
+        Preserve custom settings when a local database uses an old Pax module path. Factories in
+        `_DISABLE_ON_FACTORY_UPGRADE` start disabled so the user re-enables the replacement knowingly.
         """
         old = saved
         factory = MOVED_FACTORIES.get(saved.factory)
         if factory is not None:
-            saved = saved.model_copy(update={'factory': factory})
+            update: dict[str, object] = {'factory': factory}
+            if old.factory in _DISABLE_ON_FACTORY_UPGRADE:
+                update['enabled'] = False
+                if 'chromium_sandbox' in saved.settings:
+                    migrated = {key: value for key, value in saved.settings.items() if key != 'chromium_sandbox'}
+                    migrated.setdefault('chrome_sandbox', saved.settings['chromium_sandbox'])
+                    update['settings'] = migrated
+            saved = saved.model_copy(update=update)
         current = self.builtin.get(saved.id)
         if current is not None and same_plugin(old, RETIRED_BUILTINS.get(saved.id)):
             return current.model_copy(update={'enabled': saved.enabled})
