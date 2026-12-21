@@ -7038,10 +7038,9 @@ async def test_adapter_dump_load_roundtrip_tool_return_multimodal(
     )
 
 
-def test_tool_return_output_live_uses_field_names():
-    """The live `tool_return_output` keeps its established field-name wire form; only the
-    stored history form moved to aliases, so a part reloaded from persisted history carries
-    alias keys in `output` where the live event carried field names.
+def test_tool_return_output_alias_keys_survive_history_round_trip():
+    """`tool_return_output` dumps by alias live, so a part reloaded from persisted history
+    carries the same `output` keys it carried in the live event.
     """
 
     class Order(BaseModel):
@@ -7061,13 +7060,13 @@ def test_tool_return_output_live_uses_field_names():
     ui_messages = VercelAIAdapter.dump_messages(messages)
     assistant = next(m for m in ui_messages if m.role == 'assistant')
     live_part = next(p for p in assistant.parts if isinstance(p, ToolOutputAvailablePart))
-    assert live_part.output == {'order_id': 1, 'customer_name': 'Ann'}
+    assert live_part.output == {'orderId': 1, 'customerName': 'Ann'}
 
     reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
     ui_messages = VercelAIAdapter.dump_messages(reloaded)
     assistant = next(m for m in ui_messages if m.role == 'assistant')
     reloaded_part = next(p for p in assistant.parts if isinstance(p, ToolOutputAvailablePart))
-    assert reloaded_part.output == {'orderId': 1, 'customerName': 'Ann'}
+    assert reloaded_part.output == live_part.output
 
 
 async def test_stream_tool_return_files_roundtrip_to_history():

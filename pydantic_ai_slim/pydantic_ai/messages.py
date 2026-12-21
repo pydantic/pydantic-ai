@@ -53,7 +53,7 @@ from pydantic.alias_generators import to_snake
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
-from typing_extensions import TypeAliasType, TypedDict, TypeVar, deprecated, is_typeddict
+from typing_extensions import TypeAliasType, TypedDict, TypeVar, deprecated
 
 from pydantic_ai._genai_prices import calculate_price_for_usage
 
@@ -2556,18 +2556,15 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
 
     @cached_property
     def _content_alias_pairs(self) -> frozenset[tuple[str, str]] | None:
-        """`(serialization alias, field name)` pairs of every model or dataclass reachable from the shape.
+        """`(serialization alias, field name)` pairs of every model reachable from the content shape.
 
         The alias dump is recursive, so detection must reach nested models and models wrapped
-        in containers, dataclasses, TypedDicts or NamedTuples alike. `None` when no reachable
-        model or dataclass declares an alias that isn't also a field name.
+        in containers alike. `None` when no reachable model declares an alias that isn't also a
+        field name.
         """
         pairs: set[tuple[str, str]] = set()
-        models, dc_types = _reachable_model_classes(self._content)
-        for model in models:
+        for model in _reachable_model_classes(self._content):
             pairs.update(_model_alias_pairs(model))
-        for dc_type in dc_types:
-            pairs.update(_dataclass_alias_pairs(dc_type))
         return frozenset(pairs) or None
 
     @cached_property
@@ -2687,7 +2684,7 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
             return None
 
 
-_UNPARSED_CONTENT: Final[Any] = object()
+_UNPARSED_CONTENT: Any = object()
 """Sentinel for JSON-string content that does not parse: no mapping node to inspect."""
 
 
@@ -2705,41 +2702,26 @@ _model_alias_pairs_cache: weakref.WeakKeyDictionary[type[pydantic.BaseModel], fr
 )
 
 
-def _alias_pairs_from_sources(
-    sources: list[tuple[str, Any, Any]],
-) -> frozenset[tuple[str, str]]:
-    """`(alias, field name)` pairs from `(field name, serialization alias, validation alias)` triples.
-
-    An alias that is also a field name is excluded: content keyed by that name is
-    indistinguishable from field-name content and keeps the plain path.
-    """
-    field_names = {field_name for field_name, _, _ in sources}
-    pairs: set[tuple[str, str]] = set()
-    for field_name, serialization_alias, validation_alias in sources:
-        aliases = _alias_key_strings(serialization_alias) or _alias_key_strings(validation_alias)
-        pairs.update((alias, field_name) for alias in aliases if alias not in field_names)
-    return frozenset(pairs)
-
-
 def _model_alias_pairs(model: type[pydantic.BaseModel]) -> frozenset[tuple[str, str]]:
     """`(serialization alias, field name)` pairs of `model`, alias not also a field name."""
     cached = _model_alias_pairs_cache.get(model)
     if cached is not None:
         return cached
-    result = _alias_pairs_from_sources(
-        [
-            (field_name, model_field.serialization_alias, model_field.validation_alias)
-            for field_name, model_field in model.model_fields.items()
-        ]
-    )
+    field_names = set(model.model_fields)
+    pairs: set[tuple[str, str]] = set()
+    for field_name, model_field in model.model_fields.items():
+        aliases = _alias_key_strings(model_field.serialization_alias) or _alias_key_strings(
+            model_field.validation_alias
+        )
+        pairs.update((alias, field_name) for alias in aliases if alias not in field_names)
+    result = frozenset(pairs)
     _model_alias_pairs_cache[model] = result
     return result
 
 
-def _reachable_model_classes(shape: Any) -> tuple[set[type[pydantic.BaseModel]], set[type[Any]]]:
-    """Every model and dataclass type reachable from `shape` through fields and container arguments."""
+def _reachable_model_classes(shape: Any) -> set[type[pydantic.BaseModel]]:
+    """Every model class reachable from `shape` through field annotations and container arguments."""
     models: set[type[pydantic.BaseModel]] = set()
-    dc_types: set[type[Any]] = set()
     seen: set[int] = set()
     stack: list[Any] = [shape]
     while stack:
@@ -2748,46 +2730,29 @@ def _reachable_model_classes(shape: Any) -> tuple[set[type[pydantic.BaseModel]],
         if marker in seen:
             continue
         seen.add(marker)
-        _queue_reachable(item, models, dc_types, stack)
-    return models, dc_types
+        _queue_reachable(item, models, stack)
+    return models
 
 
-def _queue_reachable(
-    item: Any, models: set[type[pydantic.BaseModel]], dc_types: set[type[Any]], stack: list[Any]
-) -> None:
-    """Queue whatever `item` reaches: container arguments, then a composite type's field types."""
+def _queue_reachable(item: Any, models: set[type[pydantic.BaseModel]], stack: list[Any]) -> None:
+    """Queue whatever `item` reaches: container arguments, a model's field types, a dataclass's."""
     if get_origin(item) is not None:
         stack.extend(get_args(item))
     elif isinstance(item, type) and issubclass(item, pydantic.BaseModel):
         if item not in models:
             models.add(item)
             stack.extend(model_field.annotation for model_field in item.model_fields.values())
-    elif isinstance(item, type):
-        _queue_composite(cast(type[Any], item), dc_types, stack)
-
-
-def _queue_composite(item: Any, dc_types: set[type[Any]], stack: list[Any]) -> None:
-    """Queue the field types of a dataclass, TypedDict or NamedTuple reachable from the shape."""
-    cls: Any = item
-    if dataclasses.is_dataclass(cls):
+    elif isinstance(item, type) and dataclasses.is_dataclass(item):
         # A dataclass field can hold a model the alias dump writes aliases into.
-        dc_cls: Any = cls
-        dc_types.add(dc_cls)
-        stack.extend(_hint_values(dc_cls))
-    elif is_typeddict(cls):
-        stack.extend(_hint_values(cls))
-    elif issubclass(cls, tuple):
-        nt_cls: Any = cast(Any, cls)
-        if getattr(nt_cls, '_fields', None) is not None:
-            stack.extend(_hint_values(nt_cls))
+        stack.extend(_dataclass_field_annotations(item))
 
 
-def _hint_values(dc_type: type[Any]) -> list[Any]:
-    """The resolved field annotations of a dataclass, TypedDict or NamedTuple, for reachability."""
+def _dataclass_field_annotations(dc_type: type[Any]) -> list[Any]:
+    """The resolved field annotations of a dataclass, for reachability through its fields."""
     try:
         return list(get_type_hints(dc_type).values())
     except Exception:
-        return list(getattr(dc_type, '__annotations__', {}).values())
+        return [model_field.type for model_field in dataclasses.fields(dc_type)]
 
 
 def _tree_has_alias_keyed_node(node: Any, alias_pairs: frozenset[tuple[str, str]]) -> bool:
@@ -2819,43 +2784,12 @@ def _alias_keys_consumed(validated: Any, content: Any) -> bool:
         if isinstance(node, Mapping):
             if not _mapping_node_consumed(result, cast(Mapping[Any, Any], node), stack):
                 return False
-        elif isinstance(node, (list, tuple, set, frozenset)):
-            if not _sequence_node_consumed(result, node, stack):
+        elif isinstance(node, (list, tuple)) and isinstance(result, (list, tuple)):
+            node_seq = cast('list[Any] | tuple[Any, ...]', node)
+            result_seq = cast('list[Any] | tuple[Any, ...]', result)
+            if len(node_seq) != len(result_seq):
                 return False
-    return True
-
-
-def _sequence_node_consumed(result: Any, node: Any, stack: list[tuple[Any, Any]]) -> bool:
-    """One sequence node of the consumption walk: positional for lists, order-free for sets."""
-    if isinstance(result, (list, tuple)):
-        node_seq = cast('list[Any] | tuple[Any, ...]', node)
-        result_seq = cast('list[Any] | tuple[Any, ...]', result)
-        if len(node_seq) != len(result_seq):
-            return False
-        stack.extend(zip(result_seq, node_seq))
-        return True
-    if isinstance(result, (set, frozenset)):
-        return _set_elements_consumed(result, node)
-    return True
-
-
-def _set_elements_consumed(result: Any, node: Any) -> bool:
-    """Whether every stored element of a set node was consumed by some validated element.
-
-    Set order is not stored order, so elements pair up by consumption rather than position:
-    each stored element must be consumed by a distinct validated element.
-    """
-    result_items = list(cast(Iterable[Any], result))
-    node_items = list(cast(Iterable[Any], node))
-    if len(result_items) != len(node_items):
-        return False
-    for node_item in node_items:
-        for index, result_item in enumerate(result_items):
-            if _alias_keys_consumed(result_item, node_item):
-                result_items.pop(index)
-                break
-        else:
-            return False
+            stack.extend(zip(result_seq, node_seq))
     return True
 
 
@@ -2868,21 +2802,12 @@ def _mapping_node_consumed(result: Any, mapping: Mapping[Any, Any], stack: list[
             return False
         stack.extend(_model_content_children(result, mapping))
     elif dataclasses.is_dataclass(result) and not isinstance(result, type):
-        return _dataclass_node_consumed(result, mapping, stack)
-    elif isinstance(result, tuple) and hasattr(cast(Any, result), '_fields'):
-        _namedtuple_node_consumed(result, mapping, stack)
+        if not _dataclass_node_consumed(result, mapping, stack):
+            return False
     elif isinstance(result, Mapping):
         result_mapping = cast(Mapping[Any, Any], result)
         stack.extend((result_mapping[key], value) for key, value in mapping.items() if key in result_mapping)
     return True
-
-
-def _namedtuple_node_consumed(result: Any, mapping: Mapping[Any, Any], stack: list[tuple[Any, Any]]) -> None:
-    """Queue a NamedTuple node's children: it validates by field name, with no aliases of its own."""
-    nt_fields = cast(tuple[str, ...], getattr(result, '_fields', ()))
-    for key, value in mapping.items():
-        if isinstance(key, str) and key in nt_fields:
-            stack.append((getattr(result, key), value))
 
 
 _dataclass_alias_pairs_cache: weakref.WeakKeyDictionary[type[Any], frozenset[tuple[str, str]]] = (
@@ -2895,25 +2820,15 @@ def _dataclass_alias_pairs(dc_type: type[Any]) -> frozenset[tuple[str, str]]:
     cached = _dataclass_alias_pairs_cache.get(dc_type)
     if cached is not None:
         return cached
-    # A pydantic dataclass keeps its FieldInfo (with aliases) in __pydantic_fields__;
-    # dataclasses.fields() objects carry neither alias attribute.
-    pydantic_fields = getattr(dc_type, '__pydantic_fields__', None)
-    if isinstance(pydantic_fields, dict):
-        fields_map = cast(dict[str, Any], pydantic_fields)
-        sources = [
-            (field_name, field_info.serialization_alias, field_info.validation_alias)
-            for field_name, field_info in fields_map.items()
-        ]
-    else:
-        sources = [
-            (
-                dc_field.name,
-                getattr(dc_field, 'serialization_alias', None),
-                getattr(dc_field, 'validation_alias', None),
-            )
-            for dc_field in cast(tuple[Any, ...], dataclasses.fields(dc_type))
-        ]
-    result = _alias_pairs_from_sources(sources)
+    dc_fields = dataclasses.fields(dc_type)
+    field_names = {dc_field.name for dc_field in dc_fields}
+    pairs: set[tuple[str, str]] = set()
+    for dc_field in dc_fields:
+        aliases = _alias_key_strings(getattr(dc_field, 'serialization_alias', None)) or _alias_key_strings(
+            getattr(dc_field, 'validation_alias', None)
+        )
+        pairs.update((alias, dc_field.name) for alias in aliases if alias not in field_names)
+    result = frozenset(pairs)
     _dataclass_alias_pairs_cache[dc_type] = result
     return result
 

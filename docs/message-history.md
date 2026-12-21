@@ -890,8 +890,7 @@ _(This example is complete, it can be run "as is")_
     return that's a model with serialization aliases is stored under those aliases, so a reloaded history
     sends the model the same keys it saw in the original run, unless the dump explicitly passes
     `by_alias=False`, which keeps the field-name keys instead; and a JSON history stored before that was
-    fixed keeps the field-name keys it was written with. Content spelling one field both ways resolves
-    by field name when the field-name value validates; if it does not, the alias value is used. Content holding `bytes` or `bytearray`, a
+    fixed keeps the field-name keys it was written with. Content holding `bytes` or `bytearray`, a
     `datetime`, `date`, `time`, `timedelta`
     or `Decimal`, or a non-finite float anywhere inside it is the exception, as is content held in
     an iterator or a `deque` (containers the stored-form walk does not read into) and a dump whose
