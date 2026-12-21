@@ -5735,7 +5735,71 @@ class TestARunRecordedBeforeResolvedPaths:
         assert bool(durability.realpaths()) is not recorded_before
 
 
+class _LazyBackend:
+    """A workspace that, like a sandbox, has no ref until its first operation creates it."""
+
+    def __init__(self) -> None:
+        self._ref: WorkspaceRef | None = None
+
+    @property
+    def ref(self) -> WorkspaceRef | None:
+        return self._ref
+
+    async def working_dir(self) -> str:
+        self._ref = WorkspaceRef(provider='sandbox', id='created')
+        return '/project'
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        raise NotImplementedError
+
+
 class TestRememberedApprovalsHoldInTheirWorkspace:
+    async def test_a_command_approval_names_a_workspace_created_lazily(self) -> None:
+        """A sandbox has its ref once it exists, so remembering names the one the command runs in, not none."""
+        remembered: set[RememberedApproval] = set()
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        agent = Agent[None, str](
+            _calls(('run_command', {'command': 'echo hi'})),
+            deps_type=type(None),
+            tools=[_SHELL_TOOL],
+            capabilities=[
+                Permissions('read-only', remembered=remembered),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go', conversation_id='c', workspace=Workspace(_LazyBackend()))
+
+        assert [approval.workspace for approval in remembered] == [WorkspaceRef(provider='sandbox', id='created')]
+
+    async def test_a_tool_approval_holds_in_every_workspace(self, tmp_path: Path) -> None:
+        """A tool that is neither a command nor a file write doesn't act on the workspace."""
+        remembered: set[RememberedApproval] = set()
+        person = _Person(PermissionDecision(approved=True, remember=True))
+        for name in ['a', 'b']:
+            (tmp_path / name).mkdir()
+            agent = Agent[None, str](
+                _calls(('mutate', {'target': 'x'})),
+                deps_type=type(None),
+                tools=[_MUTATING_TOOL],
+                capabilities=[
+                    LocalWorkspace(tmp_path / name),
+                    Permissions('auto', remembered=remembered),
+                    HandleDeferredToolCalls[None](approval_ask(person)),
+                ],
+            )
+            await agent.run('go', conversation_id='c')
+
+        assert len(person.asked) == 1
+        assert [approval.workspace for approval in remembered] == [None]
+
     async def test_an_approval_does_not_carry_over_to_another_workspace(self, tmp_path: Path) -> None:
         remembered: set[RememberedApproval] = set()
         person = _Person(PermissionDecision(approved=True, remember=True))

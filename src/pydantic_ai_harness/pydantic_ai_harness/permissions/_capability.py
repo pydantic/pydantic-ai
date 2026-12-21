@@ -44,7 +44,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 from pydantic_ai.toolsets import DynamicToolset
-from pydantic_ai.workspaces import WorkspaceError, WorkspacePaths, WorkspaceRef
+from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, WorkspaceRef
 from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
@@ -718,16 +718,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
             or (root := await working_dir(workspace)) is None
         ):
             return {}
-        paths = workspace.paths
-        written = await workspace.resolve(path, base=root)
-        locations = [written]
-        if _from_root(paths, written, root) != written:
-            try:
-                locations.append(await workspace.realpath(written))
-            # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.
-            except (WorkspaceError, OSError, ValueError):
-                pass
-        return {'path': [(_from_root(paths, location, root), location) for location in locations]}
+        locations = await _reached(workspace, path, root)
+        return {'path': [(_from_root(workspace.paths, location, root), location) for location in locations]}
 
     def _held_by_mode(self, asked: _Asked, person: PermissionMode) -> _Decision:
         """What the person's mode asks; in `'auto'`, `review` decides a tool that is not read-only first."""
@@ -1120,13 +1112,27 @@ async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[Workspace
     # A tool's approval doesn't depend on the workspace, which may not exist yet when it is given.
     if asked.action == 'tool':
         return None, None
-    target = None
-    if asked.action == 'write':
-        target = (await write_locations(workspace, asked.subject))[-1]
-    else:
-        # A workspace has its ref once it exists: name the one the command runs in, not none.
-        await working_dir(workspace)
-    return workspace.ref, target
+    # A workspace has its ref once it exists: name the one the call runs in, not none.
+    root = await working_dir(workspace)
+    if asked.action != 'write' or root is None:
+        return workspace.ref, None
+    return workspace.ref, (await _reached(workspace, asked.subject, root))[-1]
+
+
+async def _reached(workspace: Workspace, path: str, root: str) -> list[str]:
+    """Where `path` leads from the working directory `root`: joined to it, then with symlinks followed.
+
+    Symlinks are followed only from a location inside the working directory: looking up one outside it, such as a
+    Windows network share, would reach it before `FileSystem` refuses the call.
+    """
+    written = await workspace.resolve(path, base=root)
+    if _from_root(workspace.paths, written, root) == written:
+        return [written]
+    try:
+        return [written, await workspace.realpath(written)]
+    # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.
+    except (WorkspaceError, OSError, ValueError):
+        return [written]
 
 
 def _remembered_entry(ctx: RunContext[Any], asked: _Asked) -> _Remembered:
