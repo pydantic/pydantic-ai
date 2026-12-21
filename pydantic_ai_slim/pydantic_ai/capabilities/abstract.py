@@ -361,6 +361,16 @@ _ModelRequestHook: TypeAlias = Literal[
     # Not a model request hook, but it shapes the request's tool definitions.
     'prepare_tools',
 ]
+_RunHook: TypeAlias = Literal[
+    'before_run',
+    'wrap_run',
+    'before_node_run',
+    'after_node_run',
+    'wrap_node_run',
+    'on_node_run_error',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook
+"""A hook in which what a capability below `'operator'` adds to the run's history is held to its authority."""
 
 _CapabilityHook: TypeAlias = (
     _ModelRequestHook
@@ -404,7 +414,7 @@ _CapabilityHook: TypeAlias = (
 """The methods core calls as a capability's own code, which `running_capability_code` marks as running."""
 
 
-def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _ModelRequestHook) -> tuple[str, Authority] | None:
+def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
     """The capability running `hook` with `cap_ctx` and its authority, when that's below `'operator'`.
 
     `None` for a capability at `'operator'`, and for an app-facing callback capability such as `Hooks`, whose

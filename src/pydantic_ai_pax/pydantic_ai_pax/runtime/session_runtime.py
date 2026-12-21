@@ -159,6 +159,7 @@ from pydantic_ai_pax.runtime.session import (
     current_session_id,
     runs_unwrapped,
     shell_line_workspace,
+    shell_line_workspace_name,
     supplies_workspace,
     unknown_outcome_notice,
     unreachable_workspace,
@@ -2457,6 +2458,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if is_command_input(text):
             return await self._command(text)
         return await self._prompt(text, batch=batch)
+
+    def shell_workspace_label(self) -> tuple[str, bool]:
+        """`(workspace_name, is_local)` for the composer's shell-mode hint, matching `_shell_line`'s routing."""
+        run_level = (*self.plugins, *self.loader.run_capabilities())
+        configured = (*(agent_capabilities(self.session.agent) or ()), *run_level)
+        folder = folder_pax_picked(Path(self.session.workspace), agent_folder=self.session.agent_folder)
+        if name := shell_line_workspace_name(
+            configured,
+            self.session.messages,
+            folder=folder,
+            attaches=self.session.agent_folder is None,
+            run_level=run_level,
+            linked=self.session.linked_root(folder),
+        ):
+            return name, False
+        workspace = Path(self.session.workspace)
+        return workspace.name or str(workspace), True
 
     def runs_unwrapped(self) -> bool:
         """Whether the conversation's next run works straight in this machine's folder, with no sandbox around it.
