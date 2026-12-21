@@ -690,16 +690,62 @@ async def test_history_steps(
 
 
 @pytest.mark.parametrize(
-    'parts',
+    ('parts', 'expected'),
     [
-        pytest.param(_search_parts('a', step=0, details='edited'), id='invalid-details'),
-        pytest.param(_search_parts('a', step=0, content='edited'), id='invalid-content'),
-        pytest.param(_search_parts('a', step=0, content={'status': 'edited'}), id='invalid-status'),
-        pytest.param(_search_parts('a', step=0)[:1], id='no-result'),
+        pytest.param(
+            _search_parts('a', step=0, details='edited'),
+            snapshot(
+                """\
+<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
+
+<pyai:native_tool_result provider="deepseek" tool="web_search" id="a">[]</pyai:native_tool_result>
+
+Found it.\
+"""
+            ),
+            id='invalid-details',
+        ),
+        pytest.param(
+            _search_parts('a', step=0, content='edited'),
+            snapshot(
+                """\
+<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
+
+<pyai:native_tool_result provider="deepseek" tool="web_search" id="a">"edited"</pyai:native_tool_result>
+
+Found it.\
+"""
+            ),
+            id='invalid-content',
+        ),
+        pytest.param(
+            _search_parts('a', step=0, content={'status': 'edited'}),
+            snapshot(
+                """\
+<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
+
+<pyai:native_tool_result provider="deepseek" tool="web_search" id="a">{"status":"edited"}</pyai:native_tool_result>
+
+Found it.\
+"""
+            ),
+            id='invalid-status',
+        ),
+        pytest.param(
+            _search_parts('a', step=0)[:1],
+            snapshot(
+                """\
+<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>
+
+Found it.\
+"""
+            ),
+            id='no-result',
+        ),
     ],
 )
 async def test_history_calls_it_cant_send_back_framed(
-    parts: list[ModelResponsePart], request_capture: RequestCapture, allow_model_requests: None
+    parts: list[ModelResponsePart], expected: str, request_capture: RequestCapture, allow_model_requests: None
 ) -> None:
     """A call with edited data or no result isn't sent back as a DeepSeek call, but as a text frame.
 
@@ -713,14 +759,7 @@ async def test_history_calls_it_cant_send_back_framed(
         'deepseek-flash', provider=_mock_provider(request_capture, _completion({'content': 'ok'}))
     )
     await Agent(model).run('What did you find?', message_history=history)
-    assistant = _assistant_message(request_capture.body(CHAT_PATH))
-    assert 'server_tool_calls' not in assistant
-    content = assistant['content']
-    assert isinstance(content, str)
-    assert content.startswith(
-        '<pyai:native_tool_call provider="deepseek" tool="web_search" id="a">{"queries":["a"]}</pyai:native_tool_call>'
-    )
-    assert content.endswith('\n\nFound it.')
+    assert _assistant_message(request_capture.body(CHAT_PATH)) == {'role': 'assistant', 'content': expected}
 
 
 async def test_history_calls_from_other_provider_framed(
