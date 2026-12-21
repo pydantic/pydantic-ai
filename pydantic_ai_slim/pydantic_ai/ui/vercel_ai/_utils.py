@@ -109,8 +109,9 @@ def tool_return_output(part: BaseToolReturnPart) -> Any:
     Vercel's `output` field is `Any`, so the full return — file data included — is always dumped inline
     and rehydrated on load through the `ToolReturnContent` union (`_validate_tool_output`). No gating.
     The same function serializes both the `dump_messages` history path and the live event stream
-    (`tool-output-available`), so files survive either round-trip. The reserved `__pydantic_ai__` namespace of
-    `TextContent` metadata stays server-side.
+    (`tool-output-available`), so files survive either round-trip. Live output keeps field-name keys, so
+    a part reloaded from a JSON history can carry alias keys in its `output` where the live event did
+    not. The reserved `__pydantic_ai__` namespace of `TextContent` metadata stays server-side.
     """
     # Deliberately not dumped by alias: this feeds the live event stream, whose wire keys are
     # established behavior for clients that never resume a history. A part reloaded from a

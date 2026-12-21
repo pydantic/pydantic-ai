@@ -1394,9 +1394,9 @@ def _forward_selection(selection: pydantic_core.core_schema.IncExCall | Ellipsis
     """
     if selection is None or isinstance(selection, EllipsisType):
         return None
-    if isinstance(selection, (set, frozenset)):
-        return _forward_set_selection(selection)
-    return _forward_dict_selection(selection)
+    # A bool top-level selection never reaches here (the caller keeps the handler form for
+    # those), so the `IncEx` cast only bridges the shared `_forward_spec` return type.
+    return cast(pydantic.main.IncEx, _forward_spec(selection))
 
 
 def _forward_spec(spec: pydantic_core.core_schema.IncExCall | bool | EllipsisType) -> pydantic.main.IncEx | bool:
@@ -1430,6 +1430,10 @@ def _forward_set_selection(selection: Collection[int | str]) -> pydantic.main.In
 
 
 def _forward_dict_selection(selection: dict[int | str, pydantic_core.core_schema.IncExCall]) -> pydantic.main.IncEx:
+    # `False` leaves drop out: a model dump rejects a `False` leaf outright, and for a model
+    # shape dropping it from `include`/`exclude` is what the leaf means there. (For free-form
+    # dict content a `False` include leaf means the opposite; shape-aware forwarding is
+    # tracked separately.)
     if all(isinstance(key, str) for key in selection):
         return {
             key: forwarded
@@ -2605,7 +2609,7 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
             isinstance(shape, type)
             and issubclass(shape, pydantic.BaseModel)
             and isinstance(parsed, Mapping)
-            and any(name in parsed for _, name in _model_alias_pairs(shape))
+            and any(_safe_contains(cast(Mapping[Any, Any], parsed), name) for _, name in _model_alias_pairs(shape))
         ):
             return any(
                 _tree_has_alias_keyed_node(child, alias_pairs) for child in cast(Mapping[Any, Any], parsed).values()
@@ -2653,7 +2657,7 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
         if isinstance(content, str):
             try:
                 parsed = json.loads(content)
-            except ValueError:
+            except (ValueError, RecursionError):
                 parsed = _UNPARSED_CONTENT
         if self._is_alias_keyed_content(parsed):
             return self._validate_alias_keyed_content(adapter, content, parsed)
@@ -2803,7 +2807,7 @@ def _resolved_hints(composite_type: type[Any]) -> dict[str, Any]:
         return cached
     try:
         hints = dict(get_type_hints(composite_type, include_extras=True))
-    except Exception:
+    except (NameError, TypeError, AttributeError):
         hints = dict(getattr(composite_type, '__annotations__', {}))
     _resolved_hints_cache[composite_type] = hints
     return hints
@@ -2834,6 +2838,18 @@ def _typeddict_alias_pairs(td_type: type[Any]) -> frozenset[tuple[str, str]]:
     return result
 
 
+def _safe_contains(mapping: Mapping[Any, Any], key: Any) -> bool:
+    """`key in mapping`, or `False` when a custom mapping's `__contains__` raises.
+
+    Content here already validated (or is about to, via the plain path), so a mapping that
+    refuses membership tests must not crash the alias checks on top of it.
+    """
+    try:
+        return key in mapping
+    except Exception:
+        return False
+
+
 def _tree_has_alias_keyed_node(node: Any, alias_pairs: frozenset[tuple[str, str]]) -> bool:
     """Whether some mapping in `node` carries an alias key without its field-name key."""
     stack: list[Any] = [node]
@@ -2846,7 +2862,7 @@ def _tree_has_alias_keyed_node(node: Any, alias_pairs: frozenset[tuple[str, str]
         seen[marker] = item
         if isinstance(item, Mapping):
             mapping = cast(Mapping[Any, Any], item)
-            if any(alias in mapping and name not in mapping for alias, name in alias_pairs):
+            if any(_safe_contains(mapping, alias) and not _safe_contains(mapping, name) for alias, name in alias_pairs):
                 return True
             stack.extend(mapping.values())
         elif isinstance(item, (list, tuple, set, frozenset)):
@@ -2927,7 +2943,11 @@ def _mapping_node_consumed(
     if isinstance(result, pydantic.BaseModel):
         fields_set = result.model_fields_set
         pairs = _model_alias_pairs(type(result))
-        if not all(name in fields_set for alias, name in pairs if alias in mapping or name in mapping):
+        if not all(
+            name in fields_set
+            for alias, name in pairs
+            if _safe_contains(mapping, alias) or _safe_contains(mapping, name)
+        ):
             return False
         stack.extend(_model_content_children(result, mapping))
     elif dataclasses.is_dataclass(result) and not isinstance(result, type):
@@ -2938,7 +2958,14 @@ def _mapping_node_consumed(
         result_mapping = cast(Mapping[Any, Any], result)
         # A TypedDict result is a plain dict: an aliased field the mapping spells must be
         # present under its field name, or validation dropped it (a serialization-only alias).
-        if alias_pairs and any(alias in mapping and name not in result_mapping for alias, name in alias_pairs):
+        # A free-form dict passes keys through unchanged, so an alias key still present in the
+        # result was consumed as data, not dropped as a field.
+        if alias_pairs and any(
+            _safe_contains(mapping, alias)
+            and not _safe_contains(result_mapping, name)
+            and not _safe_contains(result_mapping, alias)
+            for alias, name in alias_pairs
+        ):
             return False
         stack.extend((result_mapping[key], value) for key, value in mapping.items() if key in result_mapping)
     return True
@@ -3025,7 +3052,16 @@ def _dataclass_field_consumed(dc: Any, dc_type: type[Any], name: str, stored: An
         coerced = adapter.validate_python(stored, by_alias=True)
     except Exception:
         return False
-    return getattr(dc, name) == coerced
+    value = getattr(dc, name)
+    if value is coerced:
+        return True
+    try:
+        return bool(value == coerced)
+    except Exception:
+        # An equality that raises (an array value, a hostile `__eq__`) proves nothing
+        # either way; count the field unconsumed so the content reloads untyped intact
+        # rather than crash or risk typed-with-defaults.
+        return False
 
 
 def _is_composite_field_type(field_type: Any) -> bool:
@@ -3046,28 +3082,30 @@ def _dataclass_node_consumed(dc: Any, mapping: Mapping[Any, Any], stack: list[tu
     dc_type = cast(type[Any], type(dc))
     pairs = _dataclass_alias_pairs(dc_type)
     for alias, name in pairs:
-        if alias in mapping and not _dataclass_field_consumed(dc, dc_type, name, mapping[alias]):
+        if _safe_contains(mapping, alias) and not _dataclass_field_consumed(dc, dc_type, name, mapping[alias]):
             return False
-        if name in mapping and not _dataclass_field_consumed(dc, dc_type, name, mapping[name]):
+        if _safe_contains(mapping, name) and not _dataclass_field_consumed(dc, dc_type, name, mapping[name]):
             return False
-    alias_to_name = dict(pairs)
     field_names = {dc_field.name for dc_field in dataclasses.fields(dc_type)}
-    for key, value in mapping.items():
-        field_name = key if isinstance(key, str) and key in field_names else alias_to_name.get(key)
-        if field_name is not None:
-            stack.append((getattr(dc, field_name, None), value))
+    stack.extend(_content_children(dc, mapping, field_names, dict(pairs)))
     return True
+
+
+def _content_children(
+    obj: Any, mapping: Mapping[Any, Any], valid_names: Collection[str], alias_to_name: Mapping[str, str]
+) -> list[tuple[Any, Any]]:
+    """The `(field value, stored content)` pairs under `obj` that the consumption walk descends into."""
+    children: list[tuple[Any, Any]] = []
+    for key, value in mapping.items():
+        field_name = key if isinstance(key, str) and key in valid_names else alias_to_name.get(key)
+        if field_name is not None:
+            children.append((getattr(obj, field_name, None), value))
+    return children
 
 
 def _model_content_children(model: pydantic.BaseModel, mapping: Mapping[Any, Any]) -> list[tuple[Any, Any]]:
     """The `(field value, stored content)` pairs under `model` that the consumption walk descends into."""
-    alias_to_name = dict(_model_alias_pairs(type(model)))
-    children: list[tuple[Any, Any]] = []
-    for key, value in mapping.items():
-        field_name = key if isinstance(key, str) and key in type(model).model_fields else alias_to_name.get(key)
-        if field_name is not None:
-            children.append((getattr(model, field_name, None), value))
-    return children
+    return _content_children(model, mapping, type(model).model_fields, dict(_model_alias_pairs(type(model))))
 
 
 def _validate_args(adapter: pydantic.TypeAdapter[Any], args: str | Mapping[str, Any] | None) -> Any:

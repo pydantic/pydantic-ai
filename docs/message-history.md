@@ -894,9 +894,11 @@ _(This example is complete, it can be run "as is")_
     by field name when the field-name value validates; if it does not, the alias value is used. Content holding `bytes` or `bytearray`, a
     `datetime`, `date`, `time`, `timedelta`
     or `Decimal`, or a non-finite float anywhere inside it is the exception, as is content held in
-    an iterator or a `deque` (containers the stored-form walk does not read into) and a dump whose
-    `include`/`exclude` selection holds a callable at any level: it keeps field-name keys, so a reloaded
-    history sends field names for it. One shape
+    an iterator or a `deque` (containers the stored-form walk does not read into) and, unless the dump
+    passes `by_alias=True`, a dump whose `include`/`exclude` selection holds a callable at any level:
+    it keeps field-name keys, so a reloaded history sends field names for it. The Vercel AI live event
+    stream likewise keeps field-name keys in its tool-return `output` even where a history reloaded
+    from JSON carries the aliases. One shape
     reloads untyped: a typed tool kind whose
     content model has a field whose serialization alias isn't a name it validates by (a
     `serialization_alias` alone, say) comes back as a plain [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] whose `typed_content` is
