@@ -779,7 +779,9 @@ async def test_shell_draft_shows_bang_prompt_marker() -> None:
             assert row.startswith(f'{color}{marker}\x1b[0m '), f'draft {text!r}: got {row!r}'
             assert Text.from_ansi(row).plain == f'{marker} {visible_body} '
             is_shell = color == shell
-            assert frame[0].startswith(shell if is_shell else theme.sgr(theme.MUTED))
+            rule = shell if is_shell else theme.sgr(theme.MUTED)
+            assert frame[0].startswith(rule)
+            assert frame[2].startswith(rule)
             bottom = Text.from_ansi(frame[2]).plain
             if marker == '!!':
                 assert 'shell mode (terminal)' in bottom
@@ -790,6 +792,18 @@ async def test_shell_draft_shows_bang_prompt_marker() -> None:
                 assert 'runs in demo-repo' in bottom
             else:
                 assert 'shell mode' not in bottom
+
+        # The working-title top rule takes the shell colour during a turn too.
+        release = anyio.Event()
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(live.interrupts.run, release.wait())
+            await anyio.wait_all_tasks_blocked()
+            assert live.interrupts.active
+            live.buffer.replace('!ls')
+            assert live.frame()[0].startswith(shell)
+            live.buffer.replace('ls')
+            assert live.frame()[0].startswith(theme.sgr(theme.MUTED))
+            release.set()
 
         # Non-local workspaces tell the user `!!` is unavailable there while `!` names the workspace.
         live.shell_workspace = lambda: ('the Fake sandbox', False)

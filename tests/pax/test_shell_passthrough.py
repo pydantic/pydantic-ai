@@ -16,7 +16,11 @@ from typing import Literal
 
 import anyio
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input.defaults import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
+from rich.text import Text
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
@@ -1008,3 +1012,31 @@ async def test_shell_workspace_label_and_name_resolution(tmp_path: Path) -> None
         assert shell.shell_workspace_label() == ('the Fake sandbox', False)
     finally:
         await shell.close('exit')
+
+    # A sandbox on the agent itself reaches the composer's shell-mode rule through `Terminal`'s wiring.
+    shell = create_shell(
+        Agent(TestModel(), deps_type=type(None), capabilities=[SandboxWorkspace(active=True)]),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=80, height=24),
+        settings=Settings(model='test'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        load_plugins=False,
+        signals=False,
+    )
+    assert shell.terminal is not None
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        async with shell.process:
+            drive = asyncio.create_task(shell.terminal.drive(shell))
+            while (editor := shell.terminal.editor) is None:
+                await anyio.wait_all_tasks_blocked()
+            editor.buffer.replace('!ls')
+            assert 'runs in the Fake sandbox' in Text.from_ansi(editor.frame()[2]).plain
+            editor.buffer.replace('')
+            shell.send_input('/exit')
+            assert await asyncio.wait_for(drive, timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+    await shell.close('exit')
