@@ -256,7 +256,7 @@ from .toolsets._deferred_capability_loader import (
     resolve_capability_block_instructions,
     resolve_loaded_capability_instructions,
 )
-from .toolsets._definition_gate import gate_catalogs
+from .toolsets._definition_gate import gate_catalogs, gate_group_of
 from .toolsets._instruction_collection import collect_toolset_instructions
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .toolsets.combined import CombinedToolset
@@ -8909,7 +8909,28 @@ class OutputToolsFirstToolset(CombinedToolset[DepsT]):
         # Only a `RunContext` built outside an agent run has no submitter.
         if (submitter := ctx._live_output_submitter) is not None:  # pyright: ignore[reportPrivateUsage]  # pragma: no branch
             submitter.record_prepared_tool_defs([tool.tool_def for tool in output_tools.values()])
-        return self._merge_tools([output_tools, await toolset.get_tools(ctx)])
+        tools = await toolset.get_tools(ctx)
+        _refuse_gated_output_tool_names(output_tools, tools, toolset)
+        return self._merge_tools([output_tools, tools])
+
+
+def _refuse_gated_output_tool_names(
+    output_tools: dict[str, ToolsetTool[DepsT]], tools: dict[str, ToolsetTool[DepsT]], toolset: AbstractToolset[DepsT]
+) -> None:
+    """Refuse a tool offered through a definition gate that is named like an output tool, as a native one is refused.
+
+    The gate offers its tools under the gate tool's name, so merging the output tools with `tools` doesn't see theirs,
+    while every policy keyed on a tool's name would match both.
+    """
+    for tool in tools.values():
+        if (group := gate_group_of(tool)) is None:
+            continue
+        if clash := next((name for name in group.tools if name in output_tools), None):
+            label = group.tools[clash].toolset.label
+            raise exceptions.UserError(
+                f'{label[0].upper()}{label[1:]} defines a tool whose name conflicts with existing tool from '
+                f'{output_tools[clash].toolset.label}: {clash!r}. {toolset.tool_name_conflict_hint}'
+            )
 
 
 @dataclasses.dataclass
