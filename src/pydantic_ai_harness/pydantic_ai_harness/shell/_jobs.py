@@ -323,7 +323,8 @@ It first checks for `_REQUIRED_TOOLS` with the shell's `command -v` builtin, whi
 process, and prints the missing ones and exits `_MISSING_TOOLS` instead of launching.
 
 An exclusive launch exits 125 when it cannot create the job directory, after printing `_CLAIMED` when the
-directory exists already.
+directory exists already. Any launch exits 125 when it cannot publish `handle`, which leaves the wrapper to stop
+without starting the command.
 
 Before returning, the launcher waits for the wrapper to publish its status after `setsid`
 has detached it: some workspaces kill the launching process group as soon as it exits.
