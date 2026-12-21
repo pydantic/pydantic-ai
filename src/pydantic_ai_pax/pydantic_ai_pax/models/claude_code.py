@@ -54,7 +54,8 @@ STOP_TIMEOUT = 5.0
 """Seconds `claude` has to exit once asked to stop, before it is killed."""
 _PASTE_PROMPT = 'Paste the code Claude Code shows (Esc cancels): '
 _URL = re.compile(r'https://[^\s\x07\x1b]+')
-_ANSI = re.compile(r'\x1b\]8;;[^\x07]*\x07|\x1b\[[0-9;?]*[A-Za-z]')
+_CSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+"""One terminal control sequence, as Claude Code colors its output with."""
 _OTHER_LOGIN = frozenset(
     {
         'ANTHROPIC_API_KEY',
@@ -444,8 +445,22 @@ def _no_link() -> str:
 
 
 def _strip(line: str) -> str:
-    """`line` without the terminal escapes Claude Code wraps output in."""
-    return _ANSI.sub('', line).strip()
+    """`line` without the terminal escapes Claude Code wraps its output in."""
+    out: list[str] = []
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char == '\x1b':
+            if line.startswith(']8;;', index + 1):  # An OSC 8 hyperlink: ESC ]8;;, the link, and BEL.
+                end = line.find('\x07', index + 5)
+                index = len(line) if end == -1 else end + 1
+                continue
+            if (csi := _CSI.match(line, index)) is not None:
+                index = csi.end()
+                continue
+        out.append(char)
+        index += 1
+    return ''.join(out).strip()
 
 
 def _failure(lines: list[str]) -> str:
