@@ -1214,6 +1214,11 @@ navigation:
           - page: "Medical Agent Delegation"
             path: "examples/medical-agent-delegation.md"
             slug: "examples/complex-workflows/medical-agent-delegation"
+          - page: "Timotheia Settlement"
+            path: "examples/timotheia-settlement.md"
+            slug: "examples/complex-workflows/timotheia-settlement"
+            aliases:
+              - "examples/timotheia-settlement"
       - page: "Business Applications"
         path: "examples/slack-lead-qualifier.md"
         slug: "examples/slack-lead-qualifier"
