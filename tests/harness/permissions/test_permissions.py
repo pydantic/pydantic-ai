@@ -5549,6 +5549,8 @@ class _WindowsLinkBackend(_WindowsBackend):
 
 
 class TestRulesMatchTheFileACallReaches:
+    """An `'ask'` or `'deny'` rule on a `FileSystem` tool's `path` also matches the file the call reaches."""
+
     @pytest.mark.parametrize('glob', ['secrets/*', 'C:/project/secrets/*', 'c:/PROJECT/Secrets/*'])
     async def test_on_a_windows_workspace_a_link_into_a_denied_folder_is_denied(self, glob: str) -> None:
         """The resolved file is matched relative to the working directory, or as a drive path by a glob with a drive."""
@@ -5558,14 +5560,15 @@ class TestRulesMatchTheFileACallReaches:
 
         rules = [PermissionRule[None]('deny', tools=['save'], args={'path': glob})]
         agent = _rules_agent(
-            _calls(('save', {'path': 'link\\key', 'content': 'x'})), rules, 'full', Tool(save, tool_kind=WRITE_FILE_KIND)
+            _calls(('save', {'path': 'link\\key', 'content': 'x'})),
+            rules,
+            'full',
+            Tool(save, tool_kind=WRITE_FILE_KIND),
         )
 
         result = await agent.run('go', workspace=Workspace(_WindowsLinkBackend()))
 
         assert result.output == 'A permission rule denied this file write, so it did not run. Do not retry it.'
-
-    """An `'ask'` or `'deny'` rule on a `FileSystem` tool's `path` also matches the file the call reaches."""
 
     @pytest.mark.parametrize('managed', [False, True])
     @pytest.mark.parametrize('tool', ['read_file', 'write_file'])
