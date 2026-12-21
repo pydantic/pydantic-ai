@@ -3500,7 +3500,10 @@ class Session(Generic[DepsT, OutputT]):
         self._close_steering()
         self._report_setup_errors(exc)
         if self.model_cooldowns is not None:
-            self.model_cooldowns.record_error(model_name, exc)
+            try:
+                self.model_cooldowns.record_error(model_name, exc)
+            except sqlite3.Error as error:
+                logging.getLogger(__name__).warning('Could not save the quota cooldown for %s: %s', model_name, error)
         await self._checkpoint.clear()
         # A stored session keeps every failed turn. Without a store, keep one only once the model answered
         # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is

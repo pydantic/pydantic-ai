@@ -1,6 +1,7 @@
 """Interrupted requests remain available to the next clarification."""
 
 import signal
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,7 @@ from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceBackend, Work
 from pydantic_ai_harness.code_mode import RunCodeCallPart
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.session import (
     UNKNOWN_OUTCOME_TOOL_RETURN,
@@ -531,3 +533,38 @@ async def test_failed_parent_turn_persists_framework_failure_notice_and_reaches_
     ]
     assert [str(p.content) for p in unclassified_parts] == ['The previous turn failed (RuntimeError).']
     assert 'SECRET_TOOL_NAME_IN_EXC' not in str(unclassified_parts[0].content)
+
+
+async def test_a_cooldown_save_error_still_saves_the_failed_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A locked settings database while recording the cooldown is logged; the turn is still saved as failed.
+
+    Not a VCR test: the quota error and the database lock are scripted.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+
+    def locked(model: str, resets_at: float) -> None:
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr(store, 'save_model_cooldown', locked)
+
+    async def fail_quota(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelQuotaExceededError('openai-codex:gpt-5.4', 'usage limit reached', body={'resets_in_seconds': 60})
+        yield ''  # pragma: no cover
+
+    async def resolve(name: str) -> FunctionModel:
+        return FunctionModel(stream_function=fail_quota, model_name=name)
+
+    session = Session(
+        Agent(FunctionModel(stream_function=fail_quota), deps_type=type(None)),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+    )
+    session.model = 'openai-codex:gpt-5.4'
+    session.resolve_model = resolve
+    session.model_cooldowns = ModelCooldowns(store=store)
+    with pytest.raises(ModelQuotaExceededError):
+        await session.prompt('go')
+    assert 'Could not save the quota cooldown' in caplog.text
+    assert any(isinstance(part, TurnFailurePart) for message in session.messages for part in message.parts)

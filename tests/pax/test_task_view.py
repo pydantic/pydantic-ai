@@ -880,7 +880,9 @@ async def test_failed_task_shows_error_summary_in_sidebar_and_details() -> None:
     )
     record.error_summary = 'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).'
     screen = Driver(record).screen()
-    assert 'Usage limit reached on openai-codex:gpt-5.4' in screen
+    lines = screen.splitlines()
+    sidebar_state = lines[lines.index(marked(screen)) + 1].split('│')[1]
+    assert 'failed: Usage limit reached' in sidebar_state
     assert 'Action: Delegate on another available model.' in screen
     assert 'Details: ModelQuotaExceededError: 429' in screen
 

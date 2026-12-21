@@ -780,23 +780,16 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         return capabilities
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:
-        if (cooldowns := self._cooldowns()) is not None:
-            target = (
-                self.settings.sub_agent_models[name].model
-                if self.settings.sub_agent_models and name in self.settings.sub_agent_models
-                else name
+        if (cooldowns := self._cooldowns()) is not None and (label := cooldowns.status_label(name)) is not None:
+            alternatives = [
+                key
+                for key, target in self._offered_model_targets()
+                if target != name and cooldowns.remaining(target) is None
+            ]
+            alt_text = (
+                f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
             )
-            if (label := cooldowns.status_label(target)) is not None:
-                offered = self._offered_model_targets()
-                alternatives = [
-                    key
-                    for key, offered_target in offered
-                    if offered_target != target and key != name and cooldowns.remaining(offered_target) is None
-                ]
-                alt_text = (
-                    f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
-                )
-                raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
+            raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
         return await resolve_model_name(self.host.resolve_model, name)
 
     def get_commands(self) -> Sequence[Command]:
