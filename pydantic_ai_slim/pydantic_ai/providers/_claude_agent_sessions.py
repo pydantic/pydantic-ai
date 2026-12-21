@@ -111,8 +111,9 @@ KEEP_TRANSCRIPTS_HEADER = 'x-pydantic-ai-claude-agent-keep-transcripts'
 """Carries `claude_agent_keep_transcripts` from `ClaudeAgentModel` to the transport, like the above."""
 
 MIDTURN_SYSTEM_TEXT_HEADER = 'x-pydantic-ai-claude-agent-midturn-system-text'
-"""Marks that every non-`tool_result` block in the trailing user message is a wrapped `SystemPromptPart`, so the
-session may queue it mid-turn without escalating user or tool text to system authority. Never leaves the process."""
+"""Carries the exact count of wrapped `SystemPromptPart` text blocks beside tool returns in the trailing request(s),
+so the session queues only those blocks mid-turn without escalating user or tool text to system authority. Never leaves
+the process."""
 
 BETAS_HEADER = 'x-pydantic-ai-claude-agent-betas'
 """Carries `anthropic_betas`, comma-separated, from `ClaudeAgentModel` to the transport, like the above."""
@@ -337,8 +338,8 @@ class _MessagesRequest(BaseModel):
     """`claude_agent_config_dir`, from its header."""
     keep_transcripts: bool = False
     """`claude_agent_keep_transcripts`, from its header."""
-    midturn_system_text: bool = False
-    """Whether trailing non-`tool_result` blocks are Pydantic AI's own wrapped `SystemPromptPart`s, from its header."""
+    midturn_system_text_count: int = 0
+    """Exact count of wrapped `SystemPromptPart` text blocks allowed beside tool results, from its header."""
     betas: tuple[str, ...] = ()
     """`anthropic_betas`, from its header."""
 
@@ -367,7 +368,9 @@ class _MessagesRequest(BaseModel):
         return self.inherit_mcp_servers if self.calls_tools else False
 
 
-_HEADER_FIELDS = frozenset({'inherit_mcp_servers', 'keep_transcripts', 'midturn_system_text', 'betas', 'config_dir'})
+_HEADER_FIELDS = frozenset(
+    {'inherit_mcp_servers', 'keep_transcripts', 'midturn_system_text_count', 'betas', 'config_dir'}
+)
 SERVED_REQUEST_FIELDS = frozenset(_MessagesRequest.model_fields) - _HEADER_FIELDS
 """The request body fields a Claude Code session honors; the others on `_MessagesRequest` come from headers."""
 
@@ -675,34 +678,39 @@ class _Session:
             return None
         return messages[-1]
 
-    async def send(self, message: _Message, *, allow_midturn_text: bool = False) -> bool:
+    async def send(self, message: _Message, *, midturn_system_text_count: int = 0) -> bool:
         """Continue the session with a new user message. Returns `False` when it can't be sent incrementally."""
         blocks = message.blocks()
         if self.awaiting_results:
-            return await self._send_tool_results(blocks, allow_midturn_text=allow_midturn_text)
+            return await self._send_tool_results(blocks, midturn_system_text_count=midturn_system_text_count)
         # Claude Code reports the end of a turn after its response ends.
         await self.read_result()
         await self.client.query(_one_frame(_frame('user', blocks)))
         return True
 
-    async def _send_tool_results(self, blocks: list[dict[str, JsonValue]], *, allow_midturn_text: bool = False) -> bool:
+    async def _send_tool_results(
+        self, blocks: list[dict[str, JsonValue]], *, midturn_system_text_count: int = 0
+    ) -> bool:
         results: dict[str, dict[str, JsonValue]] = {}
         extra: list[dict[str, JsonValue]] = []
         for block in blocks:
             match block.get('type'):
                 case 'tool_result':
                     results[str(block.get('tool_use_id'))] = block
-                case 'text' if allow_midturn_text:
+                case 'text' if midturn_system_text_count:
                     extra.append(block)
                 case _:
-                    # Only Pydantic AI's own `<system>`-framed text blocks (`_SystemUserPromptPart`, marked by
-                    # `MIDTURN_SYSTEM_TEXT_HEADER`) may be queued mid-turn: Claude Code surfaces queued mid-turn
-                    # frames in a `role: "system"` message, so user prompts and tool-controlled `ToolReturn.content`
-                    # text must replay into a new session to preserve user voice and prevent prompt-injection
-                    # escalation, and non-text blocks (`document`, `image`) are dropped from mid-turn frames
-                    # (verified against the bundled Claude Code CLI).
+                    # Only Pydantic AI's own `<system>`-framed text blocks (counted by `MIDTURN_SYSTEM_TEXT_HEADER`)
+                    # may be queued mid-turn: Claude Code surfaces queued mid-turn frames in a `role: "system"`
+                    # message, so user prompts and tool-controlled `ToolReturn.content` text must replay into a new
+                    # session to preserve user voice and prevent prompt-injection escalation, and non-text blocks
+                    # (`document`, `image`) are dropped from mid-turn frames (verified against the bundled CLI).
                     return False
-        if len(results) + len(extra) != len(blocks) or set(results) != set(self.awaiting_results):
+        if (
+            len(results) + len(extra) != len(blocks)
+            or set(results) != set(self.awaiting_results)
+            or len(extra) != midturn_system_text_count
+        ):
             return False
         mcp_results: dict[str, dict[str, JsonValue]] = {}
         for tool_use_id, block in results.items():
@@ -1040,7 +1048,7 @@ class ClaudeCodeSessions:
                 session.config == _SessionConfig.of(request)
                 and session.loop is asyncio.get_running_loop()
                 and (message := session.continuation(request.messages)) is not None
-                and await session.send(message, allow_midturn_text=request.midturn_system_text)
+                and await session.send(message, midturn_system_text_count=request.midturn_system_text_count)
             )
         except (ClaudeCodeExited, ClaudeSDKError):
             # The process ended or failed between requests; a new one takes over the conversation.
@@ -1298,7 +1306,8 @@ class ClaudeCodeTransport(httpx2.AsyncBaseTransport):
         if (inherit := request.headers.get(INHERIT_MCP_SERVERS_HEADER)) is not None:
             body.inherit_mcp_servers = _inherit_ta.validate_json(inherit)
         body.keep_transcripts = KEEP_TRANSCRIPTS_HEADER in request.headers
-        body.midturn_system_text = MIDTURN_SYSTEM_TEXT_HEADER in request.headers
+        if midturn_count := request.headers.get(MIDTURN_SYSTEM_TEXT_HEADER):
+            body.midturn_system_text_count = int(midturn_count)
         body.config_dir = json.loads(request.headers.get(CONFIG_DIR_HEADER, 'null'))
         if betas := request.headers.get(BETAS_HEADER):
             body.betas = tuple(betas.split(','))

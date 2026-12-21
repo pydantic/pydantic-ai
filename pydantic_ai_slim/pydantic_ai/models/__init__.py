@@ -3671,12 +3671,7 @@ class _StateAnnouncement(_FrameworkNote):
 
 
 @dataclass(repr=False)
-class _SystemUserPromptPart(UserPromptPart):
-    """A mid-conversation `SystemPromptPart` wrapped in a `<system>` block on a model without inline system messages."""
-
-
-@dataclass(repr=False)
-class _FrameworkUserPromptPart(_SystemUserPromptPart, _FrameworkAdded):
+class _FrameworkUserPromptPart(UserPromptPart, _FrameworkAdded):
     """A note or the announcement, wrapped in a `<system>` block on a model without inline system messages."""
 
 
@@ -3718,7 +3713,7 @@ def _wrapped_system_prompt(
     content = system_frame(part.content, sealed=sealed)
     if keep_request_scoped and part.scope == 'request':
         return replace(part, content=content)
-    wrapped_type = _FrameworkUserPromptPart if _is_framework_added(part) else _SystemUserPromptPart
+    wrapped_type = _FrameworkUserPromptPart if _is_framework_added(part) else UserPromptPart
     return wrapped_type(content=content, timestamp=part.timestamp)
 
 

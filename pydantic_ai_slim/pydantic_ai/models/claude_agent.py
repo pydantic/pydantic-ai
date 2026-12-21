@@ -4,7 +4,7 @@ import json
 import warnings
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Literal, cast
@@ -18,11 +18,13 @@ from ..messages import (
     BinaryContent,
     DocumentUrl,
     ImageUrl,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
     MultiModalContent,
+    SystemPromptPart,
     ToolReturnPart,
     UserContent,
     UserPromptPart,
@@ -30,7 +32,7 @@ from ..messages import (
 from ..native_tools import AbstractNativeTool
 from ..profiles import ModelProfileSpec
 from ..settings import ModelSettings
-from . import ModelRequestParameters, _SystemUserPromptPart  # pyright: ignore[reportPrivateUsage]
+from . import ModelRequestParameters
 from ._tool_choice import resolve_tool_choice
 
 try:
@@ -196,9 +198,13 @@ class ClaudeAgentModel(AnthropicModel):
     ) -> list[ModelMessage]:
         # Claude Code adds `<system-reminder>` blocks of its own after the request leaves us, and Claude reads them as
         # the client's. A copy in text from a user, a tool or a file gets the standard lookalike note naming its author.
+        system_only_midturn = _unprepared_trailing_is_tool_returns_and_system(messages)
         with noting_transport_tags(_CLAUDE_CODE_TAGS):
             prepared = super().prepare_messages(messages, model_request_parameters)
-        return [_with_tool_files(message) for message in prepared]
+        prepared = [_with_tool_files(message) for message in prepared]
+        if system_only_midturn:
+            prepared = _mark_trailing_system_text(prepared)
+        return prepared
 
     @override
     def prepare_request(
@@ -335,25 +341,61 @@ class ClaudeAgentModel(AnthropicModel):
             prepared.extra_headers = {**prepared.extra_headers, INHERIT_MCP_SERVERS_HEADER: json.dumps(inherit)}
         if claude_agent_settings.get('claude_agent_keep_transcripts'):
             prepared.extra_headers = {**prepared.extra_headers, KEEP_TRANSCRIPTS_HEADER: '1'}
-        if _midturn_extras_are_system_prompts(messages):
-            prepared.extra_headers = {**prepared.extra_headers, MIDTURN_SYSTEM_TEXT_HEADER: '1'}
+        if system_text_count := _midturn_system_text_count(messages):
+            prepared.extra_headers = {**prepared.extra_headers, MIDTURN_SYSTEM_TEXT_HEADER: str(system_text_count)}
         if betas := claude_agent_settings.get('anthropic_betas'):
             prepared.extra_headers = {**prepared.extra_headers, BETAS_HEADER: ','.join(betas)}
         return prepared
 
 
-def _midturn_extras_are_system_prompts(messages: Sequence[ModelMessage]) -> bool:
-    """Whether the trailing `ModelRequest`(s) carry tool returns alongside wrapped `SystemPromptPart`s only."""
+@dataclass(repr=False)
+class _SystemTextPart(UserPromptPart):
+    """A wrapped mid-conversation `SystemPromptPart` or framework note beside tool returns."""
+
+
+def _unprepared_trailing_is_tool_returns_and_system(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the unprepared trailing `ModelRequest`(s) contain only tool returns and application-voice parts."""
     parts: list[ModelRequestPart] = []
     for message in reversed(messages):
         if isinstance(message, ModelResponse):
             break
         parts.extend(message.parts)
-    return (
-        any(isinstance(part, ToolReturnPart) for part in parts)
-        and any(isinstance(part, _SystemUserPromptPart) for part in parts)
-        and all(isinstance(part, ToolReturnPart | _SystemUserPromptPart) for part in parts)
+    return any(isinstance(part, ToolReturnPart) for part in parts) and all(
+        isinstance(part, ToolReturnPart | SystemPromptPart | InstructionDeltaPart | _SystemTextPart) for part in parts
     )
+
+
+def _mark_trailing_system_text(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Tag wrapped string `UserPromptPart`s produced by `prepare_messages` in the trailing `ModelRequest`(s)."""
+    result = list(messages)
+    for index in range(len(result) - 1, -1, -1):
+        message = result[index]
+        if isinstance(message, ModelResponse):
+            break
+        result[index] = replace(
+            message,
+            parts=[
+                _SystemTextPart(content=part.content, timestamp=part.timestamp)
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+                else part
+                for part in message.parts
+            ],
+        )
+    return result
+
+
+def _midturn_system_text_count(messages: Sequence[ModelMessage]) -> int:
+    """Count of `_SystemTextPart` blocks when the trailing `ModelRequest`(s) carry only tool returns and them."""
+    parts: list[ModelRequestPart] = []
+    for message in reversed(messages):
+        if isinstance(message, ModelResponse):
+            break
+        parts.extend(message.parts)
+    if not any(isinstance(part, ToolReturnPart) for part in parts) or not all(
+        isinstance(part, ToolReturnPart | _SystemTextPart) for part in parts
+    ):
+        return 0
+    return sum(isinstance(part, _SystemTextPart) for part in parts)
 
 
 def _has_document(part: ToolReturnPart) -> bool:
