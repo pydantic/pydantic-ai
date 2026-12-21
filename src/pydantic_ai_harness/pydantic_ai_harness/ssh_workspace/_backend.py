@@ -72,6 +72,8 @@ and the remote command may keep running.
 
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 _CLIENT_ENV = ('SSH_AUTH_SOCK',)
+_CARRIED_EXPORTS = '__PYDANTIC_AI_SSH_EXPORTS_'
+"""Names of the local feeder's variables that carry the `export` lines, so their values stay off its command line."""
 """Passed to the local `ssh` process, on top of `LocalWorkspaceBackend`'s, so it can use the SSH agent."""
 
 
@@ -208,12 +210,14 @@ class SSHWorkspaceBackend(WorkspaceBackend, SupportsCommands):
         pattern = re.compile(rf'\n{re.escape(marker)}(\d+)\n')
         # The shell parses a `{ ...; }` group whole before running it, so the script has been read when the
         # command starts, and the command's stdin is at EOF like a local one's rather than the script's rest.
-        script = (
+        head = (
             '{\n'
             f'cd {shlex.quote(directory)} || exit 1\n'
             # On both streams, so output from `~/.ssh/rc` or a login banner is cut off.
             f"printf '%s' {shlex.quote(_READY)}; printf '%s' {shlex.quote(_READY)} >&2\n"
-            f'{exports}__pydantic_ai_dir=$PWD\n'
+        )
+        tail = (
+            '__pydantic_ai_dir=$PWD\n'
             f'{line}\n'
             '__pydantic_ai_status=$?\n'
             f'if [ -d "$__pydantic_ai_dir" ]; then printf \'\\n{marker}%d\\n\' "$__pydantic_ai_status" >&2; '
@@ -223,10 +227,10 @@ class SSHWorkspaceBackend(WorkspaceBackend, SupportsCommands):
         )
         # The mode is read once: a concurrent command can switch it while this one waits on `ssh`.
         on_stdin = self._script_on_stdin
-        argv = self._ssh_argv(script, tag, on_stdin=on_stdin)
+        argv, carried = self._ssh_argv(head, exports, tail, tag, on_stdin=on_stdin)
         started = anyio.current_time()
         try:
-            result = await self._runner.run(argv, timeout=timeout)
+            result = await self._runner.run(argv, env=carried, timeout=timeout)
         except anyio.get_cancelled_exc_class():
             await self._stop(tag)
             raise
@@ -270,18 +274,35 @@ class SSHWorkspaceBackend(WorkspaceBackend, SupportsCommands):
             stderr=pattern.sub('', stderr),
         )
 
-    def _ssh_argv(self, script: str, tag: str, *, on_stdin: bool) -> list[str]:
-        """The local command that runs `script` on the host, in a remote `sh` that has `tag` as its argument."""
+    def _ssh_argv(
+        self, head: str, exports: str, tail: str, tag: str, *, on_stdin: bool
+    ) -> tuple[list[str], dict[str, str]]:
+        """The local command that runs `head`, `exports` and `tail` on the host, and the environment it needs.
+
+        The script runs in a remote `sh` that has `tag` as its argument.
+        """
         # `ssh` hands the command to the remote login shell. `/bin/sh` is absolute so a writable `PATH` entry
         # cannot supply the shell that interprets this script. Either way the tag is an argument of that `sh`.
-        if on_stdin:
-            # The script reaches the remote `sh` on stdin, so the remote command line stays short whatever the
-            # command's size: as an argument, its quoted form could pass the operating system's limit on one, on
-            # either host. A local `printf` builtin feeds it, in arguments small enough for any host.
-            ssh = shlex.join([*self._ssh, f'/bin/sh -s {tag}'])
-            chunks = [script[start : start + _SCRIPT_CHUNK] for start in range(0, len(script), _SCRIPT_CHUNK)]
-            return ['/bin/sh', '-c', f'printf %s "$@" | {ssh}', 'sh', *chunks]
-        return [*self._ssh, f'/bin/sh -c {shlex.quote(script)} {tag}']
+        if not on_stdin:
+            # The values are on the local command line here, which every local user can read: the one place
+            # they can be, when `ssh` doesn't forward its input.
+            return [*self._ssh, f'/bin/sh -c {shlex.quote(head + exports + tail)} {tag}'], {}
+        # The script reaches the remote `sh` on stdin, so the remote command line stays short whatever the
+        # command's size: as an argument, its quoted form could pass the operating system's limit on one, on
+        # either host. A local `printf` builtin feeds it, in arguments small enough for any host.
+        ssh = shlex.join([*self._ssh, f'/bin/sh -s {tag}'])
+        chunks = [tail[start : start + _SCRIPT_CHUNK] for start in range(0, len(tail), _SCRIPT_CHUNK)]
+        if not exports:
+            return ['/bin/sh', '-c', f'printf %s "$@" | {ssh}', 'sh', head, *chunks], {}
+        # The `export` lines, which hold the values, reach the feeder in its environment, which only this user
+        # can read, not on its command line, which every local user can (`ps`). `ssh` doesn't get them.
+        carried = {
+            f'{_CARRIED_EXPORTS}{index}': exports[start : start + _SCRIPT_CHUNK]
+            for index, start in enumerate(range(0, len(exports), _SCRIPT_CHUNK))
+        }
+        values = ' '.join(f'"${name}"' for name in carried)
+        feeder = f'{{ printf %s "$1" {values}; shift; printf %s "$@"; }} | {{ unset {" ".join(carried)}; exec {ssh}; }}'
+        return ['/bin/sh', '-c', feeder, 'sh', head, *chunks], carried
 
     async def _stop(self, tag: str) -> None:
         # Killing the local `ssh` leaves the remote command running, so a second connection stops it.
