@@ -322,6 +322,14 @@ def test_default_change_output_is_pinned():
 """)
 
 
+def test_a_change_an_empty_json_patch_cant_express_is_stated_in_full():
+    """Values Python compares equal but whose texts differ get no change: an empty patch would tell the model nothing."""
+    previous = StatePart(key='acct', content=StructuredContent(value={'balance': 0.0}), source=UserSource())
+    assert default_change(previous, StructuredContent(value={'balance': -0.0})) is None
+    previous = StatePart(key='acct', content=StructuredContent(value={'a': 1, 'b': 2}), source=UserSource())
+    assert default_change(previous, StructuredContent(value={'b': 2, 'a': 1})) is None
+
+
 # --- Agents with state -------------------------------------------------------------------------------------------
 
 
@@ -4259,3 +4267,22 @@ async def test_saving_a_stated_conversation_after_a_run_creates_no_branch():
     stored = await store.load(first.conversation.conversation_id)
     assert stored is not None
     assert len(records(stored.messages, 'cart')) == 2
+
+
+async def test_a_state_value_changing_from_zero_to_negative_zero_is_sent_in_full():
+    """`0.0` to `-0.0` is a change the texts show and a JSON Patch can't express, so the full value is sent."""
+    received = Received()
+    # Long enough that a change is shorter than the value, so it would be sent as one.
+    values = iter([{'balance': 0.0, 'owner': 'ada' * 100}, {'balance': -0.0, 'owner': 'ada' * 100}])
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        capabilities=[stated('acct', lambda ctx: next(values), authority='user')],
+    )
+    first = await agent.run('one')
+    await agent.run('two', message_history=first.all_messages())
+
+    sent = [text for text in received.texts() if text.startswith('<pyai:data ')]
+    assert sent[-1] == f'<pyai:data kind="pydantic_ai.state" key="acct">{{"balance":-0.0,"owner":"{"ada" * 100}"}}</pyai:data>'
