@@ -788,8 +788,8 @@ async def test_mixed_streamed_output_retries_share_budget(end_strategy: EndStrat
     )
     with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)'):
         async with agent.run_stream('Hello') as result:
-            await result.get_output()
-    assert model_request_count == 2  # pragma: lax no cover
+            await result.get_output()  # pragma: lax no cover
+    assert model_request_count == 2
 
 
 def test_output_function_retries():
