@@ -3801,7 +3801,7 @@ async def test_cancel_without_awaiting_from_a_streamed_hook_sends_no_request(sur
 @pytest.mark.parametrize('shielded', [False, True])
 async def test_a_streamed_hooks_cleanup_finishes_once_cancellation_lands(surface: str, shielded: bool):
     """The streamed `wrap` task is cancelled once, natively: cleanup after the cancel lands finishes, shielded or
-    not, and no second cancel from teardown cuts it (#16497). The unshielded case also passes on main today."""
+    not, and no second cancel from teardown cuts it (#16497)."""
     log: list[str] = []
 
     class StopWithCleanup(AbstractCapability[None]):
@@ -3965,9 +3965,8 @@ async def _drive_slow_consumer(agent: Agent[None, str], surface: str, consumer_g
 async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
     surface: str, position: str, shielded: bool
 ):
-    """A hook that cancels after `handler()` and awaits for a long time is cancelled by the teardown on main, and
-    by its own claim now; either way its cleanup finishes, because teardown doesn't cancel the `wrap` task again
-    while the consumer unwinds (#16497)."""
+    """A hook that cancels after `handler()` and awaits for a long time is cancelled at that await, and its
+    cleanup finishes because teardown doesn't cancel the `wrap` task again while the consumer unwinds (#16497)."""
     raised: list[bool] = []
     log: list[str] = []
     hook_started, hook_gate = anyio.Event(), anyio.Event()
@@ -4013,8 +4012,8 @@ async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
 async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_slow_consumer_unwind(
     surface: str, position: str, shielded: bool
 ):
-    """With a short await after `ctx.cancel()`, the claim cancels the post-`handler()` hook at that await (it ran
-    on past it on main), and its cleanup still finishes while the consumer unwinds (#16497)."""
+    """With a short await after `ctx.cancel()`, the claim cancels the post-`handler()` hook at that await, and
+    its cleanup still finishes while the consumer unwinds (#16497)."""
     raised: list[bool] = []
     log: list[str] = []
     hook_started, hook_gate = anyio.Event(), anyio.Event()
