@@ -17,7 +17,6 @@ from __future__ import annotations as _annotations
 from dataclasses import dataclass, replace
 
 import pytest
-from pydantic import JsonValue
 
 from pydantic_ai import (
     Agent,
@@ -52,7 +51,7 @@ from ..conftest import AnthropicModelFactory, message_shape
 from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
-    from anthropic.types.beta import BetaTextBlock, BetaUsage
+    from anthropic.types.beta import BetaMessageParam, BetaTextBlock, BetaUsage
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -433,6 +432,20 @@ async def test_dropping_a_call_leaves_out_the_thinking_it_would_join(case: Think
     assert sent == case.expected
 
 
+def _message_shape(messages: list[BetaMessageParam]) -> list[tuple[str, list[str]]]:
+    """Each message's role and content block types, for shape snapshots."""
+    shape: list[tuple[str, list[str]]] = []
+    for message in messages:
+        content = message['content']
+        assert isinstance(content, list)
+        block_types: list[str] = []
+        for block in content:
+            assert isinstance(block, dict)
+            block_types.append(block['type'])
+        shape.append((message['role'], block_types))
+    return shape
+
+
 @pytest.mark.parametrize('case', CASES, ids=str)
 async def test_drop_unpaired_native_tool_calls(case: Case):
     """The outbound payload never carries a native tool call without its result block.
@@ -445,22 +458,7 @@ async def test_drop_unpaired_native_tool_calls(case: Case):
     _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
         history, ModelRequestParameters(), AnthropicModelSettings()
     )
-    rendered_messages: list[JsonValue] = []
-    for message in messages:
-        role = message['role']
-        assert isinstance(role, str)
-        content = message['content']
-        assert isinstance(content, list)
-
-        rendered_blocks: list[JsonValue] = []
-        for block in content:
-            assert isinstance(block, dict)
-            block_type = block.get('type')
-            assert isinstance(block_type, str)
-            rendered_blocks.append({'type': block_type})
-        rendered_messages.append({'role': role, 'content': rendered_blocks})
-
-    assert message_shape({'messages': rendered_messages}) == case.expected
+    assert _message_shape(messages) == case.expected
     if case.expected_call_ids is not None:
         call_ids: list[str] = []
         for message in messages:
@@ -499,16 +497,7 @@ async def test_unpaired_native_tool_call_is_kept_behind_a_tool_addition_system_e
         ),
         AnthropicModelSettings(),
     )
-    shape: list[tuple[str, list[str]]] = []
-    for message in messages:
-        content = message['content']
-        assert isinstance(content, list)
-        block_types: list[str] = []
-        for block in content:
-            assert isinstance(block, dict)
-            block_types.append(block['type'])
-        shape.append((message['role'], block_types))
-    assert shape == snapshot(
+    assert _message_shape(messages) == snapshot(
         [
             ('user', ['text']),
             ('assistant', ['server_tool_use', 'tool_use']),
@@ -539,16 +528,7 @@ async def test_unpaired_native_tool_call_is_dropped_behind_a_text_system_entry()
     _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
         history, ModelRequestParameters(), AnthropicModelSettings()
     )
-    shape: list[tuple[str, list[str]]] = []
-    for message in messages:
-        content = message['content']
-        assert isinstance(content, list)
-        block_types: list[str] = []
-        for block in content:
-            assert isinstance(block, dict)
-            block_types.append(block['type'])
-        shape.append((message['role'], block_types))
-    assert shape == snapshot(
+    assert _message_shape(messages) == snapshot(
         [
             ('user', ['text']),
             ('assistant', ['tool_use']),
