@@ -161,6 +161,8 @@ const EntryView = memo(function EntryView({
       return <Thinking text={entry.text} live={live} />
     case 'compaction':
       return <Compaction item={entry} />
+    case 'task_report':
+      return <TaskReport item={entry} />
     case 'tool':
       return <ToolCard item={entry} />
     case 'notice':
@@ -201,6 +203,29 @@ function Compaction({ item }: { item: Item }) {
         </div>
       )}
       {expandable && open && <Markdown className="compaction-body" text={item.text} live={false} />}
+    </div>
+  )
+}
+
+/** A delivered background task report, collapsed to one summary line until opened. */
+function TaskReport({ item }: { item: Item }) {
+  const [open, setOpen] = useState(false)
+  const body = item.text.trim()
+  const preview = body.split(/\r?\n/, 1)[0] ?? ''
+  return (
+    <div className={`task-report ${item.state} ${open ? 'open' : ''}`}>
+      {body ? (
+        <button className="row-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <span className="task-report-label">{item.name}</span>
+          {!open && preview && <span className="task-report-preview">: {preview}</span>}
+          <ChevronIcon size={12} className="chevron" />
+        </button>
+      ) : (
+        <div className="task-report-row">
+          <span className="task-report-label">{item.name}</span>
+        </div>
+      )}
+      {body && open && <Markdown className="task-report-body" text={body} live={false} />}
     </div>
   )
 }

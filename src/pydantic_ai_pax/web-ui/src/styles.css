@@ -1205,7 +1205,8 @@ pre {
 }
 
 .thinking-body,
-.compaction-body {
+.compaction-body,
+.task-report-body {
   margin: 6px 0 4px 6px;
   padding-left: 16px;
   border-left: 2px solid var(--border);
@@ -1213,7 +1214,8 @@ pre {
   font-size: 13.5px;
 }
 
-.compaction-row {
+.compaction-row,
+.task-report-row {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1221,8 +1223,25 @@ pre {
   font-size: 13px;
 }
 
-.compaction-label {
+.compaction-label,
+.task-report-label {
   color: var(--muted);
+}
+
+.task-report.error .task-report-label {
+  color: var(--red);
+}
+
+.task-report.interrupted .task-report-label {
+  color: var(--amber);
+}
+
+.task-report-preview {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 60ch;
 }
 
 .shimmer {

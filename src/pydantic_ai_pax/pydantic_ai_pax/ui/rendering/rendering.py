@@ -50,6 +50,7 @@ from pydantic_ai import (
     ThinkingPartDelta,
 )
 from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_harness.sub_agents import TaskOutputPart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
@@ -68,6 +69,7 @@ from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
+from pydantic_ai_pax.ui.rendering.task_reports import print_task_report
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
     ColorSystemName,
@@ -580,7 +582,7 @@ class StreamRenderer:
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
             case EnqueuedMessagesEvent():
-                await self._render_peer_messages(event)
+                await self._render_enqueued_messages(event)
             case _:
                 pass
 
@@ -603,18 +605,18 @@ class StreamRenderer:
             case _:
                 return False
 
-    async def _prepare_standalone_block(self) -> None:
+    async def _prepare_compaction_block(self) -> None:
         """Flush open output before a standalone compaction marker without clearing an active compaction notice."""
         await self._drain()
         self._close_group()
 
     async def _start_compaction(self, label: str) -> None:
-        await self._prepare_standalone_block()
+        await self._prepare_compaction_block()
         self.stop_loading()
         self._compaction.start(self.console, label=label, render_markdown=render_markdown)
 
     async def _finish_compaction(self, *, label: str, summary: str) -> None:
-        await self._prepare_standalone_block()
+        await self._prepare_compaction_block()
         self.stop_loading()
         self._compaction.finish(self.console, label=label, summary=summary, render_markdown=render_markdown)
 
@@ -622,12 +624,24 @@ class StreamRenderer:
         """Render a saved or provider-streamed `CompactionPart` as a collapsible marker."""
         await self._finish_compaction(label=compaction_part_label(part), summary=compaction_summary(part))
 
-    async def _render_peer_messages(self, event: EnqueuedMessagesEvent) -> None:
-        """Print a row for each peer message `event` delivered."""
+    async def _render_enqueued_messages(self, event: EnqueuedMessagesEvent) -> None:
+        """Print a row for each peer message or background task report `event` delivered."""
         for message in event.messages:
             for part in message.parts:
                 if isinstance(part, PeerMessagePart):
                     await self.print_renderable(peer_message_row(part))
+                elif isinstance(part, TaskOutputPart):
+                    await self.render_task_report(part)
+
+    async def _prepare_standalone_block(self) -> None:
+        """Flush open output before a standalone transcript block."""
+        await self.finish()
+
+    async def render_task_report(self, part: TaskOutputPart) -> None:
+        """Render a delivered or replayed background task report."""
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        print_task_report(self.console, part, render_markdown=render_markdown)
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""

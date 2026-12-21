@@ -1,4 +1,4 @@
-"""Tests for `working_dir=` on `FileSystem`, `Shell` and `Coder`, which brings a local workspace."""
+"""Tests for `working_dir=` on `FileSystem`, `Shell`, `Coder` and `Freehand`, which brings a local workspace."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness import FileSystem, Shell
+from pydantic_ai_harness import FileSystem, Freehand, Shell
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import DelegationWorkspaceRequest, SubAgent, SubAgents
+
+from ..function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 
 CapabilityFactory = Callable[[str | Path], AbstractCapability[object]]
 ToolArgs = dict[str, object]
@@ -29,6 +31,7 @@ CASES: list[tuple[str, CapabilityFactory, str, ToolArgs]] = [
     ('FileSystem', lambda d: FileSystem[object](working_dir=d), 'read_file', {'path': 'a.txt'}),
     ('Shell', lambda d: Shell[object](working_dir=d), 'run_command', {'command': 'cat a.txt'}),
     ('Coder', lambda d: Coder[object](working_dir=d), 'read_file', {'path': 'a.txt'}),
+    ('Freehand', lambda d: Freehand[object](working_dir=d), 'shell', {'command': 'cat a.txt'}),
 ]
 
 
@@ -63,7 +66,17 @@ def _tool_output(messages: list[ModelMessage]) -> str:
     return next(str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart))
 
 
-@pytest.mark.parametrize(('owner', 'make', 'tool', 'args'), CASES, ids=[case[0] for case in CASES])
+@pytest.mark.parametrize(
+    ('owner', 'make', 'tool', 'args'),
+    [
+        pytest.param(
+            *case,
+            id=case[0],
+            marks=pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED) if case[0] == 'Freehand' else (),
+        )
+        for case in CASES
+    ],
+)
 class TestWorkingDir:
     async def test_works_in_the_directory_without_a_workspace_capability(
         self, tmp_path: Path, owner: str, make: CapabilityFactory, tool: str, args: ToolArgs

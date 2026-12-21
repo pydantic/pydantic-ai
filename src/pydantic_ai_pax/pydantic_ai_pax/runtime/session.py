@@ -1416,6 +1416,21 @@ def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -
     return capped
 
 
+def _cancelled_messages(
+    messages: list[ModelMessage],
+    *,
+    previous: Sequence[ModelMessage],
+    submitted: Sequence[ModelMessage],
+    run_id: str,
+) -> list[ModelMessage]:
+    """Keep `submitted` when cancellation lands before any message for `run_id` reached `messages`."""
+    if not messages:
+        return [*previous, *submitted]
+    if submitted and not any(message.run_id == run_id for message in messages):
+        return [*messages, *submitted]
+    return messages
+
+
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """`messages` with the last one marked interrupted, so core closes unanswered calls without replaying them."""
     marked = list(messages)
@@ -3294,6 +3309,10 @@ class Session(Generic[DepsT, OutputT]):
                     pending=pending,
                     deferred_results=deferred_results,
                 )
+            except get_cancelled_exc_class() as cancelled:
+                self._checkpoint.requests = pending
+                await self._save_cancelled_turn(cancelled, [*previous, *submitted], run_id=run_id)
+                raise
             except Exception:
                 # Ownership stays with the caller until `_begin_turn` succeeds: a strict-delete lock
                 # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
@@ -3336,9 +3355,8 @@ class Session(Generic[DepsT, OutputT]):
                     await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
-                    # Core captures partial responses and tool results during cleanup.
-                    # If cancellation precedes graph startup, retain at least the prompt.
-                    await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted], run_id=run_id)
+                    captured = _cancelled_messages(messages, previous=previous, submitted=submitted, run_id=run_id)
+                    await self._save_cancelled_turn(cancelled, captured, run_id=run_id)
                     raise
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id)
@@ -3350,6 +3368,16 @@ class Session(Generic[DepsT, OutputT]):
             self.steering_reported = bool(
                 self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
             )
+
+    async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
+        """Record prompts popped for a turn cancelled before `prompt()` ran its own save."""
+        parts: list[ModelRequestPart] = [UserPromptPart(_prompt_content(text, images)) for text, images in prompts]
+        self._messages = [*self._messages, ModelRequest(parts=parts, state='interrupted')]
+        try:
+            with move_on_after(5, shield=True):
+                await self._save_turn(outcome='cancelled')
+        except Exception as exc:  # noqa: BLE001 -- a failed save keeps the prompts in memory; the next save writes them.
+            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
 
     async def _save_cancelled_turn(
         self, cancelled: BaseException, messages: list[ModelMessage], *, run_id: str

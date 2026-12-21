@@ -202,7 +202,7 @@ class CompactStreamRenderer(StreamRenderer):
             self._compact.add_tool_call(event)
 
     async def _prepare_standalone_block(self) -> None:
-        """Flush the current compact segment before a standalone compaction marker."""
+        """Flush the current compact segment before a standalone transcript block."""
         self._end_compact_thinking()
         await self._drain()
         self._flush_compact_segment(break_only=True)

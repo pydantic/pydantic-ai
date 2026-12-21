@@ -57,7 +57,7 @@ from pydantic_ai_harness.file_system import (
 from pydantic_ai_harness.permissions import PermissionAction
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent
 from pydantic_ai_harness.shell._jobs import metadata_exit_code
-from pydantic_ai_harness.sub_agents import DelegationOutcome, ParentMessagePart
+from pydantic_ai_harness.sub_agents import DelegationOutcome, ParentMessagePart, TaskOutputPart
 from pydantic_ai_pax.config import PermissionMode
 from pydantic_ai_pax.plugins import ForkEnd, ForkInfo, ForkStatus, PanelIcon, PluginOrigin, PluginStatus, QueuedInput
 from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
@@ -78,6 +78,7 @@ from pydantic_ai_pax.ui.rendering.compaction import (
     is_effective_compaction,
 )
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_result, native_stream_event
+from pydantic_ai_pax.ui.rendering.task_reports import task_report_body, task_report_label, task_report_outcome
 from pydantic_ai_pax.ui.rendering.tool_output import FileChangeTracker
 from pydantic_ai_pax.ui.rendering.usage_report import SessionUsage, format_cost, starts_turn
 
@@ -87,7 +88,7 @@ MONTY_TOOL = 'run_code'
 RESULT_CHARS = 20_000
 """The most of a tool result the browser receives; the model's copy is unchanged."""
 
-ItemKind = Literal['user', 'assistant', 'thinking', 'tool', 'compaction']
+ItemKind = Literal['user', 'assistant', 'thinking', 'tool', 'compaction', 'task_report']
 ToolState = Literal['running', 'done', 'error', 'interrupted']
 
 
@@ -1315,6 +1316,19 @@ def _compaction_item(part: CompactionPart, *, id: str) -> Item:
     return Item(id=id, kind='compaction', name=compaction_part_label(part), text=compaction_summary(part), state='done')
 
 
+def _task_report_item(part: TaskOutputPart, *, id: str) -> Item:
+    """A delivered or saved `TaskOutputPart` as a collapsible transcript item."""
+    outcome = task_report_outcome(part)
+    state: ToolState = 'done' if outcome == 'done' else 'interrupted' if outcome == 'cancelled' else 'error'
+    return Item(
+        id=id,
+        kind='task_report',
+        name=task_report_label(part),
+        text=_display_text(task_report_body(part)),
+        state=state,
+    )
+
+
 def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest, *, run_id: str | None) -> None:
     """Add `request`'s typed prompts, the first with `run_id`, and join its tool results to their calls."""
     for part in request.parts:
@@ -1326,6 +1340,8 @@ def _add_request_entries(history: _HistoryEntriesContext, request: ModelRequest,
                 run_id = None
             case CompactionPart() if is_effective_compaction(part):
                 history.entries.append(_compaction_item(part, id=f'h{len(history.entries)}'))
+            case TaskOutputPart():
+                history.entries.append(_task_report_item(part, id=f'h{len(history.entries)}'))
             case ParentMessagePart():
                 # A task's message from the agent that delegated it, shown where the prompt it stands for was.
                 history.entries.append(Item(id=f'h{len(history.entries)}', kind='user', text=part.content))
@@ -1500,10 +1516,23 @@ class EventTranslator:
             )
         return None
 
+    def _enqueued_reports(self, event: EnqueuedMessagesEvent) -> list[ItemMessage]:
+        items: list[ItemMessage] = []
+        for message in event.messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for part in message.parts:
+                if isinstance(part, TaskOutputPart):
+                    self._count += 1
+                    items.append(ItemAdded(item=_task_report_item(part, id=f'live{self._count}')))
+        return items
+
     def _translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
         event = native_stream_event(event) or event
         if (compaction := self._compaction(event)) is not None:
             return compaction
+        if isinstance(event, EnqueuedMessagesEvent):
+            return self._enqueued_reports(event)
         if isinstance(event, PartStartEvent):
             return [*self._clear_pending_compaction(), *self._start(event)]
         if isinstance(event, PartDeltaEvent):

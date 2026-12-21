@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_harness.sub_agents import TaskOutputPart
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.monty_cells import MontyCellPart
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
@@ -103,6 +104,8 @@ async def _render_request(request: ModelRequest, *, steered: bool, console: Cons
                 await renderer.render_compaction_part(part)
             case PeerMessagePart():
                 await renderer.print_renderable(peer_message_row(part))
+            case TaskOutputPart():
+                await renderer.render_task_report(part)
             case ToolReturnPart():
                 await renderer.on_stream_event(FunctionToolResultEvent(part))
             case ShellOutputPart() | MontyCellPart():
