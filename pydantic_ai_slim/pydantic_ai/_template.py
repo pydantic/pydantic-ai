@@ -124,12 +124,16 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
         return value
     else:
         # A compiled template is kept even beside a type whose value is passed on as given, such as a `Callable`.
-        keeps_validated = _passes_validated(hint) or isinstance(validated, TemplateStr)
-        return validated if keeps_validated else value
+        return validated if _passes_validated(hint) or _is_template(validated) else value
     if not _raises_on_mismatch(hint):
         # The capability converts such data itself, and its `from_spec` explains a bad value in its own terms.
         return value
     raise ValueError(f'invalid value for `{name}`: {mismatch}')
+
+
+def _is_template(value: Any) -> bool:
+    """Whether `value` is a compiled template, without narrowing it for the caller as `isinstance` would."""
+    return isinstance(value, TemplateStr)
 
 
 def _raises_on_mismatch(hint: Any) -> bool:
