@@ -143,7 +143,7 @@ KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     **{pair: (_CODE_MODE_TWICE, UserError) for pair in _CODE_MODE_PAIRS},
     ('Coder', 'sub_agent'): (_DELEGATES_TO_SELF, UserError),
     ('ComputerUse', 'ipython_code_mode'): (
-        'refused: a sandbox workspace with no host ref, so `IPythonCodeMode` will not run it on the host',
+        'refused: an attached workspace with no ref, so `IPythonCodeMode` will not run it on the host',
         UserError,
     ),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),

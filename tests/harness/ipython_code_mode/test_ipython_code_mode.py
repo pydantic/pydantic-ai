@@ -26,7 +26,14 @@ from inline_snapshot import snapshot
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, RunContext, TextContent, Tool, ToolAnnotations, ToolReturn, capture_run_messages
-from pydantic_ai.capabilities import AbstractCapability, Capability, HandleDeferredToolCalls, ToolSearch, Toolset
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    HandleDeferredToolCalls,
+    LocalWorkspace,
+    ToolSearch,
+    Toolset,
+)
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryImage,
@@ -51,7 +58,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
-from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -94,7 +101,7 @@ class Trip(BaseModel):
     nights: int
 
 
-class _SandboxWorkspace(LocalWorkspaceBackend):
+class _SandboxBackend(LocalWorkspaceBackend):
     """A backend that names a provider other than this machine, as a sandbox workspace's does."""
 
     @property
@@ -102,7 +109,7 @@ class _SandboxWorkspace(LocalWorkspaceBackend):
         return WorkspaceRef(provider='sandbox', id='box-1')
 
 
-class _WindowsWorkspace(LocalWorkspaceBackend):
+class _WindowsBackend(LocalWorkspaceBackend):
     """A backend that names the `windows` host provider, as `WindowsWorkspaceBackend`'s does."""
 
     @property
@@ -110,7 +117,7 @@ class _WindowsWorkspace(LocalWorkspaceBackend):
         return WorkspaceRef(provider='windows', id='box-1')
 
 
-class _NoRefWorkspace(LocalWorkspaceBackend):
+class _NoRefBackend(LocalWorkspaceBackend):
     """An attached backend whose env has no ref yet."""
 
     @property
@@ -118,7 +125,7 @@ class _NoRefWorkspace(LocalWorkspaceBackend):
         return None
 
 
-class _LateWorkspaceProvider(AbstractCapability[object]):
+class _SuppliesBackend(AbstractCapability[object]):
     """Supplies a fixed backend as the run's workspace."""
 
     def __init__(self, backend: WorkspaceBackend) -> None:
@@ -135,7 +142,7 @@ class _LateWorkspace(AbstractCapability[object]):
         self._backend = backend
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
-        return _LateWorkspaceProvider(self._backend)
+        return _SuppliesBackend(self._backend)
 
 
 class _OutsideRecordingDurability(RecordingDurability):
@@ -1128,7 +1135,7 @@ class TestIPythonCodeModeConfiguration:
     async def test_a_sandbox_workspace_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
         with pytest.raises(UserError, match='sandbox:box-1'):
-            await agent.run('Hi', workspace=_SandboxWorkspace(tmp_path))
+            await agent.run('Hi', workspace=_SandboxBackend(tmp_path))
 
     async def test_a_read_only_workspace_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
@@ -1138,7 +1145,7 @@ class TestIPythonCodeModeConfiguration:
     async def test_a_workspace_with_no_ref_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
         with pytest.raises(UserError) as exc_info:
-            await agent.run('Hi', workspace=_NoRefWorkspace(tmp_path))
+            await agent.run('Hi', workspace=_NoRefBackend(tmp_path))
         assert str(exc_info.value) == snapshot(
             '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with an attached '
             "workspace with no ref: the model's code would run on the host, outside that workspace. Use it "
@@ -1149,6 +1156,14 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
         with pytest.raises(UserError, match='bubblewrapped workspace'):
             await agent.run('Hi', workspace=BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
+
+    async def test_a_bubblewrapped_workspace_capability_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(
+            _scripted('1 + 1'),
+            capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), IPythonCodeMode(kernel=kernel)],
+        )
+        with pytest.raises(UserError, match='bubblewrapped workspace'):
+            await agent.run('Hi')
 
     @pytest.mark.parametrize(
         ('kind', 'detail'),
@@ -1162,7 +1177,7 @@ class TestIPythonCodeModeConfiguration:
             toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'), kernel=kernel)],
         )
         workspace: WorkspaceBackend = (
-            _SandboxWorkspace(tmp_path)
+            _SandboxBackend(tmp_path)
             if kind == 'sandbox'
             else ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
         )
@@ -1178,7 +1193,7 @@ class TestIPythonCodeModeConfiguration:
             capabilities=[IPythonCodeMode(kernel=kernel, id='code', defer_loading=True)],
         )
         with pytest.raises(UserError, match='sandbox:box-1'):
-            await agent.run('Hi', workspace=_SandboxWorkspace(tmp_path))
+            await agent.run('Hi', workspace=_SandboxBackend(tmp_path))
 
     @pytest.mark.parametrize('deferred', [False, True], ids=['capability', 'deferred'])
     @pytest.mark.parametrize(
@@ -1193,7 +1208,7 @@ class TestIPythonCodeModeConfiguration:
         The toolset's `for_run` therefore refuses it, deferred or not.
         """
         backend: WorkspaceBackend = (
-            _SandboxWorkspace(tmp_path)
+            _SandboxBackend(tmp_path)
             if kind == 'sandbox'
             else ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
         )
@@ -1221,7 +1236,7 @@ class TestIPythonCodeModeConfiguration:
 
     async def test_a_windows_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
-        result = await agent.run('Hi', workspace=_WindowsWorkspace(tmp_path))
+        result = await agent.run('Hi', workspace=_WindowsBackend(tmp_path))
         assert _returns(result.all_messages()) == [2]
         assert result.output == 'done'
 
