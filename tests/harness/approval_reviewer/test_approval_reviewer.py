@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, is_dataclass
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Literal
 
 import anyio
@@ -53,9 +54,12 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.approval_reviewer import ApprovalReview, ApprovalReviewer
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
-from tests.conftest import RequestCapture
+from tests.conftest import RequestCapture, try_import
 from tests.harness._judge_forgery import assert_entries_are_real, calls_danger_once, forged_history
 from tests.harness._recording_durability import RecordingDurability, SerializedContextDurability
+
+with try_import() as claude_agent_imports:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModelSettings
 
 pytestmark = pytest.mark.anyio
 
@@ -1214,6 +1218,47 @@ class TestCheapModelDefault:
                 }
             ]
         )
+
+    @pytest.mark.skipif(not claude_agent_imports(), reason='claude-agent not installed')
+    async def test_no_model_keeps_the_claude_code_config_dir_but_not_its_mcp_servers_or_transcripts(
+        self, tmp_path: Path
+    ) -> None:
+        """The review on the run's own model keeps the run's Claude Code configuration directory.
+
+        Its MCP servers and transcripts stay scoped to the run, as for a compaction summary.
+        """
+        seen: list[ModelSettings | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.output_tools:
+                seen.append(info.model_settings)
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+            if any(isinstance(m, ModelRequest) and isinstance(m.parts[0], ToolReturnPart) for m in messages):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('danger', {'x': 1})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[ApprovalReviewer(question='Could this cause harm?')],
+            output_type=[str, DeferredToolRequests],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def danger(x: int) -> str:
+            return 'ran'
+
+        settings = ClaudeAgentModelSettings(
+            claude_agent_config_dir=tmp_path,
+            claude_agent_inherit_mcp_servers=True,
+            claude_agent_keep_transcripts=True,
+        )
+        result = await agent.run('go', model_settings=settings)
+        assert result.output == 'done'
+        [review_settings] = seen
+        assert review_settings is not None
+        assert {key: value for key, value in review_settings.items() if key.startswith('claude_agent_')} == {
+            'claude_agent_config_dir': tmp_path
+        }
 
     async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:
         reviews: list[str] = []

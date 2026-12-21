@@ -203,7 +203,8 @@ agent = Agent(
 - With several wrappers, each entry is a ceiling: a file gets the lowest level any wrapper gives it, and a path an
   outer wrapper brings in gets no more than an inner wrapper's `'.'`.
 - A symlinked file gets the lower of the levels where its path is written and where it leads.
-- Paths also match ignoring case, keeping the lower level, so `Vendor/` can't escape a lower `vendor/`.
+- Paths also match ignoring case and Unicode normalization, keeping the lower level, so `Vendor/` can't escape a
+  lower `vendor/`, nor a decomposed `données/` (as macOS may write it) a lower composed one.
 
 [`lowest_authority_under(workspace, directory)`][pydantic_ai.workspaces.lowest_authority_under] gives the lowest
 level of any path at or under a directory, for a capability that reads a whole directory at one level, such as a
@@ -313,7 +314,9 @@ A path check, such as "only under `/app`", needs to know where a path really lea
 [`resolve(path)`][pydantic_ai.workspaces.Workspace.resolve], which collapses `..` as text, so check
 `realpath(await ws.resolve(path))`, as [`RootedWrites`](#wrapping-a-workspace) does.
 
-- `LocalWorkspaceBackend` uses `os.path.realpath`.
+- `LocalWorkspaceBackend` and `WindowsWorkspaceBackend` use
+  [`host_realpath`][pydantic_ai.workspaces.host_realpath], which on Windows stops at a link to a network share
+  rather than connect to it. Code resolving host paths synchronously can call it too.
 - A backend with commands but no [`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath] follows links
   with `readlink`. If the image has no `readlink`, it raises `WorkspaceError`.
 - A backend with neither only normalizes the text. That is exact for storage without symlinks, such as an
