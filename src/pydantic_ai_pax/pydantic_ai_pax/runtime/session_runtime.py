@@ -1856,15 +1856,21 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return False
         return not (self.prompt is not None and self.editor is None)
 
+    def _wake_prompt(self) -> None:
+        """Wake an idle prompt loop (editor or inbox) without marking an explicit plugin wake."""
+        if not self.can_wake:
+            return
+        if self.editor is not None:
+            self.editor.wake()
+        else:
+            self._inbox.wake()
+
     def wake(self) -> bool:
         """Wake an idle prompt loop for an automated turn; `False` for a line-mode or headless prompt."""
         if not self.can_wake:
             return False
         self._wake_requested = True
-        if self.editor is not None:
-            self.editor.wake()
-        else:
-            self._inbox.wake()
+        self._wake_prompt()
         self.live_session.changed()
         return True
 
@@ -1939,13 +1945,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         try:
             # Commands and turns run here: a process-scoped plugin's host follows this session meanwhile.
             with handling(self.loader.live_session):
+                self.tasks.wake = self._wake_prompt
                 async with self.process.tasks.opened(view=self.tasks) as owner, self.shell_jobs.opened():
                     if isinstance(self.agent, StockAgent):
                         self.session.delegations = owner
                     self.session.shell_jobs = self.shell_jobs
                     # Reports a task left while no Pax ran are known once the owner opened.
-                    if self.editor is not None and self.tasks.waiting(self.session.summary.id):
-                        self.editor.wake()
+                    if self.tasks.waiting(self.session.summary.id):
+                        self._wake_prompt()
                     # The first window lookup imports the model's provider SDK, a fifth of a second for OpenAI's.
                     # Done here on a worker thread, keys typed at the new prompt echo meanwhile.
                     if (profiled := self._window_model()) is not None:
@@ -1953,6 +1960,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     reason = await self._read_loop()
                     return reason
         finally:
+            self.tasks.wake = None
             self.session.delegations = None
             self.session.shell_jobs = None
             with CancelScope(shield=True):
@@ -2002,7 +2010,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 self._inbox.wake()
         self.editor = editor
         self.screen.editor = editor.suspended if editor is not None else None
-        self.tasks.wake = editor.wake if editor is not None else None
         if editor is not None:
             self._attach_editor(editor)
         elif self._editor_bound.is_set():
@@ -2662,9 +2669,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self.turning = False
             self.live_session.changed()
-        # Messages that came too late for a completed run start the next; after a failed or interrupted one they wait.
-        if ended.outcome == 'completed' and self.session.peer_input.pending and self.session.reads_peer_input:
-            self.wake()
+        # Messages or task reports that came too late for a completed run start the next; after a failed or
+        # interrupted one they wait.
+        if ended.outcome == 'completed':
+            if self.session.peer_input.pending and self.session.reads_peer_input:
+                self.wake()
+            elif self.session.delegations is not None and self.tasks.waiting(self.session.summary.id):
+                self._wake_prompt()
         return ended
 
     async def _run_turn(

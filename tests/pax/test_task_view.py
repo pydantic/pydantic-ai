@@ -42,8 +42,10 @@ from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, Tasks
 from pydantic_ai_pax.ui.control_hints import keyboard_hints
 from pydantic_ai_pax.ui.menus.task_view import (
     Action,
+    Row,
     TaskView,
     ToolRow,
+    _row_lines,  # pyright: ignore[reportPrivateUsage]
     inspector_rows,
     open_tasks,
     perform,
@@ -868,3 +870,65 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
     assert all(outcome != 'ok' for snap in mid_refresh for _, _, outcome in snap)
     by_id = {r.id: (r.status, r.outcome) for r in shell.tasks.tool_records()}
     assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
+
+
+def test_task_view_highlights_and_selects_undelivered_background_reports() -> None:
+    """Opening `/tasks` selects an undelivered background report, marks it in the sidebar, and shows its output."""
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+    older_delivered = DelegationTask(
+        id='a' * 32,
+        agent_name='worker',
+        prompt='old',
+        conversation_id='root',
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='old output',
+        delivered=True,
+        started_at=100.0,
+        finished_at=105.0,
+    )
+    undelivered = DelegationTask(
+        id='b' * 32,
+        agent_name='worker',
+        prompt='review',
+        conversation_id='root',
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='final findings from review',
+        delivered=False,
+        started_at=90.0,
+        finished_at=95.0,
+    )
+    grandchild = DelegationTask(
+        id='c' * 32,
+        parent_id=older_delivered.id,
+        agent_name='worker',
+        prompt='sub-check',
+        conversation_id='root',
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='orphaned child output',
+        delivered=False,
+        started_at=80.0,
+        finished_at=85.0,
+    )
+    ui.owner.records = {record.id: record for record in (older_delivered, undelivered, grandchild)}
+
+    view = TaskView(snapshot=lambda: inspector_rows(ui), act=lambda _a, _b, _c: 'ok', size=lambda: (100, 30))
+    # Selects the newest undelivered report even though a newer delivered task exists.
+    assert view.selected == undelivered.id
+
+    undelivered_row = next(row for row in view.rows if isinstance(row, Row) and row.task.id == undelivered.id)
+    _, detail = _row_lines(undelivered_row, selected=True, frame='⠋', width=34)
+    assert 'undelivered' in detail
+
+    blocks = transcript_blocks(undelivered, [])
+    assert any('not yet delivered' in block for block in blocks)
+    assert any('final findings from review' in block for block in blocks)
+
+    orphan_blocks = transcript_blocks(grandchild, [])
+    assert any('parent task' in block for block in orphan_blocks)
+    assert any('orphaned child output' in block for block in orphan_blocks)

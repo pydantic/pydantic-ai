@@ -179,6 +179,28 @@ async def perform(tasks: Tasks, action: Action, task_id: str, text: str = '') ->
     return f'Steered {label}.'
 
 
+def _is_undelivered(task: DelegationTask) -> bool:
+    return task.background and task.status == 'finished' and not task.delivered
+
+
+def _undelivered_notice(task: DelegationTask) -> str | None:
+    if not _is_undelivered(task):
+        return None
+    if task.parent_id is not None:
+        return '*Report was not delivered to its parent task.*'
+    return '*Report not yet delivered to the parent conversation.*'
+
+
+def _settled_output_block(task: DelegationTask, parts: Sequence[ModelRequestPart | ModelResponsePart]) -> str | None:
+    if task.status != 'finished' or not task.output:
+        return None
+    if task.outcome != 'ok':
+        return f'**{task.outcome}:** {task.output}'
+    if _is_undelivered(task) and not any(isinstance(part, TextPart) for part in parts):
+        return task.output
+    return None
+
+
 def transcript_blocks(task: DelegationTask, messages: Sequence[ModelMessage] | None = None) -> list[str]:
     """`task`'s conversation as Markdown blocks: what it was told, quoted, what it said, and its tool calls as code.
 
@@ -186,11 +208,13 @@ def transcript_blocks(task: DelegationTask, messages: Sequence[ModelMessage] | N
     """
     parts = [part for message in (task.messages if messages is None else messages) for part in message.parts]
     blocks = [f'*Directory: {task.working_directory}*'] if task.working_directory is not None else []
+    if (notice := _undelivered_notice(task)) is not None:
+        blocks.append(notice)
     if not any(isinstance(part, UserPromptPart | ParentMessagePart) for part in parts):
         blocks.append(_quote(task.prompt))
     blocks.extend(_part_block(part) for part in parts)
-    if task.status == 'finished' and task.outcome != 'ok' and task.output:
-        blocks.append(f'**{task.outcome}:** {task.output}')
+    if (output := _settled_output_block(task, parts)) is not None:
+        blocks.append(output)
     return [terminal_text(block) for block in blocks if block.strip()]
 
 
@@ -322,7 +346,15 @@ class TaskView:
         self._refreshed = self.elapsed
         self.rows = self.snapshot()
         if self.current is None:
-            newest = max(self.rows, key=lambda row: (_row_status(row) == 'running', _row_started_at(row)), default=None)
+            newest = max(
+                self.rows,
+                key=lambda row: (
+                    _row_status(row) == 'running',
+                    isinstance(row, Row) and _is_undelivered(row.task),
+                    _row_started_at(row),
+                ),
+                default=None,
+            )
             self.selected = _row_id(newest) if newest else None
         for row in self.rows:
             row_id = _row_id(row)
@@ -510,8 +542,9 @@ def _row_lines(row: InspectorRow, *, selected: bool, frame: str, width: int) -> 
         f'{theme.sgr(theme.MUTED)}{gap}{age}{_RESET}'
     )
     state = info.activity if running else info.outcome or info.status
-    mode = ' · bg' if running and info.background else ''
-    tone = theme.sgr(theme.MUTED if running else role)
+    undelivered = _is_undelivered(row.task)
+    mode = ' · bg' if running and info.background else ' · undelivered' if undelivered else ''
+    tone = theme.sgr(theme.MUTED if running else theme.WARNING if undelivered else role)
     return head, f'{indent}    {tone}{terminal_text(state, keep="")}{mode}{_RESET}'
 
 

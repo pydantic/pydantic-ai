@@ -1455,3 +1455,129 @@ async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> No
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert ui_mixed.promote() == 'Moved 1 task(s) and 1 tool(s) to background. /tasks to inspect.'
             assert 'not a result' in await pending
+
+
+async def test_headless_session_without_editor_wakes_and_delivers_background_report(tmp_path: Path) -> None:
+    """A live session without a terminal editor (e.g. hidden or `--web`) wakes on task completion and delivers it.
+
+    Not a VCR test: exercises local background task delivery in an inbox-driven `SessionRuntime`.
+    """
+    child_started, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        request = messages[0]
+        assert isinstance(request, ModelRequest)
+        first = sent_texts([request])[0]
+        if first == 'child':
+            child_started.set()
+            await release.wait()
+            yield 'background findings'
+        elif any(task_texts(message) for message in messages if isinstance(message, ModelRequest)):
+            delivered.set()
+            yield 'received findings'
+        elif len(messages) == 1:
+            yield {
+                0: DeltaToolCall(
+                    name='delegate_task', json_args='{"agent_name":"self","task":"child","background":true}'
+                )
+            }
+        else:
+            yield 'started'
+
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=[Coder(repo_context=False)],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+    )
+    shell.shown_in(None)
+    assert shell.editor is None
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(shell.run)
+            shell.send_input('go')
+            await child_started.wait()
+            while shell.turning:
+                await anyio.lowlevel.checkpoint()
+            release.set()
+            await delivered.wait()
+            shell.send_input('/exit')
+
+    (record,) = shell.tasks.owner.records.values()
+    assert record.delivered
+
+
+async def test_undelivered_report_after_completed_turn_retries_automatically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a finished background report is still undelivered when a turn completes, Pax wakes to retry delivery.
+
+    Not a VCR test: exercises local retry wake-up after a turn completes with a pending task report.
+    """
+    delivered = asyncio.Event()
+    turns = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal turns
+        turns += 1
+        if any(task_texts(message) for message in messages if isinstance(message, ModelRequest)):
+            delivered.set()
+            yield 'got the report'
+        else:
+            yield 'first turn done'
+
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=[Coder(repo_context=False)],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=False),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=tmp_path,
+    )
+    shell.shown_in(None)
+
+    # Plant an undelivered finished report right as the first turn finishes, simulating a late completion
+    # after the run's enqueue window closed (so `deliver()` never fired a separate wake).
+    record = DelegationTask(
+        id='d' * 32,
+        agent_name='self',
+        prompt='late check',
+        conversation_id=shell.session.summary.id,
+        background=True,
+        status='finished',
+        outcome='ok',
+        output='late report body',
+        delivered=False,
+    )
+    original_run_turn = shell._run_turn  # pyright: ignore[reportPrivateUsage]
+
+    async def run_turn_with_late_report(*args: Any, **kwargs: Any) -> Any:
+        result = await original_run_turn(*args, **kwargs)
+        if record.id not in shell.tasks.owner.records:
+            shell.tasks.owner.records[record.id] = record
+        return result
+
+    monkeypatch.setattr(shell, '_run_turn', run_turn_with_late_report)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(shell.run)
+            shell.send_input('first turn')
+            await delivered.wait()
+            shell.send_input('/exit')
+
+    assert record.delivered
+    assert turns == 2

@@ -253,3 +253,28 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
             # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
             assert ui.promote() == 'Moved `run_command` to background.'
             assert [c.call_id for c in calls.live() if c.backgrounded] == ['call_fast_1']
+
+
+def test_panel_surfaces_undelivered_background_task_reports_until_delivered() -> None:
+    """Finished background tasks with `delivered=False` show an undelivered notice even after 30s until delivered."""
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+    first = task(task_id='a' * 32)
+    first.background, first.status, first.outcome = True, 'finished', 'ok'
+    first.finished_at = time.time() - 120
+    ui.owner.records[first.id] = first
+
+    rows = ui.rows('*')
+    assert any('1 undelivered task report' in row for row in rows)
+    assert '/tasks' in rows[-1]
+
+    # A second undelivered report (including a grandchild whose parent already finished) pluralizes the count.
+    second = task(task_id='b' * 32, parent_id=first.id)
+    second.background, second.status, second.outcome = True, 'finished', 'failed'
+    second.finished_at = time.time() - 120
+    ui.owner.records[second.id] = second
+    rows = ui.rows('*')
+    assert any('2 undelivered task reports' in row for row in rows)
+
+    first.delivered = True
+    second.delivered = True
+    assert ui.rows('*') == ()

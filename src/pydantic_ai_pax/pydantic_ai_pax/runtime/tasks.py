@@ -739,8 +739,13 @@ class Tasks:
         return self._tool_reports
 
     def wake_if_waiting(self) -> None:
-        """Wake the active conversation when finished detached tool results await delivery."""
+        """Wake the active conversation when detached tool results or task reports await delivery."""
         self._tool_queue.wake_if_waiting()
+        cid = self.conversation_id()
+        if self.wake is not None and (
+            self.owner.reports(conversation_id=cid) or self.owner.questions(conversation_id=cid)
+        ):
+            self.wake()
 
     def tools_busy(self, conversation_id: str) -> bool:
         """Whether a backgrounded tool call of `conversation_id` still runs or awaits result delivery."""
@@ -1043,6 +1048,14 @@ class Tasks:
                 return 'Background picker already opening.'
         return self.background_all(self.background_candidates())
 
+    def undelivered_reports(self) -> list[DelegationTask]:
+        """Finished background tasks of this conversation whose report has not been delivered yet."""
+        return [
+            record
+            for record in self.records()
+            if record.background and record.status == 'finished' and not record.delivered
+        ]
+
     def _task_rows(self, glyph: str) -> tuple[list[str], bool]:
         now = time.time()
         rows: list[str] = []
@@ -1056,6 +1069,10 @@ class Tasks:
                 if record.outcome == 'ok':
                     continue
             rows.append(self._panel_row(record, records, depth=depth, now=now, glyph=glyph))
+        if undelivered := self.undelivered_reports():
+            count = len(undelivered)
+            noun = 'report' if count == 1 else 'reports'
+            rows.append(f'{theme.sgr(theme.WARNING)}! {count} undelivered task {noun}\x1b[0m')
         return rows, bool(rows or recent)
 
     def rows(self, glyph: str) -> tuple[str, ...]:
