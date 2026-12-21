@@ -14,7 +14,7 @@ import pytest
 from pydantic_monty import AsyncSnapshot
 
 from pydantic_ai import Agent, RunContext, Tool, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapModelRequestHandler, WrapperCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -30,11 +30,13 @@ from pydantic_ai.messages import (
     ToolCallPartDelta,
     ToolReturnPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai.toolsets.abstract import AbstractToolset, ToolsetTool
+from pydantic_ai.toolsets.filtered import FilteredToolset
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._monty_exec import MontyExecutor
@@ -161,6 +163,45 @@ class TestEagerCodeMode:
             'output': 'result:alpha\nresult:beta\n',
             'result': 'ok',
         }
+
+    async def test_a_wrapper_without_run_code_leaves_the_stream_unwatched(self):
+        """A wrapper outside `CodeMode` that drops `run_code` leaves the eager stream watcher with no toolset to feed."""
+
+        @dataclasses.dataclass
+        class _DropRunCode(WrapperCapability[None]):
+            def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:
+                wrapped_toolset = self.wrapped.get_wrapper_toolset(toolset)
+                assert wrapped_toolset is not None
+                return FilteredToolset(wrapped_toolset, lambda ctx, tool_def: tool_def.name != 'run_code')
+
+        seen: list[tuple[bool, bool]] = []
+
+        class _RecordToolset(AbstractCapability[None]):
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                handler: WrapModelRequestHandler,
+            ) -> ModelResponse:
+                tools = ctx.tool_manager.tools if ctx.tool_manager is not None else None
+                seen.append((tools is not None, CodeModeToolset.from_run_context(ctx) is None))
+                return await handler(request_context)
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'done'
+
+        agent: Agent[None, str] = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[_DropRunCode(wrapped=CodeMode(eager=True)), _RecordToolset()],
+        )
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        # With the run's tools prepared, the wrapper left no `run_code` toolset for the watcher to feed.
+        assert seen and all(prepared and missing for prepared, missing in seen)
 
     async def test_nested_tool_hooks_apply_to_eager_fragments(self):
         seen: list[str] = []
@@ -1287,6 +1328,116 @@ class TestEagerCodeMode:
             release.set()
             await asyncio.wait_for(done.wait(), timeout=5)
             assert calls == ['stubborn', 'done']
+
+    async def test_a_pump_whose_sequential_tool_swallows_the_cancellation_stops_cancelled(self):
+        """A sequential nested tool that swallows the pump's cancellation and returns doesn't let the pump run on.
+
+        The statements queued behind it don't run, and the pump settles as cancelled, so dispatch restarts the
+        session rather than accepting a run that skipped them.
+        """
+        started = asyncio.Event()
+        calls: list[str] = []
+
+        async def stubborn() -> str:
+            calls.append('stubborn')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass
+            return 'late'
+
+        async with prepared_eager_toolset([Tool(stubborn, sequential=True)]) as (capability, _, ctx, _):
+            code = 'await stubborn()\nawait stubborn()\n"ok"'
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0, part=ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='c1')
+                    )
+                ],
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pump] = ctx.in_flight.live()
+            pump.cancel()
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+
+            assert (pump.state, pump.abandoned, calls) == ('cancelled', False, ['stubborn'])
+
+    async def test_a_delta_for_a_call_whose_pump_was_abandoned_runs_nothing_more(self, monkeypatch: pytest.MonkeyPatch):
+        """Code streamed after a pump was abandoned past its cancel budget is neither run nor given a new pump.
+
+        While the abandoned pump is still running it holds the call's pump slot, and once it ends its
+        cancellation handler halts the call.
+        """
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.CANCEL_TIMEOUT_SECONDS', 0)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        done = asyncio.Event()
+        calls: list[str] = []
+
+        async def stubborn() -> str:
+            calls.append('stubborn')
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            done.set()
+            return 'late'
+
+        async with prepared_eager_toolset([Tool(stubborn)]) as (capability, _, ctx, _):
+            code = 'await stubborn()\nawait stubborn()\nx = 1'
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartStartEvent(
+                        index=0, part=ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='c1')
+                    )
+                ],
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [pump] = ctx.in_flight.live()
+            pump.cancel()
+            await asyncio.wait_for(pump.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert (pump.state, pump.abandoned) == ('cancelled', True)
+
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartDeltaEvent(
+                        index=0,
+                        delta=ToolCallPartDelta(
+                            args_delta={'code': f'{code}\nawait stubborn()\n"ok"'}, tool_call_id='c1'
+                        ),
+                    )
+                ],
+            )
+            assert ctx.in_flight.live() == ()
+            release.set()
+            await asyncio.wait_for(done.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await asyncio.sleep(0)
+            assert (ctx.in_flight.live(), calls) == ((), ['stubborn'])
+
+            # Once the abandoned pump has finished, nothing is left to hold a new one back.
+            await observe(
+                capability,
+                ctx,
+                [
+                    PartDeltaEvent(
+                        index=0,
+                        delta=ToolCallPartDelta(
+                            args_delta={'code': f'{code}\nawait stubborn()\nawait stubborn()\n"ok"'},
+                            tool_call_id='c1',
+                        ),
+                    )
+                ],
+            )
+            await asyncio.sleep(0)
+            assert (ctx.in_flight.live(), calls) == ((), ['stubborn'])
 
     async def test_output_matches_normal_code_mode_across_fragments(self):
         def blob(size: int) -> str:

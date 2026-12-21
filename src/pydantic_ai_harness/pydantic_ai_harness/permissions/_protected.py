@@ -459,7 +459,8 @@ async def write_locations(workspace: Workspace, path: str) -> list[str]:
         return [workspace.paths.normpath(path)]
     try:
         return [written, await workspace.realpath(written)]
-    except (WorkspaceError, OSError):
+    # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.
+    except (WorkspaceError, OSError, ValueError):
         return [written]
 
 

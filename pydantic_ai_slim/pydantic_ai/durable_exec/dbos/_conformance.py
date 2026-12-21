@@ -35,27 +35,11 @@ SUPPORT: Mapping[str, Support] = {
         ),
         issue=14885,
     ),
-    'Coder': Support(
-        'broken',
-        "its `shell` call streams the command's output by polling the workspace beside the launcher, so how many "
-        'workspace steps it records depends on timing, and a replay makes other steps than the run recorded',
-        # A replay finds another step where it expected one, or no recorded result for a workspace call (the bare
-        # `assert result is not None` in `durable_exec/_workspace.py`, which has no message).
-        match=r'^recovery returned (DBOSUnexpectedStepError: .* was recorded when \S+ was expected|AssertionError: , not )',
-        issue=18452,
-    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",
         match='`IPythonCodeMode` does not support durable execution with',
         issue=14494,
-    ),
-    'SubAgents': Support(
-        'broken',
-        "a plain delegation runs inline in the workflow, so recovery sends the delegate's model requests again",
-        # Recovery repeats exactly the delegate's one request.
-        match=r"recovery made a request again: \{(.*)'sub_agents\.helper': 1(.*)\} became \{\1'sub_agents\.helper': 2\2\}$",
-        issue=16919,
     ),
     'Timers': Support(
         'refused',

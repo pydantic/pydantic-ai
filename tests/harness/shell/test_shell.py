@@ -439,6 +439,17 @@ class TestCommandValidation:
         )
         assert ts._first_denied_operator('echo hello') is None  # pyright: ignore[reportPrivateUsage]
 
+    def test_empty_denied_operator_does_not_mask_others(self) -> None:
+        ts = Shell[None](denied_operators=['', ';']).get_toolset()
+        with pytest.raises(PermissionError, match="';' is not allowed"):
+            ts._check_command('echo a; echo b')  # pyright: ignore[reportPrivateUsage]
+        ts._check_command('echo a')  # pyright: ignore[reportPrivateUsage]
+
+    def test_only_empty_denied_operators_deny_nothing(self) -> None:
+        ts = Shell[None](denied_operators=['', '']).get_toolset()
+        assert ts._first_denied_operator('echo a; echo b > out') is None  # pyright: ignore[reportPrivateUsage]
+        ts._check_command('echo a; echo b > out')  # pyright: ignore[reportPrivateUsage]
+
     def test_first_denied_operator_empty_list(self, toolset: ShellToolset[None]) -> None:
         assert toolset._first_denied_operator('echo hi | cat') is None  # pyright: ignore[reportPrivateUsage]
 
@@ -1764,6 +1775,7 @@ class TestEdgeCases:
 class TestShellCapability:
     def test_default_construction(self) -> None:
         shell = Shell()
+        assert shell.cwd is None
         assert shell.default_timeout == 30.0
         assert 'rm' in shell.denied_commands
 

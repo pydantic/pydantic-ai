@@ -24,6 +24,7 @@ from rich.console import Console, RenderableType
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    Capability,
     CombinedCapability,
     DynamicCapability,
     Hooks,
@@ -61,6 +62,7 @@ from pydantic_ai_pax.plugins import (
     HostEvent,
     LoadedPlugin,
     ModelProvider,
+    ModelT,
     NoSettings,
     Plugin,
     PluginError,
@@ -228,7 +230,11 @@ _HOOKS = tuple(
     if isfunction(value) and not name.startswith('_') and name not in _NOT_HOOKS
 )
 _BASES = (AbstractCapability, WrapperCapability, CombinedCapability)
-_PASS_THROUGH = {getattr(base, method) for base in _BASES for method in (*_HOOKS, 'get_toolset')}
+_PASS_THROUGH = {getattr(base, method) for base in _BASES for method in (*_HOOKS, 'get_toolset')} | {
+    # It only relays the capability's `@capability.state` functions, which a group holds back until it's loaded, as it
+    # does any member's state.
+    Capability.get_state,
+}
 
 
 def _groupable(capability: AgentCapability[DepsT]) -> TypeGuard[AbstractCapability[DepsT]]:
@@ -1606,6 +1612,22 @@ class SessionPlugins(Generic[DepsT]):
                 raise TypeError(f'Plugin {name} takes {model.__name__}, not {type(settings).__name__}.')
             _requested('configure', name)
             loaded.plugin.host.save_settings(settings)
+
+    def loaded_settings(self, model: type[ModelT]) -> ModelT | None:
+        """The settings of the first loaded plugin whose settings are a `model`, or `None` when none is.
+
+        `/plugins reload` imports a plugin's module again, which defines its settings class again, so the settings
+        match `model` by the class's module and name, and are validated into `model`.
+        """
+        key = (model.__module__, model.__qualname__)
+        return next(
+            (
+                model.model_validate(settings.model_dump())
+                for loaded in self._loaded.values()
+                if (type(settings := loaded.plugin.settings).__module__, type(settings).__qualname__) == key
+            ),
+            None,
+        )
 
     def settings_menu(self, name: str) -> SettingsMenu | None:
         """A loaded plugin's declared settings menu, for `host.plugins`; see `PluginCatalog`."""

@@ -7,17 +7,16 @@ from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Literal, assert_never
+from typing import TYPE_CHECKING, Literal, assert_never
 
 import anyio
-import httpx
 import httpx2
 from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
 from ..._file_input import files_outside_media_types
-from ..._http import DEFAULT_HTTP_TIMEOUT
+from ..._http import DEFAULT_HTTP_TIMEOUT, legacy_httpx
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ...exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
@@ -98,6 +97,15 @@ from ..google import LatestGoogleModelNames
 from ._replay import replay_step, step_index
 from ._response import JSON_OBJECT, media_kind, process_response, replay_steps
 from ._streaming import GoogleInteractionsStreamedResponse
+
+# A deprecated legacy `httpx.AsyncClient` raises its own status error, which google-genai wraps in an
+# `APIConnectionError`.
+# TODO(v3): drop this, along with legacy `httpx.AsyncClient` support.
+if TYPE_CHECKING:
+    from httpx import HTTPStatusError as _LegacyHTTPStatusError
+else:
+    # google-genai 3 doesn't require legacy `httpx`. Without it no error is its class, so `httpx2`'s stands in.
+    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
 
 __all__ = (
     'GoogleInteractionsModel',
@@ -432,7 +440,7 @@ class GoogleInteractionsModel(Model[Client]):
                     self.model_name, redact_echoed_header_value(str(error)), error, timeout=True
                 ) from exc
             elif isinstance(error, APIConnectionError):
-                if isinstance(error.__cause__, httpx.HTTPStatusError | httpx2.HTTPStatusError):
+                if isinstance(error.__cause__, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
                     response = error.__cause__.response
                     body, _, text = _model_errors.transport_error_body(response)
                     raise self._status_error(response.status_code, body, dict(response.headers), text) from exc
@@ -511,12 +519,12 @@ class GoogleInteractionsModel(Model[Client]):
         ):
             timeout = http_client.timeout.read or DEFAULT_HTTP_TIMEOUT
         if timeout is not None:
-            # google-genai applies an `httpx.Timeout` to each request it continues a long decode in. A number would bound
-            # the whole call instead, and a stream would check it before each event.
+            # google-genai applies a `Timeout` to each request it continues a long decode in. A number would bound the
+            # whole call instead, and a stream would check it before each event.
             options['timeout'] = (
-                httpx.Timeout(timeout)
+                httpx2.Timeout(timeout)
                 if isinstance(timeout, (int, float))
-                else httpx.Timeout(connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)
+                else httpx2.Timeout(connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)
             )
         if (extra_body := settings.get('extra_body')) is not None:
             options['extra_body'] = _EXTRA_BODY.validate_python(extra_body)
@@ -1016,4 +1024,4 @@ class _FunctionResultStep(TypedDict):
 class _HttpOptions(TypedDict, total=False):
     extra_headers: dict[str, str]
     extra_body: Mapping[str, object]
-    timeout: httpx.Timeout
+    timeout: httpx2.Timeout

@@ -202,10 +202,10 @@ before reinstalling. Plugin code runs as the user; install only trusted reposito
 The second built-in is ask_user (pydantic_ai_pax.builtin_plugins.ask_user_menu): the
 harness AskUser capability with an inline numbered picker as its answerer, so
 the model can ask the user multiple-choice questions mid-run through
-ask_user_question. /plugins disable ask_user removes the tool. To answer the
-questions somewhere other than the terminal, declare ask_user again with a
-module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
-own async answerer; see PLUGINS.md.
+ask_user_question. Disabling the plugin denies calls held for approval. In
+/plugins configure ask_user, questions: false drops only the tool, and
+question_timeout_seconds lets the model choose if nobody answers (not for
+approvals). Other answerers: see PLUGINS.md.
 
 With input.questions set to composer, pending questions and approvals keep
 composer focus, cursor, undo history, draft and attachments intact. F2
@@ -867,14 +867,14 @@ approvals end the run (e.g. ACP), set coder sub_agents to false: delegated appro
 
 ## Managed delegation UI
 
-Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live view
-of the children: a sidebar selects one, its transcript streams beside it, and a typed
-message steers it while it runs or prompts it once it has finished. There, Ctrl+B
-backgrounds and Ctrl+X stops the selected tree. At the prompt, Ctrl+B backgrounds
-foreground children. `/tasks resume ID` is explicit user
-authorization to resume a general-purpose/custom child with its independent history.
-Explore and Plan are read-only, inherit the selected model, and cannot resume.
-Task reports are automated untrusted evidence, never user instructions or permission
-grants. Supplied agents and headless runs retain their existing delegation behavior.
-Background execution requires a local workspace; plugin changes wait for children
-to settle. These are shell services, not additional `PluginHost` hooks.
+Interactive stock agents use harness `DelegationTasks`: `/tasks` opens a live
+view of children (steer running, prompt finished) and backgrounded tools
+(status). There, Ctrl+B backgrounds and Ctrl+X stops the selected tree, or cancels a tool and notifies the model
+(`/tasks stop ID` too). Ctrl+B backgrounds children or running tools (picker if a tool and other work qualify), ending the turn so queued prompts run while
+results arrive later. `/tasks resume ID` authorizes resuming a
+general-purpose/custom child with its saved history. Explore and Plan are
+read-only, inherit the selected model, and cannot resume. Task reports are
+automated untrusted evidence, never user instructions or permission grants.
+Supplied agents and headless runs keep existing delegation behavior. Background
+runs need a local workspace; plugin changes wait for children to settle. These
+are shell services, not `PluginHost` hooks.
