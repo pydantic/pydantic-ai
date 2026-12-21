@@ -583,21 +583,32 @@ def _chain_context(error: BaseException, context: BaseException) -> None:
         tail.__context__ = context
 
 
+_UNDELIVERABLE = (RealtimeError, UsageLimitExceeded)
+"""What stops a settled tool result from reaching the provider: a dropped link, or a request past a usage limit.
+
+Anything else, such as content the connection refuses on a live link, fails the call, so the generic failure goes out
+and the model answers it.
+"""
+
+
 class _DeliveryFailed(Exception):
     """Delivering a settled tool result failed with `error`, after its reveal recorded `tools_added`."""
 
-    def __init__(self, error: Exception, tools_added: list[str]) -> None:
+    def __init__(self, error: RealtimeError | UsageLimitExceeded, tools_added: list[str]) -> None:
         super().__init__('The tool result could not be delivered.')
         self.error = error
         self.tools_added = tools_added
 
 
 class _ResultNotSent(Exception):
-    """A settled tool result that couldn't be delivered, with the `error` that stopped it."""
+    """A settled tool result that couldn't be delivered, with the `error` that stopped it.
 
-    def __init__(self, settled: _SettledToolResult, error: Exception) -> None:
+    `settled`'s tool names are the ones its reveal recorded before the send failed, which `_reveal_tools` already marked
+    revealed.
+    """
+
+    def __init__(self, settled: _SettledToolResult, error: RealtimeError | UsageLimitExceeded) -> None:
         super().__init__('The tool result could not be sent.')
-        # Its tool names are the ones its reveal recorded before the send failed, which `_reveal_tools` marked revealed.
         self.settled = settled
         self.error = error
 
@@ -3120,7 +3131,7 @@ class RealtimeSession:
             if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
                 await self._send_tool_result(call_part, output, wire_content, failed=failed)
                 return []
-        except Exception as e:
+        except _UNDELIVERABLE as e:
             raise _DeliveryFailed(e, []) from e
         # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
         # yet. A reveal the session refuses is raised as it is, outside the delivery.
@@ -3128,7 +3139,7 @@ class RealtimeSession:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
             try:
                 await self._send_tool_result(call_part, output, wire_content, failed=failed, update=update)
-            except Exception as e:
+            except _UNDELIVERABLE as e:
                 # The session already counts these as revealed, so history records them, as a standard run continuing
                 # it needs them.
                 raise _DeliveryFailed(e, recorded) from e
