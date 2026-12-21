@@ -16,7 +16,7 @@ import anyio
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent, ModelMessage, ModelRequest
+from pydantic_ai import Agent, ModelMessage, ModelRequest, UserError
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config import Settings
@@ -593,3 +593,75 @@ async def test_empty_enter_continues_held_task_and_peer_wakes_after_interrupt(tm
         if isinstance(part, PeerMessagePart)
     ]
     assert ('bob', 'peer hello') in peers
+
+
+async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_path: Path) -> None:
+    """A peer message held after Esc still runs on empty Enter when an earlier failed turn also holds wake-ups."""
+    streaming = anyio.Event()
+    resumed_peer = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise UserError('bad setup')
+        if calls == 2:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        yield 'handled peer'
+        resumed_peer.set()
+
+    output = StringIO()
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('fails')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while calls < 1:
+                        await anyio.lowlevel.checkpoint()
+                    await _wait_until_idle(shell)
+                assert 'bad setup' in output.getvalue()
+                assert 'Automatic wake-ups are paused' in output.getvalue()
+                live.buffer.replace('second')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                assert shell.send_message('peer hello', sender='bob') == 'queued'
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while 'peer message' not in live.notice:
+                        await anyio.lowlevel.checkpoint()
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await resumed_peer.wait()
+                    await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+    assert calls == 3

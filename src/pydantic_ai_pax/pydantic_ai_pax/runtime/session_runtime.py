@@ -2316,6 +2316,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self._held_wake or self.session.peer_input.pending:
             self._held_wake = False
             self._wake_requested = True
+            self._peer_wake_requested = bool(self.session.peer_input.pending)
         return True
 
     def _waiting_wake_summary(self) -> str:
