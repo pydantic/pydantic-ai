@@ -154,6 +154,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationTask,
     DelegationTasks,
     preview,
+    reject_acceptance_receipt,
     run_owned,
 )
 
@@ -1126,6 +1127,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         self._check_child_workflow(ctx)
         owner = DelegationTasks.current()
+        reject_acceptance_receipt(task, has_task_control=self._task_control is not None, owner=owner)
         if owner is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         elif background or resume is not None:
