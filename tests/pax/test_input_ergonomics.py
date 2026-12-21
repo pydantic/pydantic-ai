@@ -1870,6 +1870,31 @@ async def test_paste_while_choosing_answer_or_follow_up_queues_the_draft_and_sta
         assert responses[0].cancelled
 
 
+async def test_an_empty_paste_while_choosing_answer_or_follow_up_leaves_the_draft_to_the_composer() -> None:
+    """A paste with no text, such as an image, closes the choice without queueing the draft.
+
+    Not a VCR test: drives the local composer with key events and no model.
+    """
+    async with editor() as (live, _, _):
+        responses: list[AskUserResponse] = []
+
+        async def ask() -> None:
+            responses.append(await live.questions.ask(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            live.buffer.replace('first')
+            live.feed('enter')
+            await anyio.lowlevel.checkpoint()
+            live.feed('paste', '')
+            assert not live.questions.routing
+            assert live.queued_prompts() == []
+            assert live.buffer.text.startswith('first')
+            live.questions.submit(None)
+        assert responses[0].cancelled
+
+
 def test_focused_question_footer_fits_a_long_send_label() -> None:
     questions = PromptQuestions(paint=lambda: None, preference=lambda: 'ask', remember=lambda _: None, show=print)
     questions.menu = QuestionMenu(question=question_request().questions[0], position=1, total=1)
