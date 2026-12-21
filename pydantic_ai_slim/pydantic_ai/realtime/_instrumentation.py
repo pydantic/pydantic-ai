@@ -32,6 +32,7 @@ from .._instrumentation import (
     redact_binary_content,
     response_attributes,
     response_price_calculation,
+    run_otel_messages,
     safe_to_json,
     serialize_any,
     unowned_state_capability_ids,
@@ -224,9 +225,7 @@ class SessionInstrumentation:
             else:
                 # A seeded request with several role groups becomes several entries, so the index is worked out as
                 # the classic run span works out its own, which also holds for a custom conversion.
-                from ..capabilities.instrumentation import _run_otel_messages  # pyright: ignore[reportPrivateUsage]
-
-                all_messages, attributes['pydantic_ai.new_message_index'] = _run_otel_messages(
+                all_messages, attributes['pydantic_ai.new_message_index'] = run_otel_messages(
                     settings, messages, messages[new_message_index:], withheld_ids
                 )
                 attributes['pydantic_ai.all_messages'] = all_messages
