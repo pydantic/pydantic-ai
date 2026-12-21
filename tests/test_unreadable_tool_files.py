@@ -78,6 +78,7 @@ with try_import() as bedrock_available:
 
 with try_import() as google_available:
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
@@ -894,3 +895,39 @@ def test_vertex_leaves_a_model_without_an_image_set_judged_by_kind():
     documents = gemma.profile.get('supported_document_media_types', ())
     assert 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' in documents
     assert 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' in documents
+
+
+WORD = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+EXCEL = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+OFFICE = {WORD, EXCEL, 'application/msword', 'application/vnd.ms-excel'}
+
+
+@pytest.mark.skipif(not google_available(), reason='google not installed')
+def test_google_cloud_drops_office_documents_only_for_the_models_that_reject_them():
+    """Vertex AI rejected Word and Excel for Gemini 3; Google documents Gemini 4 Carbon as reading them there."""
+    vertex = GoogleCloudProvider(project='test', location='us-central1')
+    gemini_3 = GoogleModel('gemini-3-flash-preview', provider=vertex)
+    argon = GoogleModel('gemini-4-argon', provider=vertex)
+    carbon = GoogleModel('gemini-4-carbon', provider=vertex)
+    gemini_3_api = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test'))
+
+    for model in gemini_3, argon:
+        documents = model.profile.get('supported_document_media_types', ())
+        assert not OFFICE & set(documents)
+        assert 'application/pdf' in documents
+    for model in carbon, gemini_3_api:
+        documents = model.profile.get('supported_document_media_types', ())
+        assert OFFICE <= set(documents)
+
+
+@pytest.mark.skipif(not google_available(), reason='google not installed')
+def test_google_cloud_interactions_drops_text_documents_and_office_only_where_rejected():
+    """Over Interactions, Google Cloud rejected text documents; Office follows Google's list of models reading it."""
+    vertex = GoogleCloudProvider(project='test', location='us-central1')
+    gemini_3 = GoogleInteractionsModel('gemini-3-flash-preview', provider=vertex)
+    carbon = GoogleInteractionsModel('gemini-4-carbon', provider=vertex)
+
+    gemini_3_documents = set(gemini_3.profile.get('supported_document_media_types', ()))
+    carbon_documents = set(carbon.profile.get('supported_document_media_types', ()))
+    assert gemini_3_documents == {'application/pdf', 'text/csv'}
+    assert carbon_documents == {'application/pdf', 'text/csv', *OFFICE}

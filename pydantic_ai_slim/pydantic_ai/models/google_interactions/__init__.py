@@ -60,7 +60,12 @@ from ...native_tools import (
     WebSearchTool,
 )
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
-from ...profiles.google import GoogleModelProfile, google_interactions_model_profile
+from ...profiles.google import (
+    _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
+    GoogleModelProfile,
+    _google_cloud_rejects_office_documents,  # pyright: ignore[reportPrivateUsage]
+    google_interactions_model_profile,
+)
 from ...providers import Provider, infer_provider
 from ...settings import ModelSettings, ThinkingEffort
 from ...usage import RequestUsage
@@ -250,7 +255,8 @@ class GoogleInteractionsModel(Model[Client]):
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
         `ComputerTool` error names `GoogleModel` only where it sends the tool. On Google Cloud,
-        `supported_document_media_types` is also narrowed to PDF and CSV, the documents the API accepts there.
+        `supported_document_media_types` is also narrowed to PDF and CSV, plus Word and Excel for the models Google
+        documents as reading them there.
         `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
         the Gemini API.
         """
@@ -258,15 +264,19 @@ class GoogleInteractionsModel(Model[Client]):
         google_cloud = bool(self.client.vertexai)
         if google_cloud:
             document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            readable_documents = _GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES
+            if not _google_cloud_rejects_office_documents(self.model_name):
+                readable_documents = readable_documents | _OFFICE_DOCUMENT_MEDIA_TYPES
             profile = merge_profile(
                 profile,
                 GoogleModelProfile(
                     google_supports_computer_use=False,
                     supports_system_prompts_before_user_turn=False,
-                    # On Google Cloud, a document `content` part takes only PDF and CSV ("Only application/pdf, text/csv, and
-                    # supported Office/OpenDocument MIME types are supported"), and Office files are then rejected too
-                    # (`tests/models/test_file_format_support.py`).
-                    supported_document_media_types=document_media_types & _GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES,
+                    # On Google Cloud, a document `content` part takes only PDF, CSV and Office files ("Only
+                    # application/pdf, text/csv, and supported Office/OpenDocument MIME types are supported",
+                    # `tests/models/test_file_format_support.py`). Word and Excel are dropped for the models Google
+                    # documents as not reading them, which `_google_cloud_rejects_office_documents` names.
+                    supported_document_media_types=document_media_types & readable_documents,
                 ),
             )
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)

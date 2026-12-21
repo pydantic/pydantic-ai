@@ -11,6 +11,7 @@ from ..native_tools import WebSearchTool
 from . import ModelProfile, merge_profile
 
 if TYPE_CHECKING:
+    from ..messages import DocumentMediaType
     from ..realtime.google import GoogleRealtimeModelProfile
     from ..realtime.profiles import AsyncToolCallMode, RealtimeModelProfile
 
@@ -383,7 +384,7 @@ recorded it only on Google's own APIs: `GoogleProvider` adds it for Gemini 3 and
 `_with_google_cloud_media_types` for Vertex AI. Gateways that reuse this profile keep it out.
 """
 
-_OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
+_OFFICE_DOCUMENT_MEDIA_TYPES: frozenset[DocumentMediaType] = frozenset(
     {
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -391,6 +392,21 @@ _OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
         'application/vnd.ms-excel',
     }
 )
+
+_GOOGLE_CLOUD_OFFICE_DOCUMENT_REJECTING_MODELS = ('gemini-3', 'gemini-4-argon')
+
+
+def _google_cloud_rejects_office_documents(model_name: str) -> bool:
+    """Whether Google Cloud rejects the Word and Excel documents that the Gemini API reads for the model.
+
+    Vertex AI answered Word and Excel files with a 400 for `gemini-3-flash-preview` through `GoogleModel`, and Word
+    files for `gemini-3.8-flash` over the Interactions API (`tests/models/test_file_format_support.py`). Google's
+    document understanding page says `gemini-4-argon`, Gemini 3 and Gemini 2.5 don't read Office files on Google
+    Cloud, while `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-helium` do:
+    https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/document-understanding
+    Gemini 2.5 isn't listed: `google_model_profile` already leaves Word and Excel out for it on both APIs.
+    """
+    return model_name.rsplit('/', 1)[-1].startswith(_GOOGLE_CLOUD_OFFICE_DOCUMENT_REJECTING_MODELS)
 
 
 def _thinks_by_default(
