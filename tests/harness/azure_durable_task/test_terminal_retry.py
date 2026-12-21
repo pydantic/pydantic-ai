@@ -7,8 +7,8 @@ import pytest
 
 from pydantic_ai import Agent, ModelResponse, TextPart, _agent_graph
 from pydantic_ai.capabilities import RetryOnModelErrors
-from pydantic_ai.exceptions import RetryModelRequest, UserError
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.exceptions import ModelOverloadedError, RetryModelRequest, UserError
+from pydantic_ai.messages import ModelMessage, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from ...conftest import try_import
@@ -112,7 +112,7 @@ def _record_main(
     return instance_id
 
 
-def _replay_worker(source: InMemoryWorker, agent: Agent[None, str], orchestrator: Orchestrator) -> InMemoryWorker:
+def _replay_worker(source: InMemoryWorker, orchestrator: Orchestrator) -> InMemoryWorker:
     replacement = InMemoryWorker()
     replacement.instances = source.instances
     replacement.timers = source.timers
@@ -133,7 +133,7 @@ def test_terminal_retry_replays_when_upgraded_after_completion(
     assert _timer_created_count(durable_worker, instance_id) == 2
     assert 'handled:' in (durable_worker.instances[instance_id].output or '')
 
-    replacement = _replay_worker(durable_worker, agent, orchestrator)
+    replacement = _replay_worker(durable_worker, orchestrator)
     with registered_agent(replacement, agent):
         replacement.orchestration_turn(instance_id)
     state = replacement.state(instance_id)
@@ -152,7 +152,7 @@ def test_terminal_retry_replays_when_upgraded_during_terminal_wait(
     instance_id = _record_main(durable_worker, agent, orchestrator, monkeypatch, stop_at_abort=True)
     assert _timer_created_count(durable_worker, instance_id) == 2
 
-    replacement = _replay_worker(durable_worker, agent, orchestrator)
+    replacement = _replay_worker(durable_worker, orchestrator)
     with registered_agent(replacement, agent):
         replacement.fire_timers()
         _drive(replacement, instance_id)
@@ -172,7 +172,7 @@ def test_terminal_retry_returns_when_upgraded_during_terminal_wait(
     instance_id = _record_main(durable_worker, agent, orchestrator, monkeypatch, stop_at_abort=True)
     assert _timer_created_count(durable_worker, instance_id) == 2
 
-    replacement = _replay_worker(durable_worker, agent, orchestrator)
+    replacement = _replay_worker(durable_worker, orchestrator)
     with registered_agent(replacement, agent):
         replacement.fire_timers()
         _drive(replacement, instance_id)
@@ -246,3 +246,107 @@ def test_plain_run_after_durable_run_still_skips_terminal_wait(
 def test_capability_outside_its_engine_still_skips_terminal_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 2)
     assert len(_recorded_plain_sleeps(_agent(), monkeypatch)) == 1
+
+
+def test_nested_plain_agent_in_inline_tool_replays_main_history(
+    durable_worker: InMemoryWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A nested agent with no durability capability keeps its terminal timer on replay.
+
+    The nested run executes inline in the orchestrator, inheriting the outer run's registered sleeper, so its
+    recorded terminal wait must survive the upgrade exactly as the outer run's does.
+    """
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 2)
+
+    def overloaded(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # A fixed `retry_after`: the inline nested run re-executes on every replay turn, so a jittered
+        # backoff (seeded by the fresh run ID each execution) would never match the recorded timers.
+        raise ModelOverloadedError('unavailable', 'overloaded', retry_after=0.01)
+
+    nested = Agent(
+        FunctionModel(overloaded),
+        name='terminal-retry-nested',
+        capabilities=[RetryOnModelErrors(max_attempts=10)],
+    )
+    outer_calls: list[str] = []
+
+    def outer_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        outer_calls.append('call')
+        if len(outer_calls) == 1:
+            return ModelResponse(parts=[ToolCallPart('delegate', {})])
+        for message in messages:
+            for part in message.parts:
+                if isinstance(part, ToolReturnPart):
+                    return ModelResponse(parts=[TextPart(str(part.content))])
+        return ModelResponse(parts=[TextPart('done')])
+
+    outer = Agent(
+        FunctionModel(outer_model),
+        name='terminal-retry-outer',
+        capabilities=[AzureDurableTaskDurability()],
+    )
+
+    @outer.tool_plain(metadata={'azure_durable_task': False})
+    async def delegate() -> str:
+        try:
+            return (await nested.run('Hi')).output
+        except UserError as exc:
+            return str(exc)
+
+    def orchestrator(context: task.OrchestrationContext, payload: object) -> Generator[task.Task[object], object, str]:
+        result = yield from run_durable(context, lambda: outer.run('Hi'))
+        return result.output
+
+    orchestrator.__name__ = 'terminal_retry_nested_orchestrator'
+    durable_worker.add_orchestrator(orchestrator)
+    durable_worker.add_activity(_finish)
+    with registered_agent(durable_worker, outer), monkeypatch.context() as mp:
+        mp.setattr(RetryOnModelErrors, '_retry_later', _always_wait)
+        instance_id = durable_worker.schedule(orchestrator)
+        _drive(durable_worker, instance_id)
+    assert _timer_created_count(durable_worker, instance_id) == 2
+    recorded_output = durable_worker.instances[instance_id].output
+    assert recorded_output is not None and 'maximum of 2 times' in recorded_output
+
+    replacement = _replay_worker(durable_worker, orchestrator)
+    with registered_agent(replacement, outer):
+        replacement.orchestration_turn(instance_id)
+    state = replacement.state(instance_id)
+    state.raise_if_failed()
+    output = replacement.instances[instance_id].output
+    assert output is not None and 'maximum of 2 times' in output
+
+
+def test_using_sleep_gets_both_waits_on_engine_without_override(
+    durable_worker: InMemoryWorker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 2)
+    agent = _agent()
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    def orchestrator(context: task.OrchestrationContext, payload: object) -> Generator[task.Task[object], object, str]:
+        async def body() -> str:
+            try:
+                with Agent.using_sleep(record_sleep):
+                    return (await agent.run('Hi')).output
+            except UserError as exc:
+                return str(exc)
+
+        return (yield from run_durable(context, body))
+
+    orchestrator.__name__ = 'terminal_retry_using_sleep'
+    durable_worker.add_orchestrator(orchestrator)
+    durable_worker.add_activity(_finish)
+    with registered_agent(durable_worker, agent):
+        instance_id = durable_worker.schedule(orchestrator)
+        _drive(durable_worker, instance_id)
+    state = durable_worker.state(instance_id)
+    state.raise_if_failed()
+    # The body re-executes on replay, so the first wait records twice; both waits reach the registered sleeper.
+    assert len(set(sleeps)) == 2
+    assert _timer_created_count(durable_worker, instance_id) == 0
+    output = durable_worker.instances[instance_id].output
+    assert output is not None and 'maximum of 2 times' in output

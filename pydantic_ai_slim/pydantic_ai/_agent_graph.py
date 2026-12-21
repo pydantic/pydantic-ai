@@ -338,13 +338,16 @@ _AGENT_GRAPH_SLEEP: ContextVar[AgentGraphSleepFunc | None] = ContextVar(
 
 
 @contextmanager
-def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
+def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc, *, replace: bool = True) -> Generator[None]:
     """Set a custom async sleep function for agent graph delays.
 
     By default, the agent graph uses `anyio.sleep` when it needs to wait during
     a run. A durability capability registers its engine's durable sleep here for
     its runs, from `BaseDurabilityCapability.durable_sleep`, so that delays survive
     workflow replays and don't waste activity time.
+
+    With `replace=False`, a sleeper already registered for this context, for example with
+    `Agent.using_sleep`, is left in place.
 
     Example:
     ```python
@@ -358,16 +361,14 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         ...
     ```
     """
+    if not replace and _AGENT_GRAPH_SLEEP.get() is not None:
+        yield
+        return
     token = _AGENT_GRAPH_SLEEP.set(sleep_func)
     try:
         yield
     finally:
         _AGENT_GRAPH_SLEEP.reset(token)
-
-
-def has_registered_agent_graph_sleep() -> bool:
-    """Whether a sleeper is registered for this context, for example with `Agent.using_sleep`."""
-    return _AGENT_GRAPH_SLEEP.get() is not None
 
 
 async def _agent_graph_sleep(delay: float, *, skip_unrecorded_default: bool = False) -> None:

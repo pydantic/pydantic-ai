@@ -36,7 +36,7 @@ from opentelemetry.trace import get_current_span
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
-from pydantic_ai._agent_graph import CallToolsNode, has_registered_agent_graph_sleep, set_agent_graph_sleep
+from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
@@ -2032,11 +2032,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # sleeper is registered yet: an engine whose loop records plain sleeps (the default `durable_sleep` is a
         # plain sleep) must still record the wait, and a sleeper registered with `Agent.using_sleep` wins.
         has_timer = type(self).durable_sleep is not BaseDurabilityCapability.durable_sleep
-        sleep_scope = (
-            set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id))
-            if has_timer or not has_registered_agent_graph_sleep()
-            else nullcontext()
-        )
+        sleep_scope = set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id), replace=has_timer)
         waiter = self.external_event_waiter()
         waiter_scope = (
             external_event_scope(waiter)
