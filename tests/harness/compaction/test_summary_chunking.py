@@ -206,7 +206,7 @@ class TestSummarizingCompaction:
 
         result = await agent.run('next', message_history=history)
 
-        assert len(summarizer.prompts) == snapshot(4)
+        assert len(summarizer.prompts) == snapshot(6)
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
         assert all(tokens <= _WINDOW for tokens in summarizer.request_tokens)
 
@@ -232,7 +232,7 @@ class TestSummarizingCompaction:
         anchors = [
             re.findall(r'<previous-summary>\n(.*?)\n</previous-summary>', prompt) for prompt in summarizer.prompts
         ]
-        assert anchors == snapshot([[], ['summary 1'], ['summary 2'], ['summary 3']])
+        assert anchors == snapshot([[], ['summary 1'], ['summary 2'], ['summary 3'], ['summary 4'], ['summary 5']])
         # Every turn is summarized exactly once, oldest first.
         questions = [re.findall(r'question (\d+)', prompt) for prompt in summarizer.prompts]
         assert [int(index) for chunk in questions for index in chunk] == list(range(12))
@@ -262,7 +262,9 @@ class TestSummarizingCompaction:
         anchors = [
             re.findall(r'<previous-summary>\n(.*?)\n</previous-summary>', prompt) for prompt in summarizer.prompts
         ]
-        assert anchors == snapshot([['earlier summary'], ['summary 1'], ['summary 2'], ['summary 3']])
+        assert anchors == snapshot(
+            [['earlier summary'], ['summary 1'], ['summary 2'], ['summary 3'], ['summary 4'], ['summary 5']]
+        )
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
 
     async def test_a_chunk_keeps_each_tool_call_with_its_return(self) -> None:
@@ -292,7 +294,7 @@ class TestSummarizingCompaction:
         # The default reserve is a quarter of the window, at most 8,192 tokens.
         assert all(tokens <= _WINDOW - _WINDOW // 4 for tokens in default.request_tokens)
         assert all(tokens <= _WINDOW - 1_200 for tokens in reserved.request_tokens)
-        assert (len(default.prompts), len(reserved.prompts)) == snapshot((4, 12))
+        assert (len(default.prompts), len(reserved.prompts)) == snapshot((6, 12))
 
     async def test_a_summarizer_setting_reserve_on_the_capability_counts(self) -> None:
         history = _turns(12)
@@ -372,7 +374,7 @@ class TestSummarizingCompaction:
             await agent.run('next', message_history=history)
 
         spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-        assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [4, None]
+        assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [6, None]
 
     @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
     async def test_a_history_estimated_over_32_requests_fails_before_any_request(self, capfire: CaptureLogfire) -> None:
