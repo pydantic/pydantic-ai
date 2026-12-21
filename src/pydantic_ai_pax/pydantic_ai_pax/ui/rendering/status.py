@@ -33,6 +33,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.ui.prompt.interrupts import InterruptStage
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
@@ -120,6 +121,8 @@ class Status:
     """Whether omitted response usage makes the retained-history cost a lower bound."""
     streamed_chars: int = 0
     activity: str = 'ready'
+    interrupting: InterruptStage | None = None
+    """The cleanup stage while a turn stops after Esc, `''` before one is named; `None` otherwise."""
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
     agent: str = ''
@@ -225,13 +228,22 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
+    def set_interrupting(self, stage: InterruptStage | None) -> None:
+        """Hold `activity` on the interrupt and its cleanup `stage`, or release it with `None`."""
+        self.interrupting = stage
+        self.activity = 'ready' if stage is None else f'interrupting: {stage}' if stage else 'interrupting'
+
+    def _set_live_activity(self, activity: str) -> None:
+        if self.interrupting is None:
+            self.activity = activity
+
     def _observe_part_start(self, part: ModelResponsePart) -> None:
         if isinstance(part, (TextPart, ThinkingPart)):
             self.streamed_chars += len(part.content)
-            self.activity = 'thinking' if isinstance(part, ThinkingPart) else 'responding'
+            self._set_live_activity('thinking' if isinstance(part, ThinkingPart) else 'responding')
         elif isinstance(part, ToolCallPart):
             self.streamed_chars += len(part.args_as_json_str())
-            self.activity = f'tool: {part.tool_name}'
+            self._set_live_activity(f'tool: {part.tool_name}')
         elif isinstance(part, NativeToolCallPart):
             if part.tool_call_id not in self._seen_native_calls:
                 self._seen_native_calls.add(part.tool_call_id)
@@ -239,7 +251,7 @@ class Status:
                     self.streamed_chars += len(part.args)
                 elif part.args is not None:
                     self.streamed_chars += len(part.args_as_json_str())
-            self.activity = f'tool: {native_call(part).tool_name}'
+            self._set_live_activity(f'tool: {native_call(part).tool_name}')
 
     def _settle_native_replacement(self, event: AgentStreamEvent) -> None:
         if self._native_replacement is None:
@@ -268,13 +280,13 @@ class Status:
         elif isinstance(event, FunctionToolCallEvent):
             if event.part.tool_call_id in self._seen_native_calls:
                 self._native_replacement = event.part.tool_call_id
-            self.activity = f'running: {event.part.tool_name}'
+            self._set_live_activity(f'running: {event.part.tool_name}')
         elif isinstance(event, FunctionToolResultEvent):
-            self.activity = 'working'
+            self._set_live_activity('working')
         elif isinstance(event, CompactionStartEvent) and not event.cancelled:
-            self.activity = 'compacting'
+            self._set_live_activity('compacting')
         elif isinstance(event, CompactionEndEvent):
-            self.activity = 'working'
+            self._set_live_activity('working')
 
     def segments(self, frame: str = '') -> tuple[str, ...]:
         """The configured visible fields, sharing the toolbar's boundaries and conditional visibility."""
@@ -286,7 +298,8 @@ class Status:
 
         Also returns the shorter form of each field a `FIT_STEPS` step shortens.
         """
-        shown = self.sub_agent() or self
+        # A stopping turn speaks for itself, even while a sub-agent it waited on still settles.
+        shown = self if self.interrupting is not None else (self.sub_agent() or self)
         estimated = '~' if shown.context_estimated else ''
         context = f'{estimated}{_compact_tokens(shown.context_tokens)}/{_compact_tokens(shown.window)}'
         output = f'~{math.ceil(shown.streamed_chars / 4):,}'
