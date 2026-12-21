@@ -28,6 +28,7 @@ from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -40,7 +41,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.framing import close_tag, open_tag, register_tag
 from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     Authority,
@@ -78,6 +79,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness._code_tools import reserve_nested_call
 from pydantic_ai_harness._models import is_request_response_model
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._sub_agent_output import (
     ServingModelRecorder,
     cancel_pending_output,
@@ -152,6 +154,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationTask,
     DelegationTasks,
     preview,
+    reject_acceptance_receipt,
     run_owned,
 )
 
@@ -162,6 +165,10 @@ SELF_AGENT_NAME = 'self'
 
 DEFAULT_MAX_DEPTH = 3
 """Default `SubAgents.max_depth`: the top-level run, its delegates, and theirs."""
+
+PLAIN_DELEGATION_PATCH = 'pydantic_ai_harness.sub_agents.plain_delegation_in_unit'
+"""The replay patch that runs a plain delegation in a durable unit of its own on an engine that runs function tools
+in workflow code, so recovering the run reuses its result instead of sending the delegate's requests again."""
 
 _PARTIAL_OUTPUT_TAG = register_tag('partial_output')
 
@@ -409,6 +416,11 @@ class _CreatedSubAgent(SubAgent[AgentDepsT]):
     instructions: str | None = dataclass_field(default=None, kw_only=True)
     """The instructions the model wrote for it, delivered as the parent's message at the start of each conversation,
     or `None` when its agent has them as its own (`DynamicAgents.instructions_authority='operator'`)."""
+
+
+@dataclass(frozen=True)
+class UserSubAgent(SubAgent[AgentDepsT]):
+    """A sub-agent a definition at `'user'` authority defines: its name is the user's file content."""
 
 
 @dataclass
@@ -672,17 +684,6 @@ class _StandaloneSubAgents(AbstractCapability[Any]):
 _STANDALONE_SUB_AGENTS = _StandaloneSubAgents()
 
 
-def _recording_ctx(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """`ctx` as a capability's, so `ctx.instrumentation` records with it.
-
-    A `SubAgentToolset` registered directly in `Agent(toolsets=[...])` has no owning capability, so its spans are
-    recorded for a stand-in in the same namespace. A durable unit's context records without a capability already.
-    """
-    if isinstance(ctx, DurableRunContext) or _emits_events(ctx):
-        return ctx
-    return ctx._attributed_to(_STANDALONE_SUB_AGENTS)  # pyright: ignore[reportPrivateUsage]
-
-
 def _tree_has(toolset: AbstractToolset[AgentDepsT], predicate: Callable[[AbstractToolset[AgentDepsT]], bool]) -> bool:
     """Whether a toolset in `toolset`'s tree matches `predicate`."""
     found = False
@@ -824,6 +825,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         deferred_state_store: DeferredStateStore | None = None,
         _record_delegation: RecordDelegation | None = None,
         _charged_by_capability: bool = False,
+        _plain_delegation_gated: bool = False,
     ) -> None:
         super().__init__(id=id)
         if dynamic_agents is not None and created is None:
@@ -875,6 +877,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # `SubAgents` counts in its per-run instance instead, with `CountedDelegations`, and passes no `call_counts`.
         # The delegate tool then marks a call that never started in its result, which that wrapper refunds and unwraps.
         self._charged_by_capability = _charged_by_capability
+        # Set by `SubAgents` from the same check that declares `PLAIN_DELEGATION_PATCH`, so the two never disagree.
+        self._plain_delegation_gated = _plain_delegation_gated
         # A delegation to the running agent runs the child on the same durable agent, so with `include_self`,
         # `delegate_task` runs outside a durable unit, in the workflow, where the child's model requests and tools
         # become units of their own. Inside a unit, the child would have no parent run's model (`ctx.model` is
@@ -1123,6 +1127,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         self._check_child_workflow(ctx)
         owner = DelegationTasks.current()
+        reject_acceptance_receipt(task, has_task_control=self._task_control is not None, owner=owner)
         if owner is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         elif background or resume is not None:
@@ -1269,6 +1274,16 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """Run the delegation in a durable unit of its own if it gets one, else return `None`."""
         record = self._record_delegation
         if record is None or not ctx.in_durable_context or self._is_self(agent_name):
+            return None
+        if self._plain_delegation_gated and (
+            # A plain delegation runs inside the tool call's own durable unit or child workflow, except on an engine
+            # that runs function tools in workflow code, where a run recorded before the patch keeps running it there.
+            isinstance(ctx, DurableRunContext)
+            or not ctx.durability.runs_function_tools_inline
+            # A delegate bound to a durability capability of its own records its steps there, in workflow code.
+            or ((sub_agent := self._agents.get(agent_name)) is not None and _bound_to_durability(sub_agent.agent))
+            or not await replay_patched(ctx, PLAIN_DELEGATION_PATCH)
+        ):
             return None
         created = self._created.get(ctx.run_id or '', {}).get(agent_name)
         spec = created[0] if created else None
@@ -1595,11 +1610,16 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
     def _telemetry(self, ctx: RunContext[AgentDepsT]) -> TaskTelemetry:
         # Decided by name, not by this run's created agents: a task outlives the run that created its agent.
-        configured = {*self._agents, *self._remote, *([SELF_AGENT_NAME] if self._include_self else [])}
+        # A user definition's name came from a file the user controls, so it is content like a created agent's.
+        configured = {
+            *(name for name, sub_agent in self._agents.items() if not isinstance(sub_agent, UserSubAgent)),
+            *self._remote,
+            *([SELF_AGENT_NAME] if self._include_self else []),
+        }
         if (owner := DelegationTasks.current()) is not None:
             # The application gave a bound owner its agents, which resolve before this toolset's.
             configured.update(owner.agents)
-        return TaskTelemetry(ctx=_recording_ctx(ctx), configured_names=frozenset(configured))
+        return TaskTelemetry(ctx=recording_ctx(ctx, _STANDALONE_SUB_AGENTS), configured_names=frozenset(configured))
 
     def _owner(self) -> DelegationTasks:
         owner = DelegationTasks.current()
@@ -2276,7 +2296,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """For a child stopped by its timeout or own usage budget: the steering message, plus its last text when kept."""
         output = self._steer(sub_agent.on_failure, f'{reason} {_RECOVERABLE}')
         if sub_agent.keep_partial_output and (text := _last_text(messages, output_tools)):
-            output = f'{output}\n\n{wrap(_PARTIAL_OUTPUT_TAG, text)}'
+            # The child's text as it wrote it: a frame-like tag in it isn't escaped, and core notes text in a tool
+            # return that looks like one of its frames.
+            output = f'{output}\n\n{open_tag(_PARTIAL_OUTPUT_TAG)}{text}{close_tag(_PARTIAL_OUTPUT_TAG)}'
         return _Ended(outcome=outcome, output=output)
 
     @staticmethod
@@ -2438,6 +2460,11 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
     )
 
 
+def _bound_to_durability(agent: AbstractAgent[Any, Any]) -> bool:
+    """Whether `agent` has a durability capability of its own."""
+    return BaseDurabilityCapability.from_agent(agent) is not None
+
+
 def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
     """Whether `agent` is bound to an engine that runs a `SubAgents` delegation as a child workflow."""
     durability = BaseDurabilityCapability.from_agent(agent)
@@ -2464,7 +2491,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
 
     - the lowest level the parent gives any path at or under `directory`, as
       [`lowest_authority_under`][pydantic_ai.workspaces.lowest_authority_under] finds it: a directory outside the
-      parent's working directory is at `'none'`, as the parent gives it, unless a `path_authority` entry contains it;
+      parent's working directory is at `'none'`, as the parent gives it, unless an `authority` mapping entry contains it;
     - the parent's own level, which a capability reading above the delegate's directory, such as `RepoContext`'s
       walk-up, gives the ancestors the parent doesn't list.
 
@@ -2475,7 +2502,7 @@ async def _with_parent_authority(parent: Workspace, workspace: Workspace, direct
         # A parent without a workspace has no files whose levels the delegate could raise.
         return workspace
     levels = {await lowest_authority_under(parent, directory), parent.authority}
-    # Both are needed: a `path_authority` entry can give `directory` more than the workspace's own level. The order
+    # Both are needed: an `authority` mapping entry can give `directory` more than the workspace's own level. The order
     # is core's (`'none'` < `'user'` < `'operator'`, as `lowest_authority` in
     # `pydantic_ai.workspaces._authority_paths` keeps it).
     lowest: Authority = 'none' if 'none' in levels else 'user' if 'user' in levels else 'operator'

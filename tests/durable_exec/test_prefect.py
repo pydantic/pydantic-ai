@@ -100,6 +100,7 @@ from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._base import (
     BaseDurabilityCapability,
     _DynamicCallToolCacheIdentity,  # pyright: ignore[reportPrivateUsage]
+    _ModelRequestCacheIdentity,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.durable_exec._codec import IDENTITY_CODEC, JSON_CODEC
 from pydantic_ai.durable_exec._operation import (
@@ -107,6 +108,7 @@ from pydantic_ai.durable_exec._operation import (
     DurableOperationId,
     DynamicToolsetCallToolParams,
     ModelRequestId,
+    ModelRequestParams,
     ToolsetCallToolId,
 )
 from pydantic_ai.durable_exec._toolset import (
@@ -125,6 +127,7 @@ from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelRequestTimeout,
     ModelRetry,
+    RetryModelRequest,
     RunCancelled,
     SkipModelRequest,
     SuspendedResponseExpired,
@@ -137,7 +140,9 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     AgentInstructionSource,
     Authority,
+    CapabilityPart,
     CapabilitySource,
+    CompactionSurvival,
     DataCapabilityPart,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
@@ -146,6 +151,7 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolResultSource,
     ToolsetInstructionSource,
+    _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
     Model,
@@ -758,6 +764,162 @@ async def test_prefect_durability_retried_model_task_streams_a_later_execution()
     assert (first.execution_attempt, second.execution_attempt) == (1, 2)
     assert first.response_id == second.response_id
     assert second.supersedes(first)
+
+
+class _RetryBadResponse(AbstractCapability[object]):
+    """Rejects a `BAD` response with a same-model `RetryModelRequest()`."""
+
+    async def after_model_request(
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if response.text == 'BAD':
+            raise RetryModelRequest()
+        return response
+
+
+async def test_prefect_same_model_retry_model_request_gets_a_new_response() -> None:
+    """A same-model `RetryModelRequest()` gets a new model call under Prefect, not the cached rejected response.
+
+    The rejected response never enters the history, so the second attempt's messages are the first's: only its
+    attempt number distinguishes its Prefect task from the first attempt's cached one.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    calls = 0
+
+    def first_bad(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[TextPart('BAD' if calls == 1 else 'good')])
+
+    agent = Agent(
+        FunctionModel(first_bad),
+        name='prefect_same_model_retry',
+        capabilities=[PrefectDurability(), _RetryBadResponse()],
+    )
+
+    @flow(name='test_prefect_same_model_retry_model_request')
+    async def run_flow() -> str:
+        return (await agent.run('hi')).output
+
+    assert await run_flow() == 'good'
+    assert calls == 2
+
+
+async def test_prefect_streamed_same_model_retry_model_request_gets_a_new_response() -> None:
+    """A streamed same-model `RetryModelRequest()` gets a new streamed model call under Prefect.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    calls = 0
+
+    async def first_bad_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'BAD' if calls == 1 else 'good'
+
+    agent = Agent(
+        FunctionModel(stream_function=first_bad_stream),
+        name='prefect_streamed_same_model_retry',
+        capabilities=[PrefectDurability(event_stream_handler=drain_events), _RetryBadResponse()],
+    )
+
+    @flow(name='test_prefect_streamed_same_model_retry_model_request')
+    async def run_flow() -> str:
+        return (await agent.run('hi')).output
+
+    assert await run_flow() == 'good'
+    assert calls == 2
+
+
+async def test_prefect_retry_model_request_to_another_model_gets_its_response() -> None:
+    """A `RetryModelRequest()` cycle through another model back to the first gets a fresh response under Prefect.
+
+    The move itself changes `model_id`, so this pins only that a named-model cycle works end-to-end under
+    Prefect — the first model is called again after the cycle and answers. The attempt key itself is pinned
+    by the same-model tests and the projection unit test.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the models are `FunctionModel`s.
+    """
+    first_calls = 0
+    answering_calls = 0
+
+    def first_bad_then_good(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal first_calls
+        first_calls += 1
+        return ModelResponse(parts=[TextPart('BAD' if first_calls == 1 else 'good')])
+
+    def answering_bad(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal answering_calls
+        answering_calls += 1
+        return ModelResponse(parts=[TextPart('BAD')])
+
+    class CycleModels(AbstractCapability[object]):
+        async def after_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            if response.text == 'BAD':
+                raise RetryModelRequest('answering' if request_context.attempt == 1 else 'first')
+            return response
+
+    agent = Agent(
+        'first',
+        name='prefect_retry_cycle',
+        capabilities=[
+            PrefectDurability(
+                models={
+                    'first': FunctionModel(first_bad_then_good, model_name='first'),
+                    'answering': FunctionModel(answering_bad, model_name='answering'),
+                }
+            ),
+            CycleModels(),
+        ],
+    )
+
+    @flow(name='test_prefect_retry_model_request_to_another_model')
+    async def run_flow() -> str:
+        return (await agent.run('hi')).output
+
+    assert await run_flow() == 'good'
+    assert first_calls == 2
+    assert answering_calls == 1
+
+
+async def test_prefect_retried_flow_replays_a_later_attempt_without_new_model_calls() -> None:
+    """A retried flow recomputes attempt 2's key and hits its own cached task, with no further model calls.
+
+    The first flow attempt completes the run (`BAD` rejected, `good` answered) and then fails, so Prefect
+    retries the flow. On the retry the first attempt's cached `BAD` replays and is rejected again, and the
+    second attempt's recomputed key must hit the second attempt's cached `good` task.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    calls = 0
+    flow_attempts = 0
+
+    def first_bad(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[TextPart('BAD' if calls == 1 else 'good')])
+
+    agent = Agent(
+        FunctionModel(first_bad),
+        name='prefect_retried_flow_same_model_retry',
+        capabilities=[PrefectDurability(), _RetryBadResponse()],
+    )
+
+    @flow(retries=1, name='test_prefect_retried_flow_same_model_retry')
+    async def run_flow() -> str:
+        nonlocal flow_attempts
+        flow_attempts += 1
+        output = (await agent.run('hi')).output
+        if flow_attempts == 1:
+            raise RuntimeError('retry the flow')
+        return output
+
+    assert await run_flow() == 'good'
+    assert flow_attempts == 2
+    assert calls == 2
 
 
 @pytest.mark.parametrize('where', ['tool-task', 'user-task', 'flow-code'])
@@ -3046,6 +3208,29 @@ def test_cache_policy_excludes_a_capability_parts_per_record_fields():
     assert key_for(capability_id='reporter') != key_for(capability_id='budget')
 
 
+def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinned():
+    """A part with no `compaction_survival` keys as before the field existed, so a flow retried across the upgrade hits.
+
+    The digest comes from main after the rendering change in #14477, before `compaction_survival` was added.
+    A set policy stays in the key.
+
+    A unit test, because the claim is what the cache key is made of: a recorded run can't expose a key's digest, so the
+    key is computed directly to pin it across the upgrade.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(part: CapabilityPart) -> str | None:
+        request = ModelRequest(parts=[part], timestamp=datetime(2026, 1, 1, tzinfo=UTC))
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'messages': [request]}, flow_parameters={})
+
+    part = _CachedPagePart(
+        content='Page text.', source=CapabilitySource('reporter', authority='none'), capability_id='reporter'
+    )
+    assert key_for(part) == snapshot('193d7a543120168544c75c9d202d7a08')
+    assert key_for(replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))) != key_for(part)
+
+
 def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():
     """A run's synthetic `capability_id` on a part's source doesn't fork the key, even when the part's own id is set.
 
@@ -3193,7 +3378,9 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
 def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     """An empty `CapabilityLoadDeltaPart.unloaded` stays out of the key, so a flow retried across the upgrade that added it hits.
 
-    The digests were computed before the field existed. An unload stays in the key.
+    The digests were computed before the field existed. An unload stays in the key, and so does the record of the
+    tools it kept, `_prepared_tools`, once set. A unit test, as a recorded run can't show a key matching one computed
+    before a field existed.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
@@ -3206,6 +3393,26 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
     assert key_for(load) == snapshot('9ae38b6fa104f2d29261acaeba06bfd4')
     assert key_for(history) == snapshot('7ea0fd75bd622bad710f9378c64e65fe')
     assert key_for(replace(load, unloaded=['refunds'])) != key_for(load)
+    assert key_for(replace(load, unloaded=['refunds'], reloadable=True)) != key_for(replace(load, unloaded=['refunds']))
+    unload = replace(load, unloaded=['refunds'], reloadable=True)
+    assert key_for(replace(unload, _prepared_tools=_PreparedToolsRecord(hash='0'))) != key_for(unload)
+
+
+def test_cache_policy_keys_keep_a_set_tools_removed():
+    """An empty `ToolAvailabilityDeltaPart.tools_removed` stays out of the key, as the fields before it were hashed; a removal stays in.
+
+    The digest was computed before the field existed. A unit test, as a recorded run can't show a key matching one
+    computed before a field existed.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    reveal = ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='load')
+
+    def key_for(value: ToolAvailabilityDeltaPart) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    assert key_for(reveal) == snapshot('0335a3c81148f9cf0142f39b6c2b8b01')
+    assert key_for(replace(reveal, tools_removed=['look'])) != key_for(reveal)
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
@@ -3363,6 +3570,53 @@ def test_cache_policy_keys_keep_an_application_conversation_subclass_id():
         return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'deps': deps}, flow_parameters={})
 
     assert key_for('conv-a') != key_for('conv-b')
+
+
+def test_cache_policy_keys_keep_a_conversation_id_but_not_its_messages_per_run_fields():
+    """A `Conversation` keeps its `conversation_id` in the key, while its messages still leave out their per-run fields.
+
+    A tool may load a conversation's data by its id, so two conversations whose other inputs match must not share a
+    key, whether the conversation is a task input or the run's `deps`. A unit test, since a recorded run can't show
+    which fields a key was computed from.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def conversation(conversation_id: str, *, message_ids: str, timestamp: datetime) -> Conversation:
+        return Conversation(
+            messages=[
+                ModelRequest(
+                    parts=[UserPromptPart(content='What is 2+2?', timestamp=timestamp)],
+                    timestamp=timestamp,
+                    run_id=message_ids,
+                    conversation_id=message_ids,
+                ),
+                ModelResponse(
+                    parts=[TextPart(content='4')],
+                    usage=RequestUsage(input_tokens=10, output_tokens=10),
+                    model_name='test-model',
+                    timestamp=timestamp,
+                    run_id=message_ids,
+                    conversation_id=message_ids,
+                ),
+            ],
+            conversation_id=conversation_id,
+        )
+
+    def key_for(value: Conversation, *, as_deps: bool = False) -> str | None:
+        inputs = {'ctx': RunContext(deps=value, model=TestModel(), usage=RunUsage())} if as_deps else {'value': value}
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs=inputs, flow_parameters={})
+
+    first = datetime(2032, 1, 2, tzinfo=UTC)
+    second = datetime(2032, 1, 3, tzinfo=UTC)
+    base = conversation('conv-a', message_ids='a', timestamp=first)
+    for as_deps in (False, True):
+        assert key_for(conversation('conv-b', message_ids='a', timestamp=first), as_deps=as_deps) != key_for(
+            base, as_deps=as_deps
+        )
+        assert key_for(conversation('conv-a', message_ids='b', timestamp=second), as_deps=as_deps) == key_for(
+            base, as_deps=as_deps
+        )
 
 
 def test_cache_policy_keys_combine_the_framework_field_and_authority_rules():
@@ -3738,6 +3992,30 @@ def test_dynamic_tool_cache_identity_leaves_out_the_discovered_fingerprint() -> 
     assert key_for(with_fingerprint) == key_for(without_fingerprint)
 
 
+def test_model_request_cache_identity_keys_the_attempt_only_after_the_first() -> None:
+    """A first attempt keeps the five-element key a recorded flow holds; a later attempt appends its number.
+
+    A unit test, not a VCR one: a cache key never appears in a recorded exchange, so only the projection can pin it.
+    """
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+    parameters = ModelRequestParameters()
+
+    def project(attempt: int) -> tuple[object, ...]:
+        params = ModelRequestParams(
+            messages=messages,
+            model_settings=None,
+            model_request_parameters=parameters,
+            run_context=ctx,
+            attempt=attempt,
+        )
+        return _ModelRequestCacheIdentity().project(params)
+
+    assert project(1) == (None, messages, None, parameters, ctx)
+    assert project(2) == (None, messages, None, parameters, 2, ctx)
+    assert project(3) == (None, messages, None, parameters, 3, ctx)
+
+
 def test_cache_policy_keys_the_run_context_tool_call_id_verbatim():
     """The ID of the call being made is keyed verbatim; the ones inside `messages` are normalized.
 
@@ -4021,6 +4299,37 @@ def test_cache_key_projects_permission_layers_only_when_set():
     assert projected_cache_inputs({'ctx': ctx})['ctx']['_permission_layers'] == layer
 
 
+def test_cache_key_projects_model_request_parameters_only_when_set():
+    """A durable `process_history` reading the request's parameters must not replay a history processed for others.
+
+    A unit test: no provider response shows a cache key, so the keys of a capability operation's task inputs are
+    compared directly.
+    """
+
+    def key(params: ModelRequestParameters | None) -> str | None:
+        ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', model_request_parameters=params)
+        # The inputs `PrefectOperationBackend` gives a capability operation's task: `CapabilityCacheIdentity`'s
+        # projection, then the operation's sequence key and ordinal.
+        logical_inputs: tuple[object, ...] = ('test', {'messages': []}, ctx, 'sequence', 0)
+        return PrefectAgentInputs().compute_key(
+            task_ctx=MagicMock(),
+            inputs={'operation_name': 'process_history', 'logical_inputs': logical_inputs},
+            flow_parameters={},
+        )
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    assert 'model_request_parameters' not in projected_cache_inputs({'ctx': ctx})['ctx']
+
+    tool_a = ModelRequestParameters(function_tools=[ToolDefinition(name='a')], revealed_tool_names={'x', 'y'})
+    assert key(tool_a) != key(ModelRequestParameters(function_tools=[ToolDefinition(name='b')]))
+    assert key(tool_a) != key(None)
+    assert key(tool_a) == key(
+        ModelRequestParameters(function_tools=[ToolDefinition(name='a')], revealed_tool_names={'y', 'x'})
+    )
+    projected = projected_cache_inputs({'ctx': replace(ctx, model_request_parameters=tool_a)})['ctx']
+    assert projected['model_request_parameters']['revealed_tool_names'] == ['x', 'y']
+
+
 def test_cache_key_run_context_projection_is_exhaustive():
     """Every `RunContext` field must be consciously categorized for Prefect cache-key hashing.
 
@@ -4053,6 +4362,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'capability_active',  # derived from loaded_capability_ids plus the static capability set, which are projected
         '_mcp_tool_defs_cache',  # live per-run memo of MCP tool defs, reconstructed from messages
         '_appended_messages',  # live record of the history, which `messages` already projects
+        '_code_unloaded_cache',  # live memo of what `messages`, which is projected, records of unloads
         '_event_stream_buffer',  # live per-run event buffer drained in flow code, not a task input
         '_pending_immediate_dispatches',  # live stream-deduplication state, not a task input
         '_event_stream_replacements',  # live legacy-replacement state applied at stream position, not a task input
@@ -4094,6 +4404,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         'deadline',  # so keys of runs without a `timeout=` don't change
         'user_id',  # so keys of runs without one don't change
         '_permission_layers',  # so keys of calls without a managed layer don't change
+        'model_request_parameters',  # set only while `process_history` runs, so keys of tool tasks don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -8228,3 +8539,20 @@ async def test_prefect_per_step_drop_deactivates_at_the_same_step_when_the_flow_
 
     assert attempts == 2
     assert executions == [['activate at step 1', 'deactivate at step 2']] * 2
+
+
+def test_an_operator_description_authority_is_left_out_of_a_cache_key_and_a_lowered_one_is_kept() -> None:
+    """Keys of operator-only agents stay what they were before the field existed; a lowered definition keys apart.
+
+    The digest was computed before `ToolDefinition.description_authority` existed. Unit test because key stability
+    across the upgrade can't be observed through a recorded run.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+    tool_def = ToolDefinition(name='tool', description='Do it')
+
+    def key_for(value: ToolDefinition) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'tool_def': value}, flow_parameters={})
+
+    assert key_for(tool_def) == snapshot('b075d6fdfe3850c5171e8f4914a70f22')
+    assert key_for(replace(tool_def, description_authority='none')) != key_for(tool_def)

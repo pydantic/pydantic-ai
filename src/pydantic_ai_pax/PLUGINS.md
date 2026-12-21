@@ -193,8 +193,9 @@ Without a `description`, the catalog line is `Tools from the NAME MCP server.`, 
 it stays the same when the server connects or fails: the catalog is part of the
 agent's instructions, so it never carries the server's own instructions or title.
 Write a `description`: the agent decides whether to load the server from it.
-A server below `"operator"` authority is listed as `Tools from the NAME MCP server.`
-instead, whatever its `description` (see below). `/mcp tools NAME` lists the tools either way.
+A server below `"operator"` authority is not in the catalog: its entry goes out as a block
+of framed data at the server's authority, reading `Tools from the NAME MCP server.` whatever
+its `description` (see below). `/mcp tools NAME` lists the tools either way.
 
 Set `"defer_loading": false` (or switch off **On demand** in the form) to keep a
 server eager when most prompts use it: loading it costs the agent an extra step.
@@ -264,10 +265,14 @@ Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
 authority what the server adds mid-conversation, such as its instructions, has with
 the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
-instructions. An on-demand server below `"operator"` is listed in the catalog as
-`Tools from the NAME MCP server.`, not by its `description` or its own instructions.
-An unrecognized value is an error. Its tool names and descriptions
-still reach the model as the server wrote them.
+instructions. An on-demand server below `"operator"` is left out of the catalog: its entry goes out as
+framed data at its authority, reading `Tools from the NAME MCP server.` rather than its
+`description` or its own instructions, and the model still loads it by its id.
+An unrecognized value is an error. Below `"operator"` (at `"user"` or `"none"`), the server's tool
+names and descriptions don't reach the model as tool definitions either: it gets
+one `call_mcp_<hash>_tool` gate tool (named by a hash of the server id, which stays out of tool definitions) and the server's tools as a catalog sent as data.
+Because the model calls them through that gate tool, the server's tools are no longer
+callable from code mode's `run_code` or through `ToolBridge`.
 
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
@@ -806,14 +811,18 @@ through. The check runs just before the start, so a change landing between the
 two is not caught, unless a list command sets `"pin": true`. Its program, or
 else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
 PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
-private copy of the bytes checked, made with the rest of its folder and its
+copy of the bytes checked, made with the rest of its folder and its
 subfolders (keep a pinned script in a small folder of its own) unless that is
 the project's top folder. Pinning holds or refuses: a pinned command does not
 run, refused like a changed file, when it has no such program or script, as with
 an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e` inside
 instead), or when its program or script is a symlink. The copies are in Pax's
 state folder under `hooks/`, removed once the command ends; one left by a Pax
-that was killed mid-run can be deleted. A pinned script's `$0` or `__file__` is
+that was killed mid-run can be deleted. The agent's shell runs as you, so it
+could rewrite a copy before it runs: outside `/permissions full`, a file write
+to that folder, or a shell command that names it other than to read it, asks you
+first, as for Pax's settings, but one reaching it another way, such as a path a
+script builds, is not caught. A pinned script's `$0` or `__file__` is
 its copy's path, so a script that finds the project or a top-level sibling from
 its own path, or a program that finds files beside it, such as
 `.venv/bin/python`, breaks when pinned. Nor does the approval cover a program
@@ -920,7 +929,7 @@ reads Logfire managed variables through the plugin's instance then reads them
 from that key's project; write tokens cannot read variables. The key is used only
 when something reads a variable. If it is missing, the plugin warns and the SDK
 reads `LOGFIRE_API_KEY` as if no key were chosen. The **Variables API key** row
-sets it. The stock agent is named `pax`, the name its run spans carry.
+opens the `/keys` picker to select a saved key or paste a new one as `LOGFIRE_API_KEY`. The stock agent is named `pax`, the name its run spans carry.
 Each model request span records only the messages of its own request; the run
 span keeps the stored history, not what compaction or history processors sent.
 At most 512 finished spans wait for export, so a stalled exporter drops the
@@ -1405,7 +1414,8 @@ history ends before the load. Reloading it appends what changed; disabling it ap
 note, which doesn't remove the earlier text from the history. Only a capability that contributes
 instructions alone joins the group; one returned as a function, deferred itself, with tools,
 declaring a class authority below operator, or overriding any hook stays bound as before, since a
-group member's hooks apply only while the group is loaded. An instance lowered via `with_authority`
+group member's hooks apply only while the group is loaded. A `Capability`'s `@capability.state`
+keys join the group with it too, and are stated once the group loads. An instance lowered via `with_authority`
 can join, but its instructions still arrive as framed data. Unloading or reloading a plugin loaded
 before the conversation began still changes the instructions. With `--agent`, an agent that has no
 on-demand capability gains the `load_capability` tool when the first such group is bound, which
@@ -1456,10 +1466,11 @@ settings using the former import paths are redirected to the new modules.
 
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
+| `freehand` (off until enabled) | `pydantic_ai_pax.builtin_plugins.freehand` | `{}` | minimal coding harness (`Freehand`): one `shell` tool, short descriptive prompt, self-managed `transcript.json` (in git-ignored `.pydantic-ai-harness/` with full prompts and tool output), and per-turn status meter; enabling it replaces `coder` and `compaction` (no file tools, skills, sub-agents, Review, conversation search, or automatic compaction) |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{"questions": true, "question_timeout_seconds": null}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
-| `cdp_browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with raw DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable cdp_browser` or configure with `/plugins configure cdp_browser` |
+| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.cdp_browser` | `{}` | deferred harness `CDPBrowser` (`browser_cdp` tool): drives a local Chrome or Chromium tab with Chrome DevTools Protocol commands; starts no browser until loaded and used, then keeps one for the session (delegated tasks share its tab, one command at a time); uploads files from the workspace, and asks first, in any mode, for a file outside it; reports a clear error on load if Chrome is missing; enable with `/plugins enable browser` or configure with `/plugins configure browser`; see [below](#browser-drive-a-local-chrome-or-chromium-tab) |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.md`, else `.claude/CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `current_time` | `pydantic_ai_pax.builtin_plugins.current_time` | `{}` | harness `AnnounceCurrentTime` in this machine's time zone: today's date, appended to the history when it changes |
 | `label_cross_model_history` | `pydantic_ai_pax.builtin_plugins.label_cross_model_history` | `{}` | harness [`LabelCrossModelHistory`](../../docs/harness/label-cross-model-history.md): once the conversation has answers from another model, as after `/model` or importing a Claude Code or Codex session, tells the model they are not its own; the same model on another account counts as the same |
@@ -1491,7 +1502,6 @@ settings using the former import paths are redirected to the new modules.
 | `linear` (off until enabled) | `pydantic_ai_pax.builtin_plugins.linear` | `{}` | Linear's hosted MCP tools; see [Linear](#linear-issues-and-projects) |
 | `pydantic_ai_docs` (off until enabled) | `pydantic_ai_pax.builtin_plugins.pydantic_ai_docs` | `{}` | the `read_pyai_docs` tool: a Pydantic AI docs page on demand, from the repository's own `docs/` in a Pydantic AI checkout; see [below](#pydantic_ai_docs-pydantic-ai-docs-on-demand) |
 | `web_search` (off until enabled) | `pydantic_ai_pax.builtin_plugins.web_search` | `{}` | web search and page reading through [Keenable](https://keenable.ai), with no key; your queries go to Keenable; see [below](#web_search-keyless-web-search-through-keenable) |
-| `browser` (off until enabled) | `pydantic_ai_pax.builtin_plugins.browser` | `{}` | deferred harness `PlaywrightBrowser`: high-level Playwright tools (`navigate`, `snapshot`, `click`, `type_text`, `screenshot`) driving a Playwright-managed Chromium, refusing private and loopback addresses by default and holding calls outside `full` or in plan mode; needs the `playwright` extra; see [below](#browser-a-headless-chromium-the-model-drives) |
 | `macroscope` (off until enabled) | `pydantic_ai_pax.builtin_plugins.macroscope` | `{}` | deferred harness `Macroscope` (`run_macroscope_review` tool, held outside `full` or in plan mode) and `/review`: runs the local `macroscope` CLI on the current branch, uploading its diff to Macroscope; see [below](#macroscope-local-code-review-through-macroscope) |
 | `herdr` | `pydantic_ai_pax.builtin_plugins.herdr` | `{}` | reports status inside a herdr pane; see [Herdr integration](#herdr-integration) |
 | `aoe` (off until enabled) | `pydantic_ai_pax.builtin_plugins.aoe` | `{}` | lets Agent of Empires track Pax; see [Agent of Empires integration](#agent-of-empires-integration) |
@@ -1708,8 +1718,9 @@ hides harness's run-start warning about them. A skill directory or `SKILL.md`
 that cannot be read is skipped with a notice, and the other skills still load.
 Any other error reading the folders when `coder` loads prints
 `Skills are off: ...` and leaves skills out of runs in the launch directory; a
-run elsewhere still loads its own, and if those fail it warns `Skills are off:
-...` and leaves skills out of that run only. The
+run elsewhere still loads its own, and if those fail it emits a Python warning
+(`Skills are off: ...`, written to `pax.log` during an interactive session when
+warnings are enabled) and leaves skills out of that run only. The
 setting is tagged `coder-skill-folders`, so a Pax build without it
 ignores a saved value instead of failing to load `coder`.
 
@@ -3136,108 +3147,53 @@ That declaration is not deferred: its tools are in every request.
 plugin at a time: `ExaSearch`, `YouSearch`, and core's `WebSearch` also name their
 tool `web_search`, and an agent with two tools of the same name fails its run.
 
-### `browser`: a headless Chromium the model drives
+### `browser`: drive a local Chrome or Chromium tab
 
-`browser` (`pydantic_ai_pax.builtin_plugins.browser`) gives the agent harness's
-[`PlaywrightBrowser`](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md):
-a real Chromium, without a window, that the model drives with high-level tools
-(`navigate`, `snapshot`, `click`, `type_text`, `screenshot`, and the rest). Pick
-`browser` when you want high-level Playwright actions and a Playwright-managed
-Chromium; `cdp_browser`, also off until enabled, sends raw DevTools Protocol
-commands to your installed Chrome or Chromium without the `playwright` extra.
-Like `cdp_browser` and the hosted integrations, `browser` is deferred: the model
-sees one catalog line, `playwright_browser`, and loads the tools when a task
-needs them.
+`browser` (`pydantic_ai_pax.builtin_plugins.cdp_browser`, formerly `cdp_browser`)
+gives the agent harness's
+[`CDPBrowser`](../pydantic_ai_harness/pydantic_ai_harness/cdp_browser/README.md):
+Chrome DevTools Protocol commands (`browser_cdp`) on your installed Chrome or
+Chromium, with no extra Python dependency. Like the hosted integrations, `browser`
+is deferred: the model sees one catalog line, `browser`, and loads `browser_cdp`
+when a task needs it.
 
-It starts disabled, and needs two installs that Pax does not make for you: the
-`playwright` extra, and Playwright's own Chromium build.
+It starts disabled. `/plugins enable browser` turns it on for the next prompt,
+`/plugins disable browser` turns it off, and `/plugins configure browser` opens
+its settings menu (`headless`, `chrome_path`, `chrome_sandbox`,
+`allowed_domains`, and `block_private_addresses`). Enabling it starts no browser
+at launch; Chrome availability is checked only when the model loads `browser`,
+returning setup guidance if no Chrome or Chromium binary is found.
 
-```sh
-uv tool install 'pydantic-ai-pax[playwright]'
-"$(uv tool dir)/pydantic-ai-pax/bin/python" -E -P -m playwright install chromium
-```
+Once used, one browser instance stays open for the session (delegated tasks share
+its tab one command at a time) and closes when the session ends or the plugin
+unloads. It can upload files from the workspace; uploading a file outside the
+workspace, or any upload in a `/workspace` sandbox conversation, asks for approval
+in every permission mode.
 
-On Windows, that Python is `Scripts\python.exe` under `uv tool dir`'s
-`pydantic-ai-pax` folder. Run the installer with Pax's own Python, as above: a `playwright` command on your
-`PATH` may belong to another Playwright version, whose Chromium build this one does
-not use. On a fresh Linux machine, `install --with-deps chromium` also installs the
-system libraries Chromium needs.
+**Where it can go.** By default the browser refuses private, loopback, link-local,
+and other reserved addresses (`block_private_addresses: true`). Set
+`allowed_domains` to limit top-level navigation and page data requests (`fetch`,
+XHR, EventSource, `sendBeacon`, WebSocket) to specific domains and their
+subdomains, or set `block_private_addresses: false` to reach a local dev server.
+Neither setting is a security boundary: `allowed_domains` does not limit passive
+subresources (images, scripts, styles) or sub-frame documents, so a page can still
+send data out in those URLs, and speculative connections, `103 Early Hints`, and
+non-HTTP/WebSocket traffic remain outside the guard. See
+[Egress and SSRF](../pydantic_ai_harness/pydantic_ai_harness/cdp_browser/README.md#egress-and-ssrf)
+for everything the guard covers (including its local SOCKS5 proxies against DNS
+rebinding) and what it leaves open.
 
-`/plugins enable browser` turns it on for the next prompt, and `/plugins disable
-browser` turns it off. There is no `/browser on|off`: a plugin's commands exist only
-while it is loaded, so a `/browser` command could not turn on a browser that is
-off. Without the `playwright` extra, enabling it fails with the command that
-installs it, and Pax carries on without the plugin; it stays enabled, so each
-launch says the same until you install the extra or disable it. With the extra
-installed, enabling starts nothing at launch: Playwright is checked only when the
-model loads `playwright_browser` (skipped after 3 seconds if the driver does not
-answer). If Chromium is missing, loading returns the install command to the model
-as a retryable error, so it can install Chromium or tell you, and retry.
-
-The browser lasts one turn. Chromium starts at the turn's first browser call and
-closes when the turn ends, so each turn starts on a blank page with no cookies,
-and the browser is signed in to nothing of yours. Downloads are refused, and no
-tool puts a file into a page.
-
-**Where it can go.** The browser checks the requests Playwright routes to it, and
-refuses private, loopback, link-local and other reserved addresses, including the
-cloud metadata address `169.254.169.254`, `localhost`, and the RFC 1918 ranges,
-also when a hostname resolves to one; so are `file:` URLs. By default, this also
-means the browser cannot open a local development server (see
-`block_private_addresses` below). `allowed_domains`
-narrows it further, to the sites you list and their subdomains (name at least one;
-leave it unset to allow every public host):
-
-```text
-/plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"allowed_domains": ["example.com"]}'
-```
-
-`/plugins configure browser` edits the same four settings in a menu.
-
-Neither is a security boundary. The allowlist bounds navigation and the requests a
-page's scripts use to send data (`fetch`, XHR, WebSocket, `sendBeacon`), not the
-images, scripts, styles and frames a page loads, so a page can still send data out
-in those URLs. A name is checked on the address this process gets, and Chromium
-looks it up again before it connects, so DNS rebinding gets past the
-private-address block. See
-[Egress and SSRF](../pydantic_ai_harness/pydantic_ai_harness/playwright/README.md#egress-and-ssrf)
-for everything the guard covers and what it leaves open.
-
-**Untrusted pages.** Page text, snapshots and screenshots reach the model as tool
-output, and a page can carry instructions meant for it. Matching `cdp_browser`,
-[`/permissions`](docs/reference.md#permissions) holds every browser tool call for
-approval outside `full` mode and while plan mode is on. Set `allowed_domains` when
-the model reads pages you do not control and you want it kept to known sites.
-
-**In a sandbox.** Chromium runs where Pax runs, also for a
-[`/workspace`](docs/reference.md#sandboxes-workspace) conversation: pages load over
-this machine's network, not the sandbox's, and a server the model starts in the
-sandbox is out of the browser's reach. Chromium's own renderer sandbox stays on
-unless you set `chromium_sandbox: false`.
-
-Besides `allowed_domains`, the built-in accepts `headless` (for a visible window;
-note that a visible window lets the model paste from your desktop clipboard
-and lets `mailto:` and other app links open desktop apps, see
-[#16822](https://github.com/pydantic/pydantic-ai/issues/16822)),
-`block_private_addresses` (set `false` to reach a local dev server; that lifts
-the check for every private address, cloud metadata included, so pair it with
-`allowed_domains`; `file:` URLs remain refused either way, so pages still lose
-WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, speculation rules
-and worker WebSockets, which the guard cannot check), and
-`chromium_sandbox` (set `false` in a container where Chromium's renderer sandbox
-cannot start and pages are trusted, as it removes the isolation around a
-compromised renderer), keeping Pax's approval hold, deferred loading, and
-Chromium check:
-
-```text
-/plugins add browser pydantic_ai_pax.builtin_plugins.browser '{"headless": false}'
-```
-
-For other `PlaywrightBrowser` knobs (such as `screenshot_on_navigate` or custom
-timeouts), you can declare `pydantic_ai_harness.playwright:PlaywrightBrowser` under
-the same id, which takes the built-in's place. Replacing the built-in bypasses
-Pax's approval hold and Chromium check, and puts its tools in every request unless
-you add `"defer_loading": true`. `/plugins remove browser` brings the built-in back.
+**Untrusted pages.** [`/permissions`](docs/reference.md#permissions) holds every
+browser tool call for approval outside `full` mode and while plan mode is on.
+Chrome runs where Pax runs, including for a
+[`/workspace`](docs/reference.md#sandboxes-workspace) conversation: pages load
+over this machine's network, not the sandbox's, so a server the model starts in
+the sandbox is out of the browser's reach. Chrome's renderer sandbox stays on
+unless you set `chrome_sandbox: false`. Saved `cdp_browser` settings carry over
+automatically; legacy Playwright `browser` declarations preserve their settings
+(migrating `chromium_sandbox` to `chrome_sandbox`) but start disabled so you opt
+in explicitly with `/plugins enable browser` given `CDPBrowser`'s session-long
+browser state and workspace uploads in `full` mode.
 
 ### `macroscope`: local code review through Macroscope
 
@@ -3503,7 +3459,7 @@ An `openai-compatible` model gets Pydantic AI's [OpenAI-compatible model profile
 
 ## openrouter connection
 
-Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
+Open `/model add`, choose `openrouter`, then choose **Sign in with browser** or **Use or enter API key**. Browser sign-in opens OpenRouter's [PKCE authorization flow](https://openrouter.ai/docs/use-cases/oauth-pkce) and receives an authorization code on a temporary loopback listener. Pax exchanges the code for a user-controlled API key over HTTPS. If the browser cannot reach Pax (for example over SSH), paste the final callback URL or authorization code into the terminal. If no browser opens, open the printed authorization URL manually. Login times out after five minutes; Ctrl+C cancels it. You can revoke the generated key on OpenRouter.
 
 Manual entry still accepts a key from https://openrouter.ai/keys in a masked prompt. After either method, select a model from the live catalog. Pax validates the key with `/api/v1/key` before fetching `/api/v1/models`. Cancelling before model selection leaves the saved connection unchanged.
 
@@ -3537,7 +3493,7 @@ the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for th
 service can pick the same entry. The names are labels only; Pax does not export
 them as environment variables.
 
-When saved keys exist, a compatible server's token prompt, OpenRouter's **Enter API key** flow,
+When saved keys exist, a compatible server's token prompt, OpenRouter's **Use or enter API key** flow,
 and plugins such as [`google_workspace`](#google_workspace-gmail-calendar-and-drive-tools),
 [`grain`](#grain-meetings-with-a-saved-sign-in), [`linear`](#linear-issues-and-projects),
 [`logfire_mcp`](#logfire-query-your-telemetry), [`notion`](#notion-workspace-tools),

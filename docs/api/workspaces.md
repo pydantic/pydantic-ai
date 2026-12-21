@@ -9,6 +9,7 @@
             - AuthorityWorkspace
             - lowest_authority_under
             - workspace_span
+            - host_realpath
             - LocalWorkspaceBackend
             - WindowsWorkspaceBackend
             - UnavailableWorkspace

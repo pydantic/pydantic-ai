@@ -1066,8 +1066,8 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 - **Identifiers and metadata:** `openai_user`, `openai_safety_identifier`, `openai_moderation`,
   `xai_user`, `anthropic_metadata`, `google_labels`, `bedrock_request_metadata`
 - **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`,
-  `bedrock_inference_profile`, `google_safety_settings`, `google_model_armor_config`,
-  `google_interactions_safety_settings`
+  `bedrock_inference_profile`, `claude_agent_config_dir`, `google_safety_settings`,
+  `google_model_armor_config`, `google_interactions_safety_settings`
 - **Request headers:** `extra_headers`
 
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
@@ -1492,6 +1492,13 @@ verbatim near the top of the surviving history. `is_pinned` recognizes `PinnedPa
 with `ToolResultSource` or `ModelSource`, which renders on the user channel as `<pinned>` data
 behind a note in the application's voice naming its author rather than attributing it to the user.
 
+The strategies also keep the latest part of each key of a
+[capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) kind that declares
+[`compaction_survival`](https://pydantic.dev/docs/ai/capabilities/custom/#surviving-compaction), such as a `Memory`
+snapshot, and `is_pinned` recognizes such parts. They pick the latest part by the same rule Pydantic AI uses to add it
+again after any other compaction, so the two never keep different ones. A `Memory` snapshot stored by a release before
+its kind declared `compaction_survival` has no such policy, and the strategies still keep the latest one of its scope.
+
 `Planning` does not need pinning: when compaction removes or clears the plan tools' results showing
 the latest plan, the next request records the plan from its store. Pinning is for durable task state
 and scratchpads that live *in* the history.
@@ -1511,8 +1518,8 @@ loaded, not a `load_capability` call the model never made. The capability stays 
 stay in the request, and Pydantic AI restates its current instructions in the system voice.
 Summaries leave out every load record, the model's own exchanges included: the re-recorded records,
 never the summary, say what is loaded. Only capabilities the run registers as on-demand are
-recorded. Provider compaction inside a model request is covered for responses that carry `run_id`:
-a history rebuilt without it, such as by a UI adapter, still resets loads and discoveries.
+recorded. Provider compaction inside a model request is covered too, also in a history rebuilt
+without `run_id`, such as by a UI adapter.
 
 `ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its
 load records, so loads survive them.

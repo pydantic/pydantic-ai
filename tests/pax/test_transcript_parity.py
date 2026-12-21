@@ -28,6 +28,7 @@ from pydantic_ai.models.function import (
 )
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     ArgsDelta,
@@ -187,9 +188,8 @@ def live_transcript(messages: Sequence[ServerMessage]) -> list[Item | TurnSummar
     log = ItemLog()
     for message in messages:
         if isinstance(message, TurnStarted):
-            # Every scripted turn starts from a prompt; only a turn a finished task wakes has none.
-            assert message.item is not None
-            log.apply(ItemAdded(item=message.item))
+            if message.item is not None:
+                log.apply(ItemAdded(item=message.item))
         elif isinstance(message, TurnEnded):
             assert message.outcome == 'completed' and message.usage is not None
             entries += [
@@ -265,6 +265,22 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         web_.post('/api/input', {'text': '/set run.code_mode true'})
         messages += receive_until(socket, Notice)[0]
         web_.post('/api/input', {'text': CODE})
+        messages += receive_until(socket, TurnEnded)[0]
+        receive_until(socket, SessionsChanged)
+        # Deliver a settled background task report as an automated turn so `task_report` is tested live and on reload.
+        web_.shell.session.delegations = web_.shell.tasks.owner
+        report_record = DelegationTask(
+            id='abcd1234' + '0' * 24,
+            agent_name='Explore',
+            prompt='check status',
+            conversation_id=web_.shell.session.summary.id,
+            status='finished',
+            outcome='ok',
+            output='Background check complete.',
+            background=True,
+        )
+        web_.shell.tasks.owner.records[report_record.id] = report_record
+        web_.shell.tasks.wake_if_waiting()
         messages += receive_until(socket, TurnEnded)[0]
         receive_until(socket, SessionsChanged)
         with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as reloaded:

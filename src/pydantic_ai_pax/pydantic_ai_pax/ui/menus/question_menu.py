@@ -36,6 +36,8 @@ class QuestionMenu:
     selected: set[int] = field(default_factory=set[int])
     custom: PromptBuffer = field(default_factory=PromptBuffer)
     editing_custom: bool = False
+    _after_paste: bool = field(default=False, init=False, repr=False)
+    """Whether the last key was a paste the choices ignored, so an Enter right after it picks nothing."""
 
     @property
     def title(self) -> str:
@@ -82,6 +84,11 @@ class QuestionMenu:
         if self.editing_custom:
             return self.edit_custom(key)
         if isinstance(key, Paste):
+            self._after_paste = True
+            return None
+        after_paste, self._after_paste = self._after_paste, False
+        if key == 'enter' and after_paste:
+            # Text pasted and then sent, such as a message another tool types into the terminal, never chooses.
             return None
         rows = self.other + int(self.allow_custom)
         if key in ('up', 'down', 'tab', 'backtab'):
