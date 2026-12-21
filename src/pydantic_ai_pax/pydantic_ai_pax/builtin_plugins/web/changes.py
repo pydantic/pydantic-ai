@@ -7,7 +7,8 @@ replayed from the calls (see `_before`), with the file's last commit as the star
 calls cannot give. In Git, they also list, without a diff, the files changed otherwise since the
 scope began, such as by a shell command (see `_other_changes`). `Uncommitted` and `Branch vs base`
 run Git in the session's workspace; `Uncommitted` lists untracked files as added, as `git status`
-does. The payloads are mirrored by `web-ui/src/protocol.ts`.
+does. Every scope ignores `assume-unchanged` and present `skip-worktree` bits (see `temp_index`).
+The payloads are mirrored by `web-ui/src/protocol.ts`.
 """
 
 import difflib

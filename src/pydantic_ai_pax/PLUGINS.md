@@ -2154,7 +2154,9 @@ turn** and **This session** come from the session's own `write_file` and `edit_f
 they also work outside Git. **Uncommitted** is `git diff HEAD` in the session's directory, plus
 untracked files that are not ignored, as added, and
 **Branch vs base** compares the files with where the branch left `origin/HEAD`, `main`, or
-`master`. It uses the same column as Monty and plugins' side panels, so opening one closes the
+`master`. Every scope, including the shell-changed files Last turn and This session list, ignores
+`git update-index --assume-unchanged` and `--skip-worktree`, so an agent can't hide an edit with them;
+only a `skip-worktree` path absent from disk (sparse checkout) keeps its bit. It uses the same column as Monty and plugins' side panels, so opening one closes the
 others.
 
 Images pasted or dropped into the composer go with the next prompt: the page shows each as a
