@@ -454,7 +454,7 @@ def test_a_current_store_missing_a_table_gets_it_back(tmp_path: Path) -> None:
 
 
 def test_a_current_store_missing_the_migration_row_reruns_it(tmp_path: Path) -> None:
-    """A current-schema database without the migration row gets the migration (only) rerun."""
+    """A current-schema database without the migration row gets the migration rerun."""
     path = tmp_path / 'config.db'
     SettingsStore(path)
     with closing(sqlite3.connect(path)) as connection, connection:
