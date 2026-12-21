@@ -1317,7 +1317,7 @@ class TestIPythonCodeModeConfiguration:
                     pass
         assert str(exc_info.value) == snapshot(
             '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
-            'Realtime sessions do not support workspaces yet. Run it with no workspace instead.'
+            'Realtime sessions do not support workspaces yet. Use `CodeMode` to run code in a sandbox instead.'
         )
         assert not marker.exists()
 

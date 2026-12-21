@@ -1488,8 +1488,9 @@ async def test_an_overridden_workspace_gets_the_realtime_placeholder() -> None:
 async def test_an_overridden_none_workspace_keeps_the_realtime_placeholder() -> None:
     """Under `override(workspace=None)`, a realtime session keeps the no-workspace placeholder.
 
-    `None` overrides to no workspace, as in an ordinary run, so the session carries core's placeholder
-    with its setup hint rather than the explicit realtime `UnavailableWorkspace`.
+    `None` only drops the run's own `workspace=` (a capability's workspace still applies), so with no
+    capability the session carries core's placeholder with its setup hint rather than the explicit
+    realtime `UnavailableWorkspace`.
     """
     agent = Agent()
 

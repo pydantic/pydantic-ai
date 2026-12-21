@@ -21,7 +21,7 @@ Refused, with the reason named:
 - another provider's workspace (not local or windows: container, VM, remote sandbox), bubblewrap-wrapped, attached with no ref, read-only, an explicit [UnavailableWorkspace][pydantic_ai.workspaces.UnavailableWorkspace], or a workspace that reports no environment;
 - a realtime session whose agent has a workspace capability or runs under `override(workspace=...)`, since realtime sessions do not support workspaces yet.
 
-Not detected: a custom wrapper of your own that confines commands over a local workspace; a realtime session continuing a history that names a sandbox workspace, with no workspace capability or override.
+Not detected: a custom wrapper of your own that confines commands over a local workspace; a backend of your own whose ref names the provider `local` or `windows` but runs elsewhere; a run or realtime session continuing a history that names a sandbox workspace, with no workspace capability or override.
 
 ```mermaid
 flowchart TB

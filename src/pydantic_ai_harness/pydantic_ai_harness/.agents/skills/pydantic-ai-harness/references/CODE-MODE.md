@@ -371,8 +371,9 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[IPythonCodeMode()])
 - At run start, `IPythonCodeMode` and bare `IPythonCodeModeToolset` refuse with `UserError` a workspace that is
   read-only, bubblewrap-wrapped, attached with no ref, another provider's (not `local` or `windows`), an explicit
   `UnavailableWorkspace`, or one that reports no environment; a realtime session with a workspace capability or
-  under `override(workspace=...)` is refused too. Not detected: a custom wrapper confining commands over a local
-  workspace, and a realtime session continuing a history that names a sandbox workspace.
+  under `override(workspace=...)` is refused too. Not detected: a custom wrapper confining commands over a local workspace; a backend of your own whose ref
+  names the provider `local` or `windows` but runs elsewhere; and a run or realtime session continuing a
+  history that names a sandbox workspace, with no workspace capability or override.
 
 ## See also
 

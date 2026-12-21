@@ -50,8 +50,9 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     attached with no ref, read-only, an explicit `UnavailableWorkspace`, or a workspace that reports no
     environment; and a realtime session whose agent has a workspace capability or runs under
     `override(workspace=...)`, since realtime sessions do not support workspaces yet. Not detected: a custom
-    wrapper that confines commands over a local workspace, and a realtime session continuing a history that
-    names a sandbox workspace with no workspace capability or override.
+    wrapper that confines commands over a local workspace, a backend of your own whose ref names the provider
+    `local` or `windows` but runs elsewhere, and a run or realtime session continuing a history that names a
+    sandbox workspace with no workspace capability or override.
     """
 
     tools: ToolSelector[AgentDepsT] = field(default='all')

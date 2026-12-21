@@ -4977,7 +4977,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         check_realtime_durability([self.root_capability])
 
     def _has_workspace_override(self) -> bool:
-        """Whether `override(workspace=...)` names a workspace; `None` overrides to no workspace."""
+        """Whether `override(workspace=...)` names a workspace; `None` only drops the run's own `workspace=`."""
         return (override := self._override_workspace.get()) is not None and override.value is not None
 
     @asynccontextmanager
