@@ -2188,7 +2188,8 @@ async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -
 
     From FastMCP 4.1.4 on, a client credits each entry to the task that made it, and ignores the exit of a task whose
     latest entry was on an earlier session. The run that closes a shared toolset needn't be the one that opened it, so
-    a session entered and exited in the runs' own long-lived tasks could stay open for good.
+    a session entered and exited in the runs' own long-lived tasks could stay open for good. The holder is released, not
+    cancelled, so the client exits normally in it and a failing exit reaches the closer as the holder's result.
     """
     opened: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     release = anyio.Event()

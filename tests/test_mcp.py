@@ -914,48 +914,51 @@ class TestMCPToolsetIntegration:
         toolset = MCPToolset(FastMCP('server'))
         connected_after: list[bool] = []
 
-        async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
-            workers = self._Worker(tg), self._Worker(tg)
-            # The run that opened the session ends first each time, and the workers take turns opening it.
-            for first, second in (workers, workers[::-1], workers):
-                await first.make(toolset.__aenter__)
-                await second.make(toolset.__aenter__)
-                await first.make(lambda: self._leave(toolset))
-                assert toolset.client.is_connected()
-                await second.make(lambda: self._leave(toolset))
-                connected_after.append(toolset.client.is_connected())
-            for worker in workers:
-                worker.stop()
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
+                workers = self._Worker(tg), self._Worker(tg)
+                # The run that opened the session ends first each time, and the workers take turns opening it.
+                for first, second in (workers, workers[::-1], workers):
+                    await first.make(toolset.__aenter__)
+                    await second.make(toolset.__aenter__)
+                    await first.make(lambda: self._leave(toolset))
+                    assert toolset.client.is_connected()
+                    await second.make(lambda: self._leave(toolset))
+                    connected_after.append(toolset.client.is_connected())
+                for worker in workers:
+                    worker.stop()
         assert connected_after == [False, False, False]
 
     async def test_session_leaves_a_client_open_for_its_other_users(self):
         client = Client(FastMCP('server'))
         toolset = MCPToolset(client)
-        async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
-            workers = self._Worker(tg), self._Worker(tg)
-            async with client:
-                for first, second in (workers, workers[::-1]):
-                    await first.make(toolset.__aenter__)
-                    await second.make(toolset.__aenter__)
-                    await first.make(lambda: self._leave(toolset))
-                    await second.make(lambda: self._leave(toolset))
-                    assert await client.list_tools() == []
-            assert not client.is_connected()
-            for worker in workers:
-                worker.stop()
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
+                workers = self._Worker(tg), self._Worker(tg)
+                async with client:
+                    for first, second in (workers, workers[::-1]):
+                        await first.make(toolset.__aenter__)
+                        await second.make(toolset.__aenter__)
+                        await first.make(lambda: self._leave(toolset))
+                        await second.make(lambda: self._leave(toolset))
+                        assert await client.list_tools() == []
+                assert not client.is_connected()
+                for worker in workers:
+                    worker.stop()
 
     @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 only counts entries')
     async def test_exit_keeps_a_session_opened_after_the_client_was_closed(self):
         client = Client(FastMCP('server'))
-        async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
-            other = self._Worker(tg)
-            async with MCPToolset(client):
-                await client.close()
-                await other.make(client.__aenter__)
-            assert client.is_connected()
-            await other.make(lambda: client.__aexit__(None, None, None))  # pyright: ignore[reportUnknownMemberType]
-            assert not client.is_connected()
-            other.stop()
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT), asyncio.TaskGroup() as tg:
+                other = self._Worker(tg)
+                async with MCPToolset(client):
+                    await client.close()
+                    await other.make(client.__aenter__)
+                assert client.is_connected()
+                await other.make(lambda: client.__aexit__(None, None, None))  # pyright: ignore[reportUnknownMemberType]
+                assert not client.is_connected()
+                other.stop()
 
     async def test_entry_cancelled_at_any_point_leaves_no_task_behind(self):
         async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
@@ -968,6 +971,8 @@ class TestMCPToolsetIntegration:
                         await asyncio.sleep(0)
                     if entry.done():
                         await self._leave(toolset)
+                        assert not toolset.is_running
+                        assert not toolset.client.is_connected()
                         break
                     entry.cancel()
                     with pytest.raises(asyncio.CancelledError):
@@ -1032,6 +1037,36 @@ class TestMCPToolsetIntegration:
                 task.cancel()
             first_loop.run_until_complete(asyncio.sleep(0))
             first_loop.close()
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 exits the client in the closing task')
+    async def test_close_cancelled_while_holder_exits_still_closes_the_session(self):
+        shutting_down = asyncio.Event()
+        finish_shutdown = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            shutting_down.set()
+            await finish_shutdown.wait()
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await toolset.__aenter__()
+                closer = asyncio.create_task(self._leave(toolset))
+                await shutting_down.wait()
+                holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
+                assert len(holders) == 1
+                closer.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await closer
+                assert not holders[0].done()
+                finish_shutdown.set()
+                await asyncio.wait((holders[0],))
+                assert not holders[0].cancelled()
+                assert holders[0].result() is None
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
 
     @pytest.mark.parametrize(
         'cancel',
