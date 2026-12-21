@@ -48,6 +48,7 @@ from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_queue import PromptInbox, QueuedPrompt, is_plain_followup
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_live_prompt import editor
+from tests.pax.test_tasks import task
 
 
 def _shell(
@@ -2201,3 +2202,128 @@ async def test_detaching_the_editor_drops_its_queued_turn_escape_guard(tmp_path:
         second.bind(None)
     await first.close('eof')
     await second.close('eof')
+
+
+async def test_cleanup_after_the_run_still_shows_interrupting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """While the cancelled turn saves its popped prompt after the run, the rule, status and a repeat Esc say it stops."""
+    first_streaming = anyio.Event()
+    hook_waiting = anyio.Event()
+    hook_release = anyio.Event()
+    saving = anyio.Event()
+    release_save = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        first_streaming.set()
+        await anyio.sleep_forever()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=120),
+        settings=Settings(model=None, permissions='full'),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(
+            PluginSettings(
+                id='turn-hook',
+                factory=f'{__name__}:{_TurnHookPlugin.__name__}',
+                settings={'action': 'pause', 'target': 'slow-save'},
+            ),
+        ),
+        project=ProjectSettings(),
+        headless=False,
+    )
+    await shell.loader.load_all()
+    assert shell.session.conversations is not None
+    original_save = shell.session.conversations.save
+    hold_save = False
+
+    async def slow_save(**kwargs: object) -> ConversationSummary:
+        if hold_save:
+            saving.set()
+            await release_save.wait()
+        return await original_save(**kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(shell.session.conversations, 'save', slow_save)
+    _TURN_HOOK_PAUSE.append((hook_waiting, hook_release))
+    try:
+        async with _bound_editor(shell) as live:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(shell.loop)
+                _queue(live, 'start')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await first_streaming.wait()
+                _queue(live, 'slow-save')
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await hook_waiting.wait()
+                hold_save = True
+                assert shell.interrupts.cancel(exit_on_repeat=False)
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await saving.wait()
+                assert shell.interrupts.interrupting
+                assert shell.status.activity == 'interrupting: saving turn'
+                assert any('Interrupting' in Text.from_ansi(row).plain for row in live.frame())
+                # The first press is the queued turn's grace warning; the next reaches the stopping turn.
+                live.feed('escape')
+                live.feed('escape')
+                assert live.notice == 'Still interrupting (saving turn)...'
+                release_save.set()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while shell.interrupts.interrupting:  # pragma: lax no cover
+                        await anyio.lowlevel.checkpoint()
+                assert shell.status.activity == 'ready'
+                await _turn_settled(shell)
+                live.submit(EOFError())
+    finally:
+        _TURN_HOOK_PAUSE.clear()
+    await shell.close('eof')
+
+
+async def test_stopping_foreground_tasks_shows_their_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """While an interrupted turn waits on a foreground task's cancellation, the status and a repeat Esc name the stage.
+
+    Not a VCR test: a local `FunctionModel` turn, with the task record and its slow cancel set up in place.
+    """
+    streaming = anyio.Event()
+    stopping = anyio.Event()
+    release = anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'first '
+        streaming.set()
+        await anyio.sleep_forever()
+
+    shell = _shell(Agent(FunctionModel(stream_function=stream)), tmp_path, StringIO())
+
+    async def slow_cancel(task_id: str, *, user: bool = True) -> None:
+        stopping.set()
+        await release.wait()
+
+    monkeypatch.setattr(shell.tasks.owner, 'cancel', slow_cancel)
+    async with _bound_editor(shell) as live:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(shell.loop)
+            _queue(live, 'start')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await streaming.wait()
+            child = task(task_id='c' * 32, conversation_id=shell.session.summary.id)
+            child.outcome = 'cancelled'
+            shell.tasks.owner.records[child.id] = child
+            live.feed('escape')
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await stopping.wait()
+            try:
+                assert shell.status.activity == 'interrupting: stopping tasks'
+                live.feed('escape')
+                assert live.notice == 'Still interrupting (stopping tasks)...'
+            finally:
+                release.set()  # The cancel is shielded: a failed check must still let it end.
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                while shell.interrupts.interrupting:  # pragma: lax no cover
+                    await anyio.lowlevel.checkpoint()
+            await _turn_settled(shell)
+            live.submit(EOFError())
+    await shell.close('eof')
