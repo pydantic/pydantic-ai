@@ -219,7 +219,8 @@ class BedrockModelProfile(ModelProfile, total=False):
     bedrock_send_back_thinking_parts: bool
     """Default: `False`."""
     bedrock_supports_prompt_caching: bool
-    """Default: `False`."""
+    """Whether the model accepts message-turn `cachePoint`s and `CachePoint` markers, and by default instruction
+    cache points too (see `bedrock_supports_instruction_caching`). Default: `False`."""
     bedrock_supports_tool_caching: bool
     """Default: `False`."""
     bedrock_supports_instruction_caching: bool

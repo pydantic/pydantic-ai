@@ -28,8 +28,8 @@ What it does depends on how the provider caches:
 | Without `Caching()` | Providers | With `Caching()` |
 |---|---|---|
 | Nothing is cached | Anthropic (including on Bedrock, Vertex AI and Microsoft Foundry), Bedrock's Claude and Nova models, OpenRouter's Anthropic models | Tool definitions, instructions and the conversation are cached |
-| Nothing is cached | Amazon Bedrock Ergo models | Instructions only are cached |
 | Cached implicitly | OpenAI GPT-5.6 and later, Gemini 2.5 and later on OpenRouter | Explicit breakpoints are added on top, such as one after the instructions so separate conversations share them |
+| Cached implicitly | Amazon Bedrock Ergo models | An explicit breakpoint is added after the instructions |
 | Cached implicitly | OpenAI models before GPT-5.6, Gemini, DeepSeek, xAI | No effect |
 
 To confirm that requests read from the cache, see [Monitoring cache efficiency](#monitoring-cache-efficiency).
