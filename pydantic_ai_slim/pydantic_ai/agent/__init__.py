@@ -5873,6 +5873,14 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 if self.graph_deps.cancellation.timed_out:
                     raise self._run_cancelled('The agent run timed out.', timed_out=True) from exc
                 raise self._run_cancelled('The agent run was cancelled.') from exc
+            if self.graph_deps.cancellation.cancel_requested:
+                try:
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                except asyncio.CancelledError as external_exc:
+                    self._run_cancelled('The agent run was cancelled by an external asyncio cancellation.')._attach_to(  # pyright: ignore[reportPrivateUsage]
+                        external_exc
+                    )
+                    raise
             # An external cancellation must keep propagating as `CancelledError`, but the run
             # state rides along on the exception instance for `RunCancelled.from_cancellation()`.
             # Nested runs attach to the same propagating exception; the outermost run attaches

@@ -1766,6 +1766,88 @@ async def test_first_party_cancel_inside_asyncio_timeout_leaves_scope_intact():
     assert _task_cancelling(task) == baseline
 
 
+async def test_anyio_fail_after_expiring_after_first_party_cancel_raises_timeout():
+    agent = Agent(TestModel())
+    outer_scope: list[anyio.CancelScope] = []
+
+    @agent.tool
+    async def cancelling_tool(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(READINESS_WAIT_TIMEOUT)
+        finally:
+            with anyio.CancelScope(shield=True):
+                outer_scope[0].deadline = asyncio.get_running_loop().time()
+                await asyncio.sleep(0)
+        return 'never reached'  # pragma: no cover
+
+    task = asyncio.current_task()
+    assert task is not None
+    baseline = _task_cancelling(task)
+
+    with pytest.raises(TimeoutError):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT) as scope:
+            outer_scope.append(scope)
+            await agent.run('go')
+
+    assert _task_cancelling(task) == baseline
+
+
+async def test_anyio_move_on_after_expiring_after_first_party_cancel_continues():
+    agent = Agent(TestModel())
+    outer_scope: list[anyio.CancelScope] = []
+
+    @agent.tool
+    async def cancelling_tool(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(READINESS_WAIT_TIMEOUT)
+        finally:
+            with anyio.CancelScope(shield=True):
+                outer_scope[0].deadline = asyncio.get_running_loop().time()
+                await asyncio.sleep(0)
+        return 'never reached'  # pragma: no cover
+
+    task = asyncio.current_task()
+    assert task is not None
+    baseline = _task_cancelling(task)
+
+    with anyio.move_on_after(READINESS_WAIT_TIMEOUT) as scope:
+        outer_scope.append(scope)
+        await agent.run('go')
+
+    assert scope.cancelled_caught
+    assert _task_cancelling(task) == baseline
+
+
+async def test_asyncio_timeout_expiring_after_first_party_cancel_raises_timeout_with_state():
+    agent = Agent(TestModel())
+    timeout_scope: list[asyncio.Timeout] = []
+
+    @agent.tool
+    async def cancelling_tool(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(READINESS_WAIT_TIMEOUT)
+        finally:
+            with anyio.CancelScope(shield=True):
+                timeout_scope[0].reschedule(asyncio.get_running_loop().time())
+                await asyncio.sleep(0)
+        return 'never reached'  # pragma: no cover
+
+    task = asyncio.current_task()
+    assert task is not None
+    baseline = _task_cancelling(task)
+
+    with pytest.raises(TimeoutError) as exc_info:
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT) as scope:
+            timeout_scope.append(scope)
+            await agent.run('go')
+
+    assert RunCancelled.from_cancellation(exc_info.value) is not None
+    assert _task_cancelling(task) == baseline
+
+
 async def test_first_party_cancel_inside_task_group_is_application_error():
     """Inside a `TaskGroup`, a first-party cancellation surfaces as an ordinary application error
     (`RunCancelled` inside the group's `ExceptionGroup`), not as a cleanly-cancelled child.
