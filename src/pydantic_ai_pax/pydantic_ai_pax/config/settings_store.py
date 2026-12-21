@@ -26,6 +26,7 @@ from pydantic_ai_pax.models.profiles import (
     connection_candidates,
     is_pooled,
     parse_model,
+    same_account,
 )
 
 # Re-exported: plugins imported them from here before `paths` existed.
@@ -392,7 +393,7 @@ class SettingsStore:
                 f'Cannot duplicate {source!r} as {name!r}: duplicating cannot copy or create a pooled '
                 '(@*) model. Nothing was changed.'
             )
-        if name.partition(':')[0] != source.partition(':')[0]:
+        if not same_account(source, name):
             raise ValueError(
                 f'Cannot duplicate {source!r} as {name!r}: a copy keeps the source provider and account '
                 f'({source.partition(":")[0]!r}); add another provider or account by hand. Nothing was changed.'

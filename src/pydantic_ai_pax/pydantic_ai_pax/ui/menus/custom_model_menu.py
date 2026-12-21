@@ -9,7 +9,12 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config.model_references import DISPLAY_NAME
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.ui.menus.accounts_menu import choose_model_account
-from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, new_model_id_problem, provider_problem
+from pydantic_ai_pax.ui.menus.model_identity import (
+    display_label_problem,
+    model_id_syntax_problem,
+    new_model_id_problem,
+    provider_problem,
+)
 
 
 async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, provider: str | None = None) -> str | None:
@@ -68,7 +73,7 @@ async def _ask_identity(context: CommandContext, dialogs: Dialogs, provider: str
             f'The exact ID sent to {provider}, without its provider prefix. '
             f'It does not have to appear in the catalog.{note}'
         ),
-        check=problem,
+        check=lambda text: model_id_syntax_problem(f'{provider}:{text}'),
     )
     if not model_id:
         return None

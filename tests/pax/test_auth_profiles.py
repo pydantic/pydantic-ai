@@ -50,6 +50,7 @@ from pydantic_ai_pax.models.profiles import (
     is_pooled,
     parse_model,
     provider_of,
+    same_account,
     with_profile,
 )
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -89,6 +90,27 @@ def test_model_names_split_into_provider_profile_and_name() -> None:
     assert base_model('test') == 'test'
     assert with_profile('claude-code:opus', 'work') == 'claude-code@work:opus'
     assert with_profile('claude-code:opus', None) == 'claude-code:opus'
+
+
+@pytest.mark.parametrize(
+    ('left', 'right', 'expected'),
+    [
+        ('openai:a', 'openai:b', True),
+        ('openai@work:a', 'openai@work:b', True),
+        ('openai@default:a', 'openai@default:b', True),
+        ('openai', 'openai-chat', False),
+        ('openai', 'openai:x', False),
+        ('gateway/openai', 'openai', False),
+        ('gateway/openai:a', 'openai:b', False),
+        ('openai:', 'openai@default:', False),
+        ('openai@work', 'openai@home', False),
+        ('openai@work:a', 'openai@home:b', False),
+        ('openai@Invalid:a', 'openai@Invalid:b', True),
+        ('openai@Invalid:a', 'openai:b', False),
+    ],
+)
+def test_same_account_matches_the_written_prefix_compare(left: str, right: str, expected: bool) -> None:
+    assert same_account(left, right) is expected
 
 
 @pytest.mark.parametrize('model', ['openai@:gpt-5', 'openai@Work:gpt-5', 'openai@a.b:gpt-5', 'openai@-x:gpt-5'])

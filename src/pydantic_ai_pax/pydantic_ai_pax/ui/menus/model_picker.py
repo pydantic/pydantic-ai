@@ -14,7 +14,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config.model_references import MODEL_PREFERENCES, request_overrides
 from pydantic_ai_pax.models.chains import chain_name
-from pydantic_ai_pax.models.profiles import is_pooled
+from pydantic_ai_pax.models.profiles import is_pooled, same_account
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.ui.control_hints import fit_hints
@@ -407,7 +407,8 @@ async def _duplicate_model(context: CommandContext, request: DuplicateModel, run
             return (
                 f'Cannot duplicate {request.name!r} as {text!r}: duplicating cannot copy or create a pooled (@*) model.'
             )
-        if text.partition(':')[0] != (prefix := request.name.partition(':')[0]):
+        if not same_account(request.name, text):
+            prefix = request.name.partition(':')[0]
             return (
                 f"A copy keeps the source provider and account, so name it with the '{prefix}:' prefix. "
                 'To use another provider or account, add the model by hand.'

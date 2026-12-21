@@ -40,13 +40,11 @@ def provider_problem(provider: str) -> str | None:
     return 'Use /model chains to create a fallback chain.' if ref.provider == PREFIX else None
 
 
-def new_model_id_problem(
-    store: SettingsStore,
-    model_id: str,
-    *,
-    validate: Callable[[str], object] = lambda model: None,
-) -> str | None:
-    """Validate a full provider model ID for a new saved model: custom-create and duplicate share this."""
+def model_id_syntax_problem(model_id: str) -> str | None:
+    """The syntactic checks on a new model ID, without touching the store or provider packages.
+
+    Safe to run anywhere, including the web dialogs' answer path on the server's event loop.
+    """
     try:
         ref = parse_model(model_id)
     except ValueError as exc:
@@ -57,6 +55,18 @@ def new_model_id_problem(
         return 'Enter the full provider model ID, such as openai:my-deployment.'
     if not bare_identity(model_id):
         return 'Enter the provider model ID without spaces or control characters.'
+    return None
+
+
+def new_model_id_problem(
+    store: SettingsStore,
+    model_id: str,
+    *,
+    validate: Callable[[str], object] = lambda model: None,
+) -> str | None:
+    """Validate a full provider model ID for a new saved model: custom-create and duplicate share this."""
+    if problem := model_id_syntax_problem(model_id):
+        return problem
     if store.name_taken(model_id):
         return f'{model_id!r} already has a saved entry or settings. Edit it with /model settings.'
     try:

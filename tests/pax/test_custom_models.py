@@ -203,6 +203,17 @@ async def test_custom_model_wizard_checks_the_account_name_off_the_event_loop(
     assert qualified and loop_thread not in qualified
 
 
+async def test_custom_model_wizard_refuses_a_taken_plain_name_with_the_saved_message(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:taken', settings={'max_tokens': 5})
+    dialogs = ScriptedDialogs([Type(text='taken')])
+    with pytest.raises(ValueError, match=r"'openai:taken' already has a saved entry or settings\. Edit it with"):
+        await create_custom_model(context, dialogs, provider='openai')
+    assert not dialogs.unused
+    assert context.store.model_settings('openai:taken') == {'max_tokens': 5}
+    assert 'openai:free' not in context.store.models()
+
+
 @pytest.mark.parametrize('label', ['', '  '])
 async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path, label: str) -> None:
     context, _ = make_context(tmp_path)

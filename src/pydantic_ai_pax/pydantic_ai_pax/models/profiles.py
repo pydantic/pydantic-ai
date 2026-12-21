@@ -105,6 +105,18 @@ def is_pooled(model: str) -> bool:
         return False
 
 
+def same_account(left: str, right: str) -> bool:
+    """Whether two model names name the same provider account, as written.
+
+    A malformed profile falls back to the written prefix; a name without a provider never matches.
+    """
+    try:
+        left_ref, right_ref = parse_model(left), parse_model(right)
+    except ValueError:
+        return left.partition(':')[0] == right.partition(':')[0]
+    return bool(left_ref.provider and right_ref.provider) and left_ref.account == right_ref.account
+
+
 def has_profile(model: str) -> bool:
     """Whether `model` carries a profile part; a malformed profile counts as carrying one."""
     try:

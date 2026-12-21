@@ -53,13 +53,12 @@ from pydantic_ai_pax.ui.menus.model_picker import (
     EditDisplayLabel,
     EditModelSettings,
     ModelPickerAction,
-    _picker_details,  # pyright: ignore[reportPrivateUsage]
     build_model_picker,
     model_command,
     model_completions,
 )
 from pydantic_ai_pax.ui.menus.set_menu import SettingsSource
-from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
+from tests.pax.menu_script import QUIET, Script, make_context, pick, preview, typed
 
 CLOSE = MenuResult(cancelled=True)
 
@@ -840,11 +839,14 @@ async def test_duplicate_model_prompt_refuses_another_provider_prefix(tmp_path: 
     assert context.store.model_settings('anthropic:copy') == {}
 
 
-def test_picker_preview_does_not_advertise_duplicate_on_a_pooled_row() -> None:
-    pooled = _picker_details(MenuItem('openai@*:deployment', value='openai@*:deployment'), chains={}, protected={})
-    assert 'Ctrl+Y' not in pooled
-    ordinary = _picker_details(MenuItem('openai:deployment', value='openai:deployment'), chains={}, protected={})
-    assert 'Ctrl+Y' in ordinary
+def test_picker_preview_does_not_advertise_duplicate_on_a_pooled_row(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:deployment')
+    context.store.add_model(name='openai@*:deployment')
+    menu = build_model_picker(context)
+    items = {item.value: item for item in menu._items}  # pyright: ignore[reportPrivateUsage]
+    assert 'Ctrl+Y' not in preview(menu, items['openai@*:deployment'])
+    assert 'Ctrl+Y' in preview(menu, items['openai:deployment'])
 
 
 async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_path: Path) -> None:
