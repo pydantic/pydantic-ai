@@ -2214,6 +2214,11 @@ def test_secret_bytes_mode_follows_how_pydantic_core_reads_a_position(
     assert _secret_bytes_mode(schema) == mode
 
 
+def test_secret_bytes_mode_is_none_for_a_definition_ref_without_its_definition():
+    """A definition reference whose definition is missing decides no mode. Not a VCR test: no request is made."""
+    assert _secret_bytes_mode({'type': 'definition-ref', 'schema_ref': 'missing'}) is None
+
+
 @with_config(ConfigDict(val_json_bytes='base64'))
 class Upload(TypedDict):
     kind: Literal['upload']

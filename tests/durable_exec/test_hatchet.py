@@ -1490,32 +1490,25 @@ async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkey
     ]
 
 
-async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dump(
-    app: App, monkeypatch: pytest.MonkeyPatch
-):
+async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dump(app: App):
     """A run recorded with the mask replays on code that dumps the value, and a fresh run sends the value.
 
-    The recorded run's tool was built with the pre-fix schema search, so its call carried the mask, and its code
-    took every patch without recording a marker. The upgrade swaps in the serializers the fixed search builds;
-    the gated dump then stays off on replay (no marker was recorded) and is on for a fresh run. Not a VCR test:
-    the model is a `FunctionModel`.
+    The recorded run's tool was built with tuples not descended, so its call carried the mask and its schema
+    never asks for the patch. The upgrade swaps in the schema the fixed search builds; the gated dump then
+    stays off on replay (no marker was recorded) and is on for a fresh run. Not a VCR test: the model is a
+    `FunctionModel`.
     """
     from pydantic_ai._function_schema import function_schema
     from pydantic_ai.tools import GenerateToolJsonSchema
-
-    async def take_every_patch(self: HatchetDurability[None], patch_id: str) -> bool:
-        return True
 
     scenario = app.labelled_secret_replay
     assert scenario.agent is not None and scenario.tool_fn is not None
     tool = scenario.agent._function_toolset.tools['store_labelled_secret']  # pyright: ignore[reportPrivateUsage]
     schema = tool.function_schema
-    with monkeypatch.context() as old_code:
-        old_code.setattr(HatchetDurability, '_patched', take_every_patch)
-        ref = await start(scenario.run, 'labelled secret replay')
-        await finished_in_olap(app.hatchet, ref.workflow_run_id)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            first = await ref.aio_result()
+    ref = await start(scenario.run, 'labelled secret replay')
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
     assert first == {'output': 'done'}
     assert scenario.calls == ['tool:**********']
 
@@ -2635,27 +2628,12 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> Scenario:
     tool call carries the mask, as a run recorded before the fix did.
     """
     import pydantic_ai._function_schema as fs
-    from pydantic_ai._utils import is_list, is_str_dict
 
     calls: list[str] = []
 
-    def main_contains_schema(
-        schema: Any, matches: Callable[[dict[str, Any]], bool], definitions: dict[str, Any], seen: set[str]
-    ) -> bool:
-        if is_list(schema):
-            return any(main_contains_schema(item, matches, definitions, seen) for item in schema)
-        if not is_str_dict(schema):
-            return False
-        if matches(schema):
-            return True
-        if schema.get('type') == 'definition-ref' and (ref := schema['schema_ref']) not in seen:
-            seen.add(ref)
-            return main_contains_schema(definitions.get(ref), matches, definitions, seen)
-        return any(
-            main_contains_schema(value, matches, definitions, seen)
-            for key, value in schema.items()
-            if key not in fs._NON_SCHEMA_KEYS  # pyright: ignore[reportPrivateUsage]
-        )
+    def never_tuple(obj: object) -> bool:
+        # The pre-fix search descended lists and dicts only, never a labelled union's `(schema, label)` tuples.
+        return False
 
     async def store_labelled_secret(
         choice: Annotated[LabelledSecretA, Tag('a')] | Annotated[LabelledSecretB, Tag('b')],
@@ -2676,7 +2654,7 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> Scenario:
             ]
         )
 
-    patched_contains, fs._contains_schema = fs._contains_schema, main_contains_schema  # pyright: ignore[reportPrivateUsage]
+    patched_is_tuple, fs.is_tuple = fs.is_tuple, never_tuple
     try:
         durability = HatchetDurability[None](hatchet)
         agent = Agent(
@@ -2684,7 +2662,7 @@ def _build_labelled_secret_replay(hatchet: Hatchet) -> Scenario:
         )
         agent.tool_plain(store_labelled_secret)
     finally:
-        fs._contains_schema = patched_contains  # pyright: ignore[reportPrivateUsage]
+        fs.is_tuple = patched_is_tuple
 
     @hatchet.durable_task(
         name='pydantic_ai_test_labelled_secret_replay', input_validator=Prompt, idempotency=one_run_per_prompt()
