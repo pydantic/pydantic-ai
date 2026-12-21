@@ -649,8 +649,10 @@ The judge sees the current task (the first and latest user prompts, plus the com
 [`focus`](#compacting-outside-a-run-compact_now), if any), the recent conversation, and the step with its tool results. A step longer than
 `judge_step_tokens` (default 2,000) has each tool result cut, after escaping, to the length at which
 it fits; the task and recent conversation are each clamped to `judge_context_tokens` (default 500),
-the conversation by leaving out its oldest elements (and cutting the newest one from its start if it
-alone doesn't fit); a step that still doesn't fit with its tool results cut loses elements from its
+the conversation by keeping its newest elements that fit whole and leaving out the older ones. What
+is left of the budget goes to the next older element, cut from its start, when it has room for at
+least 100 characters of its text. If even the newest element doesn't fit, it alone is kept, cut from
+its start. A step that still doesn't fit with its tool results cut loses elements from its
 middle. These defaults fit the 8,192-token input
 of small local decision models, since code and JSON take about twice the tokens the
 ~4-characters-per-token estimate suggests. The step and the conversation are rendered by
