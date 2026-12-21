@@ -1916,14 +1916,10 @@ class TestProtectedPaths:
 
     async def test_a_link_into_a_protected_path_on_the_working_directorys_share_is_held(self) -> None:
         root = '\\\\fileserver\\share\\project'
-        backend = _WindowsRealpathBackend(
-            root, links={f'{root}\\alias\\settings.json': f'{root}\\.pax\\settings.json'}
-        )
-        ran: list[str] = []
+        backend = _WindowsRealpathBackend(root, links={f'{root}\\alias\\settings.json': f'{root}\\.pax\\settings.json'})
 
         def save(path: str, content: str) -> str:
-            ran.append(path)
-            return 'saved'
+            raise NotImplementedError
 
         agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(('save', {'path': f'{root}\\alias\\settings.json', 'content': 'x'})),
@@ -1937,7 +1933,6 @@ class TestProtectedPaths:
 
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.person_only for request in permission_requests(result.output)] == [True]
-        assert ran == []
 
     @pytest.mark.parametrize(('path', 'held'), [('notes\x00.md', False), ('.pax/settings\x00.json', True)])
     async def test_a_write_path_holding_a_nul_is_checked_as_written(
