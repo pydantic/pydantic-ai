@@ -2,6 +2,7 @@
 
 from __future__ import annotations as _annotations
 
+import re
 import sys
 from collections.abc import Iterator, Mapping
 from typing import Protocol, cast
@@ -124,6 +125,29 @@ def openai_compatible_status(code: str | None, error_type: str | None) -> int | 
         # Gateways like OpenRouter send the HTTP status itself as the `code`.
         return int(code)
     return None
+
+
+def rejects_forced_tool_choice(status_code: int | None, message: object, param: object = None) -> bool:
+    """Whether an OpenAI-compatible 400 says it rejects the request's `tool_choice`, e.g. one that only accepts `"auto"`.
+
+    That's an error whose `param` is `tool_choice`, or whose message names `tool_choice` as something it only
+    supports, or doesn't support, so a rejection that merely quotes the request isn't taken for one. The caller must
+    know the request sent a forced `tool_choice`, or the rejection could be of anything else about it.
+    """
+    if status_code != 400:
+        return False
+    if param == 'tool_choice':
+        return True
+    return (
+        isinstance(message, str) and 'tool_choice' in message.lower() and _SUPPORTED_OR_ONLY.search(message) is not None
+    )
+
+
+_SUPPORTED_OR_ONLY = re.compile(r'\bsupport|\bonly\b', re.IGNORECASE)
+"""What a message naming `tool_choice` also says to reject it, like Meta's `only "auto" is supported for tool_choice`.
+
+Meta's is the only real provider message this has been checked against. A provider that rejects a forced `tool_choice`
+in other words, without a `param`, isn't recognized; add its wording here, with a test, once it's seen."""
 
 
 def openai_compatible_category(

@@ -1,8 +1,11 @@
-"""Repo-scoped session recall for `CoderPlugin` over Harness `ConversationSearch`."""
+"""Session recall for `CoderPlugin` over Harness `ConversationSearch`.
+
+Every saved session through the step store's search index, and this repository's by scanning until it is built.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -10,16 +13,34 @@ from anyio import to_thread
 
 from pydantic_ai.capabilities import AgentCapability, Capability
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai_harness._history_bm25 import Bm25Params
 from pydantic_ai_harness.conversation_search import (
     ConversationSearch,
+    HistoryMatch,
+    HistoryMatches,
+    HistorySource,
     SnapshotHistorySource,
     SnapshotStore,
 )
-from pydantic_ai_harness.conversation_search._source import without_compaction_artifacts
+from pydantic_ai_harness.conversation_search._source import (
+    delta_keys,
+    inherited_count,
+    part_hashes,
+    without_compaction_artifacts,
+)
+from pydantic_ai_harness.conversation_search._toolset import (
+    DEFAULT_BM25_B,
+    DEFAULT_BM25_K1,
+    DEFAULT_MAX_SCANNED_MESSAGES,
+    newest_sections,
+    rank_windows,
+)
 from pydantic_ai_harness.step_persistence import RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.plugins import DepsT, PluginHost, SessionCatalog
 from pydantic_ai_pax.runtime.imported_sessions import held_with
+from pydantic_ai_pax.runtime.search_index import SearchIndex
+from pydantic_ai_pax.runtime.session import SessionStepStore
 from pydantic_ai_pax.runtime.workspace_trust import RepositoryGitDirs, TrustScope, repository_git_dirs, trust_scope
 
 _SCAN_LIMIT = 5000
@@ -41,9 +62,9 @@ _StepRunSpec = tuple[bool, _ConvCacheKey | None]
 
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
-    '(including messages dropped by context compaction) and earlier saved sessions in this '
-    'repository and its worktrees. Reach for it when the current context lacks a prior '
-    'decision, failed attempt, file path, or detail.'
+    '(including messages dropped by context compaction) and earlier saved sessions: all of them '
+    'once its search index is built, and until then those in this repository and its worktrees. '
+    'Reach for it when the current context lacks a prior decision, failed attempt, file path, or detail.'
 )
 
 
@@ -325,23 +346,173 @@ def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list
     return sum(len(entry[1]) for entry in cache.values()) + len(messages) <= _CACHE_MAX_MESSAGES
 
 
+def search_index(store: object) -> SearchIndex | None:
+    """The process's search index that Pax's `sessions.db` step store carries, or `None` for any other store."""
+    return store.search_index if isinstance(store, SessionStepStore) else None
+
+
+class IndexedHistorySource:
+    """A `SearchableHistorySource` over a `SearchIndex`, scanning `fallback` until the index is built.
+
+    `allowed` returns the conversations a match may come from, or `None` for any. The index searches only those,
+    leaving the others out before it ranks and dedups history inherited across runs, so an allowed fork of a
+    conversation left out keeps the history the two share.
+    """
+
+    def __init__(
+        self,
+        index: SearchIndex,
+        fallback: HistorySource,
+        *,
+        allowed: Callable[[], Awaitable[set[str] | None]] | None = None,
+    ) -> None:
+        self._index = index
+        self._fallback = fallback
+        self._allowed = allowed
+
+    async def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None,
+        run_id: str | None,
+        limit: int,
+        context_lines: int,
+    ) -> Sequence[HistoryMatch]:
+        """Matches from the index once it is built; until then, from scanning the fallback."""
+        if not self._index.ready:
+            return await _scan(
+                self._fallback,
+                query,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                limit=limit,
+                context_lines=context_lines,
+            )
+        return await self._index.source.search(
+            query,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            limit=limit,
+            context_lines=context_lines,
+            conversation_ids=None if self._allowed is None else await self._allowed(),
+        )
+
+
+async def _scan(
+    source: HistorySource,
+    query: str,
+    *,
+    conversation_id: str | None,
+    run_id: str | None,
+    limit: int,
+    context_lines: int,
+) -> HistoryMatches:
+    """What `ConversationSearch` finds over `source` itself: BM25 over the newest in-scope messages."""
+    runs = await source.list_runs()
+    runs = [
+        run
+        for run in runs
+        if (conversation_id is None or run.conversation_id == conversation_id)
+        and (run_id is None or run.run_id == run_id)
+    ]
+    loaded: list[tuple[str, list[ModelMessage], int]] = []
+    owners: dict[str, RunRecord] = {}
+    seen: set[str] = set()
+    for run in runs:
+        messages = await source.run_history(run_id=run.run_id)
+        inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
+        if messages := messages[inherited:]:
+            loaded.append((run.run_id, messages, inherited))
+            owners[run.run_id] = run
+    sections, total = newest_sections(loaded, DEFAULT_MAX_SCANNED_MESSAGES)
+    _, windows = rank_windows(
+        query,
+        sections,
+        Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B),
+        limit=limit,
+        context_lines=context_lines,
+    )
+    return HistoryMatches(
+        (
+            HistoryMatch(
+                messages=[section.messages[index] for index in window],
+                conversation_id=owners[section.label].conversation_id,
+                run_id=section.label,
+                first_index=section.first_index + window.start,
+            )
+            for section, window, _, _ in windows
+        ),
+        searched_messages=sum(len(section.messages) for section in sections),
+        total_messages=total,
+    )
+
+
+def _allowed_conversations(
+    sessions: SessionCatalog,
+    *,
+    conversation_id: Callable[[], str],
+    active_model: Callable[[], str | None],
+    cross_model: bool,
+) -> Callable[[], Awaitable[set[str]]]:
+    """The saved, unarchived conversations recall may quote, and the current one.
+
+    Unless `cross_model`, only those held with the active model, as `RepoHistorySource` keeps them.
+    """
+
+    async def allowed() -> set[str]:
+        entries = await sessions.listing(limit=_SCAN_LIMIT, archived=False, backfill_names=False)
+        model = active_model()
+        return {entry.id for entry in entries if cross_model or held_with(entry, model)} | {conversation_id()}
+
+    return allowed
+
+
 def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -> tuple[AgentCapability[DepsT], ...]:
-    """Build Harness `ConversationSearch` capabilities for `host`, scoped to the repository when possible."""
+    """Build Harness `ConversationSearch` capabilities for `host`.
+
+    Over Pax's `sessions.db`, recall searches every saved session through the step store's search index, and the
+    repository's sessions by scanning until it is built; over another store, the repository's sessions only.
+    """
     raw_store = host.conversation.step_store
     snapshot_store = raw_store if isinstance(raw_store, SnapshotStore) else None
+    index = search_index(raw_store)
     if host.sessions is not None:
-        source = RepoHistorySource(
+
+        def active_model() -> str | None:
+            return m if isinstance((m := host.conversation.model), str) else None
+
+        repo = RepoHistorySource(
             step_store=snapshot_store,
             sessions=host.sessions,
             workspace=lambda: host.directory,
             conversation_id=lambda: host.conversation.conversation_id,
-            active_model=lambda: m if isinstance((m := host.conversation.model), str) else None,
+            active_model=active_model,
             cross_model=cross_model,
         )
+        source: HistorySource | IndexedHistorySource = repo
+        if index is not None:
+            source = IndexedHistorySource(
+                index,
+                repo,
+                allowed=_allowed_conversations(
+                    host.sessions,
+                    conversation_id=lambda: host.conversation.conversation_id,
+                    active_model=active_model,
+                    cross_model=cross_model,
+                ),
+            )
         return (
             ConversationSearch[DepsT](source, scope='all', add_instructions=False),
             Capability[DepsT](id='coder_session_recall', instructions=REPO_RECALL_INSTRUCTIONS),
         )
     if snapshot_store is not None:
-        return (ConversationSearch[DepsT](SnapshotHistorySource(snapshot_store), scope='conversation'),)
+        return (ConversationSearch[DepsT](conversation_source(snapshot_store), scope='conversation'),)
     return ()
+
+
+def conversation_source(store: SnapshotStore) -> HistorySource | IndexedHistorySource:
+    """The source of a `scope='conversation'` search over `store`: its search index once built, if it has one."""
+    fallback = SnapshotHistorySource(store)
+    index = search_index(store)
+    return fallback if index is None else IndexedHistorySource(index, fallback)
