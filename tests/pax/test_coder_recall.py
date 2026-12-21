@@ -57,6 +57,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import JsonValue, PluginHost, SessionCatalog, Transcript, collect
 from pydantic_ai_pax.runtime.session import Session, SessionStepStore, step_store
 from pydantic_ai_pax.runtime.sessions import Sessions
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 
@@ -819,7 +820,7 @@ async def test_cancelled_recall_stops_waiting_for_repo_scan(tmp_path: Path, monk
         with scope:
             await source.list_runs()
 
-    with anyio.fail_after(5):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async with anyio.create_task_group() as tg:
             tg.start_soon(list_runs)
             try:
@@ -830,8 +831,7 @@ async def test_cancelled_recall_stops_waiting_for_repo_scan(tmp_path: Path, monk
                 assert not scan_finished.is_set()
             finally:
                 release_scan.set()
-                if scan_started.is_set():
-                    await scan_finished.wait()
+                await scan_finished.wait()
 
 
 def _retained_messages(source: RepoHistorySource) -> int:
