@@ -39,7 +39,7 @@ def _to_sqlite(query: str) -> str:
     query = query.replace(_IDENTITY, 'INTEGER PRIMARY KEY AUTOINCREMENT')
     query = _ANY_ARRAY.sub(r'\1 IN (SELECT value FROM json_each(?\2))', query)
     query = _NOW.sub('pg_now()', _NOW_PLUS.sub(r'pg_now_plus($\1)', query))
-    query = query.replace(' FOR UPDATE SKIP LOCKED', '')
+    query = query.replace(' FOR UPDATE SKIP LOCKED', '').replace(' FOR UPDATE', '')
     query = query.replace('SET TRANSACTION ISOLATION LEVEL READ COMMITTED', 'SELECT 1')
     return _PARAMETER.sub(r'?\1', query)
 
@@ -48,6 +48,9 @@ def _to_sqlite_value(value: object) -> object:
     # The only lists the stores bind are arrays, which `_to_sqlite` reads with `json_each`.
     if isinstance(value, list):
         return json.dumps(value)
+    # Timestamps are bound in the same UTC ISO form `pg_now` returns, which orders like Postgres orders `TIMESTAMPTZ`.
+    if isinstance(value, datetime):
+        return _timestamp(value)
     # The only intervals are added to `now()`, which `pg_now_plus` takes in microseconds.
     if isinstance(value, timedelta):
         return value // timedelta(microseconds=1)
@@ -56,6 +59,15 @@ def _to_sqlite_value(value: object) -> object:
 
 def _timestamp(instant: datetime) -> str:
     return instant.astimezone(UTC).isoformat(timespec='microseconds')
+
+
+class ForeignKeyViolation(sqlite3.IntegrityError):
+    """A foreign key failure, with the SQLSTATE asyncpg's `ForeignKeyViolationError` carries.
+
+    SQLite checks foreign keys only after `PRAGMA foreign_keys = ON`, which a test turns on to see one.
+    """
+
+    sqlstate = '23503'
 
 
 def _hashtext(text: str) -> int:
@@ -75,13 +87,33 @@ class SqliteConnection:
     def __init__(self, db: sqlite3.Connection, statements: list[str]) -> None:
         self._db = db
         self._statements = statements
+        self._depth = 0
+        """How many `transaction()` blocks are open on this connection."""
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncGenerator[object]:
-        self._db.execute('BEGIN')
-        # The connection's context manager commits on success and rolls back on error.
-        with self._db:
-            yield None
+        if self._db.in_transaction and not self._depth:
+            # asyncpg refuses to nest in a transaction a `BEGIN` statement started.
+            raise sqlite3.InterfaceError('cannot use Connection.transaction() in a manually started transaction')
+        self._depth += 1
+        try:
+            if self._db.in_transaction:
+                # Inside a transaction asyncpg opens a savepoint, which an error rolls back to.
+                self._db.execute('SAVEPOINT nested')
+                try:
+                    yield None
+                except BaseException:
+                    self._db.execute('ROLLBACK TO nested')
+                    raise
+                finally:
+                    self._db.execute('RELEASE nested')
+            else:
+                self._db.execute('BEGIN')
+                # The connection's context manager commits on success and rolls back on error.
+                with self._db:
+                    yield None
+        finally:
+            self._depth -= 1
 
     def transaction(self) -> AbstractAsyncContextManager[object]:
         return self._transaction()
@@ -102,7 +134,12 @@ class SqliteConnection:
         # Yield like a network round trip would, so concurrent callers interleave.
         await anyio.lowlevel.checkpoint()
         self._statements.append(query)
-        return self._db.execute(_to_sqlite(query), [_to_sqlite_value(arg) for arg in args]).fetchall()
+        try:
+            return self._db.execute(_to_sqlite(query), [_to_sqlite_value(arg) for arg in args]).fetchall()
+        except sqlite3.IntegrityError as error:
+            if 'FOREIGN KEY' in str(error):
+                raise ForeignKeyViolation(*error.args) from error
+            raise
 
 
 class SqlitePool:

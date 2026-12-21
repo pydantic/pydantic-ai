@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import inspect
+import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -18,6 +20,7 @@ from typing import (
     TypeAlias,
     assert_never,
     cast,
+    get_args,
 )
 
 import anyio
@@ -27,8 +30,16 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
-from pydantic_ai._enqueue import EnqueueGuard
-from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateValues, StateCopies, StateT
+from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
+from pydantic_ai._enqueue import (
+    EnqueueGuard,
+    RecordedSideEffects,
+    UnitSideEffects,
+    recording_unit_side_effects,
+    unit_state_copies,
+)
+from pydantic_ai._run_context import ToolNamePath, guarding_tool_call, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -39,21 +50,32 @@ from pydantic_ai.exceptions import (
     ToolFailed,
     UserError,
 )
-from pydantic_ai.messages import InstructionPart, ToolReturn, ToolReturnContent, _RecordsContentFiles  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.messages import (
+    _USER_CONTENT_TYPES,  # pyright: ignore[reportPrivateUsage]
+    InstructionPart,
+    ToolReturn,
+    ToolReturnContent,
+    UserContent,
+    _RecordsContentFiles,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.tools import (
     AgentDepsT,
     RunContext,
     ToolDefinition,
+    ToolDefinitionKind,
     _without_toolset_sequential_defer_loading,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.toolsets.function import FunctionToolsetTool
+from pydantic_ai.usage import RunUsage
 
+from ._engine_support import revalidate_function_args
 from ._operation import ToolsetCallToolParams
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
+    from pydantic_ai.capabilities.abstract import AbstractCapability
     from pydantic_ai.mcp import MCPToolset
 
     from ._spec import DurabilityEngineSpec
@@ -126,6 +148,24 @@ class DynamicToolInfo:
     max_retries: int
     has_args_validator: bool = False
     """Whether the tool's validator needs its own unit; false decodes older recorded payloads."""
+
+
+@dataclass(kw_only=True)
+class DiscoveredDynamicTool(ToolsetTool[AgentDepsT]):
+    """A dynamic toolset's tool as the run discovered it, carrying a fingerprint of the dynamic toolset's own definition.
+
+    The fingerprint rides on the tool rather than in state the run keeps by name, because the wrappers between the
+    run and the durable toolset (`prepare_tools`, prefixes, combined toolsets) hand it down with `replace()`, which
+    keeps it, while the definition they hand down may be one they changed.
+    """
+
+    discovered_fingerprint: str
+    """The `tool_def_fingerprint` of the discovered definition."""
+
+
+def discovered_fingerprint_of(tool: ToolsetTool[Any]) -> str | None:
+    """The fingerprint of the definition a dynamic toolset returned for `tool` at discovery, if the run kept one."""
+    return tool.discovered_fingerprint if isinstance(tool, DiscoveredDynamicTool) else None
 
 
 @dataclass(kw_only=True)
@@ -292,6 +332,7 @@ async def _dynamic_tool(
     name: str,
     tool_def: ToolDefinition | None,
     ctx: RunContext[AgentDepsT],
+    discovered_fingerprint: str | None,
 ) -> ToolsetTool[AgentDepsT]:
     """The tool to call, rebuilt from the definition the discovery unit recorded when there is one.
 
@@ -308,12 +349,69 @@ async def _dynamic_tool(
             f'Tool {name!r} not found in dynamic toolset {toolset.id!r}. '
             'The dynamic toolset function may have returned a different toolset than expected.'
         ) from e
+    if discovered_fingerprint is not None and tool.tool_def != tool_def:
+        # A toolset that builds the tool from the dispatched definition itself, like `MCPToolset`, rebuilt nothing.
+        _check_rebuilt_tool_def(toolset, tool.tool_def, discovered_fingerprint)
     if tool_def is None:
         return tool
     tool = replace(tool, tool_def=tool_def)
     if isinstance(tool, FunctionToolsetTool):
         tool = replace(tool, timeout=tool_def.timeout)
     return tool
+
+
+def tool_def_fingerprint(tool_def: ToolDefinition) -> str:
+    """A fingerprint of what a run decides a tool call on: whether it needs approval or is deferred, and its arguments.
+
+    `capability_id` is left out on purpose: wrappers outside the dynamic toolset stamp it, so it isn't part of what the
+    factory decides, and the raw definitions compared on both sides don't carry it.
+    """
+    return _fingerprint(tool_def.kind, tool_def.parameters_json_schema)
+
+
+def _fingerprint(kind: ToolDefinitionKind, parameters_json_schema: Mapping[str, Any]) -> str:
+    canonical = json.dumps(
+        to_jsonable_python({'kind': kind, 'parameters_json_schema': parameters_json_schema}),
+        sort_keys=True,
+        separators=(',', ':'),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _check_rebuilt_tool_def(
+    toolset: AbstractToolset[Any], rebuilt: ToolDefinition, discovered_fingerprint: str
+) -> None:
+    """Refuse a tool the unit rebuilt differently from the one the dynamic toolset returned at discovery.
+
+    The factory reruns in the unit with the call's context, so it can return a different same-named tool than it did
+    at discovery: one that needs approval the run never asked for, or that takes other arguments. Both sides are the
+    dynamic toolset's own definitions, before any wrapper outside it (such as a `prepare_tools`) changed the one the
+    run dispatched, so a wrapper's change never refuses a call.
+    """
+    if tool_def_fingerprint(rebuilt) == discovered_fingerprint:
+        return
+    # Only a hash of the discovered definition crosses the boundary, but its `kind` is one of a few values: if one of
+    # them matches with the rebuilt schema, only the `kind` changed.
+    discovered_kind = next(
+        (
+            kind
+            for kind in get_args(ToolDefinitionKind)
+            if _fingerprint(kind, rebuilt.parameters_json_schema) == discovered_fingerprint
+        ),
+        None,
+    )
+    difference = (
+        '`parameters_json_schema` differs'
+        if discovered_kind is None
+        else f'`kind` is {rebuilt.kind!r} rather than {discovered_kind!r}'
+    )
+    raise UserError(
+        f'Tool {rebuilt.name!r} in dynamic toolset {toolset.id!r} was rebuilt inside the durable unit differently '
+        f'from the definition it was discovered with: {difference}. The dynamic toolset function returned a different '
+        'tool for the call than at discovery, so the call was refused rather than run under a definition it does not '
+        'match. Make the function return the same tool for a given name regardless of call-time context such as '
+        '`ctx.usage`, which differs between discovery and the call.'
+    )
 
 
 async def call_dynamic_tool(
@@ -323,6 +421,7 @@ async def call_dynamic_tool(
     ctx: RunContext[AgentDepsT],
     *,
     tool_def: ToolDefinition | None = None,
+    discovered_fingerprint: str | None = None,
 ) -> Any:
     """Resolve a dynamic toolset, re-validate the tool args, and call the tool.
 
@@ -330,7 +429,7 @@ async def call_dynamic_tool(
     isn't available; validation happens here against the resolved tool's own validator.
     """
     async with stepped_toolset_for_unit(toolset, ctx) as run_toolset:
-        tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx)
+        tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx, discovered_fingerprint)
         tool_ctx = without_tool_name_path(ctx)
         args = tool.args_validator.validate_python(tool_args, context=unit_validation_context(tool_ctx))
         return await run_toolset.call_tool(name, args, tool_ctx, tool)
@@ -343,10 +442,11 @@ async def validate_dynamic_tool_args(
     ctx: RunContext[AgentDepsT],
     *,
     tool_def: ToolDefinition | None = None,
+    discovered_fingerprint: str | None = None,
 ) -> None:
     """Resolve a dynamic toolset and validate arguments against its real tool."""
     async with stepped_toolset_for_unit(toolset, ctx) as run_toolset:
-        tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx)
+        tool = await _dynamic_tool(toolset, run_toolset, name, tool_def, ctx, discovered_fingerprint)
         await validate_tool_args(tool, tool_args, without_tool_name_path(ctx))
 
 
@@ -373,15 +473,29 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
         await result
 
 
+@dataclass(kw_only=True)
+class _CarriesUsage:
+    # Set only by a tool call's child workflow, and left out of the payload otherwise, so other results record as
+    # they did before it existed.
+    usage_delta: Annotated[RunUsage | None, Field(exclude_if=lambda usage: usage is None)] = field(
+        default=None, compare=False
+    )
+
+
+@dataclass(kw_only=True)
+class _CarriesSideEffects(_CarriesUsage):
+    side_effects: RecordedSideEffects = field(default=None, compare=False)
+
+
 @dataclass
-class _ApprovalRequired:
+class _ApprovalRequired(_CarriesSideEffects):
     metadata: dict[str, Any] | None = None
     _: KW_ONLY
     kind: Literal['approval_required'] = 'approval_required'
 
 
 @dataclass
-class _CallDeferred:
+class _CallDeferred(_CarriesSideEffects):
     metadata: dict[str, Any] | None = None
     _: KW_ONLY
     # Left out of the payload unless it is a question, so plain deferrals journal as they did before it existed.
@@ -392,7 +506,7 @@ class _CallDeferred:
 
 
 @dataclass
-class _ModelRetry:
+class _ModelRetry(_CarriesSideEffects):
     message: str
     _: KW_ONLY
     kind: Literal['model_retry'] = 'model_retry'
@@ -408,7 +522,7 @@ class _ValidationErrorDetail:
 
 
 @dataclass
-class _ValidationError:
+class _ValidationError(_CarriesSideEffects):
     title: str
     _: KW_ONLY
     errors: list[_ValidationErrorDetail]
@@ -416,14 +530,14 @@ class _ValidationError:
 
 
 @dataclass
-class _ToolFailed:
+class _ToolFailed(_CarriesSideEffects):
     message: str
     _: KW_ONLY
     kind: Literal['tool_failed'] = 'tool_failed'
 
 
 @dataclass
-class _RunCancelled:
+class _RunCancelled(_CarriesSideEffects):
     # A sub-agent run awaited inside the tool cancelled itself; `_ToolCallProcessor._call_tool`
     # turns the re-raised exception into a failed tool return, as it does in-process.
     message: str
@@ -445,7 +559,7 @@ _ToolReturnResult = Annotated[
 
 
 @dataclass
-class _ToolReturn(_RecordsContentFiles):
+class _ToolReturn(_RecordsContentFiles, _CarriesSideEffects):
     """Legacy wire shape retained for decoding in-flight durable executions."""
 
     _content_field: ClassVar[str] = 'result'
@@ -456,7 +570,7 @@ class _ToolReturn(_RecordsContentFiles):
 
 
 @dataclass
-class _ToolContentResult(_RecordsContentFiles):
+class _ToolContentResult(_RecordsContentFiles, _CarriesSideEffects):
     # Emitted only when a user dict's `kind` collides with `'tool-return'`. Workers predating this
     # variant cannot decode it, but those payloads already failed to round-trip there; ordinary
     # results deliberately retain the legacy `tool_return` shape for rolling upgrades.
@@ -467,6 +581,84 @@ class _ToolContentResult(_RecordsContentFiles):
     kind: Literal['tool_content_result'] = 'tool_content_result'
 
 
+@dataclass
+class _RawContentItem:
+    """A `ToolReturn.content` item that isn't `UserContent`, kept as the tool returned it."""
+
+    value: Any
+    _: KW_ONLY
+    kind: Literal['raw_content_item'] = 'raw_content_item'
+
+
+def _content_item_discriminator(value: Any) -> str:
+    if isinstance(value, _RawContentItem) or (is_str_dict(value) and value.get('kind') == 'raw_content_item'):
+        return 'raw'
+    return 'content'
+
+
+_ContentItem = Annotated[
+    Annotated[UserContent, Tag('content')] | Annotated[_RawContentItem, Tag('raw')],
+    Discriminator(_content_item_discriminator),
+]
+
+
+@dataclass
+class _ToolReturnWithRawContentResult(_RecordsContentFiles):
+    """The fields of a `ToolReturn` whose `content` holds items that aren't `UserContent`."""
+
+    # As on `ToolReturn`: only files in `return_value` may rebuild a file-shaped mapping there, not ones in
+    # `content` or `metadata`.
+    _content_field: ClassVar[str] = 'return_value'
+
+    return_value: ToolReturnContent
+    _: KW_ONLY
+    content: list[_ContentItem]
+    metadata: Any = None
+    tools: list[str] | None = None
+
+
+@dataclass
+class _ToolReturnWithRawContent(_RecordsContentFiles, _CarriesSideEffects):
+    # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
+    # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
+    # part into that part; this keeps such items as the tool returned them, so the run sees the same
+    # `content` as a plain run: rejected, unless a tool-execution hook repairs it. Workers predating this
+    # variant can't decode it, so they can't replay or resume a run that recorded it; every other result
+    # keeps its existing shape.
+    _content_field: ClassVar[str] = 'result'
+
+    result: _ToolReturnWithRawContentResult
+    _: KW_ONLY
+    kind: Literal['tool_return_with_raw_content'] = 'tool_return_with_raw_content'
+
+
+def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWithRawContent:
+    content = result.content
+    if (
+        isinstance(content, str)
+        or not isinstance(content, Sequence)
+        or all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
+    ):
+        return _ToolReturn(result=result)
+    return _ToolReturnWithRawContent(
+        result=_ToolReturnWithRawContentResult(
+            return_value=result.return_value,
+            content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
+            metadata=result.metadata,
+            tools=result.tools,
+        )
+    )
+
+
+def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> ToolReturn[Any]:
+    return ToolReturn(
+        result.return_value,
+        content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
+        metadata=result.metadata,
+        tools=result.tools,
+    )
+
+
 CallToolResult = Annotated[
     _ApprovalRequired
     | _CallDeferred
@@ -474,6 +666,7 @@ CallToolResult = Annotated[
     | _ValidationError
     | _ToolReturn
     | _ToolContentResult
+    | _ToolReturnWithRawContent
     | _ToolFailed
     | _RunCancelled,
     Discriminator('kind'),
@@ -487,8 +680,12 @@ private. Payloads journaled by earlier versions stay loadable.
 
 
 async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
+    # Records exactly the exceptions in `TOOL_CALL_OUTCOMES`, whose capability state changes a tool call outside
+    # durable execution writes back too.
     try:
         result = await coro
+        if isinstance(result, ToolReturn):
+            return _record_tool_return(cast(ToolReturn[Any], result))
         if is_str_dict(result) and result.get('kind') == 'tool-return':
             return _ToolContentResult(result=result)
         return _ToolReturn(result=result)
@@ -517,9 +714,85 @@ async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
         )
 
 
+async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
+    """Run a tool call's durable unit body like `wrap_tool_call_result`, carrying what it enqueues and emits.
+
+    The container applies them with `apply_unit_side_effects` before it unwraps the result.
+    """
+    with recording_unit_side_effects() as effects:
+        result = await wrap_tool_call_result(coro)
+    return replace(result, side_effects=effects) if effects else result
+
+
+async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[CallToolResult]) -> CallToolResult:
+    """Run a tool call in its child workflow, carrying what it adds to `ctx.usage` in its recorded result."""
+    # A custom run context may not carry `usage` across the boundary, and reading it would then raise.
+    usage: RunUsage | None = ctx.__dict__.get('usage')
+    if usage is None:
+        return await coro
+    usage_before = copy.copy(usage)
+    result = await coro
+    usage_delta = usage - usage_before
+    if usage_delta.has_values() or usage_delta.unmeasured_requests:
+        return replace(result, usage_delta=usage_delta)
+    return result
+
+
+def tool_call_usage_delta(result: CallToolResult) -> RunUsage | None:
+    """What a tool call's child workflow added to its usage, or `None` for a result that carries none."""
+    return result.usage_delta if isinstance(result, _CarriesUsage) else None
+
+
+def tool_call_side_effects(result: CallToolResult) -> UnitSideEffects | None:
+    """What a tool call's recorded result carries, or `None` for a raw result an engine recorded before results were wrapped."""
+    return result.side_effects if isinstance(result, _CarriesSideEffects) else None
+
+
+async def apply_unit_side_effects(ctx: RunContext[Any], effects: UnitSideEffects | None, *, run_here: set[str]) -> None:
+    """Queue the messages and emit the events a durable unit's recorded result carries, in container code.
+
+    Called with the result of every unit that records them, on the first run and on every replay alike, so
+    the run sees the same messages and events either way. Messages are queued first, then events, each in
+    the order the unit made them, before the unit's result is returned or raised: a tool that enqueues and
+    then raises `ModelRetry` still delivers its message, as it would outside durable execution. A message
+    goes through `ctx` as the unit's own call would have, so it's held to the calling capability's
+    authority. Parallel tool calls' units complete in an order a replay doesn't reproduce, so a tool call's
+    messages are queued in the order of the calls in the model response, not the order the units complete.
+
+    What the unit changed of `tool_access='copy'` capability state is written back first, so a conflicting change
+    raises before anything else is applied.
+
+    `run_here` holds the executions of unit bodies that ran in this process during the call (see
+    `unit_bodies_run_here`). Such a body delivered its events live, so they aren't emitted again. Otherwise an
+    event the unit already checked and attributed is published as it is, and one from a context rebuilt
+    outside the run is checked and attributed through `ctx` first.
+    """
+    if effects is None:
+        return
+    if effects.capability_state:
+        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        root_capability = ctx.root_capability
+        assert run_state is not None and root_capability is not None, (
+            'a durable unit carries capability state only from a run'
+        )
+        run_state.apply_writes(root_capability, effects.capability_state)
+    call_order = ctx._tool_call_order()  # pyright: ignore[reportPrivateUsage]
+    for pending in effects.enqueued:
+        ctx._queue_pending(pending, call_order=call_order)  # pyright: ignore[reportPrivateUsage]
+    if effects.execution_id in run_here:
+        return
+    for event in effects.emitted:
+        if effects.events_attributed:
+            await ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
+        else:
+            await ctx.emit(event)
+
+
 def unwrap_tool_call_result(result: CallToolResult) -> Any:
     if isinstance(result, _ToolReturn | _ToolContentResult):
         return result.result
+    if isinstance(result, _ToolReturnWithRawContent):
+        return _tool_return_with_raw_content(result.result)
     if isinstance(result, _ApprovalRequired):
         raise ApprovalRequired(metadata=result.metadata)
     if isinstance(result, _CallDeferred):
@@ -573,20 +846,6 @@ async def revalidate_function_call(
     return ToolsetCallToolParams(params.name, tool_args=args, ctx=params.ctx, tool=tool)
 
 
-def revalidate_function_args(
-    toolset: FunctionToolset[Any], tool: ToolsetTool[Any], tool_args: dict[str, Any], *, context: Any = None
-) -> dict[str, Any]:
-    """Validate a function tool's already-validated arguments again after they crossed a durable boundary as JSON."""
-    if (
-        isinstance(tool, FunctionToolsetTool)
-        and (source := toolset.tools.get(tool.original_name or tool.tool_def.name)) is not None
-        # Only the source's own validator produced arguments in the shape `revalidate` expects.
-        and tool.args_validator is source.function_schema.validator
-    ):
-        return source.function_schema.revalidate(tool_args, context=context)
-    return tool.args_validator.validate_python(tool_args, context=context)
-
-
 @dataclass
 class DispatchSnapshots:
     """The dispatch-time snapshots a reconstructed durable run context carries outside `RunContext`'s fields.
@@ -597,13 +856,39 @@ class DispatchSnapshots:
     `__dataclass_fields__` alone, so those contexts add these fields to that set whenever the
     payload carried them. Otherwise each copy made inside a durable unit, such as a tool's
     `prepare` context, would lose them. The fields are `repr=False` because `RunContext.__repr__`
-    walks the same instance fields: without it, every reconstructed context would print all four snapshots.
+    walks the same instance fields: without it, every reconstructed context would print all the snapshots.
     """
 
     available_tool_names: set[str] = field(repr=False)
     active_capability_ids: set[str] = field(repr=False)
     _deferred_capability_ids: set[str] = field(repr=False)
     _tool_names_by_kind: dict[str, str] = field(repr=False)
+    _model_call_args: dict[str, Any] = field(repr=False)
+    _tool_capability_id: str | None = field(repr=False)
+
+
+class CompactionRequestGuard(CompactionRequests):
+    """Replaces the run's compaction requests inside a durable unit, where `ctx.request_compaction()` can't be supported.
+
+    Like an enqueue, a request made inside a unit whose recorded result is replayed without re-running its code
+    would be silently dropped on recovery, so it raises an explanatory `UserError` instead.
+    """
+
+    def __init__(self, message: str):
+        super().__init__()
+        self._message = message
+
+    def request(self, requested: RequestedCompaction) -> None:
+        raise UserError(self._message)
+
+
+def compaction_request_not_supported_message(unit_noun: str, container_noun: str) -> str:
+    """The shared `ctx.request_compaction()` error, worded for one engine's durable unit and container."""
+    return (
+        f'`request_compaction` is not supported inside a durable {unit_noun}: the durable runtime replays '
+        f"the {unit_noun}'s recorded result without re-running your code, so the request would be dropped "
+        f'on recovery. Request compaction from a capability hook, which runs in {container_noun}-level code.'
+    )
 
 
 class CancelGuard(RunCancellation):
@@ -633,8 +918,80 @@ def cancel_not_supported_message(unit_noun: str, container_noun: str) -> str:
     )
 
 
+class UnitCapabilityState(CapabilityStateValues):
+    """The run's `CapabilityState` as code inside a durable unit sees it.
+
+    The run's values live in the durable container's memory: an out-of-process unit (a Temporal activity) can't reach
+    them, and a change an in-process unit (a DBOS step, a Prefect task) made to them would be lost when its recorded
+    result is replayed. So `tool_access='refuse'` state is refused, with the same explanation on every engine, worded with
+    its own nouns. `tool_access='copy'` state is read from `snapshot`, the serialized values when the unit was
+    dispatched: each execution of the unit's body works on its own copies, and what it changes is recorded in the
+    unit's result, which the container writes back. A unit whose result doesn't carry side effects refuses it too.
+
+    With `run_values`, the run's own values, `tool_access='refuse'` state is read and changed there instead: that is
+    the state the hooks of a tool call the unit makes through the run's tool manager see, as they did when such state
+    lived on the capability instance. Their change isn't recorded in the unit's result, so a replay that returns it
+    without running the unit doesn't make it again.
+    """
+
+    def __init__(
+        self,
+        snapshot: Mapping[str, Any],
+        unit_noun: str,
+        container_noun: str,
+        *,
+        run_values: CapabilityStateValues | None = None,
+    ):
+        super().__init__()
+        self._unit_snapshot = snapshot
+        self._unit_noun = unit_noun
+        self._container_noun = container_noun
+        self.run_values = run_values
+
+    def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
+        if state.tool_access == 'refuse' and self.run_values is not None:
+            return self.run_values.get(capability, state)
+        return self._copies(state).get(capability, state)
+
+    # Written to and snapshotted when the unit makes a tool call through the run's tool manager: the call writes its
+    # changes back here, and a unit it dispatches starts from what this unit holds now.
+    def _set(self, capability: AbstractCapability[Any], state: CapabilityState[StateT], value: StateT) -> None:
+        self._copies(state).set(capability, state, value)
+
+    def _snapshot(self) -> dict[str, Any]:
+        copies = unit_state_copies(lambda: self._unit_snapshot)
+        return dict(self._unit_snapshot) if copies is None else copies.view()
+
+    def _copies(self, state: CapabilityState[Any]) -> StateCopies:
+        label = state._label  # pyright: ignore[reportPrivateUsage]
+        if state.tool_access == 'refuse':
+            raise UserError(
+                f'`{label}` is not available inside a durable {self._unit_noun}: capability state lives in the '
+                f'{self._container_noun}, and a change made here would be lost when the {self._unit_noun} is replayed. '
+                f"Declare it with `CapabilityState(..., tool_access='copy')` to give tools a copy whose changes are "
+                f'recorded with the {self._unit_noun}, or read it in a capability hook, which runs in '
+                f'{self._container_noun}-level code, and pass what the operation needs as an argument.'
+            )
+        if (copies := unit_state_copies(lambda: self._unit_snapshot)) is None:
+            raise UserError(
+                f"`{label}` is declared with `tool_access='copy'`, but it's not available inside this durable "
+                f"{self._unit_noun}, such as a model request's, where an `event_stream_handler` runs: only a tool call's "
+                f"or a capability durable operation's {self._unit_noun} carries changes to capability state back to the "
+                f'{self._container_noun}, in its result. Read it in a capability hook, which runs in '
+                f'{self._container_noun}-level code, instead.'
+            )
+        return copies
+
+
 def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_noun: str) -> RunContext[AgentDepsT]:
-    """Return a copy of `ctx` whose `enqueue()` and `cancel()` raise, for user code in a durable unit.
+    """Return a copy of `ctx` for user code in a durable unit, whose `request_compaction()` and `cancel()` raise.
+
+    Reading [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] raises too, unless it's declared with
+    `tool_access='copy'` and the unit carries its side effects: then the unit works on a copy (see
+    `UnitCapabilityState`).
+
+    Its `enqueue()` is recorded in the unit's result when the unit carries its side effects (see
+    `record_tool_call_result`), and raises otherwise.
 
     Every engine's durable units go through it: on the live context for the in-process engines
     (DBOS steps, Prefect tasks), and on the reconstructed context for Temporal activities and
@@ -643,11 +1000,48 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     tool listing): their context gets the enqueue guard in `deserialize_run_context` instead (its
     `cancel` protection is structural: the live controller is never serialized).
     """
-    return replace(
+    # The state of the run or, for a unit dispatched inside another unit, of that unit: the inner unit starts from the
+    # outer unit's values as they are now, and records its own changes, which the outer unit takes into its result.
+    store = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+    snapshot = {} if store is None else store.snapshot()
+    guarded = replace(
         ctx,
         pending_messages=EnqueueGuard(unit_noun, container_noun),
+        _compaction_requests=CompactionRequestGuard(
+            compaction_request_not_supported_message(unit_noun, container_noun)
+        ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
+        _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun),
     )
+    if (tool_manager := ctx.tool_manager) is not None and tool_manager.ctx is not None:
+        # A tool call the unit makes through the run's tool manager, as `SubAgents` does, runs on the unit's context,
+        # so what it changes and enqueues is recorded in this unit's result rather than applied to the run directly,
+        # where a replay that returns this unit's recorded result without running it would lose it. Its hooks, such
+        # as `ToolBudgets` counting the call, read and change `tool_access='refuse'` state on the run's values, as
+        # they did before such state existed: the unit is in the run's process, and the state is the hooks' own. A
+        # tool the call dispatches in a unit of its own is still refused that state. Both states work on the same
+        # copies of `tool_access='copy'` state: the unit's recording holds them (see `unit_state_copies`), not the state.
+        run_values = store.run_values if isinstance(store, UnitCapabilityState) else store
+        # Nested hooks still request compaction and cancellation on the run, not on the guarded tool context.
+        unit_ctx = replace(
+            tool_manager.ctx,
+            pending_messages=guarded.pending_messages,
+            _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun, run_values=run_values),
+        )
+        guarded.tool_manager = replace(tool_manager, ctx=unit_ctx)
+    return guarded
+
+
+def is_tool_return(result: CallToolResult) -> bool:
+    """Whether a recorded tool call returned, which counts as a successful call."""
+    return isinstance(result, _ToolReturn | _ToolContentResult | _ToolReturnWithRawContent)
+
+
+@contextmanager
+def guarding_run_context(ctx: RunContext[Any], *, unit_noun: str, container_noun: str) -> Generator[None]:
+    """Guard `ctx`'s tool call as `guard_run_context` guards a copy, for a call run in a unit of its own."""
+    with guarding_tool_call(guard_run_context(ctx, unit_noun=unit_noun, container_noun=container_noun)):
+        yield
 
 
 def unwrap_recorded_tool_call_result(result: Any) -> Any:
@@ -661,6 +1055,7 @@ def unwrap_recorded_tool_call_result(result: Any) -> Any:
         result,
         _ToolReturn
         | _ToolContentResult
+        | _ToolReturnWithRawContent
         | _ApprovalRequired
         | _CallDeferred
         | _ModelRetry
@@ -991,12 +1386,13 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
         return with_tool_name_path(unit_ctx, self._run_tool_name_path)
 
     def _tool_for_info(self, name: str, info: DynamicToolInfo) -> ToolsetTool[AgentDepsT]:
-        tool = ToolsetTool[AgentDepsT](
+        tool = DiscoveredDynamicTool[AgentDepsT](
             toolset=self,
             tool_def=info.tool_def,
             max_retries=info.max_retries,
             # Only parse here; the real tool validates again inside the durable unit.
             args_validator=TOOL_SCHEMA_VALIDATOR,
+            discovered_fingerprint=tool_def_fingerprint(info.tool_def),
         )
         if not info.has_args_validator:
             return tool
@@ -1005,7 +1401,12 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
 
             async def args_validator_func(ctx: RunContext[AgentDepsT], **args: Any) -> None:
                 await validate_dynamic_tool_args(
-                    self.wrapped, name, args, self._ctx_for_unit(ctx), tool_def=tool.tool_def
+                    self.wrapped,
+                    name,
+                    args,
+                    self._ctx_for_unit(ctx),
+                    tool_def=tool.tool_def,
+                    discovered_fingerprint=tool.discovered_fingerprint,
                 )
 
             return replace(tool, args_validator_func=args_validator_func)
@@ -1037,7 +1438,12 @@ class DurableDynamicToolset(DurableToolsetBase[AgentDepsT]):
             # explicitly inline call resolves one in flow code — reusing the run's resolved
             # toolset when there is one, like the durable units do.
             return await call_dynamic_tool(
-                self.wrapped, name, tool_args, self._ctx_for_unit(ctx), tool_def=tool.tool_def
+                self.wrapped,
+                name,
+                tool_args,
+                self._ctx_for_unit(ctx),
+                tool_def=tool.tool_def,
+                discovered_fingerprint=discovered_fingerprint_of(tool),
             )
         return await self._call_tool_operation(name, tool_args, ctx=self._ctx_for_unit(ctx), tool=tool, config=config)
 

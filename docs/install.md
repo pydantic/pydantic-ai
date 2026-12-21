@@ -30,6 +30,12 @@ Minimal container images and corporate proxies that rely on a private CA therefo
 Alternatively, pass such a provider an `httpx2.AsyncClient` you configured yourself through its `http_client` argument — see the [provider docs](models/overview.md) for the client each one accepts.
 Providers whose SDKs still use legacy `httpx` (such as Groq and Cohere) keep its `certifi`-based verification and take a legacy `httpx.AsyncClient` instead.
 
+## Package metadata
+
+`pydantic_ai` and some of its dependencies, such as `httpx2` and `genai-prices`, read their installed package metadata when they're imported.
+Packaging that removes the `*.dist-info` directories to make a bundle smaller, such as the `slim: true` option of the Serverless Framework's `serverless-python-requirements` plugin for AWS Lambda, makes `import pydantic_ai` fail with `PackageNotFoundError: No package metadata was found for ...`.
+Keep the `*.dist-info` directories in the bundle, for example with `slim: false`.
+
 ## Running Examples
 
 We distribute the [`pydantic_ai_examples`](https://github.com/pydantic/pydantic-ai/tree/main/examples/pydantic_ai_examples) directory as a separate PyPI package ([`pydantic-ai-examples`](https://pypi.org/project/pydantic-ai-examples/)) to make examples extremely easy to customize and run.
@@ -58,6 +64,7 @@ pip/uv-add "pydantic-ai-slim[openai]"
 * `openai` — installs [OpenAI Model](models/openai.md) dependency `openai` [PyPI ↗](https://pypi.org/project/openai){:target="_blank"}
 * `google` — installs [Google Model](models/google.md) dependency `google-genai` [PyPI ↗](https://pypi.org/project/google-genai){:target="_blank"}
 * `anthropic` — installs [Anthropic Model](models/anthropic.md) dependency `anthropic` [PyPI ↗](https://pypi.org/project/anthropic){:target="_blank"}
+* `claude-agent` — installs [Claude Agent](models/claude-agent.md) dependencies `anthropic` [PyPI ↗](https://pypi.org/project/anthropic){:target="_blank"}, `claude-agent-sdk` [PyPI ↗](https://pypi.org/project/claude-agent-sdk){:target="_blank"} and `mcp` [PyPI ↗](https://pypi.org/project/mcp){:target="_blank"}
 * `groq` — installs [Groq Model](models/groq.md) dependency `groq` [PyPI ↗](https://pypi.org/project/groq){:target="_blank"}
 * `mistral` — installs [Mistral Model](models/mistral.md) dependency `mistralai` [PyPI ↗](https://pypi.org/project/mistralai){:target="_blank"}
 * `cohere` - installs [Cohere Model](models/cohere.md) dependency `cohere` [PyPI ↗](https://pypi.org/project/cohere){:target="_blank"}
@@ -84,10 +91,12 @@ pip/uv-add "pydantic-ai-slim[openai]"
 * `web` - installs [Web UI](ui/overview.md) dependencies `starlette` [PyPI ↗](https://pypi.org/project/starlette){:target="_blank"} and `uvicorn` [PyPI ↗](https://pypi.org/project/uvicorn){:target="_blank"}
 * `ag-ui` - installs [AG-UI Event Stream Protocol](ui/ag-ui.md) dependencies `ag-ui-protocol` [PyPI ↗](https://pypi.org/project/ag-ui-protocol){:target="_blank"} and `starlette` [PyPI ↗](https://pypi.org/project/starlette){:target="_blank"}
 * `retries` - installs [transport retries](retries.md#transport-retries) dependency `tenacity` [PyPI ↗](https://pypi.org/project/tenacity){:target="_blank"}, plus legacy `httpx` [PyPI ↗](https://pypi.org/project/httpx){:target="_blank"} support until Pydantic AI v3
-* `temporal` - installs [Temporal Durable Execution](durable_execution/temporal.md) dependency `temporalio` [PyPI ↗](https://pypi.org/project/temporalio){:target="_blank"}
-* `dbos` - installs [DBOS Durable Execution](durable_execution/dbos.md) dependency `dbos` [PyPI ↗](https://pypi.org/project/dbos){:target="_blank"}
-* `prefect` - installs [Prefect Durable Execution](durable_execution/prefect.md) dependency `prefect` [PyPI ↗](https://pypi.org/project/prefect){:target="_blank"}
+* `temporal` - installs [Temporal Durable Execution](harness/temporal.md) dependency `temporalio` [PyPI ↗](https://pypi.org/project/temporalio){:target="_blank"}
+* `dbos` - installs [DBOS Durable Execution](harness/dbos.md) dependency `dbos` [PyPI ↗](https://pypi.org/project/dbos){:target="_blank"}
+* `prefect` - installs [Prefect Durable Execution](harness/prefect.md) dependency `prefect` [PyPI ↗](https://pypi.org/project/prefect){:target="_blank"}
+* `hatchet` - installs [Hatchet Durable Execution](durable_execution/hatchet.md) dependency `hatchet-sdk` [PyPI ↗](https://pypi.org/project/hatchet-sdk){:target="_blank"}
 * `spec` - installs [AgentSpec](agent-spec.md) dependencies `pyyaml` [PyPI ↗](https://pypi.org/project/PyYAML){:target="_blank"} and `pydantic-handlebars` [PyPI ↗](https://pypi.org/project/pydantic-handlebars){:target="_blank"}
+* `jsonschema` - installs the [`StructuredDict(validate=True)`](output.md#structured-dict) dependency `jsonschema` [PyPI ↗](https://pypi.org/project/jsonschema){:target="_blank"}
 
 You can also install dependencies for multiple models and use cases, for example:
 

@@ -308,6 +308,15 @@ def _needs_result_text(result: ComputerResult | None) -> bool:
     return result is None or 'error' in result or bool(result.get('actions_changed'))
 
 
+def extra_result_images(part: ToolReturnPart) -> list[BinaryImage]:
+    """The images of a `computer` result that its `computer_call_output` doesn't hold, named in the message after it.
+
+    The output holds one image: the final screenshot. Images before it, such as a zoom, go in that message.
+    """
+    images = [item for item in part.content_items() if isinstance(item, BinaryImage)]
+    return images[:-1] if isinstance(part, ComputerReturnPart) and part.screenshot is not None else images
+
+
 def map_computer_result(
     part: ToolReturnPart, call_id: str, call: ToolCallPart, *, changed_after_storing: bool
 ) -> list[responses.ResponseInputItemParam]:
@@ -332,11 +341,9 @@ def map_computer_result(
     }
     items: list[responses.ResponseInputItemParam] = [output]
     content = part.content_items()
-    # The output holds one image. Images before the final screenshot, such as a zoom, go in the message after it.
-    images = [item for item in content if isinstance(item, BinaryImage)]
-    extra_images = images[:-1] if image is not None else images
+    extra_images = extra_result_images(part)
     notes: list[str] = []
-    # A denied or interrupted call didn't run.
+    # A denied, interrupted or skipped call didn't run.
     if changed_after_storing and part.outcome in ('success', 'failed'):
         notes.append(f'The call ran as {call.tool_name} with the arguments {call.args_as_json_str()}.')
     if computer_return is None or image is None or _needs_result_text(computer_return.result) or extra_images or notes:

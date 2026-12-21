@@ -29,9 +29,9 @@ covers choosing those models. How pages write aliases is in the "Model names" se
   switch providers without checking which tiers exist.
 - Mirror the `anthropic:` tiers in the `bedrock:` tiers, with the same Claude models.
 
-## Realtime, image, and embedding models
+## Realtime, image, embedding, and transcription models
 
-- Point `<provider>:realtime`, `<provider>:image`, and `<provider>:embedding` at the model the
+- Point `<provider>:realtime`, `<provider>:image`, `<provider>:embedding`, and `<provider>:transcription` at the model the
   provider recommends for general use, not at its largest one. Readers copy examples as written.
 
 ## Known models
@@ -48,9 +48,11 @@ Update this table whenever a change to `aliases.json` fills, opens, or moves a g
 | Alias | Model | Reason |
 |---|---|---|
 | `openai:large`, `openai:xlarge` | `gpt-6-astra` | Astra is Fable-priced. `gpt-6.1-sol` replaced the Opus-priced GPT-5.4 to 5.6 models at a lower price, so `large` takes Astra, the nearest model above. |
-| `google:large`, `google:xlarge` | `gemini-4-argon` | Opus-priced: `genai-prices` has it at $20 output from December 2026, after an introductory $10. `gemini-4-carbon` costs the same but has no `genai-prices` price yet; repoint both aliases to it when it does. Google has no Fable-priced model, so `xlarge` takes the nearest model below. |
+| `google:large`, `google:xlarge` | `gemini-4-argon` | Opus-priced: `genai-prices` has it at $20 output from December 2026, after an introductory $10. Google has no Fable-priced model, so `xlarge` takes the nearest model below. Whether `gemini-4-carbon` or `gemini-4-neon` replaces it is open in [#14890](https://github.com/pydantic/pydantic-ai/issues/14890). |
+| `google:medium` | `gemini-4-hydrogen` | Sonnet-priced: `genai-prices` has it at $7.50 output. Google recommends it as the upgrade from `gemini-3.8-flash`, which it replaces. |
 | `google:small` | `gemini-3.1-flash-lite` | Haiku-priced, and Google's newest model at that price. `gemini-3.5-flash-lite` is Sonnet-priced by output, so it can't replace it. |
 | `xai:small` | `grok-4.3` | xAI's cheapest general chat model. Its output price is nearer Sonnet's than Haiku's, so `small` takes it as the nearest model above. |
 | `xai:medium`, `xai:large`, `xai:xlarge` | `grok-4.7` | Sonnet-priced and newer than `grok-4.3`. It replaced `grok-4.6` at the same price. Nothing sits above it. |
 | `openai:image` | `gpt-image-2.5-flare` | Same price as `gpt-image-2`, newer. Sunburst is OpenAI's slower premium editing model. |
 | `openai:embedding` | `text-embedding-3-small` | OpenAI's general-purpose embedding model. `text-embedding-3-large` costs 6.5 times as much. |
+| `openai:transcription` | `gpt-transcribe` | OpenAI's current general-purpose batch transcription model. `whisper-1` and `gpt-4o-*` transcribe models are deprecated. |

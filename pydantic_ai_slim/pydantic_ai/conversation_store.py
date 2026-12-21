@@ -133,6 +133,16 @@ class ConversationRecord:
     [`branch`][pydantic_ai.conversation_store.ConversationStore.branch] back to one with `from_entry`.
     """
 
+    branch_deferred_tool_requests: dict[str, DeferredToolRequests] = dataclasses.field(
+        default_factory=dict[str, DeferredToolRequests]
+    )
+    """The tool calls each branch in `branches` was waiting on when the conversation left it, by the branch's last entry.
+
+    [`branch`][pydantic_ai.conversation_store.ConversationStore.branch] back to that entry with
+    `from_entry` restores them, and [`fork`][pydantic_ai.conversation_store.ConversationStore.fork] from it
+    copies them to the new conversation, so it waits on those calls again.
+    """
+
     revision: str = dataclasses.field(default_factory=lambda: str(uuid7()))
     """A token that changes on every save, so concurrent writers can't overwrite each other unnoticed.
 
@@ -179,6 +189,12 @@ def _left(branches: list[str], tip: str) -> list[str]:
     return [*(entry for entry in branches if entry != tip), tip]
 
 
+def _keep_left_requests(paused: dict[str, DeferredToolRequests], record: ConversationRecord) -> None:
+    """Record what `record`'s head waits on under that entry, as the conversation leaves it for another branch."""
+    if record.head_id is not None and record.deferred_tool_requests is not None:
+        paused[record.head_id] = record.deferred_tool_requests
+
+
 def _part_count(messages: Sequence[_messages.ModelMessage]) -> int:
     return sum(len(message.parts) for message in messages)
 
@@ -205,6 +221,9 @@ class ConversationStore(ABC):
 
     Pass `scope=` to the methods that read or change a stored conversation to keep it to its owner: a
     conversation saved with another scope is treated as one the store doesn't have.
+    [`fork`][pydantic_ai.conversation_store.ConversationStore.fork] also checks the owner: its `scope=`
+    is the scope of the new conversation, and it only forks a conversation saved with that scope,
+    unless you pass `source_scope=` for a different owner or `source_scope=None` for any.
 
     A backend implements the five storage primitives below, plus the optional
     [`write_details`][pydantic_ai.conversation_store.ConversationStore.write_details] to support
@@ -334,6 +353,7 @@ class ConversationStore(ABC):
         if (record.revision if record is not None else None) != expected_revision or not _in_scope(record, scope):
             raise ConversationConflict(conversation_id)
         branches = list(record.branches) if record is not None else []
+        paused = dict(record.branch_deferred_tool_requests) if record is not None else {}
         boundary = stored_boundary(conversation)
         if record is not None and boundary is not None:
             parent_id = record.head_id
@@ -344,6 +364,8 @@ class ConversationStore(ABC):
             parent_id, unsaved, branches = await self._unsaved_after_history(
                 record, conversation_id, messages, branches, window=conversation.new_message_index
             )
+        if record is not None and record.head_id in branches:
+            _keep_left_requests(paused, record)
         new_entries: list[ConversationEntry] = []
         for message in unsaved:
             entry = ConversationEntry(parent_id=parent_id, message=message)
@@ -360,6 +382,7 @@ class ConversationStore(ABC):
             title=record.title if record is not None else None,
             metadata=record.metadata if record is not None else None,
             branches=branches,
+            branch_deferred_tool_requests=paused,
         )
         await self.write_record(updated, new_entries=new_entries, expected_revision=expected_revision)
         conversation.revision = updated.revision
@@ -390,6 +413,8 @@ class ConversationStore(ABC):
             record is not None
             and window is not None
             and shared < len(history)
+            # A run's conversation holds at least as many messages as its index says, so fewer are a cut, not cleaning.
+            and len(messages) >= window
             and await self._sent_as_cleaned(record, history, messages[:window])
         ):
             return record.head_id, messages[window:], branches
@@ -493,14 +518,22 @@ class ConversationStore(ABC):
             raise ConversationConflict(conversation_id)
         kept = await self._kept_history(record, history, at=at, from_entry=from_entry)
         branches = list(record.branches)
+        paused = dict(record.branch_deferred_tool_requests)
         if history and history[-1].id not in {entry.id for entry in kept}:
             branches = _left(branches, history[-1].id)
+            _keep_left_requests(paused, record)
         head_id = kept[-1].id if kept else None
+        if head_id == record.head_id:
+            deferred_tool_requests = record.deferred_tool_requests
+        else:
+            # Back on a branch's last entry, the conversation waits on what it waited on when it left.
+            deferred_tool_requests = paused.pop(head_id, None) if head_id is not None else None
         branched = dataclasses.replace(
             record,
             head_id=head_id,
-            deferred_tool_requests=record.deferred_tool_requests if head_id == record.head_id else None,
+            deferred_tool_requests=deferred_tool_requests,
             branches=[tip for tip in branches if tip != head_id],
+            branch_deferred_tool_requests=paused,
             revision=str(uuid7()),
             updated_at=now_utc(),
         )
@@ -540,7 +573,9 @@ class ConversationStore(ABC):
         self, record: ConversationRecord, history: list[ConversationEntry], from_entry: str
     ) -> list[ConversationEntry]:
         for tip in [None, *reversed(record.branches)]:
-            line = history if tip is None else await self.read_history(tip)
+            line = history if tip is None else await self._history_of(record, up_to=tip)
+            if line is None:
+                raise ConversationConflict(record.conversation_id)
             for index, entry in enumerate(line):
                 if entry.id == from_entry:
                     return line[: index + 1]
@@ -556,7 +591,7 @@ class ConversationStore(ABC):
         from_entry: str | None = None,
         new_conversation_id: str | None = None,
         scope: str | None = None,
-        source_scope: str | None = None,
+        source_scope: str | None | Unset = UNSET,
     ) -> Conversation:
         """Start a new conversation from a stored one's history, sharing its entries rather than copying them.
 
@@ -569,25 +604,32 @@ class ConversationStore(ABC):
             from_entry: The entry to fork from instead: one in its history, or in a branch it left.
             new_conversation_id: The fork's identifier. Defaults to a new one.
             scope: The fork's scope. Defaults to the forked conversation's.
-            source_scope: Only fork the conversation if it was saved with this scope.
+            source_scope: Only fork the conversation if it was saved with this scope. Defaults to `scope`,
+                so a fork for an owner only copies that owner's conversation. Pass `None` to fork a
+                conversation saved with any scope, such as to copy one into another owner's scope.
 
         Raises:
             UserError: If the store doesn't have the conversation, `at` is out of range, `from_entry`
                 isn't in its history or a branch it left, or both `at` and `from_entry` are given.
-            ConversationConflict: If a conversation with `new_conversation_id` is already stored.
+            ConversationConflict: If a conversation with `new_conversation_id` is already stored, or the source
+                was deleted while it was forked and the history to keep went with it.
         """
-        loaded = await self._read(conversation_id, scope=source_scope)
+        loaded = await self._read(conversation_id, scope=scope if isinstance(source_scope, Unset) else source_scope)
         if loaded is None:
             raise UserError(f'Conversation {conversation_id!r} is not in the store.')
         record, history = loaded
         kept = await self._kept_history(record, history, at=at, from_entry=from_entry, default_all=True)
         head_id = kept[-1].id if kept else None
         whole = head_id == record.head_id
+        if whole:
+            deferred_tool_requests = record.deferred_tool_requests
+        else:
+            deferred_tool_requests = record.branch_deferred_tool_requests.get(head_id) if head_id is not None else None
         fork = ConversationRecord(
             conversation_id=new_conversation_id if new_conversation_id is not None else str(uuid7()),
             head_id=head_id,
             usage=dataclasses.replace(record.usage) if whole else _usage.RunUsage(),
-            deferred_tool_requests=record.deferred_tool_requests if whole else None,
+            deferred_tool_requests=deferred_tool_requests,
             scope=scope if scope is not None else record.scope,
             forked_from=record.conversation_id,
             forked_at=head_id,
@@ -707,7 +749,9 @@ class ConversationStore(ABC):
     async def _history_of(
         self, record: ConversationRecord, *, limit: int | None = None, up_to: str | None = None
     ) -> list[ConversationEntry] | None:
-        """`record`'s history, or the part of it up to the entry `up_to`, or `None` if another writer replaced or deleted the record while it was read.
+        """`record`'s history, or `None` if another writer replaced or deleted the record while it was read.
+
+        With `up_to`, the history up to that entry instead, on any branch the record keeps.
 
         A backend that reads the record and its history separately can find entries gone that a
         concurrent save or delete released. That is only an error when the record is unchanged.

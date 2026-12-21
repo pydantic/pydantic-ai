@@ -21,7 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import Capability, CompactionThreshold
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
@@ -39,7 +40,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.compaction import SummarizingCompaction
@@ -76,6 +77,7 @@ from pydantic_ai_harness.tool_output_limits._payload import (
 )
 from pydantic_ai_harness.tool_output_limits._store import _safe_segment  # pyright: ignore[reportPrivateUsage]
 from tests.conftest import try_import
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import agent_run_names
@@ -122,6 +124,9 @@ def _make_ctx(
         # The hook reads the step the run is on, so a fake context needs one; nothing here may read
         # the history, which the integration tests cover by compacting it away mid-run.
         run_step: int = 0
+        # The run's capability state, which the hook keeps its spill names in, taken from a hand-built `RunContext`.
+        _run_state: object = dataclasses.field(default_factory=_fresh_capability_state)
+        instrumentation: _UntracedInstrumentation = dataclasses.field(default_factory=_UntracedInstrumentation)
 
         def tool_name_for_kind(self, kind: object) -> str | None:
             return None
@@ -130,6 +135,21 @@ def _make_ctx(
     if model is not None:
         ctx.model = model
     return ctx
+
+
+def _fresh_capability_state() -> object:
+    """The capability state store of a hand-built `RunContext`, for a fake context to carry."""
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
+    return ctx._run_state  # pyright: ignore[reportPrivateUsage]
+
+
+class _UntracedInstrumentation:
+    """`ctx.instrumentation` of an untraced run: no tool call span records, so the capability records nothing."""
+
+    _is_recording_tool_call = False
+
+    def annotate_tool_call(self, attributes: object, *, content: object = None) -> None:
+        """Nothing to annotate without a recording span."""
 
 
 def _fixed_model(text: str) -> FunctionModel:
@@ -585,7 +605,7 @@ class TestPassthrough:
 
     async def test_tool_filter_skips_unmatched(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(
-            bands=[Band(over=1, action=Truncate(max_chars=2))], tool_filter=['other']
+            bands=[Band(over=1, action=Truncate(max_chars=2))], tools=['other']
         )
         out = await _run(cap, 'x' * 100)
         assert out == 'x' * 100
@@ -593,7 +613,7 @@ class TestPassthrough:
     async def test_callable_filter(self):
         cap: ToolOutputLimits[object] = ToolOutputLimits(
             bands=[Band(over=1, action=Truncate(max_chars=150))],
-            tool_filter=lambda ctx, td: td.name == 'big_tool',
+            tools=lambda ctx, td: td.name == 'big_tool',
         )
         out = await _run(cap, 'x' * 300)
         assert isinstance(out, str) and 'truncated' in out
@@ -1601,7 +1621,11 @@ class TestReadBack:
             unit='lines',
             reader_name=READ_TOOL_NAME,
         )
-        assert out == "[handle 'h/1.0': 2 matching line(s); showing 0]"
+        hint = f"read_tool_result(handle='h/1.0', offset=0, limit=5{', from_end=True' if from_end else ''})"
+        assert (
+            out
+            == f"[handle 'h/1.0': 2 matching line(s); showing 0; offset={sys.maxsize + 1} is past the end; the nearest lines are at {hint}]"
+        )
 
     async def test_read_slice_uses_an_overridden_read(self, tmp_path: Path):
         class UpperStore(LocalFileOverflowStore):
@@ -1648,6 +1672,36 @@ class TestReadBack:
         assert 'hello' in out
 
 
+class TestReadToolResultPastEnd:
+    @pytest.mark.parametrize(
+        ('args', 'header'),
+        [
+            (
+                {'offset': 30, 'limit': 5},
+                "20 matching line(s); showing 0; offset=30 is past the end; the nearest lines are at read_tool_result(handle='<h>', offset=15, limit=5)]",
+            ),
+            (
+                {'offset': 20, 'limit': 5, 'from_end': True},
+                "20 matching line(s); showing 0; offset=20 is past the end; the nearest lines are at read_tool_result(handle='<h>', offset=15, limit=5, from_end=True)]",
+            ),
+            (
+                {'offset': 3, 'limit': 2, 'pattern': 'ERROR'},
+                "3 matching line(s); showing 0; offset=3 is past the end; the nearest lines are at read_tool_result(handle='<h>', offset=1, limit=2, pattern='ERROR')]",
+            ),
+        ],
+    )
+    async def test_offset_past_the_end_names_the_nearest_read(
+        self, tmp_path: Path, args: dict[str, object], header: str
+    ) -> None:
+        payload = '\n'.join(f'ERROR {i}' if i in {5, 7, 15} else f'line {i}' for i in range(1, 21))
+        out = await query_spill(tmp_path, payload, READ_TOOL_NAME, args)
+        assert out.endswith(f': {header}')
+
+    async def test_no_matching_lines_has_no_hint(self, tmp_path: Path) -> None:
+        out = await query_spill(tmp_path, 'line\n' * 20, READ_TOOL_NAME, {'offset': 3, 'pattern': 'ERROR'})
+        assert out.endswith(': 0 matching line(s); showing 0]')
+
+
 class TestReadToolResultBytes:
     @pytest.mark.parametrize('from_end', [False, True])
     async def test_streams_in_chunks_like_a_whole_slice(
@@ -1665,8 +1719,12 @@ class TestReadToolResultBytes:
             end = max(0, len(data) - offset) if from_end else min(offset + 11, len(data))
             start = max(0, end - 11) if from_end else min(offset, len(data))
             body = data[start:end].decode('utf-8', errors='replace')
-            header = f': bytes {start}-{end} of {len(data)} (end exclusive)]'
-            assert out.endswith(f'{header}\n{body}' if body else header)
+            header = f': bytes {start}-{end} of {len(data)} (end exclusive)'
+            nearest = f"unit='bytes', offset={max(0, len(data) - 11)}, limit=11{', from_end=True' if from_end else ''}"
+            past = (
+                f"; offset={offset} is past the end; the nearest bytes are at {READ_TOOL_NAME}(handle='<h>', {nearest})"
+            )
+            assert out.endswith(f'{header}]\n{body}' if body else f'{header}{past}]')
 
     async def test_slice(self, tmp_path: Path) -> None:
         payload = '{"a":' + '1' * 100 + '}'
@@ -1680,9 +1738,28 @@ class TestReadToolResultBytes:
 
     async def test_range_is_clamped(self, tmp_path: Path) -> None:
         past = await query_spill(tmp_path, 'x' * 100, READ_TOOL_NAME, {'unit': 'bytes', 'offset': 500})
-        assert past.endswith(': bytes 100-100 of 100 (end exclusive)]')
+        assert ': bytes 100-100 of 100 (end exclusive); offset=500 is past the end' in past
         whole = await query_spill(tmp_path, 'x' * 60_000, READ_TOOL_NAME, {'unit': 'bytes', 'limit': 100_000})
         assert whole.split('\n', 1)[0].endswith(': bytes 0-50000 of 60000 (end exclusive)]')
+
+    @pytest.mark.parametrize(
+        ('args', 'hint'),
+        [
+            (
+                {'offset': 500},
+                "offset=500 is past the end; the nearest bytes are at read_tool_result(handle='<h>', unit='bytes', offset=0, limit=200)]",
+            ),
+            (
+                {'offset': 100, 'limit': 30, 'from_end': True},
+                "offset=100 is past the end; the nearest bytes are at read_tool_result(handle='<h>', unit='bytes', offset=70, limit=30, from_end=True)]",
+            ),
+        ],
+    )
+    async def test_offset_past_the_end_names_the_nearest_read(
+        self, tmp_path: Path, args: dict[str, object], hint: str
+    ) -> None:
+        out = await query_spill(tmp_path, 'x' * 100, READ_TOOL_NAME, {'unit': 'bytes', **args})
+        assert out.endswith(f' of 100 (end exclusive); {hint}')
 
     async def test_cut_utf8_sequence_renders_as_replacement_character(self, tmp_path: Path) -> None:
         payload = 'é' * 60
@@ -1774,6 +1851,27 @@ class TestAgentIntegration:
         assert isinstance(part.content, str) and 'too large' in part.content
         assert part.metadata is not None and 'overflow_handle' in part.metadata
         assert await store.read(part.metadata['overflow_handle']) == ('data line\n' * 500).encode('utf-8')
+
+    @pytest.mark.parametrize('action', [Truncate(max_chars=200), Spill()], ids=['truncate', 'spill'])
+    async def test_reduction_keeps_revealed_tools(self, tmp_path: Path, action: Truncate | Spill, anyio_backend: str):
+        """A reduced `ToolReturn` still reveals the deferred tools it named, so the model can call them."""
+        cap: ToolOutputLimits[object] = ToolOutputLimits(
+            bands=[Band(over=100, action=action)], store=LocalFileOverflowStore(base_dir=tmp_path)
+        )
+        agent = Agent(TestModel(call_tools=['big_tool']), capabilities=[cap])
+
+        @agent.tool_plain(defer_loading=True)
+        def hidden_tool() -> str:
+            return 'hidden'  # pragma: no cover
+
+        @agent.tool_plain
+        def big_tool() -> ToolReturn:
+            return ToolReturn(return_value='data line\n' * 500, tools=['hidden_tool'])
+
+        result = await agent.run('go')
+        deltas = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolAvailabilityDeltaPart)]
+        assert [d.tools_added for d in deltas] == [['hidden_tool']]
+        assert 'data line' in _big_tool_return(result.all_messages()).model_response_str()
 
     async def test_spill_preserves_non_mapping_metadata_through_agent_run(self, tmp_path: Path, anyio_backend: str):
         store = LocalFileOverflowStore(base_dir=tmp_path)
@@ -1998,10 +2096,9 @@ class TestAgentIntegration:
         )
         compaction: SummarizingCompaction[object] = SummarizingCompaction(
             model=FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('earlier turns')])),
-            max_messages=4,
             keep_messages=2,
         )
-        agent = Agent(FunctionModel(respond), capabilities=[cap, compaction])
+        agent = Agent(FunctionModel(respond), capabilities=[cap, CompactionThreshold(tokens=1), compaction])
 
         @agent.tool_plain
         def dump(tag: str) -> str:
@@ -2049,3 +2146,61 @@ class TestAgentIntegration:
             handles += [p.metadata['overflow_handle'] for p in returns if p.metadata is not None]
         assert len(handles) == 2
         assert [handle.count('/') for handle in handles] == [1, 1]
+
+    async def test_a_reused_tool_call_id_is_tracked_across_a_durable_recovery(self, tmp_path: Path, anyio_backend: str):
+        """A recovery replays the journaled tool calls and spills, and the hook records the replayed spill's name.
+
+        The run is cut off before the second spill is journaled. Its recovery runs the second spill for real, and the
+        spill name the replayed first call recorded is what parks it one level down instead of overwriting the first.
+        """
+        journal: dict[tuple[str, int], object] = {}
+        tool_runs: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('dump', {'tag': 'first'}, tool_call_id='call_0')])
+            if len(messages) == 3:
+                return ModelResponse(parts=[ToolCallPart('dump', {'tag': 'second'}, tool_call_id='call_0')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        store = LocalFileOverflowStore(base_dir=tmp_path)
+
+        async def run() -> list[str]:
+            cap: ToolOutputLimits[None] = ToolOutputLimits(
+                bands=[Band(over=100, action=Spill(preview_chars=20))], store=store
+            )
+            agent = Agent(
+                FunctionModel(respond),
+                name='durable_spill_names',
+                deps_type=type(None),
+                capabilities=[cap, JournalDurability(journal)],
+            )
+
+            @agent.tool_plain
+            def dump(tag: str) -> str:
+                tool_runs.append(tag)
+                return f'{tag} payload\n' * 100
+
+            result = await agent.run('go', run_id='run-1')
+            returns = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+            return [p.metadata['overflow_handle'] for p in returns if p.metadata is not None]
+
+        handles = await run()
+        assert handles == ['run-1/call_0.0', 'run-1/2/call_0.0']
+        assert tool_runs == ['first', 'second']
+
+        # Lose everything journaled from the second spill on, as a worker that crashed while writing it would.
+        keys = list(journal)
+        [second_spill] = [key for key in keys if key[0].endswith('.spill') and key[1] == 1]
+        for key in keys[keys.index(second_spill) :]:
+            del journal[key]
+        for path in tmp_path.rglob('*'):
+            if path.is_file() and path.read_bytes().startswith(b'second'):
+                path.unlink()
+
+        tool_runs.clear()
+        assert await run() == handles
+        # The second call's result was journaled before the crash, so the recovery ran no tool.
+        assert tool_runs == []
+        assert await store.read(handles[0]) == b'first payload\n' * 100
+        assert await store.read(handles[1]) == b'second payload\n' * 100

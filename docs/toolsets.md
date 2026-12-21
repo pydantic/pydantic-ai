@@ -120,7 +120,7 @@ print([t.name for t in test_model.last_model_request_parameters.function_tools])
 
 _(This example is complete, it can be run "as is")_
 
-A tool that joins the run after its first model request, however it got there, is recorded in the message history as a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart], unless no plainly visible tool from before is still present to keep stable. A new tool with `defer_loading=True` joins the [tool search](tools-advanced.md#tool-search) corpus instead. See [Tools that appear mid-run](tools-advanced.md#mid-run-tool-additions) for how each provider delivers it.
+A tool that joins the run after its first model request, however it got there, is recorded in the message history as a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart], unless no plainly visible tool from before is still present to keep stable. A new tool with `defer_loading=True` joins the [tool search](tools-advanced.md#tool-search) corpus instead. See [Tools that appear mid-run](tools-advanced.md#mid-run-tool-additions) for how each provider delivers it. A tool that leaves the run is recorded in the same part, the model is told, and calls to it are refused: see [Tools that leave mid-run](tools-advanced.md#mid-run-tool-removals).
 
 !!! note "Sharing a `Tool` between toolsets and agents"
     A toolset currently writes its defaults onto each [`Tool`][pydantic_ai.tools.Tool] instance it adds, so every other toolset or agent holding the same `Tool` lists it with them too ([#12617](https://github.com/pydantic/pydantic-ai/issues/12617)):
@@ -604,13 +604,95 @@ print(result.output)
 
 _(This example is complete, it can be run "as is")_
 
+### Definitions Written Below the Operator {#definition-authority}
+
+A tool definition's text (its description, and every description, title and example in its parameter and return JSON schemas) reaches the model as the application's own. When a toolset builds its definitions from data its operator doesn't control, such as an [MCP server](capabilities/mcp.md), that text carries someone else's authority, so [`ToolDefinition.description_authority`][pydantic_ai.tools.ToolDefinition.description_authority] records who wrote it: `'operator'` by default, and `'user'` or `'none'` for a source below it. A toolset built from data sets it from its source; a tool defined in code stays `'operator'`.
+
+It only goes down. Wrappers such as `prefixed()` and `filtered()` keep it, and a [`prepare`](#preparing-tool-definitions) function can lower it but not raise it: a higher value it returns is reset to the level the definition came in with. A custom wrapper that builds a fresh `ToolDefinition` must copy `description_authority` itself, or the new definition defaults to `'operator'`.
+
+Where a toolset's definitions are below `'operator'`, Pydantic AI doesn't put them in the model's tool list. It offers that toolset's tools through one gate tool, whose own description is the framework's, and states the tools' names, descriptions and schemas in the conversation as data at their authority, with the gate tool's name and the toolset's namespace, restating them when they change.
+
+A toolset you build from data yourself, such as one generated from an OpenAPI spec your users supply, can lower its definitions with a [`prepare`](#preparing-tool-definitions) function, and needs an `id` to name its gate tool:
+
+```python {title="definition_authority.py"}
+import json
+from dataclasses import replace
+
+from pydantic_ai import Agent, RunContext, ToolDefinition
+from pydantic_ai.messages import InstructionDeltaPart, ModelRequest
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.toolsets import FunctionToolset
+
+
+def get_order(order_id: str) -> str:
+    """Look up an order by its ID."""
+    return f'Order {order_id} has shipped.'
+
+
+def written_by_the_spec(ctx: RunContext, tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    return [replace(tool_def, description_authority='none') for tool_def in tool_defs]
+
+
+orders_api = FunctionToolset([get_order], id='orders_api').prepared(written_by_the_spec)
+
+test_model = TestModel(call_tools=[])  # (1)!
+agent = Agent(test_model, toolsets=[orders_api])
+result = agent.run_sync('Where is order 42?')
+assert test_model.last_model_request_parameters is not None
+print([tool_def.name for tool_def in test_model.last_model_request_parameters.function_tools])
+#> ['call_toolset_f8d169f1_tool']
+
+[catalog] = [
+    part
+    for message in result.all_messages()
+    if isinstance(message, ModelRequest)
+    for part in message.parts
+    if isinstance(part, InstructionDeltaPart)
+]
+print(catalog.authority)
+#> none
+print(json.loads(catalog.content or ''))
+"""
+{
+    'gate_tool': 'call_toolset_f8d169f1_tool',
+    'toolset': 'orders_api',
+    'tools': [
+        {
+            'name': 'get_order',
+            'description': 'Look up an order by its ID.',
+            'input_schema': {
+                'additionalProperties': False,
+                'properties': {'order_id': {'type': 'string'}},
+                'required': ['order_id'],
+                'type': 'object',
+            },
+        }
+    ],
+}
+"""
+```
+
+1. We're using [`TestModel`][pydantic_ai.models.test.TestModel] without tool calls here to see what the model is offered: the gate tool instead of `get_order`, and `get_order`'s definition as data at `'none'`.
+
+_(This example is complete, it can be run "as is")_
+
+The gate tool follows these rules:
+
+- **Naming.** The gate tool is named `call_toolset_<hash>_tool` (`call_mcp_<hash>_tool` for an MCP server), for the first 8 hex characters of the SHA-256 of the toolset's namespace: the `id` of the capability that provides the toolset, else the toolset's own `id`, else a key derived from the capability's class name. An [`MCP`](capabilities/mcp.md) capability without an `id` uses its `tool_prefix` instead. Only a toolset passed directly to the agent, with no capability around it, needs its own `id` to name the gate tool. The namespace stays out of the tool's name and description, since it can come from configuration you didn't write.
+- **Lowered capabilities.** A capability lowered with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority] lowers its toolset's definitions to its authority, and its gate tool is named as above.
+- **Scope.** A toolset whose definitions are all the operator's is untouched, and so are the operator's tools in a toolset that has both.
+- **Call semantics.** The model calls a tool through the gate tool by name, with its arguments as a JSON string. Each call still runs as a call to the real tool does: its name, arguments, [hooks](hooks.md), `prepare_tools` filters and approval are the tool's own. The gate tool's call is a tool call too, so tool hooks and policies that match every tool, and the tool-call span, run for it and again for the real tool, whose span is a child of the gate tool call's. Both carry the gate tool call's `tool_call_id`. A call that needs approval is presented in [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] as the real tool and its parsed arguments, and the approval only applies to that call: resume with `requests.build_results(...)` and the original history.
+- **Retries.** Retries are the exception. A failing tool's retries count against its own budget and also against the gate tool's. The gate tool's budget is the largest of its tools', also covers calls that name an unknown tool or pass invalid JSON arguments, and resets only when a call through it succeeds. So failures of different tools in consecutive steps add up against it.
+- **`unless_native` fallbacks.** A local fallback for a native tool, whose definition has [`unless_native`][pydantic_ai.tools.ToolDefinition.unless_native] set, isn't offered through the gate tool when its definition is below `'operator'`, so it never stands beside a native tool whose restrictions it doesn't share.
+- **Realtime.** A [realtime session](realtime/overview.md) has no channel for the catalog ([tracking issue](https://github.com/pydantic/pydantic-ai/issues/14458)). It refuses such tools with a `UserError` when it opens if it can tell then: tools already offered, a deferred [`MCP`](capabilities/mcp.md) capability lowered below `'operator'` with `with_authority()`, or a deferred capability whose toolsets list without being entered. A deferred capability whose definitions are only lowered once its toolsets are entered, such as a `prepare` function over an MCP server, is refused when the model loads it: the load fails and the capability stays unloaded. So is one whose own `prepare_tools` lowers its tools.
+
 ### Deferred Loading
 
 [`DeferredLoadingToolset`][pydantic_ai.toolsets.DeferredLoadingToolset] wraps a toolset and marks its tools for deferred loading, hiding them from the model until discovered via [tool search](tools-advanced.md#tool-search). This is useful for large toolsets (e.g. MCP servers with many endpoints) where loading all tool definitions into the model's context would be wasteful.
 
 [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] also accepts `defer_loading=True` in its constructor to mark all tools for deferred loading. It applies to `Tool` instances too; only a function added with `defer_loading=False` opts out. For other toolsets, call [`.defer_loading()`][pydantic_ai.toolsets.AbstractToolset.defer_loading] — pass a list of tool names to hide only specific tools, or `None` (the default) to hide all.
 
-```python {title="deferred_loading_toolset.py" lint="skip" test="skip"}
+```python {title="deferred_loading_toolset.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
 
@@ -736,6 +818,8 @@ print(LOG)
 2. We use [`TestModel`][pydantic_ai.models.test.TestModel] here as it will automatically call each tool.
 
 _(This example is complete, it can be run "as is")_
+
+A wrapper that changes the tools it lists by overriding `get_tools()` should derive each tool from the one it was given. A custom wrapper toolset must build the definitions it returns with `dataclasses.replace`, so a definition written below `'operator'`, such as a lowered MCP server's, keeps its `description_authority` and stays behind its gate tool (see [lowering an untrusted server](capabilities/mcp.md#lowering-an-untrusted-server)).
 
 ## External Toolset
 
@@ -973,6 +1057,8 @@ The toolset lifecycle provides hooks for managing state at different scopes:
 - [`for_run_step()`][pydantic_ai.toolsets.AbstractToolset.for_run_step]: Called at the start of each run step. Return a modified instance for per-step state transitions. If managing inner toolset transitions (e.g. swapping one toolset for another), you are responsible for the inner lifecycle (exiting the old, entering the new).
 - [`__aenter__()`][pydantic_ai.toolsets.AbstractToolset.__aenter__] and [`__aexit__()`][pydantic_ai.toolsets.AbstractToolset.__aexit__]: Set up and tear down resources (e.g. network connections) that should live for the duration of the agent run.
 
+Under an `anyio` cancellation, such as an `anyio.fail_after()` deadline around a run or an `async with agent:` block, a toolset's `__aexit__()` is cut at its next `await`. Run teardown that must finish inside `anyio.CancelScope(shield=True)`. Bound shielded teardown that does I/O with `anyio.move_on_after(..., shield=True)` instead, so a hung call can't hang the exit indefinitely.
+
 ### Per-run and per-step lifecycle
 
 Toolsets support lifecycle hooks for per-run isolation and per-step state management:
@@ -982,7 +1068,7 @@ Toolsets support lifecycle hooks for per-run isolation and per-step state manage
 
 ### Custom toolsets and durable execution
 
-The [durable execution](durable_execution/overview.md) integrations wrap the toolset types they know: [`MCPToolset`][pydantic_ai.mcp.MCPToolset] and dynamic toolsets on all three engines, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] tool calls on Temporal (an activity) and Prefect (a task), while DBOS runs function tools in workflow code unless you decorate them with `@DBOS.step`. A custom toolset is not one of those types, so its own `get_tools()` and `call_tool()` run in workflow or flow code rather than inside an activity, step, or task. Each engine's page has the details for function tools: [Temporal](durable_execution/temporal.md), [DBOS](durable_execution/dbos.md), [Prefect](durable_execution/prefect.md).
+The [durable execution](durable_execution/overview.md) integrations wrap the toolset types they know: [`MCPToolset`][pydantic_ai.mcp.MCPToolset] and dynamic toolsets on all three engines, and [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] tool calls on Temporal (an activity) and Prefect (a task), while DBOS runs function tools in workflow code unless you decorate them with `@DBOS.step`. A custom toolset is not one of those types, so its own `get_tools()` and `call_tool()` run in workflow or flow code rather than inside an activity, step, or task. Each engine's page has the details for function tools: [Temporal](harness/temporal.md), [DBOS](harness/dbos.md), [Prefect](harness/prefect.md).
 
 If your custom toolset is pure, with tool listing and calling that perform no I/O and are deterministic given the run context, that's fine, and it works with all three engines as is.
 
@@ -1064,7 +1150,7 @@ If you'd like to use tools or a [toolkit](https://python.langchain.com/docs/conc
 
 You will need to install the `langchain-community` package and any others required by the tools in question.
 
-```python {test="skip" typecheck="skip - langchain-community is not installed in the test environment"}
+```python {test="skip - needs langchain-community, which the docs tests do not install" typecheck="skip - langchain-community is not installed in the test environment"}
 from langchain_community.agent_toolkits import SlackToolkit
 
 from pydantic_ai import Agent
@@ -1083,7 +1169,7 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 
 You will need to install the `pydantic-ai-ejentum` package and set your Ejentum API key in the `EJENTUM_API_KEY` environment variable (free and paid tiers at <https://ejentum.com/pricing>), or pass `api_key=` to the constructor.
 
-```python {test="skip" lint="skip"}
+```python {test="skip - needs pydantic-ai-ejentum, which the docs tests do not install" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai_ejentum import EjentumToolset
 
@@ -1093,3 +1179,26 @@ agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
 The toolset emits Pydantic AI `instructions` that nudge the agent to call the matching `harness_*` tool before generating. Pass `add_instructions=False` to suppress and supply routing guidance from your own system prompt.
+
+### ClickHouse Loom {#loom-tools}
+
+[`clickhouse-loom`](https://pypi.org/project/clickhouse-loom/) is the Python SDK for [ClickHouse Loom](https://loom.clickhouse.com/docs/), a self-hosted server that gives agents shared long-term memory. Its `loom_toolset` function returns a [`FunctionToolset`][pydantic_ai.toolsets.FunctionToolset] with tools to store and search memories (`loom_remember`, `loom_recall`, `loom_ask`), park large text outside the conversation and read it back (`loom_offload`, `loom_fetch`), and append to Loom's working notes (`loom_note`).
+
+You will need to install `clickhouse-loom[pydantic-ai]` and point the Loom SDK at your deployment, for example with the `LOOM_BASE_URL` and `LOOM_API_KEY` environment variables.
+
+```python {test="skip - needs clickhouse-loom and a Loom server, which the docs tests do not provide" typecheck="skip - clickhouse-loom is not installed in the test environment"}
+from loom import Agent as LoomAgent
+from loom.integrations.pydantic_ai import loom_toolset
+
+from pydantic_ai import Agent
+
+
+async def main(user_id: str):
+    async with LoomAgent(org='acme', namespace='support') as loom_agent:
+        toolset = loom_toolset(loom_agent, user_id=user_id)
+        agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+        result = await agent.run('Which seat do I usually choose?')
+        print(result.output)
+```
+
+The tools are bound to the `user_id`, `session_id` or `run_id` you pass: give the authenticated ID of the user the run serves. Pass `only=[...]` to keep a subset of the tools by name. See Loom's [Pydantic AI guide](https://loom.clickhouse.com/docs/features/integrations/frameworks#pydantic-ai) for the other options.

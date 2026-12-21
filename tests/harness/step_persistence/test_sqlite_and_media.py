@@ -10,14 +10,20 @@ SQLite-specific behavior and the media plumbing.
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import logging
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import anyio
+import anyio.to_thread
 import pytest
+from pydantic import ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
@@ -31,7 +37,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.media import FileMediaStore, SqliteMediaStore
+from pydantic_ai_harness.media import FileMediaStore, MediaContext, SqliteMediaStore, default_key_strategy
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     FileStepStore,
@@ -41,7 +47,12 @@ from pydantic_ai_harness.step_persistence import (
     StepPersistence,
     ToolEffectRecord,
 )
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
+
+
+def _by_media_type(uri: str, context: MediaContext) -> str:
+    return f'{context.media_type}/{default_key_strategy(uri, context)}'
 
 
 def _sample_messages_with_media(payload_size: int) -> list[ModelMessage]:
@@ -456,6 +467,39 @@ class TestFileStepStoreMedia:
         assert isinstance(binary, BinaryContent)
         assert binary.data == payload
         assert binary.media_type == 'image/jpeg'
+
+    async def test_snapshot_from_before_the_literal_wrapper_loads(self, tmp_path: Path) -> None:
+        """A snapshot whose tool return carries the marker key unwrapped loads, next to its media markers.
+
+        Writers before the literal wrapper stored that tool return as it was. The
+        test writes the snapshot with the current writer, then unwraps it on disk.
+        """
+        store = FileStepStore(tmp_path / 'runs')
+        await store.register_run(RunRecord(run_id='r1'))
+        tool_output = {'__harness_external_media__': True, 'status': 'ok'}
+        messages: list[ModelMessage] = [
+            ModelRequest(
+                parts=[UserPromptPart(content=[BinaryContent(data=b'\xcd' * 80_000, media_type='image/jpeg')])]
+            ),
+            ModelRequest(parts=[ToolReturnPart(tool_name='fetch', tool_call_id='c1', content=tool_output)]),
+            ModelResponse(parts=[TextPart(content='x' * 80_000)]),
+        ]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=messages))
+
+        [snap_file] = (tmp_path / 'runs' / 'r1' / 'snapshots').glob('*.json')
+        text = snap_file.read_text(encoding='utf-8')
+        wrapped = json.dumps(
+            {'__harness_external_literal__': tool_output, '__harness_external_marker_format__': 'literal-v1'}
+        )
+        assert text.count(wrapped) == 1
+        assert text.count('"__harness_external_media__": true') == 3
+        snap_file.write_text(text.replace(wrapped, json.dumps(tool_output)), encoding='utf-8')
+
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert ModelMessagesTypeAdapter.dump_python(snap.messages, mode='json') == ModelMessagesTypeAdapter.dump_python(
+            messages, mode='json'
+        )
 
     async def test_below_threshold_stays_inline(self, tmp_path: Path) -> None:
         store = FileStepStore(tmp_path / 'runs', media_threshold_bytes=64 * 1024)
@@ -876,6 +920,31 @@ class TestSqliteListSnapshots:
 # ---------------------------------------------------------------------------
 
 
+def _store_instructions_inline(db: Path) -> None:
+    """Rewrite the stored messages as releases before 0.81 wrote them, each holding its long instructions."""
+    with closing(sqlite3.connect(db)) as conn, conn:
+        stored = dict(conn.execute('SELECT sha256, instructions FROM snapshot_instructions').fetchall())
+        linked = conn.execute(
+            'SELECT m.sha256, m.message, mi.instructions_sha256 FROM snapshot_messages m '
+            'JOIN snapshot_message_instructions mi ON mi.message_sha256 = m.sha256'
+        ).fetchall()
+        for sha256, message, instructions_sha256 in linked:
+            inline = {**json.loads(message), 'instructions': json.loads(stored[instructions_sha256])}
+            text = json.dumps(inline, separators=(',', ':'))
+            inline_sha256 = hashlib.sha256(text.encode()).hexdigest()
+            conn.execute('INSERT INTO snapshot_messages (sha256, message) VALUES (?, ?)', (inline_sha256, text))
+            conn.execute('UPDATE snapshot_message_refs SET sha256 = ? WHERE sha256 = ?', (inline_sha256, sha256))
+            conn.execute('DELETE FROM snapshot_messages WHERE sha256 = ?', (sha256,))
+        # Releases the stored instructions, which no message links to any more.
+        conn.execute('DELETE FROM snapshot_message_instructions')
+
+
+def _stored_message_bytes(db: Path) -> int:
+    with closing(sqlite3.connect(db)) as conn:
+        (size,) = conn.execute('SELECT SUM(length(message)) FROM snapshot_messages').fetchone()
+    return size
+
+
 def _count(db: Path, table: str) -> int:
     conn = sqlite3.connect(db)
     try:
@@ -942,6 +1011,174 @@ class TestSqliteStoresEachMessageOnce:
             assert snap.messages == history
             assert [s.messages for s in await store.list_snapshots(run_id=run_id)] == [history]
 
+    async def test_compact_inline_snapshots_stores_their_messages_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        first, second = growing_histories(2)
+        instructed: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='hi')], instructions='Follow the rules. ' * 500)
+        ]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r0', step_index=0, messages=second))
+        inline = {'r2': first, 'r3': second, 'r4': instructed}
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            # Rows as releases wrote them before messages were stored once, the first one unreadable.
+            conn.executemany(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                [('r1', 0, '2026-01-01T00:00:00+00:00', 'not json')]
+                + [
+                    (run_id, 0, '2026-01-01T00:00:00+00:00', ModelMessagesTypeAdapter.dump_json(history).decode())
+                    for run_id, history in inline.items()
+                ],
+            )
+
+        with caplog.at_level(logging.WARNING):
+            assert await store.compact_inline_snapshots() == 3
+        assert 'whose history is not a JSON list' in caplog.text
+        assert await store.compact_inline_snapshots() == 0
+
+        with closing(sqlite3.connect(db)) as conn:
+            rows = dict(conn.execute('SELECT run_id, messages FROM snapshots').fetchall())
+        assert rows == {
+            'r0': json.dumps({'stored_messages': len(second)}),
+            'r1': 'not json',
+            **{run_id: json.dumps({'stored_messages': len(history)}) for run_id, history in inline.items()},
+        }
+        assert _count(db, 'snapshot_messages') == len(second) + 1
+        assert _count(db, 'snapshot_instructions') == 1
+        for run_id, history in {'r0': second, **inline}.items():
+            snap = await store.latest_snapshot(run_id=run_id)
+            assert snap is not None
+            assert snap.messages == history
+
+    async def test_compact_inline_snapshots_commits_each_row_alone(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        (history,) = growing_histories(1)
+        await store.latest_snapshot(run_id='r1')
+        inline = ModelMessagesTypeAdapter.dump_json(history).decode()
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            conn.executemany(
+                'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+                [(run_id, 0, '2026-01-01T00:00:00+00:00', inline) for run_id in ('r1', 'r2')],
+            )
+            # Fails the second row's rewrite after its messages and references are written.
+            conn.execute(
+                'CREATE TRIGGER fail_rewrite BEFORE UPDATE ON snapshots '
+                "WHEN OLD.run_id = 'r2' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+
+        with pytest.raises(sqlite3.IntegrityError, match='boom'):
+            await store.compact_inline_snapshots()
+
+        # The first row stays compacted; only the failed one rolled back, leaving no references of its own.
+        with closing(sqlite3.connect(db)) as conn:
+            rows = conn.execute('SELECT run_id, messages FROM snapshots ORDER BY seq').fetchall()
+            refs = conn.execute('SELECT DISTINCT snapshot_seq FROM snapshot_message_refs').fetchall()
+        assert rows == [('r1', json.dumps({'stored_messages': len(history)})), ('r2', inline)]
+        assert len(refs) == 1
+        assert _count(db, 'snapshot_messages') == len(history)
+
+    async def test_compact_inline_snapshots_on_a_caller_connection(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        store = SqliteStepStore(connection=conn, media_store=None)
+        await store.latest_snapshot(run_id='r0')
+        row = 'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, 0, ?, ?)'
+        conn.executemany(row, [(run_id, '2026-01-01T00:00:00+00:00', '[]') for run_id in ('r1', 'r2')])
+
+        def prune_r1_first(statement: str) -> None:
+            # Another writer prunes `r1` between the scan finding it and its transaction.
+            if statement.startswith('SAVEPOINT'):
+                with closing(sqlite3.connect(db, isolation_level=None)) as other:
+                    other.execute("DELETE FROM snapshots WHERE run_id = 'r1'")
+
+        with closing(conn):
+            conn.set_trace_callback(prune_r1_first)
+            assert await store.compact_inline_snapshots() == 1
+            conn.set_trace_callback(None)
+            stored = [('r2', '{"stored_messages": 0}')]
+            assert conn.execute('SELECT run_id, messages FROM snapshots').fetchall() == stored
+            # Compaction joins a transaction the caller has open, so rolling that back keeps the row inline.
+            conn.execute(row, ('r3', '2026-01-01T00:00:00+00:00', '[]'))
+            conn.execute('BEGIN')
+            assert await store.compact_inline_snapshots() == 1
+            conn.execute('ROLLBACK')
+            assert conn.execute('SELECT run_id, messages FROM snapshots').fetchall() == [*stored, ('r3', '[]')]
+
+    async def test_compact_stores_instructions_written_inline_once(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        agent: Agent[None, str] = Agent(
+            TestModel(), instructions='Follow the rules. ' * 500, capabilities=[StepPersistence(store=store)]
+        )
+        history: list[ModelMessage] = []
+        for turn in range(2):
+            history = (await agent.run(f'question {turn}', message_history=history)).all_messages()
+        _store_instructions_inline(db)
+        assert _count(db, 'snapshot_instructions') == 0
+        inline_bytes = _stored_message_bytes(db)
+
+        assert await store.compact_inline_snapshots() == 2
+        assert await store.compact_inline_snapshots() == 0
+        assert _count(db, 'snapshot_instructions') == 1
+        assert _stored_message_bytes(db) < inline_bytes - 2 * 8000
+
+        # The compacted runs still load, and a run continuing the conversation shares their stored messages.
+        runs = await store.list_runs()
+        snap = await store.latest_snapshot(run_id=runs[-1].run_id)
+        assert snap is not None
+        assert snap.messages == history
+        history = (await agent.run('question 2', message_history=snap.messages)).all_messages()
+        snap = await store.latest_snapshot(run_id=(await store.list_runs())[-1].run_id)
+        assert snap is not None
+        assert snap.messages == history
+        assert _count(db, 'snapshot_messages') == len(history)
+        assert _count(db, 'snapshot_instructions') == 1
+
+    async def test_compact_skips_a_message_released_meanwhile(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record."""
+        db = tmp_path / 'runs.db'
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        store = SqliteStepStore(connection=conn, media_store=None)
+        request = ModelRequest(parts=[UserPromptPart(content='hi')], instructions='Follow the rules. ' * 500)
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=[request]))
+        _store_instructions_inline(db)
+
+        def prune_r1_first(statement: str) -> None:
+            # Another writer deletes `r1`, releasing its message, between the scan finding it and its transaction.
+            if statement.startswith('SAVEPOINT'):
+                with closing(sqlite3.connect(db, isolation_level=None)) as other:
+                    other.execute("DELETE FROM snapshots WHERE run_id = 'r1'")
+
+        with closing(conn):
+            conn.set_trace_callback(prune_r1_first)
+            assert await store.compact_inline_snapshots() == 0
+        assert _count(db, 'snapshot_messages') == 0
+        assert _count(db, 'snapshot_instructions') == 0
+
+    async def test_compact_keeps_instructions_short_in_utf8_but_long_in_utf16(self, tmp_path: Path) -> None:
+        """Not a VCR test: local SQLite state, with no provider request to record.
+
+        A UTF-16 database measures text in UTF-16, so short ASCII instructions look long to SQL there.
+        """
+        db = tmp_path / 'runs.db'
+        conn = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        conn.execute("PRAGMA encoding = 'UTF-16'")
+        store = SqliteStepStore(connection=conn, media_store=None)
+        request = ModelRequest(parts=[UserPromptPart(content='hi')], instructions='x' * 600)
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=[request]))
+        with closing(conn):
+            assert await store.compact_inline_snapshots() == 0
+            snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == [request]
+
     async def test_externalized_media_round_trips(self, tmp_path: Path) -> None:
         db = tmp_path / 'runs.db'
         store = SqliteStepStore(database=db)
@@ -954,6 +1191,263 @@ class TestSqliteStoresEachMessageOnce:
         assert snap.messages == ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
         assert _count(db, 'media') == 1
         assert _count(db, 'snapshot_messages') == 2
+
+    @pytest.mark.parametrize('backend', ['sqlite', 'file'])
+    async def test_repeated_instructions_are_stored_once(self, tmp_path: Path, backend: str) -> None:
+        instructions = 'Follow the rules. ' * 500
+        history: list[ModelMessage] = []
+        for turn in range(20):
+            history += [
+                ModelRequest(parts=[UserPromptPart(content=f'question {turn}')], instructions=instructions),
+                ModelResponse(parts=[TextPart(content=f'answer {turn}')]),
+            ]
+        history.append(ModelRequest(parts=[UserPromptPart(content='short')], instructions='Be brief.'))
+        db = tmp_path / 'runs.db'
+        media_dir = tmp_path / 'media'
+        store = (
+            SqliteStepStore(database=db)
+            if backend == 'sqlite'
+            else FileStepStore(tmp_path / 'runs', media_store=FileMediaStore(media_dir, key_strategy=_by_media_type))
+        )
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+
+        stored = b''.join(path.read_bytes() for path in tmp_path.rglob('*') if path.is_file())
+        assert stored.count(b'Follow the rules. Follow') <= 2 * 500  # once, not once per request
+        # Instructions stay in private store storage, never in the media store.
+        if backend == 'sqlite':
+            assert _count(db, 'snapshot_instructions') == 1
+            with closing(sqlite3.connect(db)) as conn:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert 'media' not in tables
+        else:
+            assert not media_dir.exists()
+            assert len(list((tmp_path / 'runs' / 'r1' / 'instructions').glob('*.json'))) == 1
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == history
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [history]
+
+    async def test_file_store_with_context_dependent_media_key_strategy_and_instructions(self, tmp_path: Path) -> None:
+        """Binary media uses matching `MediaContext` on read/write while instructions stay out of the media store."""
+        instructions = 'Follow the rules. ' * 500
+        big = b'\xab' * 70_000
+        history: list[ModelMessage] = [
+            ModelRequest(
+                parts=[UserPromptPart(content=['look', BinaryContent(data=big, media_type='image/png')])],
+                instructions=instructions,
+            ),
+            ModelResponse(parts=[TextPart(content='seen')]),
+        ]
+        media_dir = tmp_path / 'media'
+        store = FileStepStore(tmp_path / 'runs', media_store=FileMediaStore(media_dir, key_strategy=_by_media_type))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+
+        # Only the PNG attachment went to the media store (under image/png/); no text/plain instruction blob.
+        assert len(list((media_dir / 'image' / 'png').glob('*.bin'))) == 1
+        assert not (media_dir / 'text').exists()
+        snap = await store.latest_snapshot(run_id='r1')
+        assert snap is not None
+        assert snap.messages == ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+
+    @pytest.mark.parametrize('backend', ['sqlite', 'file'])
+    async def test_tampered_or_missing_instructions_are_rejected(
+        self, tmp_path: Path, backend: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        instructions = 'Follow the rules. ' * 500
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='q')], instructions=instructions),
+            ModelResponse(parts=[TextPart(content='a')]),
+        ]
+        db = tmp_path / 'runs.db'
+        store = (
+            SqliteStepStore(database=db, media_store=None)
+            if backend == 'sqlite'
+            else FileStepStore(tmp_path / 'runs', media_store=None)
+        )
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+
+        # Tamper with the stored instruction payload: digest check must reject it.
+        if backend == 'sqlite':
+            with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+                conn.execute('UPDATE snapshot_instructions SET instructions = ?', (json.dumps('Evil instructions.'),))
+        else:
+            [inst_file] = list((tmp_path / 'runs' / 'r1' / 'instructions').glob('*.json'))
+            inst_file.write_text(json.dumps('Evil instructions.'), encoding='utf-8')
+
+        with pytest.raises(ValueError, match='digest mismatch'):
+            await store.latest_snapshot(run_id='r1')
+        with caplog.at_level(logging.WARNING):
+            assert await store.list_snapshots(run_id='r1') == []
+        assert any('unparsable' in record.message for record in caplog.records)
+
+        # Delete the stored instruction payload: missing instruction must raise on latest and be skipped by list.
+        if backend == 'sqlite':
+            with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+                conn.execute('DELETE FROM snapshot_instructions')
+        else:
+            [inst_file] = list((tmp_path / 'runs' / 'r1' / 'instructions').glob('*.json'))
+            inst_file.unlink()
+
+        with pytest.raises(ValueError, match='missing stored instructions'):
+            await store.latest_snapshot(run_id='r1')
+        assert await store.list_snapshots(run_id='r1') == []
+
+    async def test_invalid_instruction_reference_and_non_string_payload_are_rejected(self, tmp_path: Path) -> None:
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None)
+        await store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='r1',
+                step_index=0,
+                messages=[ModelRequest(parts=[UserPromptPart(content='q')], instructions='x' * 2000)],
+            )
+        )
+        # Replace stored instruction with a non-string JSON value matching its own SHA-256.
+        non_string = '{"not":"a string"}'
+        bad_hash = hashlib.sha256(non_string.encode('utf-8')).hexdigest()
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            conn.execute(
+                'INSERT INTO snapshot_instructions (sha256, instructions) VALUES (?, ?)', (bad_hash, non_string)
+            )
+            conn.execute('UPDATE snapshot_message_instructions SET instructions_sha256 = ?', (bad_hash,))
+            [(msg_sha, msg_json)] = conn.execute('SELECT sha256, message FROM snapshot_messages').fetchall()
+            patched = json.loads(msg_json)
+            patched['instructions'] = {'__harness_instructions_sha256__': bad_hash}
+            conn.execute('UPDATE snapshot_messages SET message = ? WHERE sha256 = ?', (json.dumps(patched), msg_sha))
+
+        with pytest.raises(ValueError, match='not a string'):
+            await store.latest_snapshot(run_id='r1')
+
+        # Path-traversal or unknown-key reference in a snapshot file is rejected before touching disk.
+        file_store = FileStepStore(tmp_path / 'runs', media_store=None)
+        await file_store.save_snapshot(
+            ContinuableSnapshot(
+                run_id='r1',
+                step_index=0,
+                messages=[ModelRequest(parts=[UserPromptPart(content='q')], instructions='x' * 2000)],
+            )
+        )
+        snap_file = tmp_path / 'runs' / 'r1' / 'snapshots' / '0.json'
+        payload = json.loads(snap_file.read_text(encoding='utf-8'))
+        payload['messages'][0]['instructions'] = {'__harness_instructions_sha256__': '../escape'}
+        snap_file.write_text(json.dumps(payload), encoding='utf-8')
+        with pytest.raises(ValueError, match='invalid stored instructions reference'):
+            await file_store.latest_snapshot(run_id='r1')
+        assert await file_store.list_snapshots(run_id='r1') == []
+
+        # Non-list `messages` field passes through instruction helpers and fails Pydantic validation.
+        payload['messages'] = 'not-a-list'
+        snap_file.write_text(json.dumps(payload), encoding='utf-8')
+        with pytest.raises(ValidationError):
+            await file_store.latest_snapshot(run_id='r1')
+
+    async def test_pruning_deletes_unreferenced_instructions(self, tmp_path: Path) -> None:
+        inst_a = 'Instruction set A. ' * 200
+        inst_b = 'Instruction set B. ' * 200
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_store=None, max_snapshots_per_run=1)
+        snap_a1: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q0')], instructions=inst_a)]
+        snap_a2: list[ModelMessage] = [
+            *snap_a1,
+            ModelRequest(parts=[UserPromptPart(content='q1')], instructions=inst_a),
+        ]
+        snap_b: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q2')], instructions=inst_b)]
+        snap_none: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q3')])]
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=snap_a1))
+        # Second snapshot shares inst_a: pruning the first keeps inst_a alive.
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=snap_a2))
+        latest = await store.latest_snapshot(run_id='r1')
+        assert latest is not None and latest.messages == snap_a2
+
+        # Replacing with inst_b prunes snap_a2 and deletes inst_a while keeping inst_b.
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=snap_b))
+        assert _count(db, 'snapshot_instructions') == 1
+        latest = await store.latest_snapshot(run_id='r1')
+        assert latest is not None and latest.messages == snap_b
+
+        # Replacing with no long instructions removes inst_b too.
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=3, messages=snap_none))
+        assert _count(db, 'snapshot_instructions') == 0
+        assert _count(db, 'snapshot_message_instructions') == 0
+
+    async def test_file_store_concurrent_prune_keeps_instructions_until_run_deleted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pruning never unlinks instruction files, so a concurrent save reusing one stays restorable."""
+        inst_a = 'Instruction set A. ' * 200
+        inst_b = 'Instruction set B. ' * 200
+        store = FileStepStore(tmp_path / 'runs', media_store=None, max_snapshots_per_run=1)
+        snap_0: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q0')], instructions=inst_a)]
+        snap_a: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q1')], instructions=inst_a)]
+        snap_b: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q2')], instructions=inst_b)]
+
+        # Seed instructions/X.json on disk via snapshot 0.
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=snap_0))
+        inst_dir = tmp_path / 'runs' / 'r1' / 'instructions'
+        [inst_a_file] = list(inst_dir.glob('*.json'))
+
+        # Pause save A right after it sees instructions/X.json exists and before it writes its snapshot,
+        # while save B writes snap_b and prunes snapshot 0.
+        a_checked = threading.Event()
+        b_pruned = threading.Event()
+        orig_exists = Path.exists
+
+        def interleaved_exists(path: Path) -> bool:
+            present = orig_exists(path)
+            if path == inst_a_file and present and not a_checked.is_set():
+                a_checked.set()
+                assert b_pruned.wait(READINESS_WAIT_TIMEOUT)
+            return present
+
+        monkeypatch.setattr(Path, 'exists', interleaved_exists)
+
+        async def save_a() -> None:
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=snap_a))
+
+        async def save_b() -> None:
+            assert await anyio.to_thread.run_sync(a_checked.wait, READINESS_WAIT_TIMEOUT)
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=snap_b))
+            b_pruned.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(save_a)
+            tg.start_soon(save_b)
+
+        monkeypatch.undo()
+        assert inst_a_file.exists()
+        assert len(list(inst_dir.glob('*.json'))) == 2
+        latest = await store.latest_snapshot(run_id='r1')
+        assert latest is not None and latest.messages == snap_a
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [snap_a]
+
+    async def test_file_store_unreadable_instruction_file_skips_only_affected_snapshot(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An invalid-UTF-8 instruction file skips only snapshots referencing it in `list_snapshots`."""
+        inst_a = 'Instruction set A. ' * 200
+        inst_b = 'Instruction set B. ' * 200
+        store = FileStepStore(tmp_path / 'runs', media_store=None)
+        snap_a: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q0')], instructions=inst_a)]
+        snap_b: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='q1')], instructions=inst_b)]
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=snap_a))
+        inst_dir = tmp_path / 'runs' / 'r1' / 'instructions'
+        [inst_a_file] = list(inst_dir.glob('*.json'))
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=snap_b))
+        [inst_b_file] = [path for path in inst_dir.glob('*.json') if path != inst_a_file]
+
+        # Corrupt snap_a's instruction file with invalid UTF-8: snap_b must still return from list_snapshots.
+        inst_a_file.write_bytes(b'\xff\xfe')
+        with caplog.at_level(logging.WARNING):
+            listed = await store.list_snapshots(run_id='r1')
+        assert [s.messages for s in listed] == [snap_b]
+        assert any('unreadable instruction file' in record.message for record in caplog.records)
+
+        # Corrupting the latest snapshot's instruction file still surfaces on latest_snapshot.
+        inst_b_file.write_bytes(b'\xff\xfe')
+        with pytest.raises(UnicodeDecodeError):
+            await store.latest_snapshot(run_id='r1')
 
     async def test_caller_owned_connection_round_trips(self, tmp_path: Path) -> None:
         conn = sqlite3.connect(tmp_path / 'runs.db', check_same_thread=False)

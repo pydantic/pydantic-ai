@@ -1,10 +1,13 @@
 """Local image attachments for the prompt editor, not a plugin extension point."""
 
+import base64
+import io
 import os
 import platform
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -22,6 +25,15 @@ from pydantic_ai_pax.runtime.image_codec import FORMATS, encode_image
 
 MARKER = re.compile(r'\[image:[0-9a-f]{8}\]')
 ATTACHED = 'Image attached. Enter sends it; delete its marker to remove it.'
+NO_IMAGE = 'No image in the clipboard. Copy an image or paste an image file path.'
+WSL_POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+_WINDOWS_CLIPBOARD_PNG = (
+    'Add-Type -AssemblyName System.Windows.Forms, System.Drawing; '
+    '$image = [System.Windows.Forms.Clipboard]::GetImage(); '
+    'if ($image) { $stream = New-Object System.IO.MemoryStream; '
+    '$image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png); '
+    '[Console]::Out.Write([Convert]::ToBase64String($stream.ToArray())) }'
+)
 
 
 def local_image_path(text: str) -> Path:
@@ -76,12 +88,14 @@ def pasted_paths(text: str) -> list[Path]:
 
 
 def clipboard_images() -> list[BinaryContent]:
-    """Use Pillow's native macOS/Windows and wl-paste/xclip Linux backends."""
+    """Use Pillow's native macOS/Windows and wl-paste/xclip Linux backends, then WSL's Windows clipboard."""
     try:
         content = ImageGrab.grabclipboard()
     except (NotImplementedError, ChildProcessError) as exc:
         if sys.platform != 'linux':
             raise
+        if powershell := windows_powershell():
+            return windows_clipboard_images(powershell)
         guidance = clipboard_guidance(exc)
         raise type(exc)(f'{exc}. {guidance}') from exc
     if isinstance(content, Image.Image):
@@ -89,7 +103,27 @@ def clipboard_images() -> list[BinaryContent]:
             return [encode_image(content)]
     if isinstance(content, list) and content:
         return read_images([Path(path) for path in content])
-    raise ValueError('No image in the clipboard. Copy an image or paste an image file path.')
+    raise ValueError(NO_IMAGE)
+
+
+def windows_powershell() -> str | None:
+    """Windows PowerShell through WSL interop: on `PATH`, else at the default `C:` mount."""
+    return shutil.which('powershell.exe') or (WSL_POWERSHELL if os.path.isfile(WSL_POWERSHELL) else None)
+
+
+def windows_clipboard_images(powershell: str) -> list[BinaryContent]:
+    """Read the Windows clipboard as base64 PNG, since Pillow in WSL sees only a Linux one."""
+    argv = [powershell, '-NoProfile', '-NonInteractive', '-STA', '-Command', _WINDOWS_CLIPBOARD_PNG]
+    try:
+        result = subprocess.run(argv, capture_output=True, timeout=10, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise ChildProcessError('powershell.exe timed out reading the Windows clipboard') from exc
+    if result.returncode:
+        raise ChildProcessError(f'powershell.exe error: {result.stderr.decode(errors="replace").strip()}')
+    if not result.stdout.strip():
+        raise ValueError(NO_IMAGE)
+    with Image.open(io.BytesIO(base64.b64decode(result.stdout)), formats=FORMATS) as image:
+        return [encode_image(image)]
 
 
 def clipboard_guidance(exc: NotImplementedError | ChildProcessError) -> str:
@@ -201,7 +235,7 @@ class ImageInput:
         self.pending = {marker: image for marker, image in self.pending.items() if marker in markers}
 
     def bindings(self, *, queued: Callable[[], Sequence[str]] = tuple) -> KeyBindings:
-        """Ctrl+V reads image data; bracketed text paste only recognizes whole paths."""
+        """Ctrl+V and an empty paste read image data; bracketed text paste only recognizes whole paths."""
         keys = KeyBindings()
 
         @keys.add('c-v')
@@ -211,7 +245,7 @@ class ImageInput:
 
         @keys.add('<bracketed-paste>')
         def paste(event: KeyPressEvent) -> None:
-            insert(event=event, text=event.data)
+            insert(event=event, text=event.data or None)
 
         def insert(*, event: KeyPressEvent, text: str | None) -> None:
             buffer = event.current_buffer

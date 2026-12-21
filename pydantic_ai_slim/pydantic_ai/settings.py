@@ -183,12 +183,15 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Claude Agent
+    * Cloudflare
     """
 
     temperature: float
@@ -214,6 +217,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot (not sent for the Anthropic models that reject sampling settings, e.g.
       `claude-opus-4.8`)
     * Ollama
@@ -221,6 +225,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * System One
     """
 
@@ -247,6 +252,7 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot (not sent for the Anthropic models that reject sampling settings, e.g.
       `claude-opus-4.8`)
     * Ollama
@@ -254,6 +260,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     top_k: int
@@ -296,15 +303,19 @@ class ModelSettings(TypedDict, total=False):
     * Mistral (numeric seconds only, not `httpx.Timeout`)
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -400,6 +411,7 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI ChatGPT
     * OpenAI Codex
     * Anthropic
+    * Claude Agent (Claude Code itself is set not to retry)
     * Google GenerateContent (keeps the delays and status codes of the provider's `retry_options`)
     * Groq
     * Mistral (`0` only, which turns off a `retry_config` set on the client; other values are ignored without a
@@ -407,14 +419,17 @@ class ModelSettings(TypedDict, total=False):
     * Cohere
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe (the request's other `RetryPolicy` options are the SDK defaults)
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -432,12 +447,14 @@ class ModelSettings(TypedDict, total=False):
     * xAI
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     """
 
     tool_choice: ToolChoice
@@ -467,6 +484,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (`'required'` and specific tools not supported with thinking enabled)
+    * Claude Agent (`'none'` and `'auto'` only; a value that forces a tool call raises a `UserError`)
     * Google
     * Groq
     * Cohere (a named subset is honored by filtering the tool list, not sent as a parameter)
@@ -482,6 +500,7 @@ class ModelSettings(TypedDict, total=False):
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare (sent, but endpoint acceptance is unverified)
     """
 
     seed: int
@@ -498,12 +517,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     presence_penalty: float
@@ -520,12 +541,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     frequency_penalty: float
@@ -542,12 +565,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     logit_bias: dict[str, int]
@@ -559,12 +584,14 @@ class ModelSettings(TypedDict, total=False):
     * Groq
     * HuggingFace
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama (sent, but Ollama documents `logit_bias` as unsupported)
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     stop_sequences: list[str]
@@ -586,12 +613,14 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek Chat Completions
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle Chat Completions
+    * Cloudflare
     """
 
     extra_headers: dict[str, str]
@@ -605,18 +634,23 @@ class ModelSettings(TypedDict, total=False):
     * Anthropic
     * Google
     * Groq
+    * Mistral
     * Bedrock
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
     """
 
@@ -631,6 +665,9 @@ class ModelSettings(TypedDict, total=False):
     When omitted, the model uses its default behavior (which may include thinking
     for reasoning models).
 
+    Whether the thinking comes back readable is set separately, by
+    [`thinking_summary`][pydantic_ai.settings.ModelSettings.thinking_summary].
+
     Provider-specific thinking settings (e.g., `anthropic_thinking`,
     `openai_reasoning_effort`) take precedence over this unified field. When one comes from a broader
     scope than this field, such as the model's `settings` while this is set for a run, a `UserWarning`
@@ -644,6 +681,7 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic
+    * Claude Agent
     * Google
     * Groq
     * Mistral
@@ -663,6 +701,42 @@ class ModelSettings(TypedDict, total=False):
       `gpt-oss-safeguard` models, which take no thinking parameter)
     """
 
+    thinking_summary: bool
+    """Whether the model should return readable thinking: a summary of its reasoning, or the raw reasoning on open models.
+
+    - `True`: Ask for readable thinking wherever the API has a switch for it, including on models that think
+      without a [`thinking`][pydantic_ai.settings.ModelSettings.thinking] setting.
+    - `False`: Ask the API not to return thinking content where it can. The model still thinks (and is billed
+      for it) as configured by `thinking`; only what comes back changes.
+
+    When omitted and `thinking` enables thinking, summaries are requested where that is safe to do by default:
+    Anthropic and Claude on Bedrock (several Claude models otherwise return empty thinking), Google, and Groq.
+    OpenAI's Responses API is left alone, since reasoning summaries may require
+    [organization verification](https://platform.openai.com/docs/guides/reasoning#reasoning-summaries); set
+    `True` to request them there.
+
+    Provider-specific settings (e.g. `anthropic_thinking_display`, `openai_reasoning_summary`,
+    `google_thinking_config`, `groq_reasoning_format`) take precedence over this unified field. When one comes from
+    a broader scope than this field, such as the model's `settings` while this is set for a run, a `UserWarning`
+    names both. Thinking that an API returns anyway is never stripped client-side.
+
+    Silently ignored by model classes not listed below, and by the listed classes' models that have no such switch.
+
+    Supported by:
+
+    * Anthropic (as `thinking.display`)
+    * Bedrock (Claude models as `thinking.display`; GPT-5.6 and GPT-6 only take `True`, as
+      `reasoning.summary='auto'`; `gpt-oss` models only take `False`, as `include_reasoning`)
+    * Google (as `thinking_config.include_thoughts`)
+    * Groq (as `reasoning_format`)
+    * OpenAI (the Responses API only takes `True`, as `reasoning.summary='auto'` when the request reasons;
+      Chat Completions only takes `False`, and only from the vLLM provider, as `include_reasoning`)
+    * Bedrock Mantle (the Responses interface only)
+    * Cerebras (only `False` is sent, and only for `gpt-oss`, as `reasoning_format='hidden'`)
+    * OpenRouter (only `False` is sent, as `reasoning.exclude`; Anthropic routes still return the
+      thinking in `reasoning_details`)
+    """
+
     citations: bool
     """Whether to ask for citations from providers that only cite when asked.
 
@@ -674,6 +748,7 @@ class ModelSettings(TypedDict, total=False):
       `20260209` or `20260318` web tools, which on the Anthropic API the setting has the model call directly unless the request
       needs code execution; see [Web Tool Callers](../models/anthropic.md#web-tool-callers))
     * Bedrock (TXT and PDF documents, including those returned by tools, on Anthropic models)
+    * Claude Agent (documents in a user prompt)
     * xAI (inline citations)
 
     Only used when the output is text. On Anthropic models, a `tool_choice` that forces a tool call raises a
@@ -744,6 +819,7 @@ class ModelSettings(TypedDict, total=False):
     * Cerebras (sent and enum-validated — HTTP 200 on an ordinary key; the tiers are in private
       preview, so no effect is observable without access)
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Groq (`'default'` is sent as `'on_demand'`; `'priority'` is omitted; `'performance'` via `groq_service_tier`)
     * Ollama
@@ -752,6 +828,7 @@ class ModelSettings(TypedDict, total=False):
     * Z.AI
     * Bedrock Mantle
     * xAI (`'default'` and `'priority'` only; `'auto'` and `'flex'` are omitted)
+    * Cloudflare
 
     The OpenAI-derived model classes send the OpenAI value unchanged, so the OpenAI column of the
     mapping table applies to them.
@@ -771,15 +848,19 @@ class ModelSettings(TypedDict, total=False):
     * HuggingFace
     * Cerebras
     * Crusoe
+    * DeepSeek
     * GitHub Copilot
     * Ollama
     * OpenRouter
     * Snowflake
     * Z.AI
     * Bedrock Mantle
+    * Cloudflare
     * TypeSafe
     * System One
+    * Cloudflare Decisions
     * OpenAI Decisions
+    * OpenRouter Decisions
     * Google Decisions
 
     On the models that build their own `extra_body` (Groq, and the OpenAI-derived Cerebras, OpenRouter,
@@ -806,6 +887,7 @@ ModelSettingName: TypeAlias = Literal[
     'stop_sequences',
     'extra_headers',
     'thinking',
+    'thinking_summary',
     'citations',
     'cache',
     'service_tier',

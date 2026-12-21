@@ -8,6 +8,7 @@ replays each recorded stream, from OpenAI and the other providers recorded throu
 from __future__ import annotations as _annotations
 
 import dataclasses
+import warnings
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -37,6 +38,7 @@ with try_import() as imports_successful:
     from openai.types import responses
 
     from pydantic_ai.models.bedrock_mantle import BedrockMantleResponsesModel
+    from pydantic_ai.models.deepseek import DeepSeekResponsesModel
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.providers.azure import AzureProvider
@@ -84,7 +86,7 @@ def _model(interaction: dict[str, Any], client: AsyncOpenAI) -> OpenAIResponsesM
     if host.startswith('bedrock-mantle.'):
         return BedrockMantleResponsesModel(model_name, provider=BedrockMantleProvider(openai_client=client))
     if host == 'api.deepseek.com':
-        return OpenAIResponsesModel(model_name, provider=DeepSeekProvider(openai_client=client))
+        return DeepSeekResponsesModel(model_name, provider=DeepSeekProvider(openai_client=client))
     if host == 'api.meta.ai':
         return OpenAIResponsesModel(model_name, provider=MetaProvider(openai_client=client))
     if host.endswith('.openai.azure.com') or (host == 'gateway.pydantic.info' and url.path.startswith('/proxy/azure/')):
@@ -145,10 +147,11 @@ def _comparable_details(part: ModelResponsePart) -> dict[str, Any]:
     # (`output_item.added`, `output_item.done` and the terminal response), so only its presence compares.
     if isinstance(part, ThinkingPart):
         return {'signature': part.signature is not None}
-    if isinstance(part, CompactionPart) and part.provider_details:
+    if isinstance(part, CompactionPart):
         return {
+            'encrypted_content': part.encrypted_content is not None,
             'provider_details': part.provider_details
-            | {'encrypted_content': 'encrypted_content' in part.provider_details}
+            and part.provider_details | {'encrypted_content': 'encrypted_content' in part.provider_details},
         }
     if isinstance(part, TextPart) and part.provider_details and 'logprobs' in part.provider_details:
         # The `output_text.done` event keeps the logprobs of the deltas where the terminal response rounds them
@@ -204,15 +207,26 @@ async def _streamed_and_complete(interaction: dict[str, Any]) -> tuple[dict[str,
         # SDK's own stream accumulator does.
         complete = complete.model_copy(update={'output': [done_items[index] for index in sorted(done_items)]})
 
-    streamed = await model._process_streamed_response(  # pyright: ignore[reportPrivateUsage]
-        await open_stream(), {}, model_request_parameters
-    )
-    async for _ in streamed:
-        pass
+    # Both paths warn about an item they can't handle yet, so those warnings are compared too.
+    with warnings.catch_warnings(record=True) as streamed_warnings:
+        warnings.simplefilter('always')
+        streamed = await model._process_streamed_response(  # pyright: ignore[reportPrivateUsage]
+            await open_stream(), {}, model_request_parameters
+        )
+        async for _ in streamed:
+            pass
+    with warnings.catch_warnings(record=True) as complete_warnings:
+        warnings.simplefilter('always')
+        complete_response = model._process_response(complete, {}, model_request_parameters)  # pyright: ignore[reportPrivateUsage]
     return (
-        _comparable(streamed.get()),
-        _comparable(model._process_response(complete, {}, model_request_parameters)),  # pyright: ignore[reportPrivateUsage]
+        {**_comparable(streamed.get()), 'warnings': _unhandled_item_warnings(streamed_warnings)},
+        {**_comparable(complete_response), 'warnings': _unhandled_item_warnings(complete_warnings)},
     )
+
+
+def _unhandled_item_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    """The message of each warning about an item that isn't handled yet."""
+    return [str(w.message) for w in caught if 'item type is not yet implemented' in str(w.message)]
 
 
 async def test_recorded_streams_match_the_complete_response() -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 from uuid import UUID
@@ -293,7 +292,7 @@ async def test_settling_a_cancelled_stream_is_refused() -> None:
     agent = Agent(TestModel(custom_output_text='a much longer streamed response'), instructions='Be helpful.')
 
     async with agent.run_stream('Stream this') as streamed:
-        await anext(streamed.stream_text(delta=True))
+        await anext(streamed.stream_text(delta=True, debounce_by=None))
         await streamed.cancel()
 
         assert streamed.is_complete
@@ -586,16 +585,27 @@ def test_validation_schema_publishes_the_shape_the_validator_accepts() -> None:
                     'title': 'Metadata',
                 },
                 'traceparent': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Traceparent'},
+                'compactions': {'items': {'$ref': '#/$defs/CompactionRecord'}, 'title': 'Compactions', 'type': 'array'},
             },
             'required': ['output'],
             'title': 'AgentRunResult',
             'type': 'object',
         }
     )
+    # Matched against property and definition names, not the whole schema's text: a capability part kind another test
+    # registers for the process, such as `shop.shop_state`, joins the message `$defs` and would match `_state` there.
+    # The private fields are matched as exact definition names: a definition name can carry its module path, such as
+    # `tests__test_state_parts__...`, which contains `_state`.
+    published = [accepted, *validation.get('$defs', {}).values()]
+    assert not [
+        name for name in ('_state', '_new_message_index') for node in published if name in node.get('properties', {})
+    ]
+    assert not {'_state', '_new_message_index'} & set(validation.get('$defs', {}))
     assert not [
         name
-        for name in ('_state', '_new_message_index', '_AgentRunResult', 'GraphAgentState', 'ModelRequestParameters')
-        if name in json.dumps(validation)
+        for name in ('_AgentRunResult', 'GraphAgentState', 'ModelRequestParameters')
+        for definition in validation.get('$defs', {})
+        if name in definition
     ]
     assert adapter.validate_python({'output': 'hi'}).output == 'hi'
 

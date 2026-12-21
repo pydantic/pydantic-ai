@@ -36,9 +36,10 @@ jobs:
           sparse-checkout: |
             .github/scripts/pr_guard.sh
             .github/scripts/pr_guard_sweep.py
+            .github/scripts/requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
-        run: python3 -m pip install --quiet 'pydantic==2.13.4'
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
       - name: Check the pull requests changed since the last sweep
         run: python3 .github/scripts/pr_guard_sweep.py
         env:

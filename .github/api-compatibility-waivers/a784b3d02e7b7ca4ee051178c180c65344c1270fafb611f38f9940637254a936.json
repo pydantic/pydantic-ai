@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "`ApprovalReviewer.model` becomes optional and defaults to `None`, a small model of the run's provider; every call that passes a model behaves as before.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15551"
+}

@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Iterator
 from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING, TypeGuard, TypeVar
 
-from pydantic import TypeAdapter, ValidationError
-
+from pydantic_ai._file_descriptions import FRAMEWORK_METADATA_KEY, NAMESPACE_KEY, file_identity, own_namespace, str_dict
 from pydantic_ai._file_input import SendableFile, inferred_media_type, unsupported_file_input
 from pydantic_ai._utils import format_inlined_text_file, gather, is_str_dict, is_text_like_media_type
 from pydantic_ai.messages import (
@@ -18,11 +16,17 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import KnownModelName, Model, download_item
+from pydantic_ai.models import (
+    KnownModelName,
+    Model,
+    _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
+    download_item,
+)
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
 
+from ._internal_agent import parent_instrumentation
 from .abstract import AbstractCapability
 from .durable_operation import durable_operation
 
@@ -30,13 +34,6 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 _T = TypeVar('_T')
-
-_DESCRIPTIONS_ADAPTER = TypeAdapter(dict[str, str])
-
-_FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
-"""The namespace in `metadata` reserved for framework state, which the UI adapters never send to or read from a client."""
-
-_NAMESPACE_KEY = 'file_understanding'
 
 _DEFAULT_INSTRUCTIONS = (
     'Describe this file in detail, so that someone who cannot see it can answer questions about it. '
@@ -84,10 +81,13 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
     back, so a conversation whose history the client holds describes the file again each turn, and a new
     description can differ, which changes earlier requests and costs the cached prefix.
 
-    The distinct files a request needs described are described concurrently. Each describing call is a run of its
-    own, but its requests, tokens and cost are added to the agent run's [usage][pydantic_ai.usage.RunUsage], and
-    the run's [usage limits][pydantic_ai.usage.UsageLimits] are checked before any is sent, as if the describing
-    requests were the run's next ones.
+    The distinct files a request needs described are described concurrently, while the text documents given by URL
+    are downloaded one after another. These downloads and the ones the describing requests make share one total of
+    500 MiB per request, one download at a time (under a durable engine that runs each operation from its serialized
+    inputs, such as Temporal, only the 50 MiB per-file limit applies). Each describing call is a run of its own, but
+    its requests, tokens and cost are added to the agent run's [usage][pydantic_ai.usage.RunUsage], and the run's
+    [usage limits][pydantic_ai.usage.UsageLimits] are checked before any is sent, as if the describing requests were
+    the run's next ones.
     """
 
     fallback_subagent_model: Model | KnownModelName | str
@@ -152,7 +152,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         recorded: dict[str, str] = {}
         for message in messages:
             if isinstance(message, ModelRequest) and message.metadata:
-                recorded.update(_str_dict(_own_namespace(message.metadata).get(self._metadata_key)))
+                recorded.update(str_dict(own_namespace(message.metadata).get(self._metadata_key)))
         return recorded
 
     def _record(self, history: list[ModelMessage], described: dict[str, str]) -> None:
@@ -173,12 +173,12 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
             message = history[index]
             assert isinstance(message, ModelRequest)
             metadata = message.metadata or {}
-            framework = metadata.get(_FRAMEWORK_METADATA_KEY)
+            framework = metadata.get(FRAMEWORK_METADATA_KEY)
             framework = framework if is_str_dict(framework) else {}
-            own = _own_namespace(metadata)
-            own = {**own, self._metadata_key: {**_str_dict(own.get(self._metadata_key)), **new}}
+            own = own_namespace(metadata)
+            own = {**own, self._metadata_key: {**str_dict(own.get(self._metadata_key)), **new}}
             # Other framework keys and the application's own keys are kept as they are.
-            metadata = {**metadata, _FRAMEWORK_METADATA_KEY: {**framework, _NAMESPACE_KEY: own}}
+            metadata = {**metadata, FRAMEWORK_METADATA_KEY: {**framework, NAMESPACE_KEY: own}}
             # A new message rather than a changed one, since the caller's `message_history` may hold this object.
             history[index] = replace(message, metadata=metadata)
 
@@ -194,14 +194,19 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
             if requests:
                 usage_limits.check_before_request(ctx.usage + RunUsage(requests=requests))
 
-        results = await gather(*(self._describe(item) for item in pending.values()))
+        # One total for the text documents and every file the describing runs' requests download, one download at a
+        # time. The model request this hook prepares opens another for the files it downloads. A durable engine that
+        # runs each operation from its serialized inputs, such as Temporal, runs `_describe` where this total doesn't
+        # reach, so each download there has the per-file limit only.
+        with _open_request_download_budget(shared=True):
+            results = await gather(*(self._describe(ctx, item) for item in pending.values()))
         for identity, (description, usage) in zip(pending, results):
             # usage-attribution: ok, the run's total only; the describing run's own span reports these requests
             ctx.usage.incr(usage)
             descriptions[identity] = description
 
     @durable_operation(name='describe')
-    async def _describe(self, item: SendableFile) -> tuple[str, RunUsage]:
+    async def _describe(self, ctx: RunContext[AgentDepsT], item: SendableFile) -> tuple[str, RunUsage]:
         """The file as text, with the usage it cost.
 
         A text-like document is its own content, at no cost; anything else is described by `fallback_subagent_model`. The
@@ -216,7 +221,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         agent: Agent[None, str] = Agent(
             self.fallback_subagent_model, output_type=str, instructions=self.instructions or _DEFAULT_INSTRUCTIONS
         )
-        result = await agent.run([item])
+        result = await agent.run([item], capabilities=parent_instrumentation(ctx))
         return result.output, result.usage
 
 
@@ -237,7 +242,7 @@ def _split_unaccepted_files(
         if _is_text_bytes(item):
             # Decoded where it is inlined: that costs nothing, so it isn't described or cached.
             continue
-        identity = _identity(item)
+        identity = file_identity(item)
         if identity in descriptions or identity in pending:
             continue
         if (found := recorded.get(identity)) is not None:
@@ -258,24 +263,9 @@ def _file_content(messages: list[ModelMessage]) -> Iterator[object]:
                     yield from part.content_items()
 
 
-def _own_namespace(metadata: dict[str, object]) -> dict[str, object]:
-    """`FileUnderstanding`'s part of the framework namespace in a request's `metadata`."""
-    framework = metadata.get(_FRAMEWORK_METADATA_KEY)
-    own = framework.get(_NAMESPACE_KEY) if is_str_dict(framework) else None
-    return own if is_str_dict(own) else {}
-
-
-def _str_dict(value: object) -> dict[str, str]:
-    """`value` as recorded descriptions, or none: `metadata` belongs to the application too and holds any JSON."""
-    try:
-        return _DESCRIPTIONS_ADAPTER.validate_python(value)
-    except ValidationError:
-        return {}
-
-
 def _identities(message: ModelMessage) -> set[str]:
     """The identities of the files in `message`."""
-    return {_identity(item) for item in _file_content([message]) if isinstance(item, SendableFile)}
+    return {file_identity(item) for item in _file_content([message]) if isinstance(item, SendableFile)}
 
 
 def _substitute(message: ModelMessage, profile: ModelProfile, descriptions: dict[str, str]) -> ModelMessage:
@@ -289,7 +279,7 @@ def _substitute(message: ModelMessage, profile: ModelProfile, descriptions: dict
             part = replace(part, content=[_text_for(item, profile, descriptions) for item in part.content])
         elif isinstance(part, ToolReturnPart) and part.files:
             items = [_text_for(item, profile, descriptions) for item in part.content_items()]
-            part = replace(part, content=items if isinstance(part.content, list) else items[0])
+            part = replace(part, content=items if isinstance(part.content, (list, tuple)) else items[0])
         parts.append(part)
     return replace(message, parts=parts) if parts != original_parts else message
 
@@ -303,19 +293,8 @@ def _text_for(content: _T, profile: ModelProfile, descriptions: dict[str, str]) 
     if _is_text_bytes(item):
         description = item.data.decode('utf-8')
     else:
-        description = descriptions[_identity(item)]
+        description = descriptions[file_identity(item)]
     return format_inlined_text_file(description, media_type=media_type, identifier=item.identifier)
-
-
-def _identity(item: SendableFile) -> str:
-    """What makes two items one file: a URL is identified by itself, bytes by their content and media type.
-
-    The media type is part of the identity, not a label on it: the same bytes are described when they are an
-    image and decoded when they are a CSV, so hashing the bytes alone returns the wrong one.
-    """
-    if isinstance(item, BinaryContent):
-        return hashlib.sha256(item.media_type.encode() + b'\0' + item.data).hexdigest()
-    return f'url:{item.url}'
 
 
 def _unaccepted_file(item: object, profile: ModelProfile) -> SendableFile | None:

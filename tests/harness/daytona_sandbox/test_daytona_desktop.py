@@ -24,7 +24,7 @@ from daytona import (
     DaytonaTimeoutError,
 )
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.computer_use import (
     Click,
     ComputerReturnPart,
@@ -40,12 +40,19 @@ from pydantic_ai.computer_use import (
     TypeText,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceRef, WorkspaceTimeoutError, WorkspaceUnavailableError
-from pydantic_ai_harness.computer_use import ComputerUse, DisplayAction, UnsupportedActionError
+from pydantic_ai_harness.computer_use import (
+    ActionsPerformedEvent,
+    ComputerUse,
+    DisplayAction,
+    DisplayRestartedEvent,
+    UnsupportedActionError,
+)
 from pydantic_ai_harness.daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
 
-from ..computer_use.display_fakes import full_display, look_click_then_finish
+from ..computer_use.display_fakes import full_display, look_click_then_finish, scripted_computer_model
 from .fake_daytona import FakeDaytona, FakeSandbox
 
 
@@ -588,3 +595,48 @@ async def test_a_desktop_capability_runs_the_computer_tool_on_a_new_sandbox(fake
     assert await attached.screenshot() == sandbox.computer_use.png
     assert fake_daytona.sandboxes == [sandbox]
     assert sandbox.desktop_calls[-1] == 'take_full_screen'
+
+
+async def test_a_restarted_desktop_emits_display_restarted_event(fake_daytona: FakeDaytona) -> None:
+    model = scripted_computer_model(
+        [{'type': 'screenshot'}],
+        [{'type': 'click', 'x': 3, 'y': 4}],
+        [{'type': 'screenshot'}],
+    )
+    agent = Agent(model, capabilities=[DaytonaSandbox(desktop=True), ComputerUse(native=False, settle_seconds=0)])
+    events: list[ActionsPerformedEvent | DisplayRestartedEvent] = []
+
+    @agent.on_event(ActionsPerformedEvent, DisplayRestartedEvent)
+    def collect(ctx: RunContext[None], event: ActionsPerformedEvent | DisplayRestartedEvent) -> None:
+        del ctx
+        events.append(event)
+        if len(events) == 1:
+            # The sandbox stops and restarts its desktop before the next call; a proxy 503 triggers LazyDisplay retry.
+            (sandbox,) = fake_daytona.sandboxes
+            sandbox.computer_use.proxy_unavailable = 1
+            sandbox.computer_use.stop_with_sandbox()
+
+    result = await agent.run('Go.')
+
+    (sandbox,) = fake_daytona.sandboxes
+    assert sandbox.desktop_calls.count('start') == 2
+    first, restarted, last = [
+        part.tool_call_id
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ]
+    assert [(event.kind, event.tool_call_id) for event in events] == [
+        ('computer_use.actions_performed', first),
+        ('computer_use.display_restarted', restarted),
+        ('computer_use.actions_performed', restarted),
+        ('computer_use.actions_performed', last),
+    ]
+    returns = [
+        part for message in result.all_messages() for part in message.parts if isinstance(part, ComputerReturnPart)
+    ]
+    assert [part.result for part in returns] == [
+        {'performed': 1},
+        {'performed': 1, 'display_restarted': True},
+        {'performed': 1},
+    ]

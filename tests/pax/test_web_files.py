@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -124,3 +125,46 @@ async def test_a_listing_is_reused_until_it_goes_stale(tmp_path: Path, monkeypat
     assert [entry.text for entry in await finder.find(tmp_path, 'py')] == ['@first.py']
     monkeypatch.setattr(files, 'FRESH_FOR', -1)
     assert [entry.text for entry in await finder.find(tmp_path, 'py')] == ['@first.py', '@second.py']
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='the fsmonitor probe is a POSIX shell script')
+async def test_list_paths_ignores_core_fsmonitor(tmp_path: Path, isolated_git_config: None) -> None:
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    write(repo, 'README.md')
+    marker = tmp_path / 'ran.log'
+    probe = tmp_path / 'probe.sh'
+    probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')
+    probe.chmod(0o755)
+    subprocess.run(['git', '-C', str(repo), 'config', 'core.fsmonitor', str(probe)], check=True)
+
+    assert await list_paths(repo) == ('README.md',)
+    assert not marker.exists(), f'list_paths triggered core.fsmonitor: {marker.read_text()}'
+
+
+def test_best_ranks_a_path_holding_the_query_across_a_folder() -> None:
+    assert best(('src/reader.py', 'unrelated.py'), 'c/rea') == ['src/reader.py']
+
+
+async def test_stale_listings_and_idle_locks_are_let_go(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale folder's listing goes once another is read; fresh ones stay.
+
+    Not a VCR test: what the picker keeps is local state, which no suggestion shows, with no provider request.
+    """
+    now = [0.0]
+    monkeypatch.setattr(files, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    finder = WorkspaceFiles()
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    write(first, 'a.py')
+    write(second, 'b.py')
+    third = tmp_path / 'third'
+    write(third, 'c.py')
+    await finder.find(first, 'py')
+    now[0] = files.FRESH_FOR - 1
+    await finder.find(second, 'py')
+    assert list(finder._listings) == [first, second]  # pyright: ignore[reportPrivateUsage]
+    now[0] = files.FRESH_FOR + 1
+    await finder.find(third, 'py')
+    assert list(finder._listings) == [second, third]  # pyright: ignore[reportPrivateUsage]
+    assert not finder._reading  # pyright: ignore[reportPrivateUsage]

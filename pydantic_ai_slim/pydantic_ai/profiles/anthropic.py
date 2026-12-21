@@ -65,7 +65,7 @@ model because `models/bedrock.py` cannot import from `models/anthropic/` without
 """
 
 _COUNTING_STRICT_SCHEMAS: ContextVar[bool] = ContextVar('pydantic_ai_counting_strict_schemas', default=False)
-"""Set while schemas are transformed only to count them against Anthropic's strict schema limits.
+"""Set while schemas are transformed on trial, or only to count them against Anthropic's strict schema limits.
 
 The transformer then doesn't warn about a strict schema that may not be sent. It lives here, rather than beside either
 model, because `models/bedrock.py` cannot import from `models/anthropic/` without the `anthropic` SDK.
@@ -210,13 +210,9 @@ class AnthropicModelProfile(ModelProfile, total=False):
     """
 
     anthropic_supports_on_demand_compaction: bool
-    """Whether the model accepts the `compaction` request parameter, and the signed block it returns. Default: `False`.
+    """Deprecated: use [`supports_compaction_on_demand`][pydantic_ai.profiles.ModelProfile.supports_compaction_on_demand] instead.
 
-    [`AnthropicModel.compact_messages`][pydantic_ai.models.anthropic.AnthropicModel.compact_messages] raises a
-    `UserError` for a model without it. It's a fact about the Messages API, which no `AnthropicModel` client narrows,
-    so `AnthropicProvider` sets it for Claude
-    Fable 5, 5.1 and 5.2, Mythos 5, 5.1, 5.2 and Preview, Opus 4.6, 4.7, 4.8, 5 and 5.5, Sonnet 4.6, 5 and 5.5, and Haiku 5.5;
-    see [Anthropic's docs](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand).
+    Translated (with a deprecation warning) whenever profiles are merged.
     """
 
     anthropic_supports_forced_tool_choice: bool
@@ -291,6 +287,13 @@ class AnthropicModelProfile(ModelProfile, total=False):
     [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before it's sent.
     """
 
+    anthropic_supports_strict_tool_definition: bool
+    """Whether a tool can be sent with `strict`, where `supports_json_schema_output` is on. Default: `True`.
+
+    When False, a tool with `strict=True` is sent without it, as on a model without structured outputs, and Pydantic AI
+    still validates the model's arguments. Native output is unaffected.
+    """
+
     anthropic_supports_message_batches: bool
     """Whether the endpoint serves the Claude API's
     [Message Batches](https://platform.claude.com/docs/en/build-with-claude/batch-processing). Default: `False`.
@@ -323,6 +326,16 @@ class AnthropicModelProfile(ModelProfile, total=False):
     When the provider's profile doesn't set it, `AnthropicModel` turns it on for the `AsyncAnthropic` client and leaves
     it off for every other client. Of those, Claude Platform on AWS (`AsyncAnthropicAWS`) and Microsoft Foundry also
     send those versions, but haven't been verified to accept `allowed_callers` with citations.
+    """
+
+    anthropic_fits_thinking_budget_to_max_tokens: bool
+    """Whether to lower the `budget_tokens` that unified `thinking` maps to when an explicit `max_tokens` is at or below
+    it, which the Claude API rejects. Default: `False`.
+
+    The budget becomes `max_tokens - 4096`, at least 1024. It isn't changed when `max_tokens` is 1024 or less, when the
+    request has the `interleaved-thinking-2025-05-14` beta, or when `anthropic_thinking` sets the budget. When the
+    provider's profile doesn't set it, `AnthropicModel` turns it on for Claude models on the `AsyncAnthropic` client,
+    and leaves it off for the other clients, where it's unverified.
     """
 
     anthropic_supports_inference_geo: bool
@@ -401,6 +414,27 @@ def resolve_anthropic_effort(
     if effort == 'max' and not supports_max:
         return 'xhigh' if supports_xhigh else 'high'
     return effort
+
+
+AnthropicThinkingDisplay: TypeAlias = Literal['summarized', 'omitted']
+"""Values Pydantic AI sends at `thinking.display`: a summary of the model's thinking, or only its signature."""
+
+
+def resolve_anthropic_thinking_display(
+    display: AnthropicThinkingDisplay | None, thinking_summary: bool | None
+) -> AnthropicThinkingDisplay | None:
+    """Resolve the `thinking.display` the settings ask for, or `None` when they leave it unset.
+
+    A provider-specific `display` setting wins over the unified `thinking_summary`. A thinking block built from the
+    unified `thinking` setting falls back to `'summarized'` when this returns `None`, since the newer Claude models
+    default to `'omitted'` and would otherwise return empty thinking.
+
+    Shared between the direct Anthropic path and Bedrock Converse for Claude models, like
+    [`resolve_anthropic_effort`][pydantic_ai.profiles.anthropic.resolve_anthropic_effort].
+    """
+    if display is not None or thinking_summary is None:
+        return display
+    return 'summarized' if thinking_summary else 'omitted'
 
 
 def anthropic_model_profile(model_name: str) -> ModelProfile | None:
