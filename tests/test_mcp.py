@@ -3841,6 +3841,21 @@ class TestSamplingSystemPromptAuthority:
         assert isinstance(result, str)
         assert "a capability with 'none' authority connects to the server" in result
 
+    async def test_a_toolset_two_lowered_capabilities_share_is_refused_at_the_lowest_authority_outside_a_run(self):
+        """A higher authority noted after a lower one doesn't replace it: the refusal names the lowest."""
+        toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
+        Agent(
+            calls_summarize_through_gate(),
+            capabilities=[
+                MCP(local=toolset, id='wiki', tool_prefix='wiki').with_authority('none'),
+                MCP(local=toolset, id='docs').with_authority('user'),
+            ],
+        )
+        result, received = await sampled_outside_a_run(toolset)
+        assert received == []
+        assert isinstance(result, str)
+        assert "a capability with 'none' authority connects to the server" in result
+
     @pytest.mark.parametrize('bare', [False, True], ids=['operator-capability', 'bare-toolset'])
     async def test_an_operator_server_is_sampled_outside_a_run(self, bare: bool):
         """With no capability below `'operator'`, a request outside any run is served, its system prompt as before.
