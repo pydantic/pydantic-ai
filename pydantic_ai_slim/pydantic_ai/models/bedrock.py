@@ -949,6 +949,9 @@ class BedrockConverseModel(Model[BaseClient]):
     _supported_media_types = {'image': KNOWN_IMAGE_MEDIA_TYPES, 'video': KNOWN_VIDEO_MEDIA_TYPES}
     # A tool's files that a tool result can't carry here go on the user channel, framed.
     _relocates_tool_files = True
+    # Only Nova's own code interpreter goes back as a server tool block, so another provider's native tool parts go as
+    # frames.
+    _replays_foreign_native_tool_parts = False
 
     unsupported_settings = frozenset(
         {

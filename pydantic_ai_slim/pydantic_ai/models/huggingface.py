@@ -211,6 +211,8 @@ class HuggingFaceModel(Model[AsyncInferenceClient]):
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
     _names_every_tool_file = True
+    # Hugging Face has no server-side tools, so another provider's native tool parts go as frames.
+    _replays_foreign_native_tool_parts = False
 
     unsupported_settings = frozenset(
         {'citations', 'extra_headers', 'max_retries', 'parallel_tool_calls', 'service_tier', 'timeout', 'top_k'}

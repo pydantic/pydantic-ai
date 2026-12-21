@@ -1487,6 +1487,12 @@ class GoogleModel(Model[Client]):
         streamed_response.canonical_system = self._canonical_system_stamp
         return streamed_response
 
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # The rule `_content_model_response` sends native tool parts back by.
+        return self.accepts_stateless_artifacts(response, part) and not _is_interactions_step(part)
+
     async def _map_messages(
         self,
         messages: list[ModelMessage],

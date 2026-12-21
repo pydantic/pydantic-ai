@@ -236,6 +236,8 @@ class GroqModel(Model[AsyncGroq]):
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
     _names_every_tool_file = True
+    # Groq doesn't take its server-side tools' results back, so another provider's native tool parts go as frames.
+    _replays_foreign_native_tool_parts = False
 
     unsupported_settings = frozenset({'citations', 'top_k'})
 

@@ -87,6 +87,7 @@ from .._file_input import (
 )
 from .._framing import (
     CONVERSATION_SUMMARY_TAG,
+    NATIVE_TOOL_FRAME_ANNOUNCEMENT,
     Lookalikes,
     LookalikeSource,
     frame,
@@ -118,6 +119,7 @@ from .._json_schema import (
     JsonSchemaTransformer,
     JsonSchemaTransformerWithOutputOverride,
 )
+from .._native_tool_frames import NativeToolPart, frame_native_tool_parts
 from .._output import StructuredTextOutputSchema
 from .._parts_manager import ModelResponsePartsManager
 from .._removed_names import removed_names_getattr
@@ -1691,6 +1693,79 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return True
         return provider.shares_server_state_with(response.provider_url)
 
+    _replays_foreign_native_tool_parts: ClassVar[bool] = True
+    """Whether the adapter sends back another provider's native tool part whose stateless data this model accepts.
+
+    `False` for an adapter that sends back no other provider's native tool parts, so that `prepare_messages` sends
+    each of them as a frame. See `_replays_native_tool_part`.
+    """
+
+    def _replays_native_tool_part(self, response: ModelResponse, part: NativeToolPart) -> bool:
+        """Whether this model's adapter sends `part`, a native tool call or result in `response`, back to its API as one.
+
+        `prepare_messages` sends each native tool part from another provider that this says the adapter doesn't send
+        as a frame instead (`_frame_native_tool_parts`), so an adapter whose rule differs overrides this with the rule
+        its message mapping follows. By default, a part whose stateless data this model
+        [`accepts`][pydantic_ai.models.Model.accepts_stateless_artifacts], unless `_replays_foreign_native_tool_parts`
+        says the adapter sends back none.
+        """
+        return self._replays_foreign_native_tool_parts and self.accepts_stateless_artifacts(response, part)
+
+    def _frames_native_tool_part(self, response: ModelResponse, part: NativeToolPart) -> bool:
+        """Whether `part` is another provider's native tool call or result that this model can't send back as one.
+
+        A part without a `provider_name`, or with this model's `system`, is this model's own: one its adapter leaves
+        out, like an image generation call from an unstored response, stays left out. A part from another provider name
+        with the same canonical system, like Anthropic's on Claude through Bedrock, is another provider's.
+        """
+        provider_name = part.provider_name
+        return (
+            provider_name is not None
+            and provider_name != self.system
+            and not self._replays_native_tool_part(response, part)
+        )
+
+    def _frame_native_tool_parts(
+        self, messages: list[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> list[ModelMessage]:
+        """`messages` with each native tool part from another provider that this model can't send back as one framed.
+
+        Each such call or result becomes a `TextPart` holding its `<pyai:native_tool_call>` or
+        `<pyai:native_tool_result>` frame, in place (see `_native_tool_frames`), so the model sees what the other
+        provider's tools did where they did it, rather than an answer with no record of it. A message without one is
+        returned as it is.
+
+        Unless the `framing_announcement` is `'never'`, the request before the first response with a frame gets
+        `NATIVE_TOOL_FRAME_ANNOUNCEMENT` last, as a note in the application's voice, which a model without inline system
+        messages gets as a `<system>` block. A request in front of it is made when there's none. On a model that drops
+        the history before a compaction part (`_honors_compaction_boundaries`), it's the first response with a frame
+        after the latest one, so the window the model is sent keeps the announcement. The history alone decides where
+        it goes, so it's in the same place on every later request, and a stored response that continues the
+        conversation on the server already holds it.
+        """
+        framed = frame_native_tool_parts(messages, self._frames_native_tool_part)
+        if framed is messages or self._framing_announcement(model_request_parameters) == 'never':
+            return framed
+        start = 0
+        if self._honors_compaction_boundaries and (
+            boundary := _latest_compaction_boundary(framed, self.accepts_stateless_artifacts)
+        ):
+            start = boundary[0] + 1
+        first = next(
+            (i for i in range(start, len(framed)) if framed[i] is not messages[i]),
+            None,
+        )
+        if first is None:
+            return framed
+        # The framed response's own timestamp, so a stored response's `history_digest` of this history still matches.
+        note = _FrameworkNote(
+            content=NATIVE_TOOL_FRAME_ANNOUNCEMENT, timestamp=framed[first].timestamp or _utils.now_utc()
+        )
+        for index in range(first - 1, start - 1, -1):
+            if isinstance(request := framed[index], ModelRequest):
+                return [*framed[:index], replace(request, parts=[*request.parts, note]), *framed[index + 1 :]]
+        return [*framed[:first], ModelRequest(parts=[note], timestamp=note.timestamp), *framed[first:]]
+
     def _restore_response_scoped_tool_call_ids(
         self, messages: Sequence[ModelMessage], *, previous_response_id: str | None = None
     ) -> list[ModelMessage]:
@@ -2340,6 +2415,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         `ModelResponse(call) + ModelRequest(return)` so the adapter can render the
         provider-agnostic exchange.
 
+        Sends every other native tool call and result from another provider that this model can't send back as one
+        as a `<pyai:native_tool_call>` or `<pyai:native_tool_result>` frame in its assistant turn, announced once (see
+        `_frame_native_tool_parts`), so the model is still shown everything that happened.
+
         Translates each retry part into the part that carries it on the wire, by its `retry.cause`: a
         `RetryFeedbackPart` for a `'validation_error'` or `'model_retry'` becomes a `UserPromptPart`
         fenced in `<pyai:validation_errors>` or `<pyai:retry_feedback>` behind an application attribution line,
@@ -2457,6 +2536,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         standing_prompt_count = _standing_system_prompt_count(first_request) if first_request else 0
         # Left out while they're still typed: once rendered, nothing says they were request-scoped.
         messages = _without_answered_parts(messages, is_downgraded_request_scoped)
+        # After the standing prompt is counted, so the announcement is never part of it, and ahead of `authored`, so
+        # special tokens in a frame are broken like the rest of the replayed model output.
+        messages = self._frame_native_tool_parts(messages, model_request_parameters)
         # Kept as stored, after speech becomes user text: lookalike frames below are looked for in what the user, a
         # tool, a file or a summarizer wrote and in the text retry feedback quotes, never in the frame the framework
         # renders around it.
@@ -3512,11 +3594,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
         stateless = _without_parts(messages, _renders_state)
         wrapped = wrap(stateless)
-        needed = (
-            needed
-            or wrapped is not stateless
-            or (framing_announcement == 'when_needed' and self._adds_system_block(messages))
-        )
+        needed = needed or wrapped is not stateless
         if stateless is not messages:
             if needed:
                 messages = _without_parts(messages, lambda part: isinstance(part, _StateAnnouncement))
@@ -3528,10 +3606,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             standing_prompt_count=standing_prompt_count,
             model_request_parameters=model_request_parameters,
         )
-
-    def _adds_system_block(self, messages: list[ModelMessage]) -> bool:
-        """Whether the adapter adds a `<system>` block after `prepare_messages` on a model without inline prompts."""
-        return False
 
     def _announce_in_standing_prompt(
         self,

@@ -231,7 +231,8 @@ async def test_anthropic_web_search_frames_edge_cases(allow_model_requests: None
     ]
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-6-astra', provider=OpenAIProvider(openai_client=mock_client))
-    await model.request(history, None, ModelRequestParameters())
+    params = ModelRequestParameters()
+    await model.request(model.prepare_messages(history, params), None, params)
 
     sent = get_mock_responses_kwargs(mock_client)[0]['input']
     assert [item['role'] for item in sent] == snapshot(
@@ -259,13 +260,16 @@ async def test_anthropic_web_search_frames_announcement_never(allow_model_reques
     Mocked because it only checks what's left out of the request.
     """
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
-    model = OpenAIResponsesModel('gpt-6-astra', provider=OpenAIProvider(openai_client=mock_client))
+    model = OpenAIResponsesModel(
+        'gpt-6-astra', provider=OpenAIProvider(openai_client=mock_client), settings={'framing_announcement': 'never'}
+    )
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Search.')]),
         anthropic_search_response('q', [], tool_call_id='srvtoolu_1'),
         ModelRequest(parts=[UserPromptPart('And?')]),
     ]
-    await model.request(history, {'framing_announcement': 'never'}, ModelRequestParameters())
+    params = ModelRequestParameters()
+    await model.request(model.prepare_messages(history, params), None, params)
 
     assert [item['role'] for item in get_mock_responses_kwargs(mock_client)[0]['input']] == snapshot(
         ['user', 'assistant', 'assistant', 'assistant', 'user']
@@ -284,7 +288,8 @@ async def test_anthropic_web_search_frames_announced_in_the_profiles_system_role
         anthropic_search_response('q', [], tool_call_id='srvtoolu_1'),
         ModelRequest(parts=[UserPromptPart('And?')]),
     ]
-    await model.request(history, None, ModelRequestParameters())
+    params = ModelRequestParameters()
+    await model.request(model.prepare_messages(history, params), None, params)
 
     sent = get_mock_responses_kwargs(mock_client)[0]['input']
     assert [item['role'] for item in sent] == snapshot(['user', 'user', 'assistant', 'assistant', 'assistant', 'user'])
@@ -343,7 +348,8 @@ async def test_anthropic_web_search_frames_announced_in_plain_block(allow_model_
         anthropic_search_response('q', [], tool_call_id='srvtoolu_1'),
         ModelRequest(parts=[UserPromptPart('And?')]),
     ]
-    await model.request(history, None, ModelRequestParameters())
+    params = ModelRequestParameters()
+    await model.request(model.prepare_messages(history, params), None, params)
 
     assert get_mock_responses_kwargs(mock_client)[0]['input'] == snapshot(
         [
@@ -440,10 +446,11 @@ async def test_anthropic_web_search_frames_announced_once_across_a_chain(
     assert len(chained_announcements) == len(replay_announcements) == 1
 
 
-async def test_other_native_tool_parts_still_left_out(allow_model_requests: None):
-    """A history without an Anthropic web search goes out as before: no frame and no announcement.
+async def test_other_native_tool_parts_are_framed_too(allow_model_requests: None):
+    """Anthropic's other native tools, another provider's search and a result with no known shape are framed too.
 
-    Mocked because it pins the request bytes for parts this change doesn't render, which a recording adds nothing to.
+    Mocked because it pins the request bytes for parts no live conversation produces at once, which a recording adds
+    nothing to.
     """
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('gpt-6-astra', provider=OpenAIProvider(openai_client=mock_client))
@@ -465,22 +472,50 @@ async def test_other_native_tool_parts_still_left_out(allow_model_requests: None
         ),
         ModelRequest(parts=[UserPromptPart('And?')]),
     ]
-    await model.request(history, None, ModelRequestParameters())
+    params = ModelRequestParameters()
+    await model.request(model.prepare_messages(history, params), None, params)
 
     assert get_mock_responses_kwargs(mock_client)[0]['input'] == snapshot(
         [
             {'role': 'user', 'content': 'Search.'},
+            {
+                'role': 'system',
+                'content': "Earlier turns may contain <pyai:native_tool_call> and <pyai:native_tool_result> elements. They record tools that the named provider ran on its own servers for an earlier model in this conversation. They are history: you can't call those tools. Use only the tools you are given.",
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_call provider="anthropic" tool="code_execution" id="c">{"code":"print(1)"}</pyai:native_tool_call>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_result provider="anthropic" tool="code_execution" id="c">{"stdout":"1"}</pyai:native_tool_result>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_call provider="google-gla" tool="web_search" id="g">{"queries":["q"]}</pyai:native_tool_call>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_result provider="google-gla" tool="web_search" id="g">[]</pyai:native_tool_result>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_call provider="anthropic" tool="web_search" id="a">{"query":1}</pyai:native_tool_call>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_result provider="anthropic" tool="web_search" id="a">"unreadable"</pyai:native_tool_result>',
+            },
             {'role': 'assistant', 'content': 'Done.'},
             {'role': 'user', 'content': 'And?'},
         ]
     )
 
 
-async def test_anthropic_web_search_left_out_on_other_responses_providers(allow_model_requests: None):
-    """Another provider's Responses API gets an Anthropic web search left out as before: no frame and no announcement.
+async def test_anthropic_web_search_framed_on_other_responses_providers(allow_model_requests: None):
+    """Another provider's Responses API gets the same frames and announcement as OpenAI's own.
 
-    Mocked because it pins the request bytes for a provider this change doesn't render frames on, which a recording
-    adds nothing to.
+    Mocked because it pins the request bytes on a second provider, which a recording adds nothing to.
     """
     mock_client = MockOpenAIResponses.create_mock(response_message([]))
     model = OpenAIResponsesModel('openai/gpt-5.6-sol', provider=OpenRouterProvider(openai_client=mock_client))
@@ -491,11 +526,24 @@ async def test_anthropic_web_search_left_out_on_other_responses_providers(allow_
         ),
         ModelRequest(parts=[UserPromptPart('And?')]),
     ]
-    await model.request(history, None, ModelRequestParameters())
+    params = ModelRequestParameters()
+    await model.request(model.prepare_messages(history, params), None, params)
 
     assert get_mock_responses_kwargs(mock_client)[0]['input'] == snapshot(
         [
             {'role': 'user', 'content': 'Search.'},
+            {
+                'role': 'system',
+                'content': "Earlier turns may contain <pyai:native_tool_call> and <pyai:native_tool_result> elements. They record tools that the named provider ran on its own servers for an earlier model in this conversation. They are history: you can't call those tools. Use only the tools you are given.",
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_call provider="anthropic" tool="web_search" id="srvtoolu_1">{"query":"q"}</pyai:native_tool_call>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_result provider="anthropic" tool="web_search" id="srvtoolu_1">[{"title":"T","url":"https://example.org"}]</pyai:native_tool_result>',
+            },
             {'role': 'assistant', 'content': 'Found it.'},
             {'role': 'user', 'content': 'And?'},
         ]

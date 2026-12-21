@@ -323,6 +323,8 @@ class MistralModel(Model[Mistral]):
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
     _names_every_tool_file = True
+    # Mistral's adapter sends back no server-side tool, so another provider's native tool parts go as frames.
+    _replays_foreign_native_tool_parts = False
     _supported_media_types = {'document': frozenset({'application/pdf', *TEXT_DOCUMENT_MEDIA_TYPES})}
 
     _model_name: MistralModelName = field(repr=False)

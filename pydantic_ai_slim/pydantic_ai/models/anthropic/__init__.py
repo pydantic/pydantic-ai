@@ -3921,7 +3921,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 assistant_content_params.append(thinking_param)
 
     def _replays_native_tool_part(
-        self, message: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
         """Whether a server-side tool call or result in history is sent back.
 
@@ -3930,10 +3930,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         state kept by the account that ran them, such as a container, so they only go back to the same provider.
         They're judged by `provider_name` alone, not by `accepts_server_state`, until a live check against two
         endpoints shows whether an endpoint rejects blocks from another: the one exception to judging server-side
-        state by endpoint. The container itself is judged by endpoint in `_get_container`.
+        state by endpoint. The container itself is judged by endpoint in `_get_container`. Another provider's part
+        that isn't sent back goes as a frame (`Model._frame_native_tool_parts`).
         """
         if part.tool_name in _STATELESS_NATIVE_TOOL_KINDS:
-            return self.accepts_stateless_artifacts(message, part)
+            return self.accepts_stateless_artifacts(response, part)
         return part.provider_name == self.system
 
     def _map_native_tool_call_part(
