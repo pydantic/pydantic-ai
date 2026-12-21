@@ -356,6 +356,24 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 Agent.instrument_all(InstrumentationSettings(use_aggregated_usage_attribute_names=False))
 ```
 
+### Spans and attributes {#spans-and-attributes}
+
+With the default format (`version=5`), Pydantic AI emits these spans, all under the OpenTelemetry instrumentation scope `pydantic-ai`:
+
+| Span name | Emitted for | Main attributes |
+|---|---|---|
+| `invoke_agent {agent_name}` | Each agent run | `gen_ai.agent.name`, `gen_ai.conversation.id`, `pydantic_ai.all_messages`, `final_result`, `gen_ai.aggregated_usage.*` |
+| `chat {model}` | Each model request | `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.usage.*`, `operation.cost` (when a price is known) |
+| `execute_tool {tool_name}` | Each tool or output function call | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` |
+| `model request attempt {model}` | Each failed attempt during [retries](capabilities/retry-on-model-errors.md) or [fallback](capabilities/model-fallback.md) | `pydantic_ai.model_request.attempt` |
+| `decide {model}` | Each request a [decision model](#decision-model-spans) sends, under the `chat` span | See [Decision model spans](#decision-model-spans) |
+| `embeddings {model}` | Each embeddings request | `gen_ai.request.model`, `gen_ai.usage.*`, `operation.cost` (when a price is known) |
+| `image_generation {model}` | Each image generation request | `gen_ai.request.model`, `gen_ai.usage.*`, `operation.cost` (when a price is known) |
+
+Capabilities can add spans and attributes of their own, tagged with `pydantic_ai.capability.id`. See [Tracing what your capability does](capabilities/custom.md#tracing).
+
+`pydantic_ai.all_messages`, `gen_ai.input.messages` and `gen_ai.output.messages` hold a JSON array of OpenTelemetry GenAI messages (`{"role": ..., "parts": [...]}`), not the format of [`all_messages_json()`][pydantic_ai.agent.AgentRunResult.all_messages_json]. In a `tool_call` part, `arguments` keeps [`ToolCallPart.args`][pydantic_ai.messages.ToolCallPart.args] as the provider returned it: a JSON object from some providers, such as Google, and a JSON string from others, such as OpenAI. Code that reads these attributes should handle both. `gen_ai.tool.call.arguments` on `execute_tool` spans is always a JSON string.
+
 ### Capabilities and toolsets
 
 The agent run span records the run's [capabilities](capabilities/overview.md) in `pydantic_ai.capabilities` and the [toolsets](toolsets.md) its model requests used in `pydantic_ai.toolsets`, including what a [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] or [`DynamicToolset`][pydantic_ai.toolsets.DynamicToolset] resolved to. Both are keyed by class, so a query can find the runs that used a class by key alone:
@@ -383,6 +401,8 @@ The agent run span records the run's [capabilities](capabilities/overview.md) in
 - An `id` you chose is always recorded. `user_class`, an id the run assigned, and an id taken from run content, such as a [skill](harness/skills.md)'s name, are recorded only with [`include_content`](#excluding-prompts-and-completions). An id derived from an MCP server's URL is never recorded, since a URL can carry credentials.
 
 Each model request span lists the capability ids active on that step in `pydantic_ai.active_capabilities`.
+
+In the recorded messages (`gen_ai.input.messages`, `pydantic_ai.all_messages`), a text part a [capability part](capabilities/custom.md#capability-parts) renders carries `capability_kind`, the part's kind (such as `pydantic_ai.state` for [state](capabilities/custom.md#state)), and `capability_id`, the capability that sent it, under the same rules as the ids above: an id you chose is always recorded, an id Pydantic AI assigned (starting with `:`, such as an `@agent.state` function's `:state:<key>`) or one taken from content only with `include_content`, and an id of a capability the run no longer has is replaced with `[REDACTED]`, since it may have come from an MCP server's URL. A statement of state also carries `state_statement`: `baseline` for a full value, `delta` for a change, or `withdrawal`.
 
 ### Configuring data format
 
@@ -450,7 +470,6 @@ Builds on version 2 with the following improvements:
 - **Spec-compliant attribute names:**
     - `tool_arguments` becomes `gen_ai.tool.call.arguments`
     - `tool_response` becomes `gen_ai.tool.call.result`
-- **Thinking tokens support:** Captures thinking/reasoning tokens when available
 
 #### Version 4 (deprecated)
 
@@ -538,7 +557,7 @@ Agent.instrument_all(instrumentation_settings)
 
 For privacy and security reasons, you may want to monitor your agent's behavior and performance without exposing sensitive user data or proprietary prompts in your observability platform. Pydantic AI allows you to exclude the actual content from telemetry while preserving the structural information needed for debugging and monitoring.
 
-When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, the file paths on [workspace spans](#workspace-spans), and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. A failed model request's span, and the `model request attempt` span of each failed attempt a fallback or retry moved past, also records the provider's request ID as `pydantic_ai.provider.request_id` (from the `x-request-id` or `request-id` response header) with or without content: it's an opaque ID the provider's server assigned, not content, and you need it to cite a failure to the provider after the fact. Model request and agent run spans also record [`pydantic_ai.instructions`](#configuring-data-format) with or without content: it names where each instruction came from, such as an instruction function's name or a toolset or capability `id`, not its text. The same goes for the `pydantic_ai.part` a capability part carries in `pydantic_ai.all_messages` and `gen_ai.input.messages`, which names its kind, capability, source and authority. It also leaves out the class names and run-assigned ids of [capabilities and toolsets of your own](#capabilities-and-toolsets). [Online evaluation](evals/online-evaluation.md#excluding-content) of the run follows it too: evaluation events leave out evaluators' explanations and failure messages, and evaluator spans keep only an exception's type. The setting doesn't apply to [run metadata](agent.md#run-metadata), the [`pydantic_ai.approval.answered_by`](capabilities/handle-deferred-tool-calls.md) attribute that records who approved a resumed tool call (an identity, recorded as given), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
+When `include_content=False` is set, Pydantic AI will exclude sensitive content from telemetry, including user prompts and model completions, tool call arguments and responses, the file paths and commands on [workspace spans](#workspace-spans), and any other message content. Exceptions recorded on agent run, model request, model request attempt and tool spans keep only their type, since their message and stack trace can quote that content. A failed model request's span, and the `model request attempt` span of each failed attempt a fallback or retry moved past, also records the provider's request ID as `pydantic_ai.provider.request_id` (from the `x-request-id` or `request-id` response header) with or without content: it's an opaque ID the provider's server assigned, not content, and you need it to cite a failure to the provider after the fact. Model request and agent run spans also record [`pydantic_ai.instructions`](#configuring-data-format) with or without content: it names where each instruction came from, such as an instruction function's name or a toolset or capability `id`, not its text. The same goes for the `pydantic_ai.part` a capability part carries in `pydantic_ai.all_messages` and `gen_ai.input.messages`, which names its kind, capability, source and authority. It also leaves out the class names and run-assigned ids of [capabilities and toolsets of your own](#capabilities-and-toolsets). [Online evaluation](evals/online-evaluation.md#excluding-content) of the run follows it too: evaluation events leave out evaluators' explanations and failure messages, and evaluator spans keep only an exception's type. The setting doesn't apply to [run metadata](agent.md#run-metadata), the [`pydantic_ai.approval.answered_by`](capabilities/handle-deferred-tool-calls.md) attribute that records who approved a resumed tool call (an identity, recorded as given), spans of your own, or request and response bodies captured by [`instrument_httpx(capture_all=True)`](#monitoring-http-requests).
 
 It doesn't cover configuration either. Request settings such as extra headers and bodies, native-tool credentials, and identifiers derived from a URL (which can carry a credential in its user info, path or query) can reach traces, frontend events and durable activity names. Keep credentials out of them, for example by setting them on the HTTP client or provider you construct.
 
@@ -653,18 +672,51 @@ Usage is recorded under `pydantic_ai.decision.usage.*` rather than `gen_ai.usage
 
 ### Workspace spans
 
-An instrumented run records each call a tool or hook makes on its [workspace](workspace.md) as one `workspace {operation}` span: `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists`, `realpath`, `move` or `copy`. Text helpers such as `read_text` show as the call they make. Calls made inside a traced call add no spans: a wrapper's (such as `ReadOnlyWorkspace`), a `move`'s checks, a `run`'s check of its `cwd`, and the shell commands behind a file call on a backend that only runs commands.
+An instrumented run records each call a tool or hook makes on its [workspace](workspace.md) as one `workspace {operation}` span: `run`, `read_bytes`, `write_bytes`, `stat`, `list_dir`, `make_dir`, `remove`, `exists`, `realpath`, `move` or `copy`. Text helpers such as `read_text` show as the call they make. The span records the call the tool or hook made, so calls made inside it add no spans: those of a wrapper that overrides an operation (such as `ReadOnlyWorkspace`, or a sandbox that checks the `cwd` and rewrites the command before running it), a `move`'s checks, and the shell commands behind a file call on a backend that only runs commands. A call a wrapper refuses is a span too.
 
 The span goes on the run that made the call, even when several runs share one workspace. Calls outside a run, such as on [`result.workspace`][pydantic_ai.run.AgentRunResult.workspace] or before `wrap_run` starts the run, are not traced. Under [Temporal](harness/temporal.md), a call is traced in the activity that runs it, and a workflow replay doesn't trace it again.
 
 | Attribute | Value |
 |-----------|-------|
 | `pydantic_ai.workspace.provider`, `pydantic_ai.workspace.id` | The workspace the call reached, as on the agent run span. Recorded with `include_content=False` too |
-| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset. The command and its `env` are never recorded: a wrapper such as a sandbox can turn `env` values into command arguments before the span sees them |
-| `file.path` | On file calls, the source for `move` and `copy`, only with `include_content=True` |
+| `process.command_args` | On `workspace run` given a list: the list, as the tool or hook gave it. Never the command's `env`, nor the command a wrapper such as a sandbox runs in its place, which can carry `env` values as arguments: when the span can't tell the two apart, it records neither. Only with `include_content=True` |
+| `process.command_line` | On `workspace run` given a string, as with `shell=True`: the string, as given, under the same rules as `process.command_args`. Only with `include_content=True` |
+| `process.exit.code` | On `workspace run`. A non-zero exit leaves the status unset |
+| `file.path` | On file calls, the source for `move` and `copy`: the full path the backend was asked for. Unset when the call never reached the backend, or sent it more than one path. Only with `include_content=True` |
 | `file.size` | On `read_bytes` and `write_bytes` |
 
-An exception sets `error.type` and an error status. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
+An exception sets `error.type` and an error status, and with content on its message, as the backend wrote it. A `FileNotFoundError` sets only `error.type`: a missing file is usually the answer to a check, not a failure.
+
+The [harness](harness/index.md) sandboxes also record the slow step before a workspace's first call: `workspace create` when the backend creates its sandbox, container or VM because the run gave it no `ref`, and `workspace attach` when it reconnects to, or starts, the one a `ref` names. The span sits under the `workspace {operation}` span of the call that needed the sandbox, and covers all of the backend's startup: building its client, the provider calls that create or reconnect, and making `working_dir`. Its duration is what startup cost, and the rest of the call's span is the operation itself:
+
+```text
+execute_tool read_file                  5.1s
+└── workspace read_bytes                5.0s
+    └── workspace create                1.0s
+```
+
+The span carries `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`, and if startup fails, it records the error. To see how long calls take without startup, leave out the calls that have a startup span under them:
+
+```sql
+WITH startup AS (
+  SELECT trace_id, parent_span_id, sum(duration) AS seconds
+  FROM records
+  WHERE kind = 'span' AND span_name IN ('workspace create', 'workspace attach')
+  GROUP BY trace_id, parent_span_id
+)
+SELECT call.span_name, approx_percentile_cont(call.duration, 0.95) AS p95_seconds
+FROM records AS call
+LEFT JOIN startup ON startup.trace_id = call.trace_id AND startup.parent_span_id = call.span_id
+WHERE call.kind = 'span'
+  AND call.span_name LIKE 'workspace %'
+  AND call.span_name NOT IN ('workspace create', 'workspace attach')
+  AND startup.seconds IS NULL
+GROUP BY call.span_name
+```
+
+To keep those calls instead and only take startup out of them, drop `AND startup.seconds IS NULL` and use `call.duration - coalesce(startup.seconds, 0)`. A call that started while another call was already starting the sandbox waits for it without a startup span of its own, so its duration still includes that wait.
+
+Some startup work isn't in the span. The Kubernetes and Bedrock AgentCore sandboxes make `working_dir` in the first command they run, so that time is in the call's span. Waking a cold Sprite on its first command, E2B's keep-alive, Modal opening its connection for commands, and the desktop setup of a Docker container with `desktop=True` are too. When something other than a workspace call needs the sandbox first, the startup span sits under whatever span is current then. The [`Shell`](harness/shell.md) and [`FileSystem`](harness/filesystem.md) capabilities name the working directory in their instructions, so the sandbox usually starts under the agent run span, before the first model request, and the calls after it carry no startup at all. A tool calling the backend's own `get_sandbox()` starts it under that tool's span. Under [durable execution](workspace.md#durable-execution), the sandbox is created in the run's `ensure` unit before any tool runs, so `workspace create` sits there, with no call span above it; under [Temporal](harness/temporal.md), an activity that has to reconnect to the sandbox records its own `workspace attach` under its first call. Destroying a sandbox isn't traced: `destroy(ref)` is called by application code, usually after the run has ended.
 
 ### Adding Custom Metadata
 

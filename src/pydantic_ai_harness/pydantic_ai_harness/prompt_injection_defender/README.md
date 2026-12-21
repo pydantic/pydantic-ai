@@ -48,9 +48,9 @@ pip install "pydantic-ai-harness[prompt-injection-defender]"
 ```
 
 The capability requires Python 3.11 or newer. The base extra provides pattern
-detection over recognized text fields, bare string results, and `ToolReturn`
-content. To classify text under other fields, install the ML extra and enable
-`semantic_detection`:
+detection over recognized text fields, bare string results, the strings in a
+list result, and `ToolReturn` content. To classify text under other fields,
+install the ML extra and enable `semantic_detection`:
 
 uv:
 
@@ -147,11 +147,11 @@ zero-duration `prompt_injection flagged` span, with or without `on_detection` an
 `block_high_risk`. It carries:
 
 - `gen_ai.tool.name` and `gen_ai.tool.call.id`
-- `prompt_injection.action`: `blocked` or `reported`
-- `prompt_injection.risk_level`
-- `prompt_injection.detections`: the matched pattern names
-- `prompt_injection.tier2_score`, when semantic detection scored the result
-- `prompt_injection.fields_sanitized`: the result fields that matched, only when
+- `pydantic_ai.prompt_injection.action`: `blocked` or `reported`
+- `pydantic_ai.prompt_injection.risk_level`
+- `pydantic_ai.prompt_injection.detections`: the matched pattern names
+- `pydantic_ai.prompt_injection.tier2_score`, when semantic detection scored the result
+- `pydantic_ai.prompt_injection.fields_sanitized`: the result fields that matched, only when
   the instrumentation includes content
 
 The tool result text is not recorded. Clean results emit no span.
@@ -167,10 +167,11 @@ Each run, whether it succeeds or fails, ends with a `prompt_injection coverage` 
 - For `ToolReturn`, both `return_value` and model-visible `content` are classified.
   `ToolReturn.metadata` and metadata on additional content items are not. A
   rejected result drops the original value, content, and metadata.
-- The default pattern detector checks common text fields. Bare string results and
-  strings in `ToolReturn.content` are treated as content fields. Other strings not
-  under recognized text fields require `semantic_detection=True`. Strings used as
-  mapping keys are not classified, even with `semantic_detection=True`.
+- The default pattern detector checks common text fields. Bare string results, the
+  strings in a list result, and strings in `ToolReturn.content` are treated as
+  content fields. Other strings not under recognized text fields require
+  `semantic_detection=True`. Strings used as mapping keys are not classified, even
+  with `semantic_detection=True`.
 - Referenced media is not fetched or decoded, so instructions inside images,
   audio, video, or documents are not inspected.
 

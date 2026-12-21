@@ -37,6 +37,9 @@ class TextPart(_IdentifiedPart):
     # Not (currently?) part of the spec: `False` on a request-scoped system prompt an earlier request was
     # sent with, which the model doesn't see on this one
     visible: NotRequired[bool]
+    capability_id: NotRequired[str]
+    capability_kind: NotRequired[str]
+    state_statement: NotRequired[Literal['baseline', 'delta', 'withdrawal']]
     # Not (currently?) part of the spec: set on text that records a state change the model doesn't see as written.
     # Its value is the recording part's `part_kind` (e.g. `'model-settings-delta'`), so a viewer can show it as an
     # event rather than a message.

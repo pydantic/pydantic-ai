@@ -30,12 +30,14 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspacePaths,
     WorkspaceReadOnlyError,
     WorkspaceRef,
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
+from pydantic_ai.workspaces._authority_paths import authority_layer, is_within
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._private_dir import restrict_private_dir
 
@@ -112,6 +114,7 @@ _LOCAL_CAPABILITIES = {'local': 'LocalWorkspace', 'windows': 'WindowsWorkspace'}
 """The capability for a host workspace's ref provider, which takes the ref's directory."""
 
 _PROVIDER_CAPABILITIES = {
+    'agent37': 'Agent37Sandbox()',
     'modal': 'ModalSandbox()',
     'e2b': 'E2BSandbox()',
     'render': 'RenderSandbox()',
@@ -296,6 +299,13 @@ def in_working_dir(path: str) -> bool:
     return not posixpath.isabs(normalized) and normalized.split('/', 1)[0] != '..'
 
 
+def is_inside_dir(paths: WorkspacePaths, path: str, directory: str) -> bool:
+    """Whether `path` is strictly inside `directory` under `paths` semantics."""
+    norm_path = paths.normcase(paths.normpath(path))
+    norm_dir = paths.normcase(paths.normpath(directory))
+    return norm_path != norm_dir and is_within(norm_path, norm_dir, sep=paths.sep)
+
+
 METADATA_DIR = '.pydantic-ai-harness'
 """The directory, below a workspace's working directory, that holds files harness capabilities keep for themselves."""
 
@@ -388,11 +398,11 @@ async def _temp_metadata_dir(workspace: Workspace, real_root: str, name: str, er
     return result.stdout
 
 
-def with_authority(
-    backend: WorkspaceBackend | None, authority: Authority, path_authority: Mapping[str, Authority] | None
+def authority_workspace(
+    backend: WorkspaceBackend | None, authority: Authority | Mapping[str, Authority]
 ) -> WorkspaceBackend | None:
-    """`backend` in an `AuthorityWorkspace` when a workspace capability's `authority` or `path_authority` asks for one."""
-    if backend is None or (authority == 'operator' and not path_authority):
+    """`backend` in an `AuthorityWorkspace` when a workspace capability's `authority` asks for one."""
+    if backend is None or authority_layer(authority) == ('operator', {}):
         return backend
     workspace = backend if isinstance(backend, Workspace) else Workspace(backend)
-    return AuthorityWorkspace(workspace, authority=authority, path_authority=path_authority)
+    return AuthorityWorkspace(workspace, authority=authority)

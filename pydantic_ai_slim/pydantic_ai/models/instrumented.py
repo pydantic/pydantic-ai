@@ -245,7 +245,9 @@ class InstrumentationSettings:
                     - `gen_ai.system_instructions` for instructions passed to the agent, one text part per instruction.
                     - `gen_ai.input.messages` and `gen_ai.output.messages` on model request spans.
                     - `pydantic_ai.all_messages` on agent run spans.
-                Version 3 is the same as version 2, with additional support for thinking tokens.
+                Version 3 is the same as version 2, but names spans `invoke_agent {agent_name}` and
+                    `execute_tool {tool_name}` (output functions included), and tool attributes
+                    `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`.
                 Version 4 is the same as version 3, with GenAI semantic conventions for multimodal content:
                     URL-based media uses type='uri' with uri and mime_type fields (and modality for image/audio/video).
                     Inline binary content uses type='blob' with mime_type and content fields (and modality for image/audio/video).
@@ -381,6 +383,11 @@ class InstrumentationSettings:
                         for otel_part in part_otel_parts:
                             otel_part['pydantic_ai.part'] = identity
                     message_parts.extend(part_otel_parts)
+            for otel_part in message_parts:
+                # A capability whose id is derived from an MCP server's URL is masked here as it is in the request's
+                # tools and instructions.
+                if 'capability_id' in otel_part and otel_part['capability_id'] in mcp_url_ids:
+                    otel_part['capability_id'] = '[REDACTED]'
 
             otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
         return otel_messages
@@ -465,7 +472,7 @@ class InstrumentationSettings:
         self,
         input_messages: list[ModelMessage],
         message_json_cache: MessageJsonCache | None,
-        known_url_ids: frozenset[str] = frozenset(),
+        withheld_ids: frozenset[str] = frozenset(),
     ) -> bytes:
         """Serialize the input message history to a JSON array.
 
@@ -476,14 +483,15 @@ class InstrumentationSettings:
         bounded by the current history even when a history processor prunes or rebuilds messages.
         Without a cache (one-off requests), the whole history is serialized in a single call.
         Historical MCP names lack their original request provenance, so they're withheld wherever the history
-        names them. `known_url_ids` are the ids the request knows to withhold, which a capability part names without
-        a marker in the history. A cached fragment is rebuilt when the ids to withhold grow.
+        names them. `withheld_ids` are the ids the request knows to withhold, which a capability part names without
+        a marker in the history, such as the ids of state statements from capabilities the caller no longer has. A
+        cached fragment is rebuilt when the ids to withhold grow.
         """
         current_request_start = _current_request_start(input_messages)
         if not self.include_message_history:
             input_messages = input_messages[current_request_start:]
             current_request_start = 0
-        history_ids = mcp_telemetry_history_ids(input_messages, known_url_ids)
+        history_ids = mcp_telemetry_history_ids(input_messages, withheld_ids)
         if message_json_cache is None:
             return safe_to_json(
                 self._span_input_messages(

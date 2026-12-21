@@ -22,6 +22,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.sprites_sandbox import SpritesSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .fake_sprites import SpriteTransport
 
 _DELETION_NOT_HONORED = 'Sprites keeps a command running after its Sprite is deleted since 2026-12-03: https://github.com/pydantic/pydantic-ai/issues/15099'
@@ -49,11 +50,21 @@ async def _teardown(backend: SpritesSandboxBackend) -> None:  # pragma: no cover
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
-class TestFakeSpritesSandboxBackend(WorkspaceBackendSuite):
+class TestFakeSpritesSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def backend(self, transport: SpriteTransport) -> SpritesSandboxBackend:
         del transport
         return SpritesSandboxBackend()
+
+    @pytest.fixture
+    def fresh_backend(self, transport: SpriteTransport) -> Callable[[], WorkspaceBackend]:
+        del transport
+        return SpritesSandboxBackend
+
+    @pytest.fixture
+    def destructive_backend(self) -> None:
+        # Deleting a Sprite on the fake transport leaves its running command going until it times out.
+        return None
 
     @pytest.fixture
     def can_detect_exit_with_inherited_output_pipes(self) -> bool:

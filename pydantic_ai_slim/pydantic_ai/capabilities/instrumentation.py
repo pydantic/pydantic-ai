@@ -47,6 +47,7 @@ from pydantic_ai._instrumentation import (
     serialize_any,
     tool_result_otel_value,
     track_top_level_conversation,
+    unowned_state_capability_ids,
     withheld_capability_ids,
 )
 from pydantic_ai._output import build_retried_tool_return
@@ -484,7 +485,16 @@ class Instrumentation(AbstractCapability[Any]):
             ),
         )
         withheld_ids = withheld_capability_ids(ctx.capabilities, include_content=settings.include_content)
-        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids | withheld_ids)
+        history_ids = mcp_telemetry_history_ids(
+            message_history, mcp_url_ids | withheld_ids
+        ) | unowned_state_capability_ids(
+            message_history,
+            ctx.capabilities,
+            include_content=settings.include_content,
+            content_ids=[
+                capability_id for capability_id, capability in ctx.capabilities.items() if capability._id_is_content()
+            ],
+        )
 
         if new_messages is None:
             # A failed run records the last request it sent, which ends with the run's own messages. They start at the

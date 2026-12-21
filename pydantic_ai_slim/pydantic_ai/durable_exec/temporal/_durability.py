@@ -17,7 +17,7 @@ from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalA
 from pydantic_ai import _run_user
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
-from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context
+from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -25,6 +25,7 @@ from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrde
 from pydantic_ai.durable_exec._base import (
     CHILD_WORKFLOW_USAGE_PATCH,
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
+    REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH,
     REFUSE_OUTPUT_WHILE_PENDING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
@@ -545,6 +546,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         previous_user_id = _run_user.swap_user_id(ctx.user_id)
         try:
             with ExitStack() as stack:
+                stack.enter_context(tool_function_scope())
                 if ctx.deadline is not None:
                     # An activity doesn't share the workflow's context, so an agent a tool runs here inherits the
                     # run's deadline from the serialized context instead.
@@ -692,6 +694,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(RUN_STREAM_DEFERRED_HANDLERS_PATCH)
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or workflow.patched(REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH)
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(REFUSE_OUTPUT_WHILE_PENDING_PATCH)

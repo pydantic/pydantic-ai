@@ -198,7 +198,13 @@ class PromptQuestions:
         return True
 
     def route_key(self, key: str, *, draft: PromptBuffer, queue: Callable[[], None]) -> bool:
-        """Explicit answer/follow-up choice. Enter has no default action here."""
+        """Explicit answer/follow-up choice. Enter has no default action here.
+
+        A paste closes the choice and reaches the composer, so text that arrives meanwhile is kept, not dropped.
+        """
+        if key == 'paste':
+            self.routing = False
+            return False
         if key in ('escape', 'ctrl-c'):
             self.routing = False
         elif key == 'r':

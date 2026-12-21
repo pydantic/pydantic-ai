@@ -233,6 +233,7 @@ class TestGitHub:
             'ftp://api.githubcopilot.com/mcp/',
             'http://api.githubcopilot.com/mcp/',
             'http://127.0.0.1:8082/mcp',
+            'http://user:secret@127.0.0.1:8000/mcp',
             'https://[::1/mcp',
             'ftp://user:secret@host/mcp',
         ],

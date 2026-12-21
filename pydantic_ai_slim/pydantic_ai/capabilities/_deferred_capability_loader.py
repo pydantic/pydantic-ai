@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from dataclasses import dataclass, field
 
-from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID
+from pydantic_ai._deferred_capabilities import DEFERRED_CAPABILITY_CATALOG_ID, code_unloaded_capability_ids
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
+from pydantic_ai.messages import (
+    _LOWERED_CATALOG_BLOCK_PREFIX,  # pyright: ignore[reportPrivateUsage]
+    _LOWERED_CATALOG_HASHED_BLOCK_PREFIX,  # pyright: ignore[reportPrivateUsage]
+    Authority,
+)
 from pydantic_ai.models import DeferredCapabilityEntry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
@@ -27,8 +34,15 @@ DEFERRED_CAPABILITY_CATALOG_PREFIX_WITH_SEARCH = (
 )
 
 
+LOWERED_CATALOG_ENTRIES_LINE = (
+    '- More deferred capabilities are listed in separate blocks of data, one per capability, each starting with its id. '
+    'Load them by that id with `load_capability` the same way.'
+)
+"""The catalog's line, in the operator's voice, that points the model at the lowered entries stated as data."""
+
+
 async def _render_deferred_capability_catalog(
-    ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry]
+    ctx: RunContext[AgentDepsT], catalog: list[DeferredCapabilityEntry], *, has_lowered_entries: bool = False
 ) -> str:
     # Deliberately lists EVERY deferred capability on every turn, including ones the model
     # has already loaded — do not filter by load state here.
@@ -46,9 +60,12 @@ async def _render_deferred_capability_catalog(
     # instructions and tools it can already see, and if it does, the loader tool answers the
     # redundant call with an "already active" no-op return. One occasional wasted call is
     # far cheaper than busting the prefix cache on every load.
-    entries = '\n'.join(
-        f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}' for entry in catalog
-    )
+    # Only entries from `'operator'` authority are in the operator's voice: the id and description of a lower
+    # authority's capability are text it wrote, and are stated as framed data instead (`catalog` leaves them out).
+    lines = [f'- {entry.id}: {entry.description}' if entry.description else f'- {entry.id}' for entry in catalog]
+    if has_lowered_entries:
+        lines.append(LOWERED_CATALOG_ENTRIES_LINE)
+    entries = '\n'.join(lines)
     # Steer the model away from tool search only when a search surface actually exists in the
     # run — mentioning searching in a run that has none invites hallucinated search calls. Two
     # signals cover the two ways a surface arises: the `search_tools` definition is registered
@@ -68,6 +85,24 @@ async def _render_deferred_capability_catalog(
     return f'{prefix}\n{entries}'
 
 
+_BLOCK_ID_SAFE = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+_BLOCK_ID_UNSAFE = re.compile(r'[^A-Za-z0-9_.-]')
+
+
+def lowered_catalog_block_id(capability_id: str) -> str:
+    """The id of the block that states a lowered deferred capability's catalog entry.
+
+    A capability id of no more than 64 letters, digits, `_`, `.` or `-` is used as is. Any other id (the
+    capability-id rule only forbids `:`) has its other characters replaced with `_` and is cut to 48 characters, with
+    a hash of the whole id appended, so two ids that differ only in what was replaced or cut still get distinct blocks.
+    The two kinds take different prefixes, so an id used as is never collides with another id's hashed form.
+    """
+    if _BLOCK_ID_SAFE.fullmatch(capability_id):
+        return f'{_LOWERED_CATALOG_BLOCK_PREFIX}{capability_id}'
+    digest = hashlib.sha256(capability_id.encode()).hexdigest()[:12]
+    return f'{_LOWERED_CATALOG_HASHED_BLOCK_PREFIX}{_BLOCK_ID_UNSAFE.sub("_", capability_id)[:48]}-{digest}'
+
+
 @dataclass
 class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     """Internal capability that installs deferred capability catalog and loading support."""
@@ -78,6 +113,15 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
     _catalog: list[DeferredCapabilityEntry] = field(
         default_factory=list[DeferredCapabilityEntry], init=False, repr=False
     )
+    lowered_entries: dict[str, tuple[str | None, Authority]] = field(
+        default_factory=dict[str, tuple[str | None, Authority]], init=False, repr=False
+    )
+    """The deferred capabilities below `'operator'` authority, by id, with their description and authority.
+
+    Neither the id nor the description is part of the catalog the application's instructions carry, nor does the
+    description reach the entries the provider's own tool search gets: text a lower authority wrote is stated as
+    data instead (see `_add_lowered_catalog_entries`).
+    """
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
@@ -86,7 +130,14 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         # Empty while a per-step `DynamicCapability` has returned no on-demand capability yet, or no longer returns any.
         if not (catalog := await self.catalog(ctx)):
             return None
-        return await _render_deferred_capability_catalog(ctx, catalog)
+        # Entries below `'operator'` authority are stated as data instead. With all of them lowered, the catalog still
+        # renders, without entries, so the operator's guidance on loading capabilities stays in the prefix. A realtime
+        # session has no channel for that data yet (#14458), so there the catalog doesn't point the model at it.
+        return await _render_deferred_capability_catalog(
+            ctx,
+            [entry for entry in catalog if entry.id not in self.lowered_entries],
+            has_lowered_entries=bool(self.lowered_entries) and not ctx.realtime,
+        )
 
     async def catalog(self, ctx: RunContext[AgentDepsT]) -> list[DeferredCapabilityEntry]:
         """Every deferred capability, with its description and whether it's active, for the current run step.
@@ -101,9 +152,16 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
         if step == self._step:
             return self._catalog
         active = ctx.active_capability_ids
+        # A capability the application unloaded as not reloadable isn't offered again until the application loads it.
+        unloaded = {
+            capability_id
+            for capability_id, reloadable in code_unloaded_capability_ids(ctx.messages).items()
+            if not reloadable
+        }
         catalog: list[DeferredCapabilityEntry] = []
+        lowered: dict[str, tuple[str | None, Authority]] = {}
         for capability_id, capability in ctx.capabilities.items():
-            if capability.defer_loading is not True:
+            if capability.defer_loading is not True or capability_id in unloaded:
                 continue
             description = capability.get_description()
             if description is not None and not isinstance(description, str):
@@ -111,10 +169,15 @@ class DeferredCapabilityLoader(AbstractCapability[AgentDepsT]):
                 description = await SystemPromptRunner[AgentDepsT](description).run(
                     ctx._attributed_to(capability)  # pyright: ignore[reportPrivateUsage]
                 )
+            authority = capability._effective_authority
+            if authority != 'operator':
+                # What a lower authority wrote, its id included, is never in the operator's prefix.
+                lowered[capability_id] = (description or None, authority)
+                description = None
             catalog.append(
                 DeferredCapabilityEntry(id=capability_id, description=description, active=capability_id in active)
             )
-        self._step, self._catalog = step, catalog
+        self._step, self._catalog, self.lowered_entries = step, catalog, lowered
         return catalog
 
     def _collect_instructions(self) -> list[SourcedInstruction[AgentDepsT]]:
