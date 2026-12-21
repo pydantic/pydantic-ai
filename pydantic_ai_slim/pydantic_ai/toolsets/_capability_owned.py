@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Generic, Self
 
 import anyio
 
-from .._capability_code import capability_code
+from .._capability_code import capability_code, operator_scope
 from .._run_context import AgentDepsT, RunContext, running_capability_code
 from ..messages import InstructionPart
 from ._definition_authority import DefinitionAuthorityToolset
@@ -124,6 +124,9 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
             attributed = ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
             with running_capability_code(attributed):
                 toolset = await self.wrapped.for_run(attributed)
+            # Entered as the framework's code, as a toolset that isn't deferred is: a task it starts to serve the
+            # connection, like an MCP session's, isn't the capability's code.
+            with operator_scope():
                 await toolset.__aenter__()
             try:
                 with running_capability_code(attributed):
@@ -285,7 +288,7 @@ class CapabilityOwnedToolset(WrapperToolset[AgentDepsT]):
         # The tool is the capability's code. Its call's context isn't copied to say so: inside a durable unit, the
         # context may not carry the fields a copy reads.
         authority = self.capability._effective_authority  # pyright: ignore[reportPrivateUsage]
-        running = None if authority == 'operator' else (self.capability.id or type(self.capability).__name__, authority)
+        running = None if authority == 'operator' else (_running_capability_id(ctx, self.capability), authority)
         with capability_code(running):
             return await self.live.call_tool(name, tool_args, ctx, tool)
 
@@ -333,6 +336,21 @@ def resolve_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
             return capability_id
     raise RuntimeError(  # pragma: no cover
         f'Capability {capability!r} is not registered in this run; this is an internal error in Pydantic AI.'
+    )
+
+
+def _running_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapability[AgentDepsT]) -> str:
+    """The id `capability` is registered under, as `resolve_capability_id` finds it, else its class's name.
+
+    The registry is read from the context's `__dict__`: a durable unit's context, such as one rebuilt inside a Temporal
+    activity, doesn't carry it, and reading the field there raises.
+    """
+    if capability.id is not None:
+        return capability.id
+    registry: dict[str, AbstractCapability[AgentDepsT]] = ctx.__dict__.get('capabilities') or {}
+    return next(
+        (capability_id for capability_id, registered in registry.items() if registered is capability),
+        type(capability).__name__,
     )
 
 

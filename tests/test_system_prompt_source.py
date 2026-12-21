@@ -33,6 +33,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextContent,
     TextPart,
+    ToolCallPart,
     UserPromptPart,
     UserSource,
     sanitize_messages,
@@ -202,6 +203,28 @@ async def test_a_sub_agent_a_lowered_capabilitys_tool_runs_keeps_its_own_system_
     assert [(part.content, part.source) for part in _system_prompts([sub_request])] == [
         ('You are the sub-agent.', OperatorSource())
     ]
+
+
+async def test_a_lowered_capability_without_an_id_is_named_as_the_run_registered_it() -> None:
+    """Its tool's system prompt names the capability by the id the run gave it, as the rest of the run does."""
+    seen: list[tuple[SystemPromptPart, str | None]] = []
+    plugin = Capability[None]()
+
+    @plugin.tool
+    async def note(ctx: RunContext[None]) -> str:
+        seen.append((SystemPromptPart('Built by the tool.'), ctx.attributed_capability_id))
+        return 'Noted.'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])
+        [gate] = info.function_tools
+        return ModelResponse(parts=[ToolCallPart(gate.name, {'tool_name': 'note', 'args_json': '{}'})])
+
+    await Agent(FunctionModel(respond, profile=INLINE), capabilities=[plugin.with_authority('none')]).run('Note.')
+    [(part, capability_id)] = seen
+    assert capability_id is not None
+    assert part.source == CapabilitySource(capability_id, authority='none')
 
 
 @dataclass
