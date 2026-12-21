@@ -8,6 +8,8 @@
             - ReadOnlyWorkspace
             - AuthorityWorkspace
             - lowest_authority_under
+            - LoadedText
+            - RefusedText
             - host_realpath
             - LocalWorkspaceBackend
             - WindowsWorkspaceBackend

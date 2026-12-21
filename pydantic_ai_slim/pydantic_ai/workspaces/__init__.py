@@ -26,14 +26,16 @@ from .protocol import (
 from .readonly import ReadOnlyWorkspace
 from .unavailable import UnavailableWorkspace
 from .windows import WindowsWorkspaceBackend
-from .workspace import Workspace, WorkspacePaths, WrapperWorkspace, lowest_authority_under
+from .workspace import LoadedText, RefusedText, Workspace, WorkspacePaths, WrapperWorkspace, lowest_authority_under
 
 __all__ = (
     'AuthorityWorkspace',
     'CommandResult',
     'FileEntry',
+    'LoadedText',
     'LocalWorkspaceBackend',
     'ReadOnlyWorkspace',
+    'RefusedText',
     'WindowsWorkspaceBackend',
     'Workspace',
     'WorkspacePaths',

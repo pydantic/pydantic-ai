@@ -152,6 +152,25 @@ To do the same in your own capability, send the text in a
 Pass `label=` to show the model a shorter path, such as a file name without a private directory: the authority still
 comes from `path`.
 
+[`await workspace.load_text(path)`][pydantic_ai.workspaces.Workspace.load_text] reads the file and builds that source
+in one step. For configuration that only works at the operator's authority, such as a definition that becomes
+instructions or code the agent imports, pass `require='operator'`: a file below it comes back unread as a
+[`RefusedText`][pydantic_ai.workspaces.RefusedText] with a `reason`:
+
+```python {test="skip - needs a workspace with this file"}
+import warnings
+
+from pydantic_ai.workspaces import RefusedText, Workspace
+
+
+async def load_reviewer(workspace: Workspace) -> str | None:
+    loaded = await workspace.load_text('.agents/reviewer.md', require='operator')
+    if isinstance(loaded, RefusedText):
+        warnings.warn(loaded.reason)
+        return None
+    return loaded.text  # send it with `loaded.source` as its source
+```
+
 - What a tool returns, such as a file `read_file` read, is tool output whatever the authority.
 - Built-in capabilities that load workspace files into instructions check `authority` as they adopt it. In
   Pydantic AI Harness, [`RepoContext`](harness/repo-context.md#trust) sends instruction files below `'operator'`
@@ -204,6 +223,13 @@ agent = Agent(
   outer wrapper brings in gets no more than an inner wrapper's `'.'`.
 - A symlinked file gets the lower of the levels where its path is written and where it leads.
 - Paths also match ignoring case, keeping the lower level, so `Vendor/` can't escape a lower `vendor/`.
+
+A directory your code names, such as a skills library outside the working directory, is outside the workspace and so
+at `'none'`. Pass it as `configured_roots=[directory]` to
+[`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] or `load_text` to count it in: it gets the level of
+the `authority` mapping entry covering it, else the workspace's `authority`. It never raises a level, so a lowered
+workspace lowers it too. [`lowest_authority_under`][pydantic_ai.workspaces.lowest_authority_under] takes no
+`configured_roots`: for a directory outside the working directory, name it in the `authority` mapping instead.
 
 [`lowest_authority_under(workspace, directory)`][pydantic_ai.workspaces.lowest_authority_under] gives the lowest
 level of any path at or under a directory, for a capability that reads a whole directory at one level, such as a
