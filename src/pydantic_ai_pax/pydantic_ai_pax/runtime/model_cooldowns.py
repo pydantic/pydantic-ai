@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 import time
 from collections.abc import Callable
@@ -41,11 +42,16 @@ class ModelCooldowns:
 
     def _load(self, store: SettingsStore) -> None:
         now = self._clock()
-        for model_id, resets_at in store.model_cooldowns().items():
+        try:
+            saved = store.model_cooldowns()
+        except sqlite3.Error as error:
+            logging.getLogger(__name__).warning('Could not read the saved quota cooldowns: %s', error)
+            return
+        for model_id, resets_at in saved.items():
             if resets_at > now:
                 self._resets_at[model_id] = max(self._resets_at.get(model_id, 0.0), resets_at)
             else:
-                store.clear_model_cooldown(model_id)
+                self._persist(store.clear_model_cooldown, model_id)
 
     def record_error(self, model_id: str | None, exc: BaseException) -> float | None:
         """Record `model_id` as quota-exhausted when `exc` is a `ModelQuotaExceededError`; returns `resets_at`."""
@@ -100,7 +106,11 @@ class ModelCooldowns:
         resets_at = self.resets_at(model_id)
         if resets_at is None:
             return None
-        return f'quota exhausted until {datetime.fromtimestamp(resets_at, UTC):%Y-%m-%d %H:%M} UTC'
+        try:
+            until = datetime.fromtimestamp(math.ceil(resets_at), UTC)
+        except (ValueError, OverflowError, OSError):
+            return 'quota exhausted'
+        return f'quota exhausted until {until:%Y-%m-%d %H:%M:%S} UTC'
 
     def active(self) -> dict[str, float]:
         """All models currently in quota cooldown, mapped to remaining seconds."""

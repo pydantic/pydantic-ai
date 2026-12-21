@@ -967,6 +967,9 @@ def test_cooldowns_keep_working_when_the_settings_database_is_locked(tmp_path: P
     """
 
     class LockedStore(SettingsStore):
+        def model_cooldowns(self) -> dict[str, float]:
+            raise sqlite3.OperationalError('database is locked')
+
         def save_model_cooldown(self, model: str, resets_at: float) -> None:
             raise sqlite3.OperationalError('database is locked')
 
@@ -976,9 +979,14 @@ def test_cooldowns_keep_working_when_the_settings_database_is_locked(tmp_path: P
     cooldowns = ModelCooldowns(store=LockedStore(tmp_path / 'config.db'), clock=lambda: 1_000.0)
     exc = ModelQuotaExceededError('a:m', 'limit', body={'resets_in_seconds': 60})
     assert cooldowns.record_error('a:m', exc) == pytest.approx(1_060.0)
-    assert cooldowns.notice_label('a:m') == 'quota exhausted until 1970-01-01 00:17 UTC'
+    assert cooldowns.notice_label('a:m') == 'quota exhausted until 1970-01-01 00:17:40 UTC'
     cooldowns.clear('a:m')
     assert cooldowns.remaining('a:m') is None
+
+    # A reset time a provider reported out of `datetime`'s range still yields a notice.
+    far = ModelQuotaExceededError('b:m', 'limit', body={'resets_in_seconds': 1e15})
+    cooldowns.record_error('b:m', far)
+    assert cooldowns.notice_label('b:m') == 'quota exhausted'
 
 
 async def test_quota_cooldown_marks_picker_rejects_exhausted_aliases_and_persists_across_reload(
