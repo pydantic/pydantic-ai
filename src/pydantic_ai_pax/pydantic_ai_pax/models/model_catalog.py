@@ -78,9 +78,8 @@ def check_installed(name: str) -> None:
     provider = provider_of(name)
     if provider == 'claude-agent':
         try:
-            import claude_agent_sdk  # noqa: F401
-
-            import pydantic_ai.providers.claude_agent  # noqa: F401
+            import_module('claude_agent_sdk')
+            import_module('pydantic_ai.providers.claude_agent')
         except ImportError as exc:
             where = f'the Python Pax runs on ({sys.executable})'
             raise ValueError(

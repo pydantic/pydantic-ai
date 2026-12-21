@@ -19,7 +19,6 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -78,9 +77,8 @@ _SDK_REQUIREMENT = 'claude-agent-sdk>=0.2.185,<0.3'
 def sdk_installed() -> bool:
     """Whether the Python Pax runs on can build `claude-agent:` models."""
     try:
-        import claude_agent_sdk  # noqa: F401
-
-        import pydantic_ai.models.claude_agent  # noqa: F401
+        importlib.import_module('claude_agent_sdk')
+        importlib.import_module('pydantic_ai.models.claude_agent')
     except ImportError:
         return False
     return True
@@ -181,10 +179,12 @@ def claude_command() -> list[str]:
 def _bundled_cli() -> Path | None:
     """The `claude` executable bundled with the installed `claude-agent-sdk`, when there is one."""
     try:
-        import claude_agent_sdk
+        module = importlib.import_module('claude_agent_sdk')
     except ImportError:
         return None
-    path = Path(claude_agent_sdk.__file__).parent / '_bundled' / ('claude.exe' if os.name == 'nt' else 'claude')
+    path = (
+        Path(str(getattr(module, '__file__', ''))).parent / '_bundled' / ('claude.exe' if os.name == 'nt' else 'claude')
+    )
     return path if path.is_file() else None
 
 
@@ -253,14 +253,14 @@ def logout(profile: str | None = None) -> str:
     return f'Signed out of {_account_label(profile)}.'
 
 
-@dataclass
 class RunningLogin:
     """A running `claude auth login`: the process and what it has written so far."""
 
-    process: subprocess.Popen[str]
-    output: queue.Queue[str | None] = field(default_factory=queue.Queue)
-    seen: list[str] = field(default_factory=list)
-    done: threading.Event = field(default_factory=threading.Event)
+    def __init__(self, process: subprocess.Popen[str]) -> None:
+        self.process = process
+        self.output: queue.Queue[str | None] = queue.Queue()
+        self.seen: list[str] = []
+        self.done = threading.Event()
 
     def send(self, code: str) -> None:
         """Give the process a code the user pasted."""
