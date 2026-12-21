@@ -69,7 +69,6 @@ with try_import() as imports_successful:
     from openai import AsyncOpenAI
 
     from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.models.bedrock import _map_client_error  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.models.cohere import CohereModel
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
@@ -3970,19 +3969,3 @@ async def test_openai_chat_partial_invalid_tool_choice_warns_once(allow_model_re
 
     unavailable = [w for w in caught if 'not currently available' in str(w.message)]
     assert len(unavailable) == 1
-
-
-def test_bedrock_tool_name_rejection_hint():
-    """Bedrock Converse maps the same rejection to the same hint, keeping its class and status."""
-    error = _bedrock_error(
-        'ValidationException',
-        "1 validation error detected: Value 'admin.tools.list' at 'toolConfig.tools.1.member.toolSpec.name' "
-        'failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_-]+',
-        400,
-    )
-    mapped = _map_client_error(error, 'model', 'bedrock', strict_schema_limits=False, tool_defs=_INVALID_NAME_TOOL_DEFS)
-
-    assert isinstance(mapped, ModelRequestRejectedError)
-    assert isinstance(mapped, ModelHTTPError)
-    assert mapped.status_code == 400
-    assert mapped.hint == _TOOL_NAME_HINT

@@ -791,7 +791,11 @@ async def test_bedrock_data_retention_error_hint(allow_model_requests: None, str
 
 
 async def test_bedrock_tool_name_hint_only_names_tools_sent_after_tool_choice_filter(allow_model_requests: None):
-    """A `tool_choice` subset is what Converse is sent, so the hint names only those tools, not every tool."""
+    """A `tool_choice` subset is what Converse is sent, so the hint names only those tools, not every tool.
+
+    A stub is required because the live API never rejects a tool it was not sent, so the subset hint set cannot
+    be recorded; the rejection wording itself is pinned by `test_bedrock_tool_name_outside_charset_hint`.
+    """
     error = ClientError(
         {
             'Error': {
@@ -836,7 +840,11 @@ async def test_bedrock_tool_name_hint_only_names_tools_sent_after_tool_choice_fi
 
 @pytest.mark.parametrize('has_tool_blocks', [False, True], ids=['no-tool-blocks', 'tool-blocks'])
 async def test_bedrock_tool_name_hint_with_tool_choice_none(allow_model_requests: None, has_tool_blocks: bool):
-    """`tool_choice='none'` sends no tools unless history has tool blocks, and the hint follows what was sent."""
+    """`tool_choice='none'` sends no tools unless history has tool blocks, and the hint follows what was sent.
+
+    A stub is required because with no tools sent there is no live rejection to record; the rejection wording
+    itself is pinned by `test_bedrock_tool_name_outside_charset_hint`.
+    """
     error = ClientError(
         {
             'Error': {
