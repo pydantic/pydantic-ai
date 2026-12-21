@@ -148,7 +148,9 @@ async def test_a_summary_whose_kept_tail_is_the_whole_history_falls_back(thresho
             SlidingWindowCompaction(keep_messages=3, preserve_first_user_message=False),
         ]
     )
-    agent = Agent(FunctionModel(reply), capabilities=[CompactionThreshold(tokens=threshold), chain])
+    agent = Agent(
+        FunctionModel(reply), deps_type=type(None), capabilities=[CompactionThreshold(tokens=threshold), chain]
+    )
 
     result = await agent.run('Next?', message_history=messages)
 
