@@ -12,11 +12,12 @@ import textwrap
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import KW_ONLY, dataclass, replace
-from typing import Any, ClassVar, Generic, Literal, NotRequired, TypeVar
+from typing import Any, ClassVar, Generic, Literal, NamedTuple, NotRequired, TypeVar, cast
 
 import pytest
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic.alias_generators import to_camel
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, RunContext, Tool, ToolKind, ToolOutput, tools
@@ -762,6 +763,202 @@ def test_field_name_top_with_seronly_nested_content_reloads_untyped() -> None:
     )
     assert not isinstance(part, OuterPart)
     assert part.typed_content == {'order_id': 1, 'inner': {'innerId': 2}}
+
+
+@pydantic_dataclass
+class _SerOnlyDataclass:
+    inner_id: int = Field(default=0, serialization_alias='innerId')
+
+
+@pydantic_dataclass
+class _AliasedDataclass:
+    inner_id: int = Field(default=0, serialization_alias='innerId', validation_alias='innerId')
+
+
+class _SerOnlyWrapTD(TypedDict):
+    inner: _DataclassSerOnlyInner
+
+
+class _AliasedWrapTD(TypedDict):
+    inner: _DataclassAliasedInner
+
+
+class _SerOnlyWrapNT(NamedTuple):
+    inner: _DataclassSerOnlyInner
+
+
+class _AliasedWrapNT(NamedTuple):
+    inner: _DataclassAliasedInner
+
+
+class _FrozenSerOnly(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    inner_id: int = Field(default=0, serialization_alias='innerId')
+
+
+class _FrozenAliased(BaseModel):
+    model_config = ConfigDict(frozen=True, validate_by_alias=False)
+    inner_id: int = Field(default=0, serialization_alias='innerId', validation_alias='innerId')
+
+
+def test_pydantic_dataclass_seronly_content_reloads_untyped() -> None:
+    """A pydantic dataclass used directly as the content shape, with a
+    `serialization_alias`-only field, reloads untyped from alias-keyed stored content, not
+    typed-with-defaults: the alias pairs live in `__pydantic_fields__`, and detection and
+    consumption both read them there.
+    """
+    kind = ToolKind('test', 'pydantic-dataclass-seronly', content=_SerOnlyDataclass)
+
+    class DataclassPart(ToolReturnPart[_SerOnlyDataclass], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart('get_outer', {'innerId': 5}, tool_call_id='c1', tool_kind='test.pydantic-dataclass-seronly')
+    )
+    assert not isinstance(part, DataclassPart)
+    assert part.typed_content == {'innerId': 5}
+
+
+def test_pydantic_dataclass_aliased_content_reloads_stored_values() -> None:
+    """Alias-keyed content for a direct pydantic-dataclass shape reloads with the stored values."""
+    kind = ToolKind('test', 'pydantic-dataclass-aliased', content=_AliasedDataclass)
+
+    class DataclassPart(ToolReturnPart[_AliasedDataclass], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart('get_outer', {'innerId': 5}, tool_call_id='c1', tool_kind='test.pydantic-dataclass-aliased')
+    )
+    assert isinstance(part, DataclassPart)
+    assert part.typed_content == _AliasedDataclass(**{'innerId': 5})
+
+
+def test_typeddict_wrapped_seronly_content_reloads_untyped() -> None:
+    """A model reachable only through a TypedDict field contributes alias pairs to detection:
+    its `serialization_alias`-only stored content reloads untyped, not typed-with-defaults.
+    """
+    kind = ToolKind('test', 'typeddict-wrapped-seronly', content=_SerOnlyWrapTD)
+
+    class TDPart(ToolReturnPart[_SerOnlyWrapTD], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer', {'inner': {'innerId': 2}}, tool_call_id='c1', tool_kind='test.typeddict-wrapped-seronly'
+        )
+    )
+    assert not isinstance(part, TDPart)
+    assert part.typed_content == {'inner': {'innerId': 2}}
+
+
+def test_typeddict_wrapped_aliased_content_reloads_stored_values() -> None:
+    """Alias-keyed content behind a TypedDict field reloads with the stored values."""
+    kind = ToolKind('test', 'typeddict-wrapped-aliased', content=_AliasedWrapTD)
+
+    class TDPart(ToolReturnPart[_AliasedWrapTD], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer', {'inner': {'innerId': 2}}, tool_call_id='c1', tool_kind='test.typeddict-wrapped-aliased'
+        )
+    )
+    assert isinstance(part, TDPart)
+    assert part.typed_content == {'inner': _DataclassAliasedInner(inner_id=2)}
+
+
+def test_namedtuple_wrapped_seronly_content_reloads_untyped() -> None:
+    """A model reachable only through a NamedTuple field contributes alias pairs to detection,
+    and the consumption walk descends the NamedTuple to refuse its defaults.
+    """
+    kind = ToolKind('test', 'namedtuple-wrapped-seronly', content=_SerOnlyWrapNT)
+
+    class NTPart(ToolReturnPart[_SerOnlyWrapNT], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer', {'inner': {'innerId': 2}}, tool_call_id='c1', tool_kind='test.namedtuple-wrapped-seronly'
+        )
+    )
+    assert not isinstance(part, NTPart)
+    assert part.typed_content == {'inner': {'innerId': 2}}
+
+
+def test_namedtuple_wrapped_aliased_content_reloads_stored_values() -> None:
+    """Alias-keyed content behind a NamedTuple field reloads with the stored values."""
+    kind = ToolKind('test', 'namedtuple-wrapped-aliased', content=_AliasedWrapNT)
+
+    class NTPart(ToolReturnPart[_AliasedWrapNT], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_outer', {'inner': {'innerId': 2}}, tool_call_id='c1', tool_kind='test.namedtuple-wrapped-aliased'
+        )
+    )
+    assert isinstance(part, NTPart)
+    assert part.typed_content == _AliasedWrapNT(inner=_DataclassAliasedInner(inner_id=2))
+
+
+def test_set_wrapped_seronly_content_reloads_untyped() -> None:
+    """`set`-wrapped `serialization_alias`-only content reloads untyped: the consumption guard
+    pairs set elements order-insensitively instead of skipping the set node unchecked.
+    """
+    kind = ToolKind('test', 'set-wrapped-seronly', content=set[_FrozenSerOnly])
+
+    class SetPart(ToolReturnPart[set[_FrozenSerOnly]], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart('get_outer', [{'innerId': 2}], tool_call_id='c1', tool_kind='test.set-wrapped-seronly')
+    )
+    assert not isinstance(part, SetPart)
+    assert part.typed_content == [{'innerId': 2}]
+
+
+def test_set_wrapped_aliased_content_reloads_stored_values() -> None:
+    """Alias-keyed `set`-wrapped content reloads with the stored values."""
+    kind = ToolKind('test', 'set-wrapped-aliased', content=set[_FrozenAliased])
+
+    class SetPart(ToolReturnPart[set[_FrozenAliased]], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart('get_outer', [{'innerId': 2}], tool_call_id='c1', tool_kind='test.set-wrapped-aliased')
+    )
+    assert isinstance(part, SetPart)
+    typed_set = cast(set[_FrozenAliased], part.typed_content)
+    assert len(typed_set) == 1
+    assert next(iter(typed_set)).inner_id == 2
+
+
+def test_dual_spelled_invalid_name_value_promotes_via_alias_retry() -> None:
+    """Dual-spelled content whose field-name value does not validate promotes typed via the
+    alias retry, carrying the alias value: field-name precedence holds only when the
+    field-name value validates (pinned by the dual-spelled precedence tests).
+    """
+
+    class DualOrder(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
+        order_id: int
+        customer_name: str
+
+    kind = ToolKind('test', 'alias-dual-invalid-name', content=DualOrder)
+
+    class DualReturnPart(ToolReturnPart[DualOrder], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_order',
+            {'order_id': 'not-an-int', 'orderId': 7, 'customer_name': 'Ann'},
+            tool_call_id='c1',
+            tool_kind='test.alias-dual-invalid-name',
+        )
+    )
+    assert isinstance(part, DualReturnPart)
+    assert part.typed_content == DualOrder(order_id=7, customer_name='Ann')
 
 
 def test_dual_spelled_json_string_content_keeps_field_name_precedence() -> None:

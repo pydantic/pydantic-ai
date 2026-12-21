@@ -112,9 +112,11 @@ def tool_return_output(part: BaseToolReturnPart) -> Any:
     (`tool-output-available`), so files survive either round-trip. The reserved `__pydantic_ai__` namespace of
     `TextContent` metadata stays server-side.
     """
-    # Dumped by alias, as the stored history form and the model-facing text are, so the live
-    # event and a part reloaded from persisted history carry the same `output`.
-    return tool_return_ta.dump_python(without_internal_text_metadata(part.content), mode='json', by_alias=True)
+    # Deliberately not dumped by alias: this feeds the live event stream, whose wire keys are
+    # established behavior for clients that never resume a history. A part reloaded from a
+    # JSON history carries alias keys in its stored mapping instead, so live and reloaded
+    # `output` can differ until a symmetry decision is made.
+    return tool_return_ta.dump_python(without_internal_text_metadata(part.content), mode='json')
 
 
 def load_provider_metadata(provider_metadata: ProviderMetadata | None) -> dict[str, Any]:
