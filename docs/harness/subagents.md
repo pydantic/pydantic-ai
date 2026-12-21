@@ -391,7 +391,7 @@ orchestrator = Agent(
 
 | Tool | Purpose |
 |---|---|
-| `delegate_task(agent_name, task, background=False, resume=None)` | Start a task, or resume a finished one by its task ID. `background=True` returns a receipt right away. |
+| `delegate_task(agent_name, task, background=False, resume=None)` | Start a task, or resume a finished one by its task ID. `background=True` returns a receipt right away (naming `resume=<task_id>` as the next step for resumable tasks); passing a prompt consisting mostly of that receipt is refused with a retry before the child starts or `max_calls` is charged. |
 | `list_tasks()` | The tasks this run started and the tasks they started, with status and IDs (the 50 most relevant). |
 | `check_task(task_id)` | What one of those tasks is doing now, without waiting for it: elapsed time, the model requests, last five tool calls and latest text of its current run, and any question it waits on. A finished task shows only its outcome. |
 | `message_task(task_id, message)` | Steer a running task; it reads the message at its next model request, as the delegating agent's message like its task. A finished task resumes with the message as its prompt, in the background if it ran there, through a `delegate_task(resume=...)` call that the delegate tool's hooks and approvals see and that counts as a second tool call. |

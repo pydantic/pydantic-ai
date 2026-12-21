@@ -316,6 +316,45 @@ def _question_part(record: DelegationTask, question: _Question) -> TaskQuestionP
 
 _ADAPTER = TypeAdapter(DelegationTask)
 _SAFE_ID = re.compile(r'[0-9a-f]{32}\Z')
+_RECEIPT_NOT_A_RESULT = 'This is an acceptance receipt, not a result.'
+_RECEIPT_NO_CLAIM = 'Do not claim completion or invent findings.'
+_RECEIPT_DELIVERY = 'A task report will be delivered after it settles.'
+_RECEIPT_RESUME_PREFIX = 'To continue it after that, call the delegate tool with `resume='
+_RECEIPT_RESUME_SUFFIX = '`.'
+_ACCEPTANCE_RECEIPT = re.compile(
+    r'Task\s+(?P<task_id>\S+)\s+is running in the background\.\s*'
+    + re.escape(_RECEIPT_NOT_A_RESULT)
+    # Pre-change receipts ended after `_RECEIPT_DELIVERY` and can still appear in saved conversation histories,
+    # so keep the trailing sentences optional.
+    + rf'(?:\s*{re.escape(_RECEIPT_NO_CLAIM)})?'
+    + rf'(?:\s*{re.escape(_RECEIPT_DELIVERY)})?'
+    + rf'(?:\s*{re.escape(_RECEIPT_RESUME_PREFIX)}[^\s`]+{re.escape(_RECEIPT_RESUME_SUFFIX)})?',
+    re.IGNORECASE,
+)
+
+
+def reject_acceptance_receipt(task: str, *, has_task_control: bool, owner: DelegationTasks | None = None) -> None:
+    """Raise `ModelRetry` when `task` is, or consists mostly of, a background acceptance receipt."""
+    matches = list(_ACCEPTANCE_RECEIPT.finditer(task))
+    if not matches:
+        return
+    matched = sum(len(''.join(match.group(0).split())) for match in matches)
+    total = len(''.join(task.split()))
+    # Two thirds of the non-whitespace text: a receipt quoted inside real instructions still runs.
+    if matched * 3 >= total * 2:
+        receipt_id = matches[0].group('task_id')
+        record = owner.records.get(receipt_id) if owner is not None else None
+        resumable = record is not None and record.resumable and not record.user_stopped
+        actions = [f'Wait for task {receipt_id!r} to report']
+        if has_task_control:
+            actions.append('inspect it with `check_task`')
+        if resumable:
+            actions.append(f'resume it with `resume={receipt_id!r}` and new instructions once it settles')
+        next_steps = actions[0] if len(actions) == 1 else f'{", ".join(actions[:-1])}, or {actions[-1]}'
+        raise ModelRetry(
+            f'Refused: `task` is an acceptance receipt for background task {receipt_id!r}, not its result or '
+            f'new task instructions. {next_steps}.'
+        )
 
 
 def _valid_identity(record: DelegationTask, file_name: str) -> bool:
@@ -1176,10 +1215,13 @@ class DelegationTasks:
 
     @staticmethod
     def _receipt(record: DelegationTask) -> str:
-        return (
-            f'Task {record.id} is running in the background. This is an acceptance receipt, not a result. '
-            'Do not claim completion or invent findings. A task report will be delivered after it settles.'
+        base = (
+            f'Task {record.id} is running in the background. {_RECEIPT_NOT_A_RESULT} '
+            f'{_RECEIPT_NO_CLAIM} {_RECEIPT_DELIVERY}'
         )
+        if not record.resumable:
+            return base
+        return f'{base} {_RECEIPT_RESUME_PREFIX}{record.id!r}{_RECEIPT_RESUME_SUFFIX}'
 
     def background(self, task_id: str) -> None:
         """Release the foreground delegate tool while its child continues."""

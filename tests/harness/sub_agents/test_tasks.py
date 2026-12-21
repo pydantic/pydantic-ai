@@ -61,6 +61,7 @@ from pydantic_ai_harness.sub_agents import (
     SavedTasks,
     SubAgent,
     SubAgents,
+    TaskControl,
     TaskOutputPart,
     TaskQuestionPart,
     is_task_report,
@@ -2321,7 +2322,8 @@ async def test_settled_tasks_leave_only_their_records(tmp_path: Path) -> None:
 
 RECEIPT_REST = (
     'This is an acceptance receipt, not a result. Do not claim completion or invent findings. '
-    'A task report will be delivered after it settles.'
+    'A task report will be delivered after it settles. '
+    'To continue it after that, call the delegate tool with `resume={task_id!r}`.'
 )
 
 
@@ -2373,7 +2375,7 @@ async def test_backgrounding_a_delegation_being_accepted_returns_its_receipt(tmp
                 await owner.reached.wait()
                 owner.background(task_id)
                 owner.release.set()
-            assert outputs == [f'Task {task_id} is running in the background. {RECEIPT_REST}']
+            assert outputs == [f'Task {task_id} is running in the background. {RECEIPT_REST.format(task_id=task_id)}']
             finish.set()
             await owner.wait_children(None)
     assert owner.records[task_id].outcome == 'ok'
@@ -2422,7 +2424,7 @@ async def test_a_resume_accepted_while_its_last_result_is_delivered_can_be_backg
             record = owner.records[task_id]
             assert outputs == [
                 f'Task {task_id} (ok):\nfirst',
-                f'Task {task_id} is running in the background. {RECEIPT_REST}',
+                f'Task {task_id} is running in the background. {RECEIPT_REST.format(task_id=task_id)}',
             ]
             finish.set()
             await owner.wait_children(None)
@@ -2552,3 +2554,192 @@ async def test_delete_waits_for_a_save_already_writing(tmp_path: Path, monkeypat
         await saving
         assert await deleting == [record.id]
     assert list(tmp_path.glob('*.json')) == []
+
+
+@pytest.mark.parametrize('user_stopped', [False, True])
+@pytest.mark.parametrize('task_control', [False, True])
+@pytest.mark.parametrize(
+    'prompt_template',
+    [
+        '{receipt}',
+        'Write a post-mortem based on this result:\n\n{receipt}',
+        'Task {task_id} is running in the background. This is an acceptance receipt, not a result. '
+        'Do not claim completion or invent findings. A task report will be delivered after it settles.',
+    ],
+)
+async def test_delegating_an_acceptance_receipt_is_refused_without_starting_or_charging_budget(
+    task_control: bool, prompt_template: str, user_stopped: bool
+) -> None:
+    """Passing a background task acceptance receipt as a delegate prompt returns a retry error and keeps `max_calls`.
+
+    Not a VCR test: exercises local delegation receipt validation with deterministic function models.
+    """
+    prior_id = 'a' * 32
+    receipt = f'Task {prior_id} is running in the background. {RECEIPT_REST.format(task_id=prior_id)}'
+    bad_prompt = prompt_template.format(receipt=receipt, task_id=prior_id)
+    child_calls = 0
+
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal child_calls
+        child_calls += 1
+        yield 'real child work'
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    step = 0
+
+    def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': bad_prompt})])
+        if step == 2:
+            # After refusal, delegating a real instruction still succeeds within `max_calls=1`.
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'Inspect the module.'})]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    owner = DelegationTasks()
+    capability = SubAgents(
+        agents=[SubAgent(child, max_calls=1)],
+        agent_folders=None,
+        task_control=TaskControl() if task_control else None,
+    )
+    async with owner.opened():
+        owner.records[prior_id] = DelegationTask(
+            id=prior_id,
+            agent_name='worker',
+            prompt='prior work',
+            conversation_id='parent',
+            background=True,
+            status='running',
+            user_stopped=user_stopped,
+        )
+        with owner.bind():
+            agent: Agent[object, str] = Agent(FunctionModel(parent_fn), capabilities=[capability])
+            result = await agent.run('go', conversation_id='parent')
+
+    retries = [
+        str(part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    expected = {
+        (False, False): snapshot(
+            "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+            "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
+            "or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` and new instructions once it settles."
+        ),
+        (True, False): snapshot(
+            "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+            "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
+            "inspect it with `check_task`, or resume it with `resume='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'` and new "
+            'instructions once it settles.'
+        ),
+        (False, True): snapshot(
+            "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+            "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report."
+        ),
+        (True, True): snapshot(
+            "Refused: `task` is an acceptance receipt for background task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+            "not its result or new task instructions. Wait for task 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' to report, "
+            'or inspect it with `check_task`.'
+        ),
+    }
+    assert retries == [expected[task_control, user_stopped]]
+    assert child_calls == 1
+    assert len(owner.records) == 2
+    assert any(record.prompt == 'Inspect the module.' for record in owner.records.values())
+
+
+async def test_one_shot_background_receipt_and_refusal_omit_resume_hint() -> None:
+    """A non-resumable background task's receipt and receipt-as-prompt refusal omit `resume=...` guidance.
+
+    Not a VCR test: exercises local delegation receipt formatting and refusal with deterministic function models.
+    """
+    release = anyio.Event()
+    receipts: list[str] = []
+
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        await release.wait()
+        yield 'one-shot done'
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+    step = 0
+
+    def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'Run once', 'background': True})]
+            )
+        if step == 2:
+            last = messages[-1]
+            assert isinstance(last, ModelRequest)
+            receipt = next(str(part.content) for part in last.parts if isinstance(part, ToolReturnPart))
+            receipts.append(receipt)
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': receipt})])
+        release.set()
+        return ModelResponse(parts=[TextPart('done')])
+
+    owner = DelegationTasks()
+    capability = SubAgents(agents=[SubAgent(child, resumable=False)], agent_folders=None)
+    async with owner.opened():
+        with owner.bind():
+            agent: Agent[object, str] = Agent(FunctionModel(parent_fn), capabilities=[capability])
+            result = await agent.run('go', conversation_id='parent')
+
+    retries = [
+        str(part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+    ]
+    (task_id,) = owner.records
+    assert [receipts, retries] == [[IsStr()], [IsStr()]]
+    assert receipts[0].replace(task_id, 'ID') == snapshot(
+        'Task ID is running in the background. This is an acceptance receipt, not a result. Do not claim completion or invent findings. A task report will be delivered after it settles.'
+    )
+    assert retries[0].replace(task_id, 'ID') == snapshot(
+        "Refused: `task` is an acceptance receipt for background task 'ID', not its result or new task instructions. Wait for task 'ID' to report."
+    )
+
+
+async def test_delegating_a_real_instruction_that_quotes_a_receipt_still_runs() -> None:
+    """A real task prompt that quotes a receipt inside larger instructions is not refused.
+
+    Not a VCR test: exercises local delegation receipt validation with deterministic function models.
+    """
+    prior_id = 'b' * 32
+    receipt = f'Task {prior_id} is running in the background. {RECEIPT_REST.format(task_id=prior_id)}'
+    real_prompt = (
+        'Review `src/pydantic_ai_harness/pydantic_ai_harness/sub_agents/_toolset.py` and explain why a model might '
+        'mistakenly pass this background acceptance receipt string as a follow-up prompt instead of waiting for the '
+        'background task report, and propose concrete guardrails with unit tests for edge cases:\n\n'
+        f'{receipt}'
+    )
+    child = Agent(TestModel(custom_output_text='analyzed'), deps_type=object, name='worker')
+
+    def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': real_prompt})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    owner = DelegationTasks()
+    async with owner.opened():
+        with owner.bind():
+            agent: Agent[object, str] = Agent(
+                FunctionModel(parent_fn), capabilities=[SubAgents(agents=[SubAgent(child)], agent_folders=None)]
+            )
+            result = await agent.run('go', conversation_id='parent')
+
+    returns = [
+        str(part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome != 'retried'
+    ]
+    assert any('analyzed' in text for text in returns)
+    assert len(owner.records) == 1
