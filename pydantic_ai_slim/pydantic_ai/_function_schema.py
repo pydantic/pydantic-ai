@@ -20,7 +20,14 @@ from pydantic.errors import PydanticSchemaGenerationError, PydanticUserError
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import GenerateJsonSchema
 from pydantic.plugin._schema_validator import create_schema_validator
-from pydantic_core import SchemaSerializer, SchemaValidator, core_schema, to_json, to_jsonable_python
+from pydantic_core import (
+    PydanticSerializationError,
+    SchemaSerializer,
+    SchemaValidator,
+    core_schema,
+    to_json,
+    to_jsonable_python,
+)
 from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
 
 from ._griffe import doc_descriptions
@@ -800,11 +807,18 @@ def _kept_after_gate(
     revealed, so none is made now and the serializer is dropped: every other value is unchanged, and no
     serializer of the caller's runs in Python mode for it. Otherwise the dump is `round_trip`-free:
     Pydantic can't dump a secret inside a `Json` value that way, computed fields stay out so a secret one
-    returns stays masked, and a labelled value holding no secret drops the serializer likewise.
+    returns stays masked, and a labelled value holding no secret drops the serializer likewise. A labelled
+    parameter whose serializer fails outside JSON mode drops the serializer too, so the argument goes out
+    exactly as a dump with no secret serializer sends it; a plain parameter still raises there.
     """
     if secret_serializer is None or (labelled_secret and not reveals_labelled_secrets):
         return None, None
-    kept = secret_serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
+    try:
+        kept = secret_serializer.to_python(value, by_alias=by_alias, exclude_computed_fields=True, warnings=False)
+    except PydanticSerializationError:
+        if not labelled_secret:
+            raise
+        return None, None
     if labelled_secret and not _holds_secret(kept):
         return kept, None
     return kept, secret_serializer

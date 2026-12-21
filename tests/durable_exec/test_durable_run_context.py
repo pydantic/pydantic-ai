@@ -40,7 +40,7 @@ from pydantic import (
     model_serializer,
     with_config,
 )
-from pydantic_core import SchemaValidator, core_schema, to_json, to_jsonable_python
+from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
@@ -1149,6 +1149,68 @@ async def test_dump_json_function_args_gate_off_keeps_labelled_secret_masked_and
         pmr_validated, by_alias=True, round_trip=round_trip, reveals_labelled_secrets=False
     )
     assert gated_pmr['choice'] is pmr_validated['choice']
+
+
+class JsonModeOnlyChoice(BaseModel):
+    kind: Literal['jmo'] = 'jmo'
+    name: str
+    key: SecretStr | None = None
+
+    @field_serializer('name')
+    def dump_name(self, value: str, info: SerializationInfo) -> str:
+        if info.mode != 'json':
+            raise PydanticSerializationError('`name` serializes only as JSON')
+        return value
+
+
+def json_mode_only_choice(
+    choice: Annotated[JsonModeOnlyChoice, Tag('jmo')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_json_only_serializer_choice_without_a_secret_working(round_trip: bool):
+    """A labelled choice whose serializer fails outside JSON mode dumps as it does on main, secret or not.
+
+    The Python-mode dump the reveal needs raises `PydanticSerializationError`, so the secret serializer is
+    dropped and the argument goes out untouched, as main sent it. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([json_mode_only_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['json_mode_only_choice']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'jmo', 'name': 'dummy-name'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice'] is validated['choice']
+    assert dumped == validated
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_json_only_serializer_choice_secret_masked_without_a_warning(
+    round_trip: bool,
+):
+    """A secret in such a choice stays masked, as on main, and no warning is raised for it.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([json_mode_only_choice])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['json_mode_only_choice']
+    validated = tool.args_validator.validate_python(
+        {'choice': {'kind': 'jmo', 'name': 'dummy-name', 'key': 'dummy-key'}}
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped['choice'] is validated['choice']
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped['choice']['key'] == '**********'
 
 
 class Base64LabelledChoice(BaseModel):
