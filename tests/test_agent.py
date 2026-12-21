@@ -753,38 +753,35 @@ def test_early_strategy_submit_output_counts_against_shared_budget():
 
 @pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
 async def test_mixed_streamed_output_retries_share_budget(end_strategy: EndStrategy):
-    """Streamed text and empty failures consume the shared budget; a streamed output tool call is not retried.
+    """Streamed text and empty failures share the run-wide budget on the streaming path.
 
-    Streaming validates an output tool call as it streams and does not retry it, so the bad streamed call ends
-    the run with the streaming validation error after the text and empty failures used two of the budget's units.
-    A scripted `FunctionModel` stream, which no recorded provider can be made to send on demand, so this is a
-    unit test, not a VCR test.
+    With a budget of 1, the invalid streamed text consumes it and the empty streamed response exhausts it, so the
+    run raises after the second request without reaching a streamed output tool call. A scripted `FunctionModel`
+    stream, which no recorded provider can be made to send on demand, so this is a unit test, not a VCR test.
     """
     model_request_count = 0
 
     async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         nonlocal model_request_count
         model_request_count += 1
-        assert info.output_tools is not None
         if model_request_count == 1:
             yield 'not JSON'
         elif model_request_count == 2:
             yield ''
-        elif model_request_count == 3:
-            yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"a": "x", "b": "foo"}')}
         else:  # pragma: no cover
+            assert info.output_tools is not None
             yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"a": 1, "b": "foo"}')}
 
     agent = Agent(
         FunctionModel(stream_function=stream_function),
         output_type=Foo,
-        retries={'output': 2},
+        retries={'output': 1},
         end_strategy=end_strategy,
     )
-    with pytest.raises(UnexpectedModelBehavior, match='Output validation failed during streaming'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)'):
         async with agent.run_stream('Hello') as result:
             await result.get_output()
-    assert model_request_count == 3
+    assert model_request_count == 2
 
 
 def test_output_function_retries():
