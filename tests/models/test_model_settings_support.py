@@ -1559,7 +1559,14 @@ async def test_max_retries_keeps_the_bedrock_client_aws_profile(
 def test_google_sampling_params_ignored_on_documented_models():
     from pydantic_ai.profiles.google import google_model_profile
 
-    for model_name in ('gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-4-argon'):
+    for model_name in (
+        'gemini-3.5-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3.6-flash',
+        'gemini-3.7-flash',
+        'gemini-3.8-flash',
+        'gemini-4-argon',
+    ):
         profile = google_model_profile(model_name)
         assert profile is not None
         assert profile.get('google_ignores_sampling_params') is True
@@ -1572,7 +1579,7 @@ def test_google_sampling_params_sent_on_uncovered_models():
         'gemini-2.0-flash',
         'gemini-2.5-flash',
         'gemini-3.0-flash',
-        'gemini-3.5-flash',
+        'gemini-3.1-flash',
         'brand-new-model-name',
     ):
         profile = google_model_profile(model_name)

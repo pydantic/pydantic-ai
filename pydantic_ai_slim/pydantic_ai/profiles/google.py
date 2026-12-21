@@ -248,10 +248,11 @@ class GoogleModelProfile(ModelProfile, total=False):
     google_ignores_sampling_params: bool
     """Whether the model ignores `temperature`, `top_p` and `top_k` in its generation config.
 
-    Google documents these sampling parameters as ignored (never tuned) for Gemini 3.5 Flash-Lite,
-    Gemini 3.6 Flash, Gemini 3.8 Flash and the newer Gemini generations that follow them, so
-    `GoogleModel` and `GoogleInteractionsModel` omit them from the request instead of sending values
-    the service never applies. Earlier and unknown model names keep sending them. Default: `False`.
+    Google documents these sampling parameters as deprecated and ignored for Gemini 3.5 Flash,
+    Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3.7 Flash, Gemini 3.8 Flash and all Gemini 4
+    models, so `GoogleModel` and `GoogleInteractionsModel` omit them from the request instead of
+    sending values the service never applies. Earlier and unknown model names keep sending them.
+    Default: `False`.
     """
 
     google_supports_batch_api: bool
@@ -402,16 +403,20 @@ _OFFICE_DOCUMENT_MEDIA_TYPES = frozenset(
 
 
 _SAMPLING_PARAM_IGNORING_MODEL_PREFIXES = (
-    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
     'gemini-3.6',
+    'gemini-3.7',
     'gemini-3.8',
     'gemini-4-',
 )
 """Model name prefixes whose generation config Google documents as ignoring `temperature`, `top_p` and `top_k`.
 
-Sources: the Gemini 3.6 migration guide and the Gemini 3.8 release checklist on
-<https://ai.google.dev/gemini-api/docs>. The list defaults to sending: any model name outside these
-prefixes keeps `temperature`, `top_p` and `top_k` in the request.
+Google lists Gemini 3.5 Flash, Gemini 3.5 Flash-Lite, Gemini 3.6 Flash, Gemini 3.7 Flash, Gemini 3.8 Flash
+and all Gemini 4 models: <https://aistudio.google.com/docs/whats-new-gemini-3.6#sampling-parameter-deprecation>,
+also stated in the Gemini 3.8 migration checklist at
+<https://aistudio.google.com/docs/whats-new-gemini-3.8#migrate-to-gemini-3-8-flash>. The `gemini-3.5-flash`
+prefix covers both 3.5 Flash models. The list defaults to sending: any model name outside these prefixes
+keeps `temperature`, `top_p` and `top_k` in the request.
 """
 
 

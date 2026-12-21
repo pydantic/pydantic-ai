@@ -1241,6 +1241,7 @@ def test_google_gemini_3_7_flash_thinking_levels():
             'google_web_search_billed_per_prompt': False,
             'google_supports_penalties': False,
             'google_supports_computer_use': False,
+            'google_ignores_sampling_params': True,
             'supports_tool_return_schema': True,
             'supported_image_media_types': frozenset(
                 {
