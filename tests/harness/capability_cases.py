@@ -1293,16 +1293,16 @@ CASES: dict[str, CapabilityCase] = {
     '_FreehandToolOutputs': CapabilityCase(
         Anonymous('Freehand-local spill policy composes with standalone output policies')
     ),
-    'FreehandGuidance': CapabilityCase(
+    '_FreehandGuidance': CapabilityCase(
         Rejected(
             'Freehand-local guidance; its `freehand_instructions` id is set per instance, so a second copy raises '
             'rather than merging'
         )
     ),
-    'EditableTranscript': CapabilityCase(
+    '_EditableTranscript': CapabilityCase(
         Anonymous('Freehand-local workspace transcript sync; each Freehand instance manages its own path')
     ),
-    'TurnMeter': CapabilityCase(Anonymous('Freehand-local per-turn status meter; a hook that composes')),
+    '_TurnMeter': CapabilityCase(Anonymous('Freehand-local per-turn status meter; a hook that composes')),
     'Freehand': CapabilityCase(
         Anonymous('a packaged harness; composing two is composing their members'),
         build=_workspace(Freehand),

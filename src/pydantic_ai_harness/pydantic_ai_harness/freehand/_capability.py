@@ -12,9 +12,9 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._coding_helpers import _DefaultCaching, _SetToolStrict
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
-from pydantic_ai_harness.freehand._instructions import FreehandGuidance, validate_transcript_path
-from pydantic_ai_harness.freehand._meter import TurnMeter
-from pydantic_ai_harness.freehand._transcript import EditableTranscript
+from pydantic_ai_harness.freehand._instructions import _FreehandGuidance, validate_transcript_path
+from pydantic_ai_harness.freehand._meter import _TurnMeter
+from pydantic_ai_harness.freehand._transcript import _EditableTranscript
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
 
@@ -94,7 +94,7 @@ class Freehand(CombinedCapability[AgentDepsT]):
             RequireWorkspace[AgentDepsT]('Freehand')
             if working_dir is None
             else WorkingDirWorkspace[AgentDepsT]('Freehand', working_dir),
-            FreehandGuidance[AgentDepsT](
+            _FreehandGuidance[AgentDepsT](
                 extra_instructions=instructions,
                 transcript_path=validated_path,
                 meter=meter,
@@ -105,7 +105,7 @@ class Freehand(CombinedCapability[AgentDepsT]):
                 allow_interactive=True,
                 tools=['shell'],
             ),
-            EditableTranscript[AgentDepsT](id='freehand_transcript', transcript_path=validated_path),
+            _EditableTranscript[AgentDepsT](id='freehand_transcript', transcript_path=validated_path),
             _FreehandToolOutputs[AgentDepsT](
                 id='freehand_tool_output_limits',
                 bands=[
@@ -114,7 +114,7 @@ class Freehand(CombinedCapability[AgentDepsT]):
             ),
         ]
         if meter:
-            capabilities.append(TurnMeter[AgentDepsT](context_window=context_window))
+            capabilities.append(_TurnMeter[AgentDepsT](context_window=context_window))
         if caching:
             capabilities.append(_DefaultCaching[AgentDepsT]())
         if strict is not None:

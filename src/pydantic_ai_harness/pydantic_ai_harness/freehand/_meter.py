@@ -16,6 +16,12 @@ from pydantic_ai_harness.compaction._shared import estimate_context_tokens
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
+__all__ = (
+    'FreehandMeterPart',
+    '_TurnMeter',
+    'format_meter_line',
+)
+
 
 @dataclass(kw_only=True)
 class FreehandMeterPart(InstructionCapabilityPart, namespace='freehand', name='meter'):
@@ -59,7 +65,7 @@ def format_meter_line(
 
 
 @dataclass
-class TurnMeter(AbstractCapability[AgentDepsT]):
+class _TurnMeter(AbstractCapability[AgentDepsT]):
     """Enqueue a request-scoped `FreehandMeterPart` before each model request."""
 
     _: KW_ONLY

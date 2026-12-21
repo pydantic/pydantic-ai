@@ -15,6 +15,16 @@ from pydantic_ai_harness._workspace import METADATA_DIR
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
 
+__all__ = (
+    'DEFAULT_TRANSCRIPT_SUBDIR',
+    'TRANSCRIPT_FILENAME',
+    '_FreehandGuidance',
+    'freehand_instructions',
+    'resolve_transcript_path',
+    'safe_segment',
+    'validate_transcript_path',
+)
+
 DEFAULT_TRANSCRIPT_SUBDIR = 'freehand'
 """Subdirectory under `.pydantic-ai-harness` where `Freehand` stores editable transcripts."""
 
@@ -92,7 +102,7 @@ def freehand_instructions(*, transcript_path: str, meter: bool = True, extra: st
 
 
 @dataclass
-class FreehandGuidance(AbstractCapability[AgentDepsT]):
+class _FreehandGuidance(AbstractCapability[AgentDepsT]):
     """Descriptive runtime instructions for `Freehand`, with the conversation's transcript path resolved per run.
 
     `id` is set per instance so two `Freehand` copies raise rather than merging silently, matching `_CoderGuidance`.

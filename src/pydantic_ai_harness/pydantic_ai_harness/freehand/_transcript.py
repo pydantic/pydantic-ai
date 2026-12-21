@@ -3,20 +3,14 @@
 from __future__ import annotations
 
 import base64
-import errno
 import hashlib
-import os
 import re
-import stat
 from collections import deque
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
-import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs, durable_operation
@@ -62,7 +56,7 @@ from pydantic_ai.messages import (
     sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceBackend, WorkspaceError
+from pydantic_ai.workspaces import Workspace, WorkspaceError
 from pydantic_ai_harness._workspace import is_inside_dir, metadata_dir, restrict_metadata_dir, stat_or_none
 from pydantic_ai_harness.freehand._instructions import (
     DEFAULT_TRANSCRIPT_SUBDIR,
@@ -73,6 +67,12 @@ from pydantic_ai_harness.freehand._instructions import (
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
+
+__all__ = (
+    'FreehandEditedTranscriptPart',
+    'FreehandTranscriptNotePart',
+    '_EditableTranscript',
+)
 
 
 _WORKSPACE_TRANSCRIPT_AUTHOR: Final = 'workspace transcript file'
@@ -713,117 +713,18 @@ async def _ensure_no_symlink_path(
         raise WorkspaceError(f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.')
 
 
-def _is_direct_local_workspace(workspace: Workspace) -> bool:
-    """Whether `workspace` talks directly to `LocalWorkspaceBackend` without any wrapper or sandbox layer."""
-    current: WorkspaceBackend = workspace
-    while type(current) is Workspace:
-        current = current._backend  # pyright: ignore[reportPrivateUsage]
-    return isinstance(current, LocalWorkspaceBackend)
-
-
-def _open_local_dir_nofollow(anchor: Path, parent_parts: Sequence[str], *, create: bool, label: str) -> int:
-    """Walk `parent_parts` below `anchor` via `dir_fd` and `O_NOFOLLOW`, refusing symlinks at every step."""
-    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
-    o_directory = getattr(os, 'O_DIRECTORY', 0)
-    dir_flags = os.O_RDONLY | o_nofollow | getattr(os, 'O_NONBLOCK', 0) | o_directory
-    dir_fd = os.open(anchor, os.O_RDONLY | o_directory)
-    try:
-        for segment in parent_parts:
-            if create:
-                with suppress(FileExistsError):
-                    os.mkdir(segment, dir_fd=dir_fd)
-            try:
-                next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
-            except OSError as error:
-                if error.errno in (errno.ELOOP, errno.ENOTDIR) and stat.S_ISLNK(
-                    os.lstat(segment, dir_fd=dir_fd).st_mode
-                ):
-                    raise WorkspaceError(
-                        f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.'
-                    ) from error
-                raise
-            os.close(dir_fd)
-            dir_fd = next_fd
-    except BaseException:
-        os.close(dir_fd)
-        raise
-    return dir_fd
-
-
-def _write_local_nofollow(anchor: Path, rel_parts: Sequence[str], data: bytes, label: str) -> None:
-    """Write `data` below `anchor` via `dir_fd` and `O_NOFOLLOW` so no parent or leaf symlink can be followed."""
-    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
-    dir_fd = _open_local_dir_nofollow(anchor, rel_parts[:-1], create=True, label=label)
-    try:
-        file_fd = os.open(rel_parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | o_nofollow, 0o666, dir_fd=dir_fd)
-    except OSError as error:
-        if error.errno == errno.ELOOP:  # pragma: no branch
-            raise WorkspaceError(
-                f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.'
-            ) from error
-        raise  # pragma: no cover
-    finally:
-        os.close(dir_fd)
-    try:
-        with os.fdopen(file_fd, 'wb') as handle:
-            file_fd = -1
-            handle.write(data)
-    finally:
-        if file_fd >= 0:  # pragma: no cover
-            os.close(file_fd)
-
-
-def _read_local_capped(
-    anchor: Path, rel_parts: Sequence[str], max_bytes: int, label: str
-) -> tuple[Literal['missing', 'oversized', 'ok'], bytes | None, int]:
-    """Read at most `max_bytes` bytes below `anchor` via `dir_fd` and `O_NOFOLLOW` without buffering oversized files."""
-    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
-    try:
-        dir_fd = _open_local_dir_nofollow(anchor, rel_parts[:-1], create=False, label=label)
-        try:
-            fd = os.open(rel_parts[-1], os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
-        finally:
-            os.close(dir_fd)
-    except FileNotFoundError:
-        return 'missing', None, 0
-    except OSError as error:
-        if error.errno == errno.ELOOP:  # pragma: no branch
-            raise WorkspaceError(
-                f'Transcript path {label!r} traverses or points to a symbolic link; refusing to use it.'
-            ) from error
-        raise  # pragma: no cover
-    try:
-        st = os.fstat(fd)
-        if st.st_size > max_bytes:
-            return 'oversized', None, st.st_size
-        with os.fdopen(fd, 'rb') as handle:
-            fd = -1
-            data = handle.read(max_bytes + 1)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(data) > max_bytes:  # pragma: no cover
-        return 'oversized', None, len(data)
-    return 'ok', data, len(data)
-
-
 async def _write_transcript_bytes(
     workspace: Workspace,
     workspace_path: str,
     raw: bytes,
     label: str,
 ) -> None:
-    """Write `raw` to `workspace_path`, using `dir_fd` + `O_NOFOLLOW` on unwrapped local workspaces."""
+    """Write `raw` to `workspace_path` through `workspace`, refusing symlink parents or targets."""
     working_dir = await workspace.working_dir()
     anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
-    if _is_direct_local_workspace(workspace):
-        if anchor != working_dir:
-            await workspace.make_dir(anchor)
-        await anyio.to_thread.run_sync(_write_local_nofollow, Path(anchor), rel_parts, raw, label)
-    else:
-        await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, label)
-        await workspace.make_dir(workspace.paths.dirname(workspace_path))
-        await workspace.write_bytes(workspace_path, raw)
+    await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, label)
+    await workspace.make_dir(workspace.paths.dirname(workspace_path))
+    await workspace.write_bytes(workspace_path, raw)
 
 
 async def _read_transcript_bytes(
@@ -831,14 +732,13 @@ async def _read_transcript_bytes(
     workspace_path: str,
     max_bytes: int,
 ) -> tuple[Literal['missing', 'oversized', 'ok'], bytes | None, int]:
-    """Read `workspace_path` up to `max_bytes`, keeping direct OS I/O off wrapped workspaces."""
-    if _is_direct_local_workspace(workspace):
-        working_dir = await workspace.working_dir()
-        anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
-        return await anyio.to_thread.run_sync(_read_local_capped, Path(anchor), rel_parts, max_bytes, workspace_path)
+    """Read `workspace_path` through `workspace` up to `max_bytes`, refusing symlink parents or targets."""
     entry = await stat_or_none(workspace, workspace_path)
     if entry is None:
         return 'missing', None, 0
+    working_dir = await workspace.working_dir()
+    anchor, rel_parts = _split_inside_working_dir(workspace, workspace_path, working_dir)
+    await _ensure_no_symlink_path(workspace, anchor, rel_parts, workspace_path, workspace_path)
     if entry.size is not None and entry.size > max_bytes:
         return 'oversized', None, entry.size
     try:
@@ -911,7 +811,7 @@ def _check_edited_bounds(edited: Sequence[ModelMessage], trusted_prefix: Sequenc
 
 
 @dataclass
-class EditableTranscript(AbstractCapability[AgentDepsT]):
+class _EditableTranscript(AbstractCapability[AgentDepsT]):
     """Mirror conversation history to `transcript.json` in `ctx.workspace` and adopt model edits.
 
     Writes the current Pydantic AI message array before each request (when changed) and after a
@@ -1077,6 +977,10 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
 
         before_len = state.saved_len
         before_bytes = state.saved_bytes
+        sanitized = [
+            replace(msg, conversation_id=ctx.conversation_id) if msg.conversation_id is None else msg
+            for msg in sanitized
+        ]
         combined = [*sanitized, *tail]
         assert isinstance(combined[0], ModelRequest)
         if missing_opening := _missing_opening_system_prompts(combined[0], _leading_system_prompts(trusted_prefix)):
@@ -1105,6 +1009,12 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         messages: list[ModelMessage],
     ) -> list[ModelMessage] | None:
         """Adopt a pending workspace edit left when the previous run ended right after a tool turn."""
+        if (
+            messages
+            and isinstance(messages[-1], ModelRequest)
+            and any(isinstance(part, FreehandTranscriptNotePart) for part in messages[-1].parts)
+        ):
+            return None
         anchor = _pending_tool_turn_anchor(messages)
         if anchor is None:
             return None
@@ -1233,7 +1143,7 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
             last_good = state.last_good
             reverted = _with_revert_note(last_good, display_path, state.reverted_error)
-            ctx.messages[:] = last_good
+            ctx.messages[:] = reverted
             await self._persist_transcript(ctx, state, last_good)
             state.reverted_error = None
             state.last_good = None
@@ -1265,9 +1175,16 @@ class EditableTranscript(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
     ) -> ValidatedToolArgs:
-        """Sync `transcript.json` before tools run if compaction or a later `process_history` hook rewrote history."""
+        """Sync `transcript.json` before tools run if compaction, a later hook, or a resumed turn left disk behind."""
         state = self._state(ctx)
-        if state.turn_tool_call_ids is None or state.checked_turn_ids == state.turn_tool_call_ids:
+        if state.turn_tool_call_ids is None:
+            anchor = _pending_tool_turn_anchor(ctx.messages)
+            if anchor is None:  # pragma: no cover
+                return args
+            anchor_response = ctx.messages[anchor]
+            assert isinstance(anchor_response, ModelResponse)
+            state.turn_tool_call_ids = tuple(tool_call.tool_call_id for tool_call in anchor_response.tool_calls)
+        if state.checked_turn_ids == state.turn_tool_call_ids:
             return args
         state.checked_turn_ids = state.turn_tool_call_ids
         anchor = _find_response_index(ctx.messages, state.turn_tool_call_ids)

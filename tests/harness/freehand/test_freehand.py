@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
@@ -75,7 +77,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -97,6 +99,7 @@ from pydantic_ai_harness.compaction import PinnedPart
 from pydantic_ai_harness.freehand import DEFAULT_MAX_OUTPUT_CHARS
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.harness._recording_durability import RecordingDurability
+from tests.restart_replay import assert_restart_reproduces_every_request, record_reference, restart_at
 
 
 def _workspace_cap(root: Path) -> LocalWorkspace[object]:
@@ -1972,7 +1975,7 @@ class TestFreehandEditableTranscript:
         assert len(notes_parts) == 1
         assert 'maximum part count' in notes_parts[0]
 
-    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX symlinks and O_NOFOLLOW')
+    @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX symlinks')
     async def test_custom_transcript_path_refuses_symlinks_on_posix(self, tmp_path: Path) -> None:
         checkout = tmp_path / 'checkout'
         checkout.mkdir()
@@ -2001,7 +2004,7 @@ class TestFreehandEditableTranscript:
             await agent_parent.run('hi')
         assert not (outside / 't.json').exists()
 
-        # 3. Leaf replaced by symlink before the next turn's read is refused by O_NOFOLLOW.
+        # 3. Leaf replaced by symlink before the next turn's read is refused by workspace realpath check.
         def respond_swap(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             target = checkout / 'swapped.json'
             target.unlink()
@@ -2016,13 +2019,13 @@ class TestFreehandEditableTranscript:
             await agent_swap.run('swap')
         assert victim.read_text(encoding='utf-8') == 'UNTOUCHED'
 
-        # 4. Non-directory file in place of parent propagates OSError (not misclassified as symlink).
+        # 4. Non-directory file in place of parent propagates FileExistsError (not misclassified as symlink).
         (checkout / 'not_a_dir').write_text('file', encoding='utf-8')
         agent_notdir = Agent(
             TestModel(call_tools=[], custom_output_text='never'),
             capabilities=[LocalWorkspace(checkout), Freehand(transcript_path='not_a_dir/t.json', meter=False)],
         )
-        with pytest.raises(NotADirectoryError):
+        with pytest.raises(FileExistsError):
             await agent_notdir.run('hi')
 
         # 5. Explicit absolute path outside working_dir writes normally and refuses a symlink leaf.
@@ -2335,3 +2338,192 @@ class TestFreehandEditableTranscript:
         assert isinstance(persisted[-1], ModelResponse)
         assert isinstance(persisted[-1].parts[0], TextPart)
         assert persisted[-1].parts[0].content == 'all done'
+
+    @pytest.mark.moves_cache_prefix(
+        reason='Freehand adopts transcript edits, rejections, and 400/422 reverts identically on restart.'
+    )
+    async def test_restart_reproduces_every_request_across_edits_rejection_and_revert(self, tmp_path: Path) -> None:
+        ws = tmp_path / 'workspace'
+
+        def make_explicit_agent(model: FunctionModel) -> Agent[object, str]:
+            shutil.rmtree(ws, ignore_errors=True)
+            ws.mkdir(parents=True, exist_ok=True)
+            return Agent(
+                model,
+                capabilities=[
+                    _workspace_cap(ws),
+                    Freehand(transcript_path='transcript.json', meter=False),
+                    _DeterministicTranscriptShell(transcript_path='transcript.json'),
+                ],
+            )
+
+        reference = await assert_restart_reproduces_every_request(
+            make_explicit_agent, _restart_replay_respond, ['start task', 'follow up']
+        )
+        all_wire = '\n'.join(text for req in reference.requests for text in _rendered_texts(req.messages))
+        assert 'Loaded edited transcript' in all_wire
+        assert 'could not be loaded' in all_wire
+        assert 'reverted to the previous transcript' in all_wire
+        assert any(
+            isinstance(part, FreehandEditedTranscriptPart)
+            for msg in reference.history
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        )
+
+        # Explicit transcript_path renders identically on restart when conversation_id changes or is absent.
+        post_edit_cut = next(
+            cut
+            for cut in reference.cuts
+            if cut.expected is not None
+            and any(
+                isinstance(part, FreehandEditedTranscriptPart)
+                for msg in cut.history
+                if isinstance(msg, ModelRequest)
+                for part in msg.parts
+            )
+        )
+        assert post_edit_cut.expected is not None
+        stripped_history = [replace(msg, conversation_id=None) for msg in post_edit_cut.history]
+        for restart_conv_id in (None, 'different-conversation-id'):
+            seen_instructions: list[str] = []
+
+            def capture_instructions(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                seen_instructions.append(info.instructions or '')
+                return ModelResponse(parts=[TextPart('checked')])
+
+            agent_check = make_explicit_agent(FunctionModel(capture_instructions, model_name='restart-replay'))
+            await agent_check.run(
+                post_edit_cut.prompt,
+                message_history=stripped_history,
+                conversation_id=restart_conv_id,
+            )
+            assert seen_instructions == [post_edit_cut.expected.instructions]
+
+        # Restarting from a stored rejected-edit request on a non-wiped workspace with invalid JSON still on disk
+        # does not re-reject the file or append a duplicate `FreehandTranscriptNotePart`.
+        rejected_cut = next(
+            cut
+            for cut in reference.cuts
+            if cut.expected is not None and any('could not be loaded' in note for note in _note_texts(cut.history))
+        )
+        shutil.rmtree(ws, ignore_errors=True)
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / 'transcript.json').write_bytes(b'{invalid json')
+        agent_non_wiped = Agent(
+            TestModel(call_tools=[], custom_output_text='ok'),
+            capabilities=[_workspace_cap(ws), Freehand(transcript_path='transcript.json', meter=False)],
+        )
+        res_non_wiped = await agent_non_wiped.run(message_history=rejected_cut.history)
+        assert _note_texts(res_non_wiped.all_messages()) == _note_texts(rejected_cut.history)
+
+    @pytest.mark.moves_cache_prefix(
+        reason='Freehand preserves default conversation-scoped transcript path across edits and restarts.'
+    )
+    async def test_restart_default_transcript_path_preserved_across_edits(self, tmp_path: Path) -> None:
+        ws = tmp_path / 'workspace'
+
+        def make_default_agent(model: FunctionModel) -> Agent[object, str]:
+            shutil.rmtree(ws, ignore_errors=True)
+            ws.mkdir(parents=True, exist_ok=True)
+            return Agent(
+                model,
+                capabilities=[
+                    _workspace_cap(ws),
+                    Freehand(meter=False),
+                    _DeterministicTranscriptShell(transcript_path=None),
+                ],
+            )
+
+        default_ref = await record_reference(make_default_agent, _restart_replay_respond, ['start task', 'follow up'])
+        for cut in default_ref.cuts[1:]:
+            assert cut.expected is not None
+            restarted = await restart_at(cut, make_default_agent)
+            assert restarted.request.comparable() == cut.expected.comparable()
+
+    async def test_telemetry_rolls_up_internal_capabilities(self, tmp_path: Path, capfire: CaptureLogfire) -> None:
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='traced'),
+            capabilities=[Instrumentation(), _workspace_cap(tmp_path), Freehand()],
+        )
+        result = await agent.run('hello')
+        assert result.output == 'traced'
+        run_spans = [
+            span
+            for span in capfire.exporter.exported_spans
+            if span.name.startswith('invoke_agent')
+            and (span.attributes or {}).get('logfire.span_type') != 'pending_span'
+        ]
+        assert len(run_spans) == 1
+        caps = json.loads(str((run_spans[0].attributes or {})['pydantic_ai.capabilities']))
+        freehand_members = caps['pydantic_ai_harness.freehand.Freehand'][0]['members']
+        # Named internal capabilities carry explicit ids; unnamed private helpers (_TurnMeter, _DefaultCaching,
+        # _SetToolStrict) roll up cleanly into Freehand with no unnamed AbstractCapability entries.
+        abstract_ids = [entry['id'] for entry in freehand_members['pydantic_ai.capabilities.AbstractCapability']]
+        assert abstract_ids == ['freehand_instructions', 'freehand_transcript']
+
+
+@dataclass
+class _DeterministicShellToolset(WrapperToolset[object]):
+    transcript_path: str | None = None
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[object],
+        tool: ToolsetTool[object],
+    ) -> Any:
+        assert name == 'shell'
+        cmd = str(tool_args['command'])
+        path = self.transcript_path or f'.pydantic-ai-harness/freehand/{ctx.conversation_id}/transcript.json'
+        if cmd == 'accept_edit':
+            data = json.loads((await ctx.workspace.read_bytes(path)).decode('utf-8'))
+            data[0]['parts'][0]['content'] = 'COMPACTED_TASK'
+            data[0].pop('conversation_id', None)
+            await ctx.workspace.write_bytes(path, json.dumps(data).encode('utf-8'))
+            return 'accepted_edit_written'
+        if cmd == 'reject_edit':
+            await ctx.workspace.write_bytes(path, b'{invalid json')
+            return 'invalid_edit_written'
+        assert cmd == 'revert_edit'
+        payload = [{'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'TRIGGER_400_REVERT'}]}]
+        await ctx.workspace.write_bytes(path, json.dumps(payload).encode('utf-8'))
+        return 'revert_edit_written'
+
+
+@dataclass
+class _DeterministicTranscriptShell(AbstractCapability[object]):
+    """Test helper that executes deterministic transcript mutations through `ctx.workspace` for restart replay."""
+
+    transcript_path: str | None = None
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[object]) -> AbstractToolset[object]:
+        return _DeterministicShellToolset(toolset, transcript_path=self.transcript_path)
+
+
+def _restart_replay_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    rendered = '\n'.join(_rendered_texts(messages))
+    if 'TRIGGER_400_REVERT' in rendered:
+        raise ModelHTTPError(status_code=400, model_name='restart-replay', body='bad edited transcript')
+    returns = [
+        str(part.content)
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    if not returns:
+        return ModelResponse(parts=[ToolCallPart('shell', {'command': 'accept_edit'}, tool_call_id='call_1')])
+    if returns == ['accepted_edit_written']:
+        return ModelResponse(parts=[ToolCallPart('shell', {'command': 'reject_edit'}, tool_call_id='call_2')])
+    if returns == ['accepted_edit_written', 'invalid_edit_written']:
+        return ModelResponse(parts=[ToolCallPart('shell', {'command': 'revert_edit'}, tool_call_id='call_3')])
+    if any(
+        isinstance(part, UserPromptPart) and part.content == 'follow up'
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+    ):
+        return ModelResponse(parts=[TextPart('turn 2 done')])
+    return ModelResponse(parts=[TextPart('turn 1 done')])
