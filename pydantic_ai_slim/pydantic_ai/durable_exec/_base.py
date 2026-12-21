@@ -521,9 +521,9 @@ class _ResolvedRequestModel(NamedTuple):
 class _ModelRequestCacheIdentity(CacheIdentity[ModelRequestParams]):
     def project(self, params: ModelRequestParams) -> tuple[object, ...]:
         # A same-model retry changes none of the other projected values: the rejected response never enters
-        # the history. Key a later attempt on its attempt number too, before the run context, so a hash-keyed
-        # engine doesn't replay the rejected response and the run context stays trailing, as the Prefect
-        # backend's sequence counters read it. The first attempt keeps its key, so a recorded first attempt
+        # the history. Key a later attempt on its attempt number too, ahead of the run context, so a
+        # hash-keyed engine doesn't replay the rejected response and the run context stays last, as the
+        # compaction projection keeps it. The first attempt keeps its key, so a recorded first attempt
         # still replays.
         return (
             params.model_id,

@@ -833,40 +833,46 @@ async def test_prefect_streamed_same_model_retry_model_request_gets_a_new_respon
 
 
 async def test_prefect_retry_model_request_to_another_model_gets_its_response() -> None:
-    """A `RetryModelRequest()` naming another model gets that model's response under Prefect.
+    """A `RetryModelRequest()` cycle through another model back to the first gets a fresh response under Prefect.
 
-    The docs promise a fallback move keys on the attempt number like a same-model retry; this pins it
-    end-to-end: the named model is actually called and answers.
+    The move itself changes `model_id`, so this pins only that a named-model cycle works end-to-end under
+    Prefect — the first model is called again after the cycle and answers. The attempt key itself is pinned
+    by the same-model tests and the projection unit test.
 
     Not a VCR test: it pins the tasks Prefect caches and replays; the models are `FunctionModel`s.
     """
     first_calls = 0
     answering_calls = 0
 
-    def first_bad(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def first_bad_then_good(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal first_calls
         first_calls += 1
-        return ModelResponse(parts=[TextPart('BAD')])
+        return ModelResponse(parts=[TextPart('BAD' if first_calls == 1 else 'good')])
 
-    def answering(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def answering_bad(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal answering_calls
         answering_calls += 1
-        return ModelResponse(parts=[TextPart('good')])
+        return ModelResponse(parts=[TextPart('BAD')])
 
-    class RetryToAnswering(AbstractCapability[object]):
+    class CycleModels(AbstractCapability[object]):
         async def after_model_request(
             self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
         ) -> ModelResponse:
             if response.text == 'BAD':
-                raise RetryModelRequest('answering')
+                raise RetryModelRequest('answering' if request_context.attempt == 1 else 'first')
             return response
 
     agent = Agent(
-        FunctionModel(first_bad),
-        name='prefect_retry_to_answering',
+        'first',
+        name='prefect_retry_cycle',
         capabilities=[
-            PrefectDurability(models={'answering': FunctionModel(answering, model_name='answering')}),
-            RetryToAnswering(),
+            PrefectDurability(
+                models={
+                    'first': FunctionModel(first_bad_then_good, model_name='first'),
+                    'answering': FunctionModel(answering_bad, model_name='answering'),
+                }
+            ),
+            CycleModels(),
         ],
     )
 
@@ -875,7 +881,7 @@ async def test_prefect_retry_model_request_to_another_model_gets_its_response() 
         return (await agent.run('hi')).output
 
     assert await run_flow() == 'good'
-    assert first_calls == 1
+    assert first_calls == 2
     assert answering_calls == 1
 
 

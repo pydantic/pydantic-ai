@@ -470,11 +470,11 @@ prompt to different models.
     `conversation_id=` explicitly if your application requires a particular format or existing
     externally stored IDs.
 
-    If stored records or durable capability/workspace tasks must retain their current IDs, let
-    in-flight flows finish before upgrading. Retrying across the upgrade recomputes defaults and
-    can re-execute tasks keyed by those IDs. Model and tool caches keep their existing input
-    projection for that change. Explicit IDs, conversation IDs inherited from message history, and execution
-    outside a flow keep their existing behavior.
+    If stored records or durable capability/workspace tasks must retain their current IDs, let in-flight
+    flows finish before upgrading. Retrying across the upgrade recomputes defaults and can re-execute
+    tasks keyed by those IDs. Model and tool caches keep their existing input projection for that change.
+    Explicit IDs, conversation IDs inherited from message history, and execution outside a flow keep their
+    existing behavior.
 
 ## Caching and Idempotency
 
