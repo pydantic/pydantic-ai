@@ -3455,11 +3455,11 @@ class Session(Generic[DepsT, OutputT]):
         workspace the history's latest response did, so the next turn continues where the history left off, in a
         sandbox it worked in for example, as it did when the history still ended on the prompt.
 
-        Only a history that ends on the request gets the refusal. A skip raised anywhere else, such as by a tool that
-        runs a sub-agent with its own guard, isn't a response to this turn's request, so `messages` are kept as they
-        are and the turn fails as with any other error.
+        Only a turn whose model hasn't answered yet gets the refusal. A skip raised once it has, such as by a tool
+        that runs a sub-agent with its own guard, isn't a response to this turn's request, so `messages` are kept as
+        they are and the turn fails as with any other error.
         """
-        if not messages or not isinstance(messages[-1], ModelRequest):
+        if not messages or any(isinstance(message, ModelResponse) and message.run_id == run_id for message in messages):
             return messages
         context = self._last_context
         refusal = replace(
