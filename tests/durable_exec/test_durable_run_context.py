@@ -2639,6 +2639,12 @@ def store_labelled_disagree(item: Annotated[Utf8LabelledA, Tag('a')] | Annotated
     return 'ok'  # pragma: no cover
 
 
+def store_labelled_disagree_in_kwargs(
+    **choices: Annotated[Utf8LabelledA, Tag('a')] | Annotated[HexLabelledB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
 @pytest.mark.parametrize(
     'function,mode,encoded',
     [
@@ -2689,6 +2695,25 @@ async def test_dump_json_function_args_keeps_secret_bytes_masked_when_union_choi
     assert dumped == {'item': {'kind': 'b', 'key': '**********'}}
 
 
+async def test_dump_json_function_args_keeps_kwargs_secret_bytes_masked_when_union_choices_disagree_on_the_mode():
+    """The disagreement mask reads the kwargs fields, as it does for a named parameter.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([store_labelled_disagree_in_kwargs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['store_labelled_disagree_in_kwargs']
+    function_schema = toolset.tools['store_labelled_disagree_in_kwargs'].function_schema
+    assert function_schema.labelled_union_secret_kwargs is True
+    assert function_schema.secret_masked_kwargs is True
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'b', 'key': b'text'}})
+
+    with pytest.warns(UserWarning, match='`choice.key`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'choice': {'kind': 'b', 'key': '**********'}}
+
+
 @with_config(ConfigDict(val_json_bytes='base64'))
 class B64SecretUnion(TypedDict):
     k: Secret[Annotated[bytes, Tag('a')] | Annotated[bytes, Tag('b')]]
@@ -2700,6 +2725,12 @@ def store_secret_union(cfg: B64SecretUnion) -> str:
 
 def labelled_and_plain_secret(
     labelled: Annotated[LabelledKeyA, Tag('a')] | Annotated[LabelledKeyB, Tag('b')], plain: SecretStr
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def labelled_secret_in_kwargs(
+    **choices: Annotated[LabelledKeyA, Tag('a')] | Annotated[LabelledKeyB, Tag('b')],
 ) -> str:
     return 'ok'  # pragma: no cover
 
@@ -2726,6 +2757,26 @@ async def test_dump_json_function_args_gate_off_keeps_only_the_labelled_paramete
     gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_labelled_dumps=True)
     assert gated_on['labelled'] is not validated['labelled']
     assert gated_on['labelled']['key'] == b'text'
+
+
+async def test_dump_json_function_args_gate_off_keeps_labelled_kwargs_undumped():
+    """With the replay gate off, a labelled-union `**kwargs` value keeps its old dump; on, it dumps.
+
+    Identity distinguishes the gated-off return from a dump, as for a named parameter. Not a VCR test: no
+    model request is involved.
+    """
+    toolset = FunctionToolset[None]([labelled_secret_in_kwargs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['labelled_secret_in_kwargs']
+    assert toolset.tools['labelled_secret_in_kwargs'].function_schema.labelled_union_secret_kwargs is True
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'b', 'key': b'text'}})
+
+    gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_labelled_dumps=False)
+    assert gated_off['choice'] is validated['choice']
+
+    gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_labelled_dumps=True)
+    assert gated_on['choice'] is not validated['choice']
+    assert gated_on['choice']['key'] == b'text'
 
 
 async def test_dump_json_function_args_encodes_a_secret_of_a_labelled_union_of_bytes():
