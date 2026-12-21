@@ -8072,11 +8072,33 @@ async def test_fallback_content_block_is_skipped(allow_model_requests: None):
     assert result.output == 'hello'
 
 
+async def test_multiple_fallback_content_blocks_are_skipped(allow_model_requests: None):
+    """Unit test: a multi-hop fallback response carries one fallback block per hop; each is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), fallback_block(), BetaTextBlock(text='hello', type='text')],
+        BetaUsage(input_tokens=5, output_tokens=10),
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning) as warned:
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+        ]
+    )
+
+
 async def test_fallback_streamed_content_block_is_skipped(allow_model_requests: None):
-    """Unit test: a streamed server-side fallback block is skipped with a warning, like an unknown block."""
+    """Unit test: a streamed server-side fallback block can't be recorded in a cassette; it is skipped with a warning like an unknown block, and its deltas are dropped with it."""
     stream: list[MockRawMessageStreamEvent] = [
         BetaRawMessageStartEvent(message=anth_msg(BetaUsage(input_tokens=4, output_tokens=0)), type='message_start'),
         BetaRawContentBlockStartEvent(content_block=fallback_block(), index=0, type='content_block_start'),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='ignored', type='text_delta'), index=0, type='content_block_delta'
+        ),
         BetaRawContentBlockStopEvent(index=0, type='content_block_stop'),
         BetaRawContentBlockStartEvent(
             content_block=BetaTextBlock(text='', type='text'), index=1, type='content_block_start'

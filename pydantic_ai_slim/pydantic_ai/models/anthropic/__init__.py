@@ -2776,11 +2776,13 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     warnings.warn(
                         f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
                         UserWarning,
+                        stacklevel=2,
                     )
                 case BetaFallbackBlock():
                     warnings.warn(
                         f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {item.type!r}',
                         UserWarning,
+                        stacklevel=2,
                     )
                 case BetaTextBlock():
                     items.append(self._map_text_block(item, fetched_pages))

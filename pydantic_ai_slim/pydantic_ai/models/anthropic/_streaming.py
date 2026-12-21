@@ -201,12 +201,14 @@ class AnthropicStreamedResponse(StreamedResponse):
                 warnings.warn(
                     f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {current_block.type!r}',
                     UserWarning,
+                    stacklevel=2,
                 )
                 self._ignored_block_indices.add(event.index)
             case BetaFallbackBlock():
                 warnings.warn(
                     f'Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: {current_block.type!r}',
                     UserWarning,
+                    stacklevel=2,
                 )
                 self._ignored_block_indices.add(event.index)
             case BetaTextBlock() if current_block.text:
@@ -343,6 +345,7 @@ class AnthropicStreamedResponse(StreamedResponse):
                 warnings.warn(
                     f'Handling of this content block delta type is not yet implemented, so it was skipped. Please report on our GitHub: {delta.type!r}',
                     UserWarning,
+                    stacklevel=2,
                 )
             case BetaTextDelta():
                 yield from self._parts_manager.handle_text_delta(vendor_part_id=event.index, content=delta.text)
