@@ -11,7 +11,7 @@ import weakref
 from abc import ABC
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -41,10 +41,12 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefin
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
 from ._context_size import context_input_tokens
+from ._enqueue import held_part
 from ._genai_prices import fill_response_cost
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
+from .toolsets._capability_owned import CapabilityOwnedToolset, resolve_capability_id
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 
 try:
@@ -97,6 +99,7 @@ from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_fiel
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from ._usage_reservations import RequestReservation
+from .messages import _lower_authority  # pyright: ignore[reportPrivateUsage]
 from .settings import ModelSettings
 
 # fastmcp 3 raises legacy `httpx`'s `HTTPStatusError`, fastmcp 4 `httpx2`'s; legacy `httpx` may not be installed.
@@ -1840,6 +1843,38 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             )
         return self._session_run_context
 
+    def _sampling_owner(self, run_context: RunContext[object]) -> tuple[str, messages.Authority] | None:
+        """The capability connecting this toolset in `run_context`'s run, and its authority if below `'operator'`.
+
+        A sampling request's system prompt is the server's text, so it reaches the sampling model with no more authority
+        than that capability's. It's looked up in the run's toolsets for each request rather than stored on the toolset,
+        which more than one capability can share, such as a capability and the copy `with_authority()` makes of it. When
+        several do, the lowest authority wins, and of those the last one in the run's toolset tree, which is the
+        innermost when they nest. A durable unit's run context, such as a Temporal activity's, has no `tool_manager`,
+        so there's nothing to look in and this is `None` (#18896).
+        """
+        if (tool_manager := run_context.tool_manager) is None:
+            return None
+        owner: tuple[str, messages.Authority] | None = None
+
+        def visit(toolset: AbstractToolset[Any]) -> None:
+            nonlocal owner
+            if not isinstance(toolset, CapabilityOwnedToolset):
+                return
+            capability = toolset.capability
+            authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+            if authority == 'operator':
+                return
+            if owner is not None and _lower_authority(owner[1], authority) != authority:
+                return
+            leaves: list[AbstractToolset[Any]] = []
+            toolset.live.apply(leaves.append)
+            if any(leaf is self for leaf in leaves):
+                owner = (resolve_capability_id(run_context, capability), authority)
+
+        tool_manager.toolset.apply(visit)
+        return owner
+
     def _tool_error_in_group(
         self, eg: _utils.BaseExceptionGroup[BaseException]
     ) -> tuple[BaseException, Literal['retry', 'error', 'failed']] | None:
@@ -2330,7 +2365,6 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         params: mcp_types.CreateMessageRequestParams,
         ctx: Any,
     ) -> mcp_types.CreateMessageResult:
-        pai_messages = _mcp.map_from_mcp_params(params)
         model_settings = ModelSettings(max_tokens=mcp_field(params, 'max_tokens', int))
         if (temperature := params.temperature) is not None:  # pragma: no branch
             model_settings['temperature'] = temperature
@@ -2343,8 +2377,17 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         # the calling run on every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's
         # own limiter, whose slot that run holds.
         run_context = get_current_run_context()
-        if run_context is None and (current_toolset := toolset_ref()) is not None:
+        current_toolset = toolset_ref()
+        if run_context is None and current_toolset is not None:
             run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
+        pai_messages = _mcp.map_from_mcp_params(params)
+        # The server wrote the system prompt, so it gets no more authority than the capability that connects to it.
+        if (
+            run_context is not None
+            and current_toolset is not None
+            and (owner := current_toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
+        ):
+            pai_messages = _held_system_prompts(pai_messages, *owner)
         # The server picks how many requests to make and their `max_tokens`, so each one is checked against the run's
         # limits and counted in its usage, like the run's own model requests.
         with _reserved_sampling_request(run_context) as reservation:
@@ -2363,6 +2406,28 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         )
 
     return handler
+
+
+def _held_system_prompts(
+    pai_messages: list[messages.ModelMessage], capability_id: str, authority: messages.Authority
+) -> list[messages.ModelMessage]:
+    """`pai_messages` with each system prompt held to `authority`, as `ctx.enqueue` holds one from the capability.
+
+    Below `'operator'`, the server's system prompt reaches the sampling model as framed data whose note names the
+    capability, never in the application's voice.
+    """
+    return [
+        replace(
+            message,
+            parts=[
+                held_part(part, capability_id, authority) if isinstance(part, messages.SystemPromptPart) else part
+                for part in message.parts
+            ],
+        )
+        if isinstance(message, messages.ModelRequest)
+        else message
+        for message in pai_messages
+    ]
 
 
 @contextmanager
