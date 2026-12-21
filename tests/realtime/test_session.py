@@ -9821,6 +9821,37 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
     assert 'denied' in str(result.part.content).lower()
 
 
+async def test_agent_realtime_session_approved_tool_that_raises_records_who_approved_it() -> None:
+    """The failed return of an approved call that raised names its approver, as a successful one does.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain(requires_approval=True)
+    def pay() -> str:
+        raise ValueError('boom')
+
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        ids = [call.tool_call_id for call in requests.approvals]
+        return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='pay', args='{}'), ResponseDone()])
+    history: list[ModelMessage] = []
+    with pytest.raises(ValueError, match='boom'):
+        async with agent.realtime(
+            FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=approve)]
+        ).session() as session:
+            try:
+                _ = [e async for e in session]
+            finally:
+                history = session.all_messages()
+
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.outcome, part.answered_by) for part in returns] == [('failed', 'alice')]
+
+
 async def test_agent_realtime_session_shows_a_token_handler_wait() -> None:
     """A session waiting on a token handler's answer yields the wait's start and end, as a streamed run does."""
     agent = Agent()
