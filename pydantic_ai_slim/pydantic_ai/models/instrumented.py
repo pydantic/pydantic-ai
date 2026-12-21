@@ -370,27 +370,33 @@ class InstrumentationSettings:
     def _request_otel_messages(
         self, message: ModelRequest, mcp_url_ids: frozenset[str]
     ) -> list[_otel_messages.ChatMessage]:
-        otel_messages: list[_otel_messages.ChatMessage] = []
-        for role, group in self._request_part_groups(message):
-            message_parts: list[_otel_messages.MessagePart] = []
-            for part in group:
-                if hasattr(part, 'otel_message_parts'):
-                    part_otel_parts = part.otel_message_parts(self)
-                    if isinstance(part, CapabilityPart):
-                        identity = _capability_part_identity(
-                            part, include_content=self.include_content, withheld_ids=mcp_url_ids
-                        )
-                        for otel_part in part_otel_parts:
-                            otel_part['pydantic_ai.part'] = identity
-                    message_parts.extend(part_otel_parts)
-            for otel_part in message_parts:
-                # A capability whose id is derived from an MCP server's URL is masked here as it is in the request's
-                # tools and instructions.
-                if 'capability_id' in otel_part and otel_part['capability_id'] in mcp_url_ids:
-                    otel_part['capability_id'] = '[REDACTED]'
+        return [
+            _otel_messages.ChatMessage(
+                role=role,
+                parts=[otel_part for part in group for otel_part in self._request_part_otel_parts(part, mcp_url_ids)],
+            )
+            for role, group in self._request_part_groups(message)
+        ]
 
-            otel_messages.append(_otel_messages.ChatMessage(role=role, parts=message_parts))
-        return otel_messages
+    def _request_part_otel_parts(
+        self, part: ModelRequestPart, mcp_url_ids: frozenset[str]
+    ) -> list[_otel_messages.MessagePart]:
+        if not hasattr(part, 'otel_message_parts'):
+            return []
+        otel_parts: list[_otel_messages.MessagePart] = part.otel_message_parts(self)
+        identity = (
+            _capability_part_identity(part, include_content=self.include_content, withheld_ids=mcp_url_ids)
+            if isinstance(part, CapabilityPart)
+            else None
+        )
+        for otel_part in otel_parts:
+            if identity is not None:
+                otel_part['pydantic_ai.part'] = identity
+            # A capability whose id is derived from an MCP server's URL is masked here as it is in the request's
+            # tools and instructions.
+            if 'capability_id' in otel_part and otel_part['capability_id'] in mcp_url_ids:
+                otel_part['capability_id'] = '[REDACTED]'
+        return otel_parts
 
     def _response_otel_message(self, message: ModelResponse, sensitive_names: set[str]) -> _otel_messages.OutputMessage:
         if sensitive_names:
