@@ -15,6 +15,7 @@ import os
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import cast
 
 GUARD_PREFIX = 'GUARD_'
 MIN_SECRET_LENGTH = 8
@@ -25,9 +26,10 @@ def _decoded_strings(value: object) -> list[str]:
     if isinstance(value, str):
         return [value]
     if isinstance(value, dict):
-        return [s for k, v in value.items() for s in (*_decoded_strings(k), *_decoded_strings(v))]
+        items = cast('dict[object, object]', value)
+        return [s for k, v in items.items() for s in (*_decoded_strings(k), *_decoded_strings(v))]
     if isinstance(value, list):
-        return [s for item in value for s in _decoded_strings(item)]
+        return [s for item in cast('list[object]', value) for s in _decoded_strings(item)]
     return []
 
 
