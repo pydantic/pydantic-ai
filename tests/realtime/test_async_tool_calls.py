@@ -381,10 +381,21 @@ async def test_asap_message_from_the_tool_goes_out_before_its_result() -> None:
     )
 
 
-class _DropsTheNote(_QueuedConnection):
-    """Drops the link as the note a tool enqueued goes out ahead of its result."""
+class _RecordsUnansweredQueued(_QueuedConnection):
+    """A queued connection that records the calls the session settled without sending a result."""
 
     transport_errors = (ConnectionResetError,)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unanswered: list[str] = []
+
+    def _tool_call_unanswered(self, tool_call_id: str) -> None:
+        self.unanswered.append(tool_call_id)
+
+
+class _DropsTheNote(_RecordsUnansweredQueued):
+    """Drops the link as the note a tool enqueued goes out ahead of its result."""
 
     async def send_input(self, content: RealtimeInput) -> None:
         await super().send_input(content)
@@ -421,12 +432,11 @@ async def test_a_message_that_fails_ahead_of_a_tool_result_keeps_the_tool_return
 
     assert _returns(session) == [('result', 'success')]
     assert conn.results() == []
+    assert conn.unanswered == ['bg_1']
 
 
-class _DropsTheInstructionChange(_QueuedConnection):
+class _DropsTheInstructionChange(_RecordsUnansweredQueued):
     """Drops the link as an instruction change goes out ahead of a tool's result."""
-
-    transport_errors = (ConnectionResetError,)
 
     async def send_input(self, content: RealtimeInput) -> None:
         await super().send_input(content)
@@ -463,6 +473,7 @@ async def test_an_instruction_change_that_fails_ahead_of_a_tool_result_keeps_the
     assert any(isinstance(content, InstructionChangeContext) for content in conn.sent)
     assert _returns(sessions[0]) == [('result', 'success')]
     assert conn.results() == []
+    assert conn.unanswered == ['bg_1']
 
 
 async def test_user_turn_while_the_call_runs_follows_the_calling_response() -> None:

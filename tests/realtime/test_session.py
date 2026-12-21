@@ -13206,10 +13206,15 @@ async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() ->
     class _DropsOnResult(BlockingRealtimeConnection):
         transport_errors = (ConnectionResetError,)
 
+        unanswered: list[str] = []
+
         async def send_input(self, content: RealtimeInput) -> None:
             # The tool's result is the only input this session sends.
             await super().send_input(content)
             raise ConnectionResetError('link dropped')
+
+        def _tool_call_unanswered(self, tool_call_id: str) -> None:
+            self.unanswered.append(tool_call_id)
 
     conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
     history: list[ModelMessage] = []
@@ -13229,6 +13234,7 @@ async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() ->
     assert [item for item in conn.sent if isinstance(item, ToolResult)] == [
         ToolResult(tool_call_id='c1', output='charged, receipt 123')
     ]
+    assert conn.unanswered == ['c1']
 
 
 # --- context window ----------------------------------------------------------------------------
