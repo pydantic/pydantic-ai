@@ -160,13 +160,8 @@ async def test_backgrounded_shell_call_is_distinct_and_reports_completion(
 
         # Finish the background call and run the automated wake-up turn.
         woken = asyncio.Event()
-        original_wake = runtime.wake
-
-        def on_wake() -> None:
-            woken.set()
-            original_wake()
-
-        runtime.wake = on_wake  # type: ignore[method-assign]
+        # A finished detached call wakes the idle prompt loop, which reads `tasks.wake` first.
+        runtime.tasks.wake = woken.set
         now[0] = 112.0
         release.set()
         await asyncio.wait_for(woken.wait(), timeout=READINESS_WAIT_TIMEOUT)
@@ -265,13 +260,8 @@ async def test_background_completion_reports_failed_and_cancelled_outcomes(
         await asyncio.wait_for(bg_task, timeout=READINESS_WAIT_TIMEOUT)
 
         woken = asyncio.Event()
-        original_wake = runtime.wake
-
-        def on_wake() -> None:
-            woken.set()
-            original_wake()
-
-        runtime.wake = on_wake  # type: ignore[method-assign]
+        # A finished detached call wakes the idle prompt loop, which reads `tasks.wake` first.
+        runtime.tasks.wake = woken.set
         if failure_mode == 'cancelled':
             runtime.tasks.stop_tool('call_fail')
         else:
