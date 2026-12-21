@@ -473,7 +473,7 @@ prompt to different models.
     If stored records or durable capability/workspace tasks must retain their current IDs, let
     in-flight flows finish before upgrading. Retrying across the upgrade recomputes defaults and
     can re-execute tasks keyed by those IDs. Model and tool caches keep their existing input
-    projection. Explicit IDs, conversation IDs inherited from message history, and execution
+    projection for that change. Explicit IDs, conversation IDs inherited from message history, and execution
     outside a flow keep their existing behavior.
 
 ## Caching and Idempotency

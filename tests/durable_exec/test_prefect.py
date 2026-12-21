@@ -832,6 +832,90 @@ async def test_prefect_streamed_same_model_retry_model_request_gets_a_new_respon
     assert calls == 2
 
 
+async def test_prefect_retry_model_request_to_another_model_gets_its_response() -> None:
+    """A `RetryModelRequest()` naming another model gets that model's response under Prefect.
+
+    The docs promise a fallback move keys on the attempt number like a same-model retry; this pins it
+    end-to-end: the named model is actually called and answers.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the models are `FunctionModel`s.
+    """
+    first_calls = 0
+    answering_calls = 0
+
+    def first_bad(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal first_calls
+        first_calls += 1
+        return ModelResponse(parts=[TextPart('BAD')])
+
+    def answering(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal answering_calls
+        answering_calls += 1
+        return ModelResponse(parts=[TextPart('good')])
+
+    class RetryToAnswering(AbstractCapability[object]):
+        async def after_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            if response.text == 'BAD':
+                raise RetryModelRequest('answering')
+            return response
+
+    agent = Agent(
+        FunctionModel(first_bad),
+        name='prefect_retry_to_answering',
+        capabilities=[
+            PrefectDurability(models={'answering': FunctionModel(answering, model_name='answering')}),
+            RetryToAnswering(),
+        ],
+    )
+
+    @flow(name='test_prefect_retry_model_request_to_another_model')
+    async def run_flow() -> str:
+        return (await agent.run('hi')).output
+
+    assert await run_flow() == 'good'
+    assert first_calls == 1
+    assert answering_calls == 1
+
+
+async def test_prefect_retried_flow_replays_a_later_attempt_without_new_model_calls() -> None:
+    """A retried flow recomputes attempt 2's key and hits its own cached task, with no further model calls.
+
+    The first flow attempt completes the run (`BAD` rejected, `good` answered) and then fails, so Prefect
+    retries the flow. On the retry the first attempt's cached `BAD` replays and is rejected again, and the
+    second attempt's recomputed key must hit the second attempt's cached `good` task.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    calls = 0
+    flow_attempts = 0
+
+    def first_bad(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[TextPart('BAD' if calls == 1 else 'good')])
+
+    agent = Agent(
+        FunctionModel(first_bad),
+        name='prefect_retried_flow_same_model_retry',
+        capabilities=[PrefectDurability(), _RetryBadResponse()],
+    )
+
+    @flow(retries=1, name='test_prefect_retried_flow_same_model_retry')
+    async def run_flow() -> str:
+        nonlocal flow_attempts
+        flow_attempts += 1
+        output = (await agent.run('hi')).output
+        if flow_attempts == 1:
+            raise RuntimeError('retry the flow')
+        return output
+
+    assert await run_flow() == 'good'
+    assert flow_attempts == 2
+    assert calls == 2
+
+
 @pytest.mark.parametrize('where', ['tool-task', 'user-task', 'flow-code'])
 async def test_prefect_durability_submit_output_needs_the_tool_in_flow_code(where: str) -> None:
     """`submit_output()` is refused in a task, whose recorded result a retry replays, and works in flow code.
@@ -3922,7 +4006,8 @@ def test_model_request_cache_identity_keys_the_attempt_only_after_the_first() ->
         return _ModelRequestCacheIdentity().project(params)
 
     assert project(1) == (None, messages, None, parameters, ctx)
-    assert project(2) == (None, messages, None, parameters, ctx, 2)
+    assert project(2) == (None, messages, None, parameters, 2, ctx)
+    assert project(3) == (None, messages, None, parameters, 3, ctx)
 
 
 def test_cache_policy_keys_the_run_context_tool_call_id_verbatim():

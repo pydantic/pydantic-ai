@@ -520,19 +520,19 @@ class _ResolvedRequestModel(NamedTuple):
 
 class _ModelRequestCacheIdentity(CacheIdentity[ModelRequestParams]):
     def project(self, params: ModelRequestParams) -> tuple[object, ...]:
-        identity: tuple[object, ...] = (
+        # A same-model retry changes none of the other projected values: the rejected response never enters
+        # the history. Key a later attempt on its attempt number too, before the run context, so a hash-keyed
+        # engine doesn't replay the rejected response and the run context stays trailing, as the Prefect
+        # backend's sequence counters read it. The first attempt keeps its key, so a recorded first attempt
+        # still replays.
+        return (
             params.model_id,
             params.messages,
             params.model_settings,
             params.model_request_parameters,
+            *((params.attempt,) if params.attempt > 1 else ()),
             params.run_context,
         )
-        # A same-model retry changes none of the above: the rejected response never enters the history. Key a
-        # later attempt on its attempt number too, so a hash-keyed engine doesn't replay the rejected response.
-        # The first attempt keeps its key, so a recorded first attempt still replays.
-        if params.attempt > 1:
-            identity = (*identity, params.attempt)
-        return identity
 
 
 class _CancelSuspendedResponseCacheIdentity(CacheIdentity[ModelCancelSuspendedResponseParams]):
