@@ -1517,7 +1517,7 @@ loads one with `load_capability` when a task needs it, and its tools and the
 server's instructions arrive then. Each still connects at the start of every
 run, so a missing key or sign-in is reported as before.
 [`web_search`](#web_search-keyless-web-search-through-keenable),
-[`browser`](#browser-a-headless-chromium-the-model-drives),
+[`browser`](#browser-drive-a-local-chrome-or-chromium-tab),
 [`macroscope`](#macroscope-local-code-review-through-macroscope), and
 [`pydantic_ai_docs`](#pydantic_ai_docs-pydantic-ai-docs-on-demand) are deferred
 the same way.
