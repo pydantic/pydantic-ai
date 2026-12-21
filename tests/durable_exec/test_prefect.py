@@ -151,6 +151,7 @@ from pydantic_ai.messages import (
     OperatorSource,
     OperatorText,
     RunInstructionSource,
+    SystemPromptPart,
     ToolResultSource,
     ToolsetInstructionSource,
     _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
@@ -3165,6 +3166,24 @@ def test_cache_policy_keys_answered_by_only_when_set():
 
     assert 'answered_by' not in projected_part(None)
     assert projected_part('alice')['answered_by'] == 'alice'
+
+
+def test_cache_policy_keys_a_system_prompts_source_only_when_lowered():
+    """An operator system prompt's `source` stays out of its key, so the keys computed before the field was added are
+    unchanged, and a lowered one's is part of the key, since that prompt is sent as framed data instead.
+
+    A unit test, because the claim is what the cache key is made of.
+    """
+
+    def projected_part(part: SystemPromptPart) -> dict[str, Any]:
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]
+
+    operator = projected_part(SystemPromptPart('Be brief.'))
+    assert 'source' not in operator
+    lowered = projected_part(SystemPromptPart('Be brief.', source=CapabilitySource('plugin', authority='none')))
+    assert lowered['source'] == {'capability_id': 'plugin', 'authority': 'none', 'source_kind': 'capability'}
+    assert {key: value for key, value in lowered.items() if key != 'source'} == operator
 
 
 def test_cache_policy_excludes_timestamps_on_parts_outside_messages_module():

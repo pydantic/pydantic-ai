@@ -27,7 +27,9 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelRequestAttempt,
     ModelResponse,
+    OperatorSource,
     RunInstructionSource,
+    SystemPromptPart,
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolsetInstructionSource,
@@ -383,6 +385,9 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
     if isinstance(obj, CapabilityPart) and obj.compaction_survival is None:
         # A set policy stays in the key: it decides which parts later requests carry after a compaction.
         unset.add('compaction_survival')
+    if isinstance(obj, SystemPromptPart) and isinstance(obj.source, OperatorSource):
+        # A lowered system prompt's stays in the key: it's sent as framed data rather than as a system message.
+        unset.add('source')
     return frozenset(unset)
 
 
