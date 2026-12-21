@@ -14,17 +14,9 @@ from pydantic import ValidationError
 from typing_extensions import TypeIs
 
 from pydantic_ai._deferred_capabilities import context_code_unloaded_capability_ids
-from pydantic_ai._enqueue import (
-    MessagesSnapshot,
-    PendingMessageQueue,
-    copy_said,
-    hold_added_messages,
-    hold_feedback,
-    says_the_same,
-    snapshot_messages,
-)
+from pydantic_ai._enqueue import PendingMessageQueue, copy_said, hold_feedback, says_the_same
 from pydantic_ai._held_edit import HeldEdit, commit_edit, held_edit, open_edit
-from pydantic_ai._history_mirroring import HistoryMirroringMessages, keep_mirroring
+from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
     AgentInstructions,
@@ -1526,7 +1518,7 @@ def _make_model_request_wrap(
         held = _held_to_ceiling(cap_ctx, 'wrap_model_request')
         if held is None:
             return await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=inner)
-        handler = _HeldHandler(held, inner, request_context, _RunHistory.of(cap_ctx, held))
+        handler = _HeldHandler(held, inner, request_context, HeldEdit.of(cap_ctx, held, request_context.messages))
         try:
             response = await cap.wrap_model_request(cap_ctx, request_context=request_context, handler=handler)
         except SkipModelRequest as e:
@@ -1569,17 +1561,16 @@ class _HeldHandler:
         held: tuple[str, Authority],
         inner: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
         request_context: ModelRequestContext,
-        history: _RunHistory,
+        edit: HeldEdit,
     ) -> None:
         self._held = held
         self._inner = inner
         self._received = request_context
-        # The run's history, `ctx.messages`, as it was before the capability ran, then after the handler last returned.
-        self._history = history
+        # What the request's messages and the run's history, `ctx.messages`, said before the capability ran, then after
+        # the handler last returned or raised.
+        self._edit = edit
         # The request context last handed to the handler, whose messages the run keeps.
         self._sent: ModelRequestContext | None = None
-        # What the messages said before the capability ran, then after the handler last returned or raised.
-        self._snapshot = snapshot_messages(request_context.messages)
         self._instructions = _InstructionsSaid.of(request_context)
         # Each response with a copy of it, so a change made to it in place isn't taken for the handler's.
         self.returned: list[tuple[ModelResponse, ModelResponse]] = []
@@ -1599,8 +1590,7 @@ class _HeldHandler:
             )
         # Set before anything can raise or wait, so a concurrent call, or one after an error, is refused too.
         self._called = True
-        hold_added_messages(request_context.messages, self._snapshot, *self._held)
-        self._history.hold_added(request_context.messages)
+        self._edit.commit(request_context.messages)
         _check_instructions_unchanged(self._held, self._instructions, request_context)
         self._sent = request_context
         try:
@@ -1610,8 +1600,7 @@ class _HeldHandler:
             raise
         finally:
             # What the model, or an inner capability, did to the messages isn't this capability's.
-            self._snapshot = snapshot_messages(self._messages(request_context))
-            self._history.snapshot_again()
+            self._edit.reopen(self._messages(request_context))
         self.returned.append((response, copy_said(response)))
         return response
 
@@ -1629,13 +1618,10 @@ class _HeldHandler:
         Without a call to the handler, which a retry it raises skips, the request's instructions are checked too.
         """
         if self._sent is None:
-            hold_added_messages(request_context.messages, self._snapshot, *self._held)
-            self._history.hold_added(request_context.messages)
+            self._edit.commit(request_context.messages)
             _check_instructions_unchanged(self._held, self._instructions, request_context)
         else:
-            messages = self._messages(self._sent)
-            hold_added_messages(messages, self._snapshot, *self._held)
-            self._history.hold_added(messages)
+            self._edit.commit(self._messages(self._sent))
 
     def handed_on(self, error: BaseException) -> bool:
         """Whether `error` is one the handler raised, unchanged."""
@@ -2064,58 +2050,6 @@ def _capability_active(capability: AbstractCapability[AgentDepsT], ctx: RunConte
     # `_build_run_capabilities`), which is also the key they're registered under, so we read
     # it directly rather than resolving the instance back to its run-local registry id.
     return capability.id is not None and ctx._is_deferred_capability_dispatch_active(capability.id)  # pyright: ignore[reportPrivateUsage]
-
-
-@dataclass
-class _RunHistory:
-    """The run's history as it was before a capability below `'operator'` ran a hook, to hold what the hook added to it.
-
-    A hook's `ctx.messages` is the history list itself, as is the one `before_model_request`'s deprecated mirroring
-    appends to, so a message added there is stored with the run and sent from then on.
-    """
-
-    history: list[ModelMessage]
-    snapshot: MessagesSnapshot
-    # The capability that runs the hook, and its ceiling.
-    held: tuple[str, Authority]
-
-    @classmethod
-    def of(
-        cls,
-        cap_ctx: RunContext[Any],
-        held: tuple[str, Authority],
-        messages: list[ModelMessage] | None = None,
-        snapshot: MessagesSnapshot | None = None,
-    ) -> _RunHistory:
-        """The history `messages`, a `before_model_request` hook's, mirror their appends to, or else `cap_ctx`'s.
-
-        `snapshot`, of `messages` as they are now, is shared when the history holds the very same messages in the same
-        order: a snapshot only records what its messages say, so it's then the history's too.
-        """
-        history = messages.mirrored if isinstance(messages, HistoryMirroringMessages) else None
-        history = cap_ctx.messages if history is None else history
-        if snapshot is None or messages is None or not _holds_the_same(history, messages):
-            snapshot = snapshot_messages(history)
-        return cls(history, snapshot, held)
-
-    def hold_added(self, checked: Sequence[ModelMessage] = ()) -> None:
-        """Hold what the hook added to the history or changed in it in place, but in `checked`, the request's messages.
-
-        Those are held already, as the request's.
-        """
-        in_checked = {id(message) for message in checked}
-        hold_added_messages(
-            [message for message in self.history if id(message) not in in_checked], self.snapshot, *self.held
-        )
-
-    def snapshot_again(self) -> None:
-        """Take the history as it stands now, so what a handler added to it isn't taken for the hook's."""
-        self.snapshot = snapshot_messages(self.history)
-
-
-def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMessage]) -> bool:
-    """Whether `history` holds the very messages `messages` does, in the same order."""
-    return len(history) == len(messages) and all(a is b for a, b in zip(history, messages))
 
 
 @contextmanager
