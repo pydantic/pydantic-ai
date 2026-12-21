@@ -8,7 +8,7 @@ from functools import partial
 from typing import IO
 
 import anyio
-from rich.console import Console, RenderableType
+from rich.console import Console, Group, RenderableType
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
@@ -35,6 +35,7 @@ from termflow.syntax import LANGUAGE_ALIASES
 from pydantic_ai import (
     AgentStreamEvent,
     CapabilityEvent,
+    EnqueuedMessagesEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
@@ -45,6 +46,7 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
+from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
@@ -60,6 +62,8 @@ from pydantic_ai_pax.ui.rendering.tool_output import (
     ColorSystemName,
     ToolOutput,
     color_system,
+    one_line,
+    render_to_ansi,
     terminal_text,
     tool_arguments_text,
 )
@@ -77,6 +81,12 @@ def prompt_line(text: str) -> Text:
     background = theme.prompt_background()
     on = '' if background is None else f' on {background}'
     return Text.assemble((PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text), 'bold' + on))
+
+
+def peer_message_row(part: PeerMessagePart) -> Group:
+    """A delivered peer message as one muted row naming its sender; a `Group` keeps `print` from wrapping it."""
+    row = f'message from {one_line(part.sender)}: {one_line(part.content)}'
+    return Group(Text(row, style=theme.color(theme.MUTED), no_wrap=True, overflow='ellipsis'))
 
 
 def print_prompt(console: Console, text: str) -> None:
@@ -98,9 +108,7 @@ def print_prompt(console: Console, text: str) -> None:
 
 def _prompt_ansi(*, source: str, width: int, colors: ColorSystemName | None) -> str:
     """The prompt's rows at `width`; `colors` must be the stream console's colour system, see `render_markdown`."""
-    output = io.StringIO()
-    _print_prompt_rows(Console(file=output, force_terminal=True, color_system=colors, width=width), source)
-    return output.getvalue()
+    return render_to_ansi(lambda console: _print_prompt_rows(console, source), width=width, colors=colors)
 
 
 def _print_prompt_rows(console: Console, text: str) -> None:
@@ -131,7 +139,24 @@ def markdown_style() -> RenderStyle:
 
 MAX_LINK = 2048
 """The longest URL Pax makes a terminal hyperlink, since the escape repeats it: per streamed chunk, or per folded row."""
-_URL_RE = re.compile(r'<(https?://[^\s<>]+)>|(?<![\w/])https?://[^\s<>`]+')
+_BARE_URL = r'(?<![\w/])https?://[^\s<>`]+'
+_BARE_URL_RE = re.compile(_BARE_URL)
+_URL_RE = re.compile(rf'<(https?://[^\s<>]+)>|{_BARE_URL}')
+
+
+def linkify_text(text: str) -> Text:
+    """Plain `text` whose bare URLs are terminal hyperlinks, left unlinked if not printable or over `MAX_LINK`."""
+    result = Text()
+    pos = 0
+    for match in _BARE_URL_RE.finditer(text):
+        url = trim_url(match[0])
+        result.append(text[pos : match.start()])
+        result.append(url, style=Style(link=url) if url.isprintable() and len(url) <= MAX_LINK else None)
+        pos = match.start() + len(url)
+    result.append(text[pos:])
+    return result
+
+
 _URL_START, _URL_END = '\ufdd0', '\ufdd1'
 """Marks around a URL while Termflow formats the line.
 
@@ -198,7 +223,8 @@ class MarkdownRenderer(Renderer):
             return url
         # Reset only the foreground so surrounding bold and thinking dim continue after the link.
         label = f'{fg_color(self.style.link)}{url}\x1b[39m'
-        link = make_link(url, label) if self.features.hyperlinks else f'{UNDERLINE_ON}{label}{UNDERLINE_OFF}'
+        linked = self.features.hyperlinks and len(url) <= MAX_LINK
+        link = make_link(url, label) if linked else f'{UNDERLINE_ON}{label}{UNDERLINE_OFF}'
         return link + self._enclosing
 
 
@@ -255,6 +281,10 @@ def thinking_heading(console: Console) -> str:
     return capture.get()
 
 
+_MAX_CODE_CHARS = 64_000
+"""Most fenced code lexed at once; a longer or unterminated block is highlighted in parts."""
+
+
 class MarkdownPipeline:
     """Termflow's line parser and renderer, with code fences highlighted by Rich.
 
@@ -289,9 +319,12 @@ class MarkdownPipeline:
             dim=thinking,
         )
         self._code_lines: list[str] = []
+        self._code_chars = 0
         self._code_language = 'text'
         self._code_shown = False
         """Whether the open code block's lines are on screen as a preview."""
+        self._code_split = False
+        """Whether the open code block's opening rule and first part are already written."""
         if continuation is not None:
             self._parser, self._code_language = deepcopy(continuation)
         self._continued_fence = continuation is not None and self._parser.state.is_in_code()
@@ -345,13 +378,16 @@ class MarkdownPipeline:
     def _render_code(self, event: CodeBlockStartEvent | CodeBlockLineEvent | CodeBlockEndEvent) -> None:
         if isinstance(event, CodeBlockStartEvent):
             self._code_language = (event.language or 'text').split()[0]
-            self._code_lines = []
+            self._code_lines, self._code_chars, self._code_split = [], 0, False
             self._continued_fence = False
             if self.preview:
                 self._show_code_rule()
         elif isinstance(event, CodeBlockLineEvent):
             self._code_lines.append(event.line)
-            if self.preview:
+            self._code_chars += len(event.line) + 1
+            if self._code_chars > _MAX_CODE_CHARS:
+                self._write_code()
+            elif self.preview:
                 if not self._code_shown:
                     self._show_code_rule()
                 # Lexed alone, a line inside a multiline string may be off until the fence lexes the block.
@@ -360,17 +396,24 @@ class MarkdownPipeline:
             # Steering immediately before the closing fence has no code left to display.
             self._continued_fence = False
         else:
-            self._continued_fence = False
-            if self._code_shown:
-                self._rendered.write(DROP)
-                self._code_shown = False
-            self._rendered.write(
-                self._code_rule() + self._code('\n'.join(self._code_lines)) + self._code_rule(end=True)
-            )
-            self._code_lines = []
+            self._write_code(end=True)
+
+    def _write_code(self, *, end: bool = False) -> None:
+        """Replace the preview with the buffered lines lexed at once, closing the block at its `end`."""
+        self._continued_fence = False
+        if self._code_shown:
+            self._rendered.write(DROP)
+            self._code_shown = False
+        if not self._code_split:
+            self._rendered.write(self._code_rule())
+        if self._code_lines or not self._code_split:
+            self._rendered.write(self._code('\n'.join(self._code_lines)))
+        if end:
+            self._rendered.write(self._code_rule(end=True))
+        self._code_lines, self._code_chars, self._code_split = [], 0, not end
 
     def _show_code_rule(self) -> None:
-        self._rendered.write(PREVIEW + self._code_rule())
+        self._rendered.write(PREVIEW + ('' if self._code_split else self._code_rule()))
         self._code_shown = True
 
     def _code_rule(self, *, end: bool = False) -> str:
@@ -475,7 +518,7 @@ class StreamRenderer:
         """Where the console printed when the open part started."""
         self._buffer = ''
         self._index: int | None = None
-        self.rendered_text = False
+        self.rendered_text: bool = False
 
     def _before_event(self) -> None:
         """Hook called at the start of every stream event before dispatch."""
@@ -517,11 +560,22 @@ class StreamRenderer:
             case PartStartEvent():
                 await self._end_non_text_part()
             case PartEndEvent():
+                if event.index == self._index and isinstance(event.part, TextPart) and self._block is not None:
+                    self._block.part = event.part
                 await self._end_part(event.index)
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
+            case EnqueuedMessagesEvent():
+                await self._render_peer_messages(event)
             case _:
                 pass
+
+    async def _render_peer_messages(self, event: EnqueuedMessagesEvent) -> None:
+        """Print a row for each peer message `event` delivered."""
+        for message in event.messages:
+            for part in message.parts:
+                if isinstance(part, PeerMessagePart):
+                    await self.print_renderable(peer_message_row(part))
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
@@ -638,14 +692,21 @@ class StreamRenderer:
         """Go on with the open part where the console prints now, as when the terminal shows another session."""
         index, thinking, buffer = self._index, self._thinking, self._buffer
         continuation = markdown.continuation()
-        # The line still arriving goes where the rest of the part does.
-        self._buffer = ''
-        await self.finish()
+        self._carry_buffer()
+        # A trailing blank line would land on the new surface, inside the part.
+        await self._drain_markdown()
+        self._close_group()
         self._index, self._thinking = index, thinking
         self._start_part(continuation)
         self._buffer = buffer
         if self._block is not None:
             self._block.extend(buffer)
+
+    def _carry_buffer(self) -> None:
+        """Take the line still arriving out of the open part, as it goes where the rest of the part does."""
+        if self._block is not None and self._block.source is not None:
+            self._block.source = self._block.source.removesuffix(self._buffer)
+        self._buffer = ''
 
     def _start_part(self, continuation: tuple[Parser, str] | None = None) -> None:
         # Before the part's transcript item opens, so the blank line lands above it.
@@ -666,9 +727,11 @@ class StreamRenderer:
             else None
         )
         output = self._block or self.console.file
-        if self.console.is_terminal and self.smooth:
-            self._writer = self._make_writer(output)
-            self._writer.start()
+        if self.console.is_terminal:
+            output = LinkOutput(output=output)
+            if self.smooth:
+                self._writer = self._make_writer(output)
+                self._writer.start()
         self._markdown = MarkdownPipeline(
             output=self._writer or output,  # pyright: ignore[reportArgumentType]
             console=self.console,
@@ -681,7 +744,6 @@ class StreamRenderer:
 
     def _make_writer(self, output: IO[str]) -> PartWriter:
         """Reasoning keeps Code Puppy's slower thinking pace; responses use the configured catch-up."""
-        output = LinkOutput(output=output)
         if self._thinking:
             return PartWriter(output, tick_interval=0.02, catch_up_seconds=0.4, min_chars_per_tick=2)
         return PartWriter(output, tick_interval=0.012, catch_up_seconds=self.smooth_seconds, min_chars_per_tick=1)

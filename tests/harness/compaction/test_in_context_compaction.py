@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 
+import anyio
 import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
-from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -18,6 +21,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    ModelSource,
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
@@ -32,9 +36,11 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import InContextCompaction, pin
+from pydantic_ai_harness.memory import MemorySnapshotPart
 from tests._inline_snapshot import snapshot
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -74,7 +80,7 @@ def history() -> list[ModelMessage]:
 class Recorder:
     """A model function that answers the compaction instruction with `record`, and anything else with `done`."""
 
-    record: str | ModelResponse = RECORD
+    record: str | ModelResponse | Exception = RECORD
     compactions: list[tuple[list[ModelMessage], AgentInfo]] = field(
         default_factory=list[tuple[list[ModelMessage], AgentInfo]]
     )
@@ -84,6 +90,8 @@ class Recorder:
         last = messages[-1].parts[-1]
         if isinstance(last, UserPromptPart) and '<compaction>' in str(last.content):
             self.compactions.append((messages, info))
+            if isinstance(self.record, Exception):
+                raise self.record
             if isinstance(self.record, ModelResponse):
                 return self.record
             return ModelResponse(parts=[TextPart(self.record)], usage=RECORD_USAGE)
@@ -103,6 +111,23 @@ class Summarize(AbstractCapability[AgentDepsT]):
         standing = [p for p in request.messages[0].parts if isinstance(p, SystemPromptPart)]
         opening = ModelRequest(parts=[*standing, part])
         return CompactionResult(messages=[opening, request.messages[-1]], part=part, handler='summarize')
+
+
+def _rejects_records(response: ModelResponse) -> bool:
+    """A `FallbackModel` response handler rejecting every compaction record."""
+    return '<summary>' in (response.text or '')
+
+
+def _rejects_the_first_record(response: ModelResponse) -> bool:
+    return _rejects_records(response) and response.model_name == 'a'
+
+
+async def assert_nothing_reserved(usage: RunUsage) -> None:
+    """A run sharing `usage` still gets every request `request_limit` leaves it: no reservation is left behind."""
+    limits = UsageLimits(request_limit=usage.requests + 1)
+    await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))).run(
+        'hi', usage=usage, usage_limits=limits
+    )
 
 
 def sent_parts(messages: list[ModelMessage]) -> list[ModelRequestPart | ModelResponsePart]:
@@ -155,10 +180,12 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         [record] = result.compactions
         assert record.handler == 'in_context'
         assert result.usage.cache_read_tokens == 850
+        # The record request counts as a request of the run, like a summary's.
+        assert result.usage.requests == 2
 
     async def test_keeps_the_tool_call_being_answered(self):
         recorder = Recorder(record='<quote source="user">never closed <summary>Searched.</summary>')
-        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
         messages = [*history()[:2], ModelRequest(parts=[ToolReturnPart('search', 'FL123', tool_call_id='c1')])]
 
         await agent.run(message_history=messages, compact=True)
@@ -190,6 +217,23 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             messages[1].parts[0],
             CompactionPart(content='Greeted.'),
         ]
+
+    async def test_an_answered_prompt_for_one_request_isnt_put_back(self):
+        """A request-scoped prompt ends the standing prompt, as for core, so it's compacted with its request."""
+        recorder = Recorder(record='<summary>Searched.</summary>')
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
+        messages = history()
+        one_off = SystemPromptPart('Only for this request.', scope='request')
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        first.parts = [first.parts[0], one_off, *first.parts[1:]]
+
+        result = await agent.run('Book it.', message_history=messages, compact=True)
+
+        system, part, kept = sent_parts(recorder.requests[0])
+        assert (system, part) == (messages[0].parts[0], CompactionPart(content='Searched.'))
+        assert isinstance(kept, UserPromptPart) and kept.content == 'Book it.'
+        assert all(p is not one_off for message in result.all_messages() for p in message.parts)
 
     @pytest.mark.parametrize(
         'record',
@@ -251,9 +295,210 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert summarize.calls == 1
         assert [record.handler for record in result.compactions] == ['summarize']
-        # The failed compaction request's tokens are counted in the run, like a compaction's.
-        assert result.usage.requests == 1
+        # The failed compaction request is counted in the run, its tokens too, like a compaction's.
+        assert result.usage.requests == 2
         assert result.usage.output_tokens == 60 + 1
+
+    @pytest.mark.parametrize('reason', ['threshold', 'model_requested'])
+    async def test_automatic_leaves_a_failed_record_request_to_the_next_handler(self, reason: str):
+        recorder = Recorder(record=ModelAPIError('function', 'overloaded'))
+        summarize = Summarize()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': reason})
+
+        assert summarize.calls == 1
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    @pytest.mark.parametrize('limits', [None, UsageLimits(total_tokens_limit=1_000)], ids=['counted', 'over_the_limit'])
+    async def test_records_a_fallback_model_rejected_count_in_the_run(self, limits: UsageLimits | None):
+        """A `FallbackModel` that rejects every record leaves the request to the next handler, but they were billed."""
+        recorder = Recorder(record='<summary>s</summary>')
+        summarize = Summarize()
+        model = FallbackModel(
+            FunctionModel(recorder, model_name='a'),
+            FunctionModel(recorder, model_name='b'),
+            fallback_on=_rejects_records,
+        )
+        agent = Agent(model, capabilities=[InContextCompaction(), summarize])
+
+        if limits is not None:
+            with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 1000'):
+                await agent.run('next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=limits)
+            assert summarize.calls == 0, 'the next handler did not run past the limit'
+            return
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert [record.handler for record in result.compactions] == ['summarize']
+        # Both rejected records' tokens, but no request: like core, a rejected attempt isn't one.
+        assert result.usage.input_tokens >= 2 * 900
+        assert result.usage.requests == 1
+
+    async def test_a_record_after_a_rejected_one_counts_both(self):
+        recorder = Recorder(record='<summary>s</summary>')
+        model = FallbackModel(
+            FunctionModel(recorder, model_name='a'),
+            FunctionModel(recorder, model_name='b'),
+            fallback_on=_rejects_the_first_record,
+        )
+        agent = Agent(model, capabilities=[InContextCompaction()])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert [record.handler for record in result.compactions] == ['in_context']
+        assert result.usage.output_tokens >= 2 * 60
+        assert result.usage.requests == 2
+
+    async def test_manual_raises_a_failed_record_request(self):
+        recorder = Recorder(record=ModelAPIError('function', 'overloaded'))
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), Summarize()])
+
+        with pytest.raises(ModelAPIError, match='overloaded'):
+            await agent.run('next', message_history=history(), compact=True)
+
+    @pytest.mark.parametrize('reason', ['threshold', 'model_requested'])
+    async def test_automatic_leaves_a_record_that_isnt_smaller_to_the_next_handler(self, reason: str):
+        recorder = Recorder(record=f'<summary>{"The assistant searched. " * 200}</summary>')
+        summarize = Summarize()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': reason})
+
+        assert [record.handler for record in result.compactions] == ['summarize']
+        # The unused record's request still counts in the run.
+        assert result.usage.requests == 2
+        assert result.usage.output_tokens == 60 + 1
+
+    async def test_manual_applies_a_record_that_isnt_smaller(self):
+        recorder = Recorder(record=f'<summary>{"The assistant searched. " * 200}</summary>')
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), Summarize()])
+
+        result = await agent.run('next', message_history=history(), compact=True)
+
+        assert [record.handler for record in result.compactions] == ['in_context']
+
+    @pytest.mark.parametrize('reason', ['threshold', 'model_requested', 'cache_expiry', 'model_switch', 'my_trigger'])
+    async def test_declines_when_it_would_spend_the_last_turn(self, reason: str):
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run(
+            'next',
+            message_history=history(),
+            compact={'reason': reason},
+            usage_limits=UsageLimits(request_limit=2),
+        )
+
+        assert recorder.compactions == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    async def test_manual_is_stopped_by_the_request_limit(self):
+        recorder = Recorder()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 0'):
+            await agent.run('next', message_history=history(), compact=True, usage_limits=UsageLimits(request_limit=1))
+        assert recorder.compactions == []
+
+    async def test_reserves_the_record_request_against_a_shared_request_limit(self):
+        usage = RunUsage()
+        limits = UsageLimits(request_limit=2)
+        sent: list[str] = []
+        record_in_flight = anyio.Event()
+        release = anyio.Event()
+
+        async def compacting(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            last = messages[-1].parts[-1]
+            if isinstance(last, UserPromptPart) and '<compaction>' in str(last.content):
+                sent.append('record')
+                record_in_flight.set()
+                await release.wait()
+                return ModelResponse(parts=[TextPart('<summary>Searched.</summary>')])
+            sent.append('parent')
+            return ModelResponse(parts=[TextPart('done')])
+
+        def other(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('other')  # pragma: no cover
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+        agent = Agent(FunctionModel(compacting), capabilities=[InContextCompaction()])
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                partial(
+                    agent.run, 'Book it.', message_history=history(), compact=True, usage=usage, usage_limits=limits
+                )
+            )
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await record_in_flight.wait()
+                with pytest.raises(UsageLimitExceeded, match='request_limit of 2'):
+                    await Agent(FunctionModel(other)).run('hi', usage=usage, usage_limits=limits)
+            finally:
+                release.set()
+
+        assert sent == ['record', 'parent']
+        assert usage.requests == 2
+        await assert_nothing_reserved(usage)
+
+    @pytest.mark.parametrize(
+        ('reason', 'outcome'), [('threshold', nullcontext()), ('manual', pytest.raises(ModelAPIError))]
+    )
+    async def test_releases_the_reservation_of_a_failed_record_request(
+        self, reason: str, outcome: AbstractContextManager[object]
+    ):
+        usage = RunUsage()
+        agent = Agent(
+            FunctionModel(Recorder(record=ModelAPIError('function', 'overloaded'))),
+            capabilities=[InContextCompaction()],
+        )
+
+        with outcome:
+            await agent.run(
+                'next',
+                message_history=history(),
+                compact={'reason': reason},
+                usage=usage,
+                usage_limits=UsageLimits(request_limit=5),
+            )
+
+        await assert_nothing_reserved(usage)
+
+    async def test_declines_when_the_turn_holds_a_provider_compaction(self):
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Find a flight.')]),
+            ModelResponse(
+                parts=[
+                    CompactionPart(content=None, provider_name='anthropic'),
+                    ToolCallPart('search', {'query': 'x'}, tool_call_id='c1'),
+                ]
+            ),
+            ModelRequest(parts=[ToolReturnPart('search', 'FL123', tool_call_id='c1')]),
+        ]
+
+        # Every model is sent the history from the latest compaction on, so a summary ahead of it would be left out.
+        await agent.run(message_history=messages, compact={'reason': 'threshold'})
+
+        assert recorder.compactions == []
+        assert summarize.calls == 1
+
+    async def test_keeps_only_the_latest_memory_snapshot_of_a_scope(self):
+        def snapshot_request(content: str) -> ModelRequest:
+            snapshot = MemorySnapshotPart(content=content, source=ModelSource('agent'), scope_hash='s', memory_id='')
+            return ModelRequest(parts=[snapshot, UserPromptPart('go on')])
+
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        messages = [snapshot_request('likes tea'), ModelResponse(parts=[TextPart('ok')]), snapshot_request('')]
+
+        result = await agent.run(message_history=messages, compact=True)
+
+        # The earlier snapshot was superseded by the one in the turn being answered, so it isn't carried.
+        kept = [part.content for part in sent_parts(result.all_messages()) if isinstance(part, MemorySnapshotPart)]
+        assert kept == ['']
 
     async def test_sends_the_prefix_prepared_for_the_model(self):
         recorder = Recorder(record='<summary>s</summary>')
@@ -293,7 +538,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_a_tool_result_turn_keeps_its_call_request_instructions(self):
         recorder = Recorder(record='<summary>s</summary>')
-        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('hi')], instructions='Be brief.'),
             ModelResponse(parts=[ToolCallPart('search', {'query': 'x'}, tool_call_id='c1')]),

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import copy
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,9 @@ from pydantic_ai_harness._warn import (
 )
 from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
+from pydantic_ai_harness.announce_working_directory._capability import LoadedWorkingDirectory
 from pydantic_ai_harness.file_system._content import MAX_MEDIA_BYTES, require_pillow
+from pydantic_ai_harness.file_system._long_lines import MAX_LINE_CHARS
 from pydantic_ai_harness.file_system._toolset import (
     DEFAULT_TOOL_NAMES,
     READ_ONLY_TOOL_NAMES,
@@ -133,6 +136,16 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     smaller than the header and hint themselves cannot be met; the result still carries them.
     """
 
+    max_line_chars: int | None = field(default=MAX_LINE_CHARS, kw_only=True)
+    """Longest line, in characters, that `read_file`, `search_files` and `grep` show whole.
+
+    A longer line is cut, with a note giving its full length. `read_file` keeps the
+    line's start and points the model at a search; `search_files` and `grep` keep a
+    window of this many characters centred on the line's first match, and a context
+    line's start. Lines at or under the cap are unchanged. Defaults to 2,000 characters;
+    `None` shows every line whole.
+    """
+
     max_image_side: int | None = field(default=None, kw_only=True)
     """Longest side, in pixels, of an image `read_file` returns; a larger one is downscaled to fit.
 
@@ -199,6 +212,11 @@ class FileSystem(AbstractCapability[AgentDepsT]):
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
+    _loaded_working_directory: LoadedWorkingDirectory = field(
+        default_factory=LoadedWorkingDirectory, init=False, repr=False, compare=False
+    )
+    """A deferred one's working-directory line, worked out once per run."""
+
     def __post_init__(self) -> None:
         if self.cwd is not None:
             warn_argument_ignored('FileSystem', 'cwd', PASS_WORKING_DIR)
@@ -218,10 +236,12 @@ class FileSystem(AbstractCapability[AgentDepsT]):
             'max_find_results': self.max_find_results,
             'max_media_bytes': self.max_media_bytes,
         }
-        if self.max_read_chars is not None:
-            values['max_read_chars'] = self.max_read_chars
-        if self.max_image_side is not None:
-            values['max_image_side'] = self.max_image_side
+        optional = {
+            'max_read_chars': self.max_read_chars,
+            'max_line_chars': self.max_line_chars,
+            'max_image_side': self.max_image_side,
+        }
+        values.update({name: value for name, value in optional.items() if value is not None})
         for name, value in values.items():
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f'{name} must be a positive integer, got {value!r}')
@@ -243,10 +263,22 @@ class FileSystem(AbstractCapability[AgentDepsT]):
         """Bring `AnnounceWorkingDirectory` along; copies from other capabilities merge into one line.
 
         A deferred one doesn't: naming the directory starts a sandbox the model may never load this capability for.
+        It names the directory in its own instructions instead, which are resolved when it loads.
         """
         if self.defer_loading:
-            return self
-        return CombinedCapability([self, AnnounceWorkingDirectory()])
+            # A shallow copy, not `replace`, which would run `__post_init__` again: the copy keeps the toolset durable
+            # execution registered, and only its working-directory line is the run's own.
+            run = copy.copy(self)
+            run._loaded_working_directory = LoadedWorkingDirectory()
+            return run
+        return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
+
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
+        """Name the working directory in the loaded block, unless an always-on announcer already does.
+
+        Only a deferred capability does: an eager one brings `AnnounceWorkingDirectory` instead.
+        """
+        return self._loaded_working_directory if self.defer_loading else None
 
     def get_toolset(self) -> FileSystemToolset[AgentDepsT] | FilteredToolset[AgentDepsT]:
         """The filesystem toolset, the same one for every run, so durable execution sees the leaf it registered."""
@@ -264,6 +296,7 @@ class FileSystem(AbstractCapability[AgentDepsT]):
                 read_only_patterns=self.read_only_patterns,
                 max_read_lines=self.max_read_lines,
                 max_read_chars=self.max_read_chars,
+                max_line_chars=self.max_line_chars,
                 max_list_results=self.max_list_results,
                 max_search_results=self.max_search_results,
                 max_find_results=self.max_find_results,

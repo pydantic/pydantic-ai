@@ -278,6 +278,8 @@ When a function has a return annotation, the whole text of a Google-style `Retur
 `type:` prefix, is the return description and no separate return type is sent; without one, text before the
 first colon is treated as the return type.
 
+The model chooses the arguments, and content it reads, such as a fetched page or another tool's result, can steer them. Validation checks that they match the schema, not that the call is allowed, so treat them as untrusted input: authorize what the tool does with them, as for any request input.
+
 To demonstrate a tool's schema, here we use [`FunctionModel`][pydantic_ai.models.function.FunctionModel] to print the schema a model would receive:
 
 ```python {title="tool_schema.py"}
@@ -577,9 +579,11 @@ The same `annotations` argument is available on [`Tool`][pydantic_ai.tools.Tool]
 
 Annotations are facts you state about a tool, and they're never sent to the model. A capability may act on an
 annotation you set, since you set it on purpose. One you leave unset (`None`) means nothing and never changes
-anything. A capability that acts on an annotation says so in its docs: Pydantic AI Harness's
-[`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the background by
-default, and [Code Mode](harness/code-mode.md) keeps a `model_facing` tool out of `run_code`. How a tool runs is also set by separate fields on the tool:
+anything. In Pydantic AI itself, [realtime sessions](realtime/tools.md#long-running-tools) act on `long_running=True`,
+and nothing acts on the other annotations yet. A capability that acts on an annotation says so in its docs: Pydantic AI
+Harness's [`BackgroundTools`](harness/background-tools.md#long-running-tools) runs a `long_running` tool in the
+background by default, and [Code Mode](harness/code-mode.md) keeps a `model_facing` tool out of `run_code`. How a tool
+runs is also set by separate fields on the tool:
 
 - `durable` decides whether a [durable execution](durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs the tool in a durable unit. Annotations don't change it: a `long_running` or `read_only` tool keeps the engine's default placement unless you set `durable` yourself.
 - `sequential` makes the tool a [barrier](tools-advanced.md#parallel-tool-calls-concurrency) that runs alone.

@@ -16,7 +16,7 @@ capabilities passed in `Agent(capabilities=[...])`.
 | A research agent with cited answers, sub-question delegation, and bounded tool output, no API keys beyond the model | `Researcher` |
 | Same search behaviour on every model, excerpts per hit, domain filters, one vendor | `ExaSearch`, `YouSearch`, or `FirecrawlSearch` |
 | Same search behaviour on every model with no API key and no extra to install | `KeenableSearch` |
-| Synthesized, cited answer or multi-step research in one tool call | `ExaSearch(include_deep_search=True)`, `ExaAgent`, or `YouResearch` |
+| Synthesized, cited answer or multi-step research in one tool call | `ExaSearch(tools=['web_search', 'get_page', 'deep_search'])`, `ExaAgent`, or `YouResearch` |
 | Fuzzy goal on unknown pages ("find the Pro plan price") | `BrowserUse` |
 | Known, repeatable flows, logged-in pages, JS-rendered SPAs, deterministic actions | `PlaywrightBrowser` |
 | Scraping and page automation from code (`CodeMode`), one low-level tool, fewest input tokens | `CDPBrowser` |
@@ -39,8 +39,8 @@ To use the provider's native search where the model has one and Exa, You.com, or
 `ExaSearch(native=True)` / `YouSearch(native=True)` / `FirecrawlSearch(native=True)` (their `web_search` is then only sent to models without
 native search, or whose native search can't apply the `include_domains`/`exclude_domains` filters, like Gemini's;
 `get_page` stays), or pass `WebSearch(local=ExaSearch().web_search_tool())` to keep core
-`WebSearch`'s native options. `KeenableSearch().web_search_tool()` works as that keyless fallback too, with `web_search` only (no
-`get_page`); `KeenableSearch` has no `native` flag.
+`WebSearch`'s native options, and `WebFetch(local=ExaSearch().web_fetch_tool())` for core `WebFetch`. Each of the four has both
+methods; `KeenableSearch().web_search_tool()` is the keyless fallback. `KeenableSearch` has no `native` flag.
 
 ## Researcher
 
@@ -57,17 +57,16 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 
 from pydantic_ai_harness import Researcher
-from pydantic_ai_harness.researcher import DEFAULT_RESEARCHER_INSTRUCTIONS
 
 agent = Agent('test', capabilities=[LocalWorkspace('.'), Researcher()])
 
-custom = Researcher(instructions=DEFAULT_RESEARCHER_INSTRUCTIONS + 'Answer in French.\n')
+custom = Researcher(instructions='Answer in French.')
 ```
 
-`Researcher(*, instructions=DEFAULT_RESEARCHER_INSTRUCTIONS, subagents=None, store=None)`:
+`Researcher(*, instructions='', sub_agents=None, store=None)`:
 
-- `instructions`: replace the defaults with a string, or `None` for no instructions.
-- `subagents`: `None` = the built-in `researcher` delegate; `[]` disables delegation; or your own
+- `instructions`: appended to `DEFAULT_RESEARCHER_INSTRUCTIONS`, as on `Coder`.
+- `sub_agents`: `None` = the built-in `researcher` delegate; `[]` disables delegation; or your own
   `SubAgent` entries.
 - `store`: overflow store for `ToolOutputLimits`. `None` spills into the run's workspace under
   `.pydantic-ai-harness/tool-output/`.
@@ -102,20 +101,20 @@ from pydantic_ai_harness import ExaAgent, ExaSearch
 
 agent = Agent(
     'anthropic:claude-sonnet-5',
-    capabilities=[ExaSearch(max_results=5, include_deep_search=True), ExaAgent(effort='low')],
+    capabilities=[ExaSearch(max_results=5, tools=['web_search', 'get_page', 'deep_search']), ExaAgent(effort='low')],
 )
 ```
 
 `ExaSearch` fields: `max_results=5` (1 to 100), `max_text_chars=10_000` (1 to 10,000; `get_page` cap,
 head kept), `text_summary=False` (`True` or a format string prepends a `Summary:` line),
-`include_deep_search=False`, `include_domains=[]` / `exclude_domains=[]` (mutually exclusive; they filter
+`tools=['web_search', 'get_page']` (add `'deep_search'`), `include_domains=[]` / `exclude_domains=[]` (mutually exclusive; they filter
 `web_search` and `deep_search`, not `get_page`),
 `guidance=None` (`''` = no instructions), `client=None` (`ExaClient`; default wraps `exa_py.AsyncExa` from
 `EXA_API_KEY`, rebuilt on a new asyncio event loop once the previous one has stopped).
 
 `ExaAgent` fields: `effort=None` (an `exa_py` `AgentEffort`, e.g. `'low'` or `'auto'`), `execution='inline'`
 (polls to completion inside the run) or `'external'`, `output_schema=None` (Pydantic model class, validated;
-or dict schema, not validated), `system_prompt=None`, `poll_interval=1000` ms and `timeout_ms=3_600_000`
+or dict schema, not validated), `system_prompt=None`, `poll_interval=1000` ms and `timeout=3600` s
 (both positive; the timeout applies to each run), `guidance=None`, `runs=None`.
 
 Gotchas:
@@ -415,7 +414,7 @@ Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
 before attachment kept, and a page loaded before attachment can register a worker until it navigates.
-Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, and browser-generated reports and payment manifests stay outside the policy.
+Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, payment manifests, reports from a launched browser whose Playwright `--disable-features` list could not be read, and reports from a browser reached over `cdp_url` stay outside the policy.
 
 `EgressPolicy` (from `pydantic_ai_harness.playwright`) fields: `allowed_domains=None`,
 `blocked_domains=None`, `block_private_addresses=True`, `include_subdomains=True`,
@@ -463,7 +462,8 @@ Gotchas:
 ## CDPBrowser
 
 One tool, `browser_cdp(method, params, wait_for_event, timeout)`, sends a raw Chrome DevTools Protocol command to
-a throwaway Chrome tab. Pair it with `CodeMode`, so the model's code calls the tool in loops.
+a Chrome tab, throwaway unless `user_data_dir` keeps its profile. Pair it with `CodeMode`, so the model's code calls
+the tool in loops.
 
 ```bash
 uv add "pydantic-ai-harness[cdp-browser]"
@@ -478,16 +478,18 @@ agent = Agent('test', capabilities=[CDPBrowser(allowed_domains=['example.com']),
 ```
 
 Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual install locations),
-`chrome_sandbox=True`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
-`block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
-`pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`, `session_scope='run'`.
+`chrome_sandbox=True`, `user_data_dir=None`, `extra_args=()`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`,
+`allowed_domains=None`, `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as
+`PlaywrightBrowser`, exported from `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`,
+`session_scope='run'`.
 
 - Uploads are off by default: `FILE_UPLOAD_CDP_METHODS` (`DOM.setFileInputFiles`, `Page.setInterceptFileChooserDialog`,
   `Input.dispatchDragEvent`) are not in `DEFAULT_ALLOWED_CDP_METHODS`. To allow them, add them to `allowed_methods` and
   check each call with `await uploads_outside(method, params, root=root)` (e.g. in `before_tool_execute`), since a page
-  can send an uploaded file anywhere it may reach. It returns an `OutsideUpload` per file from outside `root`, following
-  symlinks, retrying relative and NUL paths, and counting network paths as outside without resolving them. Raise
-  `ModelRetry` (refuse) or `ApprovalRequired` (ask) when it is non-empty; the docs page has a `Hooks` example.
+  can send an uploaded file anywhere it may reach. It returns an `OutsideUpload` per file from outside `root` (every
+  file, with `root=None`), following symlinks, retrying relative and NUL paths, and counting network paths as outside
+  without resolving them. Raise `ModelRetry` (refuse) or `ApprovalRequired` (ask) when it is non-empty; the docs page
+  has a `Hooks` example.
 - By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
   run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
   launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
@@ -509,6 +511,15 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   Chromium.
 - `Page.captureScreenshot` returns image content (5 MB cap). Dialogs are dismissed; downloads are denied.
 - WebSocket connections go through a local proxy that applies the egress policy to their host and port.
+- `user_data_dir` keeps a Chrome profile (cookies, sign-ins, storage) across runs; `None` uses a throwaway one. It must
+  be new or empty on first use, never an existing Chrome profile: one `CDPBrowser` did not create fails the run with
+  `RuntimeError`, and each launch resets the profile's site settings. A run whose profile a running Chrome already uses
+  opens its own tab in that Chrome, under that Chrome's launch options. The launching run's end (or its `'agent'`
+  capability's close) waits up to 30 s for the runs in its process attached to that Chrome; a run in another process
+  loses its tab when the launching run ends. It attaches only to a Chrome `CDPBrowser` launched with the same egress
+  settings; any other Chrome on the profile fails the run with `RuntimeError`.
+- `extra_args` adds Chrome flags after the ones `CDPBrowser` always passes; flags it sets itself, such as
+  `--proxy-server`, raise `UserError`.
 - Set `chrome_sandbox=False` only where Chrome's sandbox cannot start (it exits with "No usable sandbox!").
 - Durable execution is rejected with `UserError` at agent construction.
 - `driver='<provider>:<model>'` (or `CDPDriver(model, text_model=..., tiebreak_model=..., max_steps=15,

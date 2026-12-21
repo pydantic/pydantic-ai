@@ -7,17 +7,16 @@ from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Literal, assert_never
+from typing import TYPE_CHECKING, Literal, assert_never
 
 import anyio
-import httpx
 import httpx2
 from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
 from ..._file_input import files_outside_media_types
-from ..._http import DEFAULT_HTTP_TIMEOUT
+from ..._http import DEFAULT_HTTP_TIMEOUT, legacy_httpx
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
 from ...exceptions import ModelHTTPError, UnexpectedModelBehavior, UserError
@@ -79,6 +78,7 @@ from .. import (
     get_user_agent,
 )
 from .._tool_choice import resolve_tool_choice
+from .._transport_errors import redact_echoed_header_value
 
 try:
     from google.genai import Client, __version__ as _genai_version, interactions as gi
@@ -97,6 +97,15 @@ from ..google import LatestGoogleModelNames
 from ._replay import replay_step, step_index
 from ._response import JSON_OBJECT, media_kind, process_response, replay_steps
 from ._streaming import GoogleInteractionsStreamedResponse
+
+# A deprecated legacy `httpx.AsyncClient` raises its own status error, which google-genai wraps in an
+# `APIConnectionError`.
+# TODO(v3): drop this, along with legacy `httpx.AsyncClient` support.
+if TYPE_CHECKING:
+    from httpx import HTTPStatusError as _LegacyHTTPStatusError
+else:
+    # google-genai 3 doesn't require legacy `httpx`. Without it no error is its class, so `httpx2`'s stands in.
+    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
 
 __all__ = (
     'GoogleInteractionsModel',
@@ -238,11 +247,16 @@ class GoogleInteractionsModel(Model[Client]):
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
         `ComputerTool` error names `GoogleModel` only where it sends the tool.
+        `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
+        the Gemini API.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
         if google_cloud:
-            profile = merge_profile(profile, GoogleModelProfile(google_supports_computer_use=False))
+            profile = merge_profile(
+                profile,
+                GoogleModelProfile(google_supports_computer_use=False, supports_system_prompts_before_user_turn=False),
+            )
         return _google_common.with_deprecation(self.model_name, profile, google_cloud=google_cloud)
 
     @cached_property
@@ -412,13 +426,17 @@ class GoogleInteractionsModel(Model[Client]):
             # with the request's own error as its cause.
             error = exc.__cause__ if isinstance(exc, ContinuationInterruptedError) else exc
             if isinstance(error, APITimeoutError):
-                raise _model_errors.connection_error(self.model_name, str(error), error, timeout=True) from exc
+                raise _model_errors.connection_error(
+                    self.model_name, redact_echoed_header_value(str(error)), error, timeout=True
+                ) from exc
             elif isinstance(error, APIConnectionError):
-                if isinstance(error.__cause__, httpx.HTTPStatusError | httpx2.HTTPStatusError):
+                if isinstance(error.__cause__, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
                     response = error.__cause__.response
                     body, _, text = _model_errors.transport_error_body(response)
                     raise self._status_error(response.status_code, body, dict(response.headers), text) from exc
-                raise _model_errors.connection_error(self.model_name, str(error), error, timeout=False) from exc
+                raise _model_errors.connection_error(
+                    self.model_name, redact_echoed_header_value(str(error)), error, timeout=False
+                ) from exc
             elif isinstance(error, APIStatusError):
                 headers = dict(error.response.headers)
                 raise self._status_error(error.response.status_code, error.body, headers, str(error)) from exc
@@ -491,12 +509,12 @@ class GoogleInteractionsModel(Model[Client]):
         ):
             timeout = http_client.timeout.read or DEFAULT_HTTP_TIMEOUT
         if timeout is not None:
-            # google-genai applies an `httpx.Timeout` to each request it continues a long decode in. A number would bound
-            # the whole call instead, and a stream would check it before each event.
+            # google-genai applies a `Timeout` to each request it continues a long decode in. A number would bound the
+            # whole call instead, and a stream would check it before each event.
             options['timeout'] = (
-                httpx.Timeout(timeout)
+                httpx2.Timeout(timeout)
                 if isinstance(timeout, (int, float))
-                else httpx.Timeout(connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)
+                else httpx2.Timeout(connect=timeout.connect, read=timeout.read, write=timeout.write, pool=timeout.pool)
             )
         if (extra_body := settings.get('extra_body')) is not None:
             options['extra_body'] = _EXTRA_BODY.validate_python(extra_body)
@@ -688,13 +706,11 @@ class GoogleInteractionsModel(Model[Client]):
         video_resolution: MediaResolution | None = None,
     ) -> tuple[list[str], list[gi.StepParam | dict[str, JsonValue]]]:
         context = _MapMessagesContext(video_resolution=video_resolution)
+        first_request = True
         for message in messages:
             if isinstance(message, ModelRequest):
-                for part in _sendable_request_parts(message.parts):
-                    await self._map_request_part(part, context)
-                if context.tool_files:
-                    context.steps.append({'type': 'user_input', 'content': context.tool_files})
-                    context.tool_files = []
+                await self._map_request(message, context, first_request=first_request)
+                first_request = False
             elif isinstance(message, ModelResponse):
                 context.steps.extend(await self._map_model_response(message, context))
             else:
@@ -703,12 +719,49 @@ class GoogleInteractionsModel(Model[Client]):
             context.instructions.extend(part.content for part in parts)
         return context.instructions, context.steps
 
+    async def _map_request(self, message: ModelRequest, context: _MapMessagesContext, *, first_request: bool) -> None:
+        request_start = len(context.steps)
+        # The first request's opening system prompts are the standing prompt, which `system_instruction` carries.
+        context.in_standing_prompt = first_request
+        for part in _sendable_request_parts(message.parts):
+            await self._map_request_part(part, context)
+            if not isinstance(part, SystemPromptPart):
+                context.in_standing_prompt = False
+        if context.system_input:
+            self._add_system_input_step(context, request_start)
+        if context.tool_files:
+            context.steps.append({'type': 'user_input', 'content': context.tool_files})
+            context.tool_files = []
+
+    def _add_system_input_step(self, context: _MapMessagesContext, request_start: int) -> None:
+        """Send a request's mid-conversation system prompts as one `system_input` step, right before its `user_input`.
+
+        The API takes the step only directly before a `user_input` step, and
+        `Model.prepare_messages` leaves a system prompt in that position only (see the profile's
+        `supports_system_prompts_before_user_turn`); it renders every other one as a `<system>` block. This never
+        renders a block itself: a request with no `user_input` step, which only messages `prepare_messages` didn't
+        place can have, sends its system prompts in `system_instruction` instead, as on models without the step.
+        """
+        prompts, context.system_input = context.system_input, []
+        texts = [text for text in prompts if text]
+        if not texts:
+            return
+        at = next(
+            (i for i in range(request_start, len(context.steps)) if context.steps[i].get('type') == 'user_input'), None
+        )
+        if at is None:
+            context.instructions.extend(prompts)
+            return
+        step: dict[str, JsonValue] = {'type': 'system_input', 'content': [{'type': 'text', 'text': '\n\n'.join(texts)}]}
+        context.steps.insert(at, step)
+
     async def _map_request_part(self, part: ModelRequestPart, context: _MapMessagesContext) -> None:
         if isinstance(part, _UnpreparedPart):
             raise _unprepared_part_error(part)
         match part:
             case SystemPromptPart():
-                context.instructions.append(part.content)
+                native = self._sends_system_prompts_before_user_turn and not context.in_standing_prompt
+                (context.system_input if native else context.instructions).append(part.content)
             case UserPromptPart():
                 if content := await self._map_user_prompt(part, context):
                     context.steps.append({'type': 'user_input', 'content': content})
@@ -939,6 +992,9 @@ _SKIP_THOUGHT_SIGNATURE = base64.b64encode(b'skip_thought_signature_validator').
 class _MapMessagesContext:
     video_resolution: MediaResolution | None = None
     instructions: list[str] = field(default_factory=list[str])
+    system_input: list[str] = field(default_factory=list[str])
+    """The current request's mid-conversation system prompts, sent as one `system_input` step."""
+    in_standing_prompt: bool = False
     steps: list[gi.StepParam | dict[str, JsonValue]] = field(default_factory=list[gi.StepParam | dict[str, JsonValue]])
     tool_files: list[gi.ContentParam] = field(default_factory=list[gi.ContentParam])
 
@@ -955,4 +1011,4 @@ class _FunctionResultStep(TypedDict):
 class _HttpOptions(TypedDict, total=False):
     extra_headers: dict[str, str]
     extra_body: Mapping[str, object]
-    timeout: httpx.Timeout
+    timeout: httpx2.Timeout

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,7 +15,7 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
 )
-from pydantic_ai_harness.conversation_search._source import without_summary_artifacts
+from pydantic_ai_harness.conversation_search._source import without_compaction_artifacts
 from pydantic_ai_harness.step_persistence import RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.plugins import DepsT, PluginHost, SessionCatalog
@@ -28,8 +28,8 @@ _SCAN_LIMIT = 5000
 _MAX_REPO_SESSIONS = 25
 """Maximum newest repository sessions included in one recall scan; the current conversation is always kept."""
 
-_STEP_CACHE_MAX_MESSAGES = 2_000
-"""Maximum messages held across cached step-run histories; runs past it reload on each read."""
+_CACHE_MAX_MESSAGES = 2_000
+"""Maximum messages held in each of the step-run and saved-session history caches; histories past it reload."""
 
 _SESSION_RUN_PREFIX = 'session:'
 """Synthetic `run_id` prefix for saved conversations supplementing step-store snapshots."""
@@ -151,10 +151,10 @@ class RepoHistorySource:
     """`HistorySource` scoped to the current conversation and saved sessions in the same repository.
 
     Prefers step-store snapshots so compaction-dropped messages and mid-run steps stay searchable,
-    loads step runs on read, caches rebuilt histories of finished runs up to `_STEP_CACHE_MAX_MESSAGES`
-    and of idle earlier sessions, and emits trailing `session:<id>` runs from `SessionCatalog.saved()`
-    so conversations without snapshots or with dropped checkpoint writes stay searchable while Harness
-    `ConversationSearch` deduplicates any prefix already covered by earlier step runs.
+    loads step runs on read, caches rebuilt histories of finished runs and of idle earlier sessions up to
+    `_CACHE_MAX_MESSAGES`, and emits trailing `session:<id>` runs from `SessionCatalog.saved()` so conversations
+    without snapshots or with dropped checkpoint writes stay searchable while Harness `ConversationSearch`
+    deduplicates any prefix already covered by earlier step runs.
     """
 
     def __init__(
@@ -185,8 +185,7 @@ class RepoHistorySource:
             return cached[1]
         self._step_cache.pop(run_id, None)
         messages = await self._snapshot_source.run_history(run_id=run_id)
-        cached_count = sum(len(entry[1]) for entry in self._step_cache.values())
-        if cacheable and messages and cached_count + len(messages) <= _STEP_CACHE_MAX_MESSAGES:
+        if cacheable and messages and _fits(self._step_cache, messages):
             self._step_cache[run_id] = (key, messages)
         return messages
 
@@ -238,12 +237,13 @@ class RepoHistorySource:
             cached = self._saved_cache.get(entry.id)
             if cached is not None and cached[0] == key:
                 return cached[1]
+            self._saved_cache.pop(entry.id, None)
         try:
             saved = await self._sessions.saved(entry.id)
         except LookupError:
             return []
-        messages = without_summary_artifacts(saved.messages)
-        if cacheable:
+        messages = without_compaction_artifacts(saved.messages)
+        if cacheable and _fits(self._saved_cache, messages):
             self._saved_cache[entry.id] = (key, messages)
         return messages
 
@@ -320,6 +320,11 @@ class RepoHistorySource:
         return list(messages)
 
 
+def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list[ModelMessage]) -> bool:
+    """Whether `cache` can also hold `messages` within `_CACHE_MAX_MESSAGES`."""
+    return sum(len(entry[1]) for entry in cache.values()) + len(messages) <= _CACHE_MAX_MESSAGES
+
+
 def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -> tuple[AgentCapability[DepsT], ...]:
     """Build Harness `ConversationSearch` capabilities for `host`, scoped to the repository when possible."""
     raw_store = host.conversation.step_store
@@ -328,7 +333,7 @@ def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -
         source = RepoHistorySource(
             step_store=snapshot_store,
             sessions=host.sessions,
-            workspace=lambda: host.workspace,
+            workspace=lambda: host.directory,
             conversation_id=lambda: host.conversation.conversation_id,
             active_model=lambda: m if isinstance((m := host.conversation.model), str) else None,
             cross_model=cross_model,

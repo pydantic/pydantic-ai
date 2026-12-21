@@ -28,6 +28,7 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEdited
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from tests.conftest import no_leaked_tasks
 
 
@@ -134,6 +135,22 @@ async def test_a_part_follows_its_console_to_another_file() -> None:
     await renderer.finish()
     assert 'shown before' in before.getvalue() and 'half a' not in before.getvalue()
     assert 'half a line' in after.getvalue() and 'shown before' not in after.getvalue()
+
+
+@pytest.mark.parametrize('renderer_cls', [StreamRenderer, CompactStreamRenderer])
+async def test_a_partial_line_moves_to_the_new_surface_once(renderer_cls: type[StreamRenderer]) -> None:
+    """The line still arriving leaves the old surface's source, and the new surface starts without a blank row."""
+    before, after = (PromptSurface(output=io.StringIO(), size=lambda: (100, 30)) for _ in range(2))
+    console = Console(file=before, force_terminal=True, color_system='truecolor', width=100)
+    renderer = renderer_cls(console, stop_loading=lambda: None, smooth=False)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('shown before\nhalf a ')))
+    console.file = after
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='line')))
+    await renderer.finish()
+    old = '\n'.join(Text.from_ansi(row).plain for row in before.transcript.frame(width=60, height=30).rows)
+    new = [Text.from_ansi(row).plain for row in after.transcript.frame(width=100, height=30).rows]
+    assert 'shown before' in old and 'half a' not in old
+    assert new[0] == 'half a line'
 
 
 @pytest.mark.parametrize('terminal', [False, True])

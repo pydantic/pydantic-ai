@@ -1,6 +1,6 @@
 ---
 title: Researcher
-description: "Build a web research agent with Pydantic AI Harness: Researcher combines web search, page fetching, and a research subagent to answer with cited sources."
+description: "Build a web research agent with Pydantic AI Harness: Researcher combines web search, page fetching, and a research sub-agent to answer with cited sources."
 ---
 
 # Researcher
@@ -73,13 +73,13 @@ It combines these capabilities, in order:
 - [`SubAgents`](subagents.md): delegation, with a focused web `researcher` sub-agent by default
 - [`ToolOutputLimits`](tool-output-limits.md): bounds how much context any single tool result can consume, spilling oversized results to files in the run's workspace
 
-Pass `subagents=[]` to disable delegation, or supply your own `SubAgent` entries.
+Pass `sub_agents=[]` to disable delegation, or supply your own `SubAgent` entries.
 
 Oversized tool results are stored in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), under `.pydantic-ai-harness/tool-output/` (git-ignored), so a run without one fails at its start. `LocalWorkspace('.')` keeps them in the current directory and a sandbox capability keeps them in the sandbox. To run without a workspace, pass `Researcher(store=LocalFileOverflowStore())`; spills then stay on the machine running the agent, including for its default delegate. A custom delegate needs its own store configured.
 
 ### Instructions
 
-`Researcher` comes with short default research instructions (`DEFAULT_RESEARCHER_INSTRUCTIONS`, written out in full in the [blown-out equivalent](#blown-out-equivalent) below). Pass `instructions='...'` to replace them with your own, or `instructions=None` to get only the abilities, with no default instructions at all.
+`Researcher` comes with short default research instructions (`DEFAULT_RESEARCHER_INSTRUCTIONS`, written out in full in the [blown-out equivalent](#blown-out-equivalent) below). Pass `instructions='...'` to append your own, as on `Coder`. To drop the defaults, compose the capabilities yourself, as in the [blown-out equivalent](#blown-out-equivalent).
 
 ### Extending it
 
@@ -126,6 +126,10 @@ agent = Agent(
 ```
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/researcher/).
+
+## Telemetry
+
+`Researcher` emits no spans of its own. It is a composite, so each part records its own signals: `WebSearch` and `WebFetch` run inside their tool calls, `delegate_task` runs the `researcher` sub-agent as a nested agent run under its tool span (see [Sub-agents](subagents.md)), and [Tool Output Limits](tool-output-limits.md) handles oversized results.
 
 ## API reference
 

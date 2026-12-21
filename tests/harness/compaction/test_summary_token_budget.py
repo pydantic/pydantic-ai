@@ -5,7 +5,7 @@ import copy
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability, SelectModel
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, SelectModel
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     CompactionPart,
@@ -67,9 +67,7 @@ class TestSummarizingCompaction:
         model = FunctionModel(summarize, settings=defaults)
         original_settings = settings.copy() if settings is not None else None
         strategy = SummarizingCompaction[None](
-            max_messages=1,
             keep_messages=1,
-            preserve_first_user_message=False,
             max_summary_tokens=budget,
             model_settings=settings,
         )
@@ -111,7 +109,7 @@ class TestSummarizingCompaction:
     @pytest.mark.parametrize('budget', [0, -1])
     def test_budget_must_be_positive(self, budget: int) -> None:
         with pytest.raises(ValueError, match='max_summary_tokens must be positive'):
-            SummarizingCompaction(max_messages=1, max_summary_tokens=budget)
+            SummarizingCompaction(max_summary_tokens=budget)
 
     @pytest.mark.parametrize('capability_limit', [30, 300])
     async def test_budget_applies_after_capability_settings(self, capability_limit: int) -> None:
@@ -126,9 +124,7 @@ class TestSummarizingCompaction:
             return ModelResponse(parts=[TextPart('Summary.')])
 
         strategy = SummarizingCompaction[None](
-            max_messages=1,
             keep_messages=1,
-            preserve_first_user_message=False,
             max_summary_tokens=120,
             summarization_capabilities=[SummarySettings()],
         )
@@ -159,9 +155,7 @@ class TestSummarizingCompaction:
             else selected
         )
         strategy = SummarizingCompaction[None](
-            max_messages=1,
             keep_messages=1,
-            preserve_first_user_message=False,
             max_summary_tokens=120,
             summarization_capabilities=[SelectModel(lambda ctx: summary_model)],
         )
@@ -191,9 +185,7 @@ class TestSummarizingCompaction:
             return ModelResponse(parts=[TextPart('Complete summary.')], finish_reason='stop')
 
         strategy = SummarizingCompaction[None](
-            max_messages=1,
             keep_messages=1,
-            preserve_first_user_message=False,
             max_summary_tokens=budget,
             model_settings=ModelSettings(max_tokens=model_limit) if model_limit is not None else None,
         )
@@ -242,29 +234,24 @@ class TestSummarizingCompaction:
 
         strategy = SummarizingCompaction[None](
             FunctionModel(summarize),
-            max_messages=1,
             keep_messages=1,
-            preserve_first_user_message=False,
             max_summary_tokens=120,
         )
         fallback = FallbackCompaction[None](
             fallback_chain=[
                 strategy,
-                SlidingWindowCompaction(
-                    max_messages=1, keep_messages=1, preserve_first_user_message=False, receipts=False
-                ),
+                SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False, receipts=False),
             ],
             fallback_on=(UnexpectedModelBehavior,),
-            max_tokens=1,
         )
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('Investigate.')]),
             ModelResponse(parts=[TextPart('Investigation complete.')]),
         ]
         original = copy.deepcopy(history)
-        result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=[fallback]).run(
-            'Continue.', message_history=history
-        )
+        result = await Agent(
+            FunctionModel(respond), deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), fallback]
+        ).run('Continue.', message_history=history)
         assert result.output == 'Done.'
         assert result.usage.requests == 3
         assert summary_calls == 2
@@ -277,4 +264,7 @@ class TestSummarizingCompaction:
             for part in msg.parts
             if isinstance(part, UserPromptPart)
         ] == ['Continue.']
-        assert not any(isinstance(part, CompactionPart) for msg in sent[0] for part in msg.parts)
+        # The sliding window's note of what it left out is sent; the truncated summary never is.
+        notes = [part.content for msg in sent[0] for part in msg.parts if isinstance(part, CompactionPart)]
+        assert len(notes) == 1
+        assert 'partial summary' not in str(notes[0])

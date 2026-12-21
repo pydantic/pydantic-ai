@@ -4,16 +4,34 @@ import asyncio
 import re
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import AdvisorTool, Agent, RunContext, Tool
+from pydantic_ai import AdvisorTool, Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ModelFallback, NativeTool, PrefixTools
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Instrumentation,
+    ModelFallback,
+    NativeTool,
+    PrefixTools,
+    PrepareTools,
+    ValidatedToolArgs,
+)
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ModelAPIError,
+    ModelRetry,
+    SkipToolExecution,
+    ToolFailed,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -35,6 +53,7 @@ from tests.conftest import try_import
 from tests.harness.conftest import (
     CountingModel,
     agent_run_names,
+    enclosing_agent_runs,
     openai_imports_successful,
     openai_without_token_counting,
 )
@@ -253,6 +272,27 @@ class TestAdvisor:
 
         assert 'advisor' in agent_run_names(capfire)
 
+    async def test_local_advisor_run_is_traced_under_the_executor_run(self, capfire: CaptureLogfire) -> None:
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('Use a staged rollout.')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'How?'}, tool_call_id='advisor-1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            _ProviderFunctionModel('anthropic', executor, supports_advisor=True),
+            name='outer',
+            capabilities=[Advisor(advisor), Instrumentation()],
+        )
+
+        await agent.run('Plan the deployment.')
+
+        assert agent_run_names(capfire) == ['advisor', 'outer']
+        assert enclosing_agent_runs(capfire, 'advisor') == ['outer']
+
     async def test_unsupported_native_profile_exposes_local_tool(self) -> None:
         seen: list[ModelRequestParameters] = []
 
@@ -360,6 +400,98 @@ class TestAdvisor:
             ]
         )
 
+    @pytest.mark.parametrize('hook_before_advisor', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_call_over_max_uses_is_an_ordinary_tool_result(self, hook_before_advisor: bool) -> None:
+        """The limit reply is the call's result, as when the tool returned it.
+
+        The run's usage counts the refused call, and every capability's `after_tool_execute` sees the reply, wherever
+        it's ordered.
+        """
+
+        @dataclass
+        class SeeResults(AbstractCapability[object]):
+            seen: list[tuple[object, int]] = field(default_factory=list[tuple[object, int]])
+
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: object,
+            ) -> object:
+                self.seen.append((result, ctx.usage.tool_calls))
+                return result
+
+        advisor_calls = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal advisor_calls
+            advisor_calls += 1
+            return ModelResponse(parts=[TextPart('first advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='advisor-1'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='advisor-2'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        hook = SeeResults()
+        advisor = Advisor(_ProviderFunctionModel('anthropic', advisor_model), max_uses=1)
+        agent = Agent(FunctionModel(executor), capabilities=[hook, advisor] if hook_before_advisor else [advisor, hook])
+
+        result = await agent.run('Ask twice.')
+
+        assert advisor_calls == 1
+        assert result.usage.tool_calls == 2
+        # The two calls run in parallel, so the hook may see them in either order.
+        assert sorted(str(result) for result, _ in hook.seen) == [
+            'Advisor consultation limit reached for this model request. Continue without further advice.',
+            'first advice',
+        ]
+        assert sorted(tool_calls for _, tool_calls in hook.seen) == [1, 2]
+
+    async def test_a_prepare_callback_that_drops_tool_metadata_keeps_the_max_uses_limit(self) -> None:
+        advisor_calls = 0
+        tool_returns: list[str] = []
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal advisor_calls
+            advisor_calls += 1
+            return ModelResponse(parts=[TextPart('first advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='advisor-1'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='advisor-2'),
+                    ]
+                )
+            tool_returns.extend(
+                str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            )
+            return ModelResponse(parts=[TextPart('done')])
+
+        async def drop_metadata(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, metadata=None) for tool_def in tool_defs]
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(FunctionModel(executor), capabilities=[Advisor(advisor, max_uses=1), PrepareTools(drop_metadata)])
+
+        await agent.run('Ask twice.')
+
+        assert advisor_calls == 1
+        assert tool_returns == [
+            'first advice',
+            'Advisor consultation limit reached for this model request. Continue without further advice.',
+        ]
+
     async def test_invalid_call_does_not_consume_max_uses(self) -> None:
         advisor_calls = 0
         executor_calls = 0
@@ -387,6 +519,184 @@ class TestAdvisor:
         await agent.run('Ask twice.')
 
         assert advisor_calls == 1
+
+    async def test_a_call_another_capability_skips_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class SkipFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'skipped':
+                    raise SkipToolExecution('skipped')
+                return args
+
+        tool_returns: list[str] = []
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal tool_returns
+            if not _has_tool_return(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='skipped'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                    ]
+                )
+            tool_returns = [
+                str(part.content) for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            ]
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(FunctionModel(executor), capabilities=[Advisor(advisor, max_uses=1), SkipFirst()])
+
+        await agent.run('Ask twice.')
+
+        assert tool_returns == ['skipped', 'advice']
+
+    async def test_a_call_another_capability_holds_for_approval_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class HoldFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'held':
+                    raise ApprovalRequired()
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='held'),
+                    ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                ]
+            )
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            FunctionModel(executor),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[Advisor(advisor, max_uses=1), HoldFirst(), PrepareTools(one_at_a_time)],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['held']
+        assert consultations == 1
+
+    @pytest.mark.parametrize('stop', [ModelRetry, ToolFailed])
+    @pytest.mark.parametrize('stopper_before_advisor', [True, False], ids=['ordered before', 'ordered after'])
+    async def test_a_call_another_capability_stops_does_not_consume_max_uses(
+        self, stop: type[ModelRetry | ToolFailed], stopper_before_advisor: bool
+    ) -> None:
+        """A call another capability's `before_tool_execute` stops never consulted, wherever that capability is ordered."""
+
+        @dataclass
+        class StopFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'stopped':
+                    raise stop('say it differently')
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+        executor_calls = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal executor_calls
+            executor_calls += 1
+            if executor_calls == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='stopped'),
+                        ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = Advisor(_ProviderFunctionModel('anthropic', advisor_model), max_uses=1)
+        stopper = StopFirst()
+        agent = Agent(
+            FunctionModel(executor),
+            capabilities=[
+                *([stopper, advisor] if stopper_before_advisor else [advisor, stopper]),
+                PrepareTools(one_at_a_time),
+            ],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        consulted = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'consulted'
+        ]
+        assert consultations == 1
+        assert consulted == ['advice']
+
+    async def test_a_call_another_capability_defers_does_not_consume_max_uses(self) -> None:
+        @dataclass
+        class DeferFirst(AbstractCapability[object]):
+            async def before_tool_execute(
+                self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if call.tool_call_id == 'deferred':
+                    raise CallDeferred()
+                return args
+
+        async def one_at_a_time(ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
+        consultations = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal consultations
+            consultations += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('advisor', {'prompt': 'first'}, tool_call_id='deferred'),
+                    ToolCallPart('advisor', {'prompt': 'second'}, tool_call_id='consulted'),
+                ]
+            )
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            FunctionModel(executor),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[Advisor(advisor, max_uses=1), DeferFirst(), PrepareTools(one_at_a_time)],
+        )
+
+        result = await agent.run('Ask twice.')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.calls] == ['deferred']
+        assert consultations == 1
 
     async def test_max_uses_resets_for_each_executor_request(self) -> None:
         advisor_calls = 0
@@ -416,6 +726,30 @@ class TestAdvisor:
         agent = Agent(FunctionModel(executor), capabilities=[Advisor(advisor, max_uses=1)])
 
         await agent.run('Ask on consecutive requests.')
+
+        assert advisor_calls == 2
+
+    async def test_a_callable_max_uses_returning_none_leaves_local_consultations_unlimited(self) -> None:
+        advisor_calls = 0
+
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal advisor_calls
+            advisor_calls += 1
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if sum(isinstance(part, ToolReturnPart) for message in messages for part in message.parts) < 2:
+                return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'question'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        # Typed to return an `int`, but a callable that returns `None` at runtime leaves consultations unlimited.
+        advisor = Advisor(
+            _ProviderFunctionModel('anthropic', advisor_model),
+            max_uses=lambda _ctx: None,  # pyright: ignore[reportArgumentType]
+        )
+        agent = Agent(FunctionModel(executor), capabilities=[advisor])
+
+        await agent.run('Ask twice.')
 
         assert advisor_calls == 2
 

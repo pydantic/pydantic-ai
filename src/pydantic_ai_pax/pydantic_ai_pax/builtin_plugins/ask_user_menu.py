@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from functools import partial
 
 import anyio
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from rich.console import Console, RenderableType
 from rich.text import Text
 
@@ -27,7 +27,15 @@ from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequ
 from pydantic_ai_harness.sub_agents import DelegationTasks
 from pydantic_ai_pax.plugins import ComposerAnswerer, FullScreen, Plugin
 from pydantic_ai_pax.plugins.process_plugins import handled_session
-from pydantic_ai_pax.runtime.permissions import approval_handler, approval_question, decision, shown_in_full
+from pydantic_ai_pax.runtime.permissions import (
+    PLAN_APPROVAL_WAIT,
+    TOOL_APPROVAL_WAIT,
+    approval_handler,
+    approval_question,
+    decision,
+    shown_in_full,
+    wait_for_approval,
+)
 from pydantic_ai_pax.runtime.plan_mode import (
     plan_approval_decision,
     plan_approval_question,
@@ -193,6 +201,9 @@ def render_answer(event: AskUserAnsweredEvent) -> RenderableType:
     if event.failed:
         text.append('● The question failed', style=theme.color(theme.MUTED))
         return text
+    if event.timed_out:
+        text.append('● Nobody answered in time; the model chooses for itself', style=theme.color(theme.MUTED))
+        return text
     if event.response.cancelled:
         text.append('● You declined to answer', style=theme.color(theme.MUTED))
         return text
@@ -221,7 +232,8 @@ def terminal_approver(answerer: TerminalAnswerer) -> Approver:
     """Ask about each call `Permissions` holds in the terminal's picker."""
 
     async def approve(request: PermissionRequest) -> PermissionDecision:
-        return decision(await answerer.ask_approval(request))
+        with wait_for_approval(TOOL_APPROVAL_WAIT):
+            return decision(await answerer.ask_approval(request))
 
     return approve
 
@@ -230,13 +242,37 @@ def terminal_plan_approver(answerer: TerminalAnswerer) -> PlanApprover:
     """Ask about each `exit_plan_mode` call `PlanMode` holds in the terminal's picker or composer."""
 
     async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
-        return plan_approval_decision(await answerer.ask_plan_approval(request))
+        with wait_for_approval(PLAN_APPROVAL_WAIT):
+            return plan_approval_decision(await answerer.ask_plan_approval(request))
 
     return approve
 
 
-class AskUserPlugin(Plugin):
+UNATTENDED_FEATURE = 'ask-user-unattended'
+"""Builds without it would reject a saved `questions` or `question_timeout_seconds`, so they drop them instead."""
+
+
+class AskUserSettings(BaseModel):
+    """Whether the terminal picker offers the model questions, and how long each one waits for you."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True, use_attribute_docstrings=True)
+
+    questions: bool = True
+    """Offer the model `ask_user_question`. Turn off in a session nobody watches; approvals still ask you."""
+    question_timeout_seconds: float | None = Field(default=None, gt=0)
+    """Seconds each `ask_user_question` call waits before the model is told nobody answered. Empty waits for you.
+
+    Approvals always wait: a question timing out never approves anything.
+    """
+
+
+class AskUserPlugin(Plugin[AskUserSettings]):
     """`AskUser` and `/permissions` / `/plan` approvals with the terminal answerer, a readable call header, and answer lines."""
+
+    requires = {
+        'questions': [UNATTENDED_FEATURE],
+        'question_timeout_seconds': [UNATTENDED_FEATURE],
+    }
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         # The picker needs a terminal; a session without one, such as one the browser runs, gets no question tool.
@@ -245,10 +281,10 @@ class AskUserPlugin(Plugin):
         answerer = TerminalAnswerer(
             full_screen=self.host.full_screen, console=self.host.console, composer=self.host.ask_in_composer
         )
-        return (
-            AskUser(answerer=answerer),
-            approval_handler(terminal_approver(answerer), approve_plan=terminal_plan_approver(answerer)),
-        )
+        approvals = approval_handler(terminal_approver(answerer), approve_plan=terminal_plan_approver(answerer))
+        if not self.settings.questions:
+            return (approvals,)
+        return (AskUser(answerer=answerer, timeout=self.settings.question_timeout_seconds), approvals)
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         return render_question(event)

@@ -38,11 +38,12 @@ EXCLUDED: dict[str, str] = {
     'hatchet': 'Durable execution, which Pax does not use.',
     'spec': 'YAML agent specs, which Pax does not load.',
     'jsonschema': '`StructuredDict(validate=True)`, which Pax does not use.',
+    'claude-agent': 'A model for your own code that runs on your own Claude subscription; Pax does not offer it.',
 }
 """The `pydantic-ai-slim` extras Pax does not mirror, each with the reason."""
 
 LOCAL = 'local'
-"""The `/sandbox` extra `all` leaves out: its SDKs have no Windows wheel."""
+"""The `/workspace` extra `all` leaves out: its SDKs have no Windows wheel."""
 
 
 def _extras(path: Path) -> dict[str, list[str]]:

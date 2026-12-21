@@ -11,14 +11,15 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._workspace import with_authority
+from pydantic_ai_harness._warn import warn_argument_renamed
+from pydantic_ai_harness._workspace import authority_workspace
 from pydantic_ai_harness._workspace_provider import (
     check_env_types,
     check_integer,
-    check_path_authority,
     check_provider,
     check_working_dir,
     reject_defer_loading,
+    workspace_authority,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.e2b_sandbox import _backend
@@ -83,16 +84,19 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
     The agent's commands can read them, and a new sandbox keeps them for every process it runs.
     """
 
-    authority: Authority = 'operator'
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
-    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]."""
+    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
+
+    It can also map paths to levels, such as `{'vendor': 'none'}`: `'.'` is the working directory (`'operator'`
+    when left out), and the most specific path wins, so a file beats its directory. Paths are sandbox paths: relative
+    ones resolve against the working directory, and `~` isn't expanded. See
+    [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     path_authority: Mapping[str, Authority] | None = None
-    """Levels for some directories and files, overriding `authority` for the paths under them; the longest matching
-    path wins. Paths are sandbox paths: relative ones resolve against the working directory, and `~` isn't expanded.
-    See [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
-    network: SandboxNetworkOpts | None = field(default=None, repr=False)
+    """Deprecated: put these paths in the `authority` mapping instead."""
+    network_options: SandboxNetworkOpts | None = field(default=None, repr=False)
     """E2B's network options for a new sandbox, passed to `Sandbox.create` unchanged; a spec cannot set them.
 
     Their `rules` have E2B add headers, such as a token, to requests as they leave the sandbox, so
@@ -103,12 +107,21 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
     """Give the sandbox a screen for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]: `True` for 1280x800,
     or a `(width, height)`. Without a `template`, a new sandbox uses E2B's `desktop` template."""
 
+    network: SandboxNetworkOpts | None = field(default=None, repr=False)
+    """Deprecated: renamed to `network_options`."""
+
     def __post_init__(self) -> None:
+        if self.network is not None:
+            if self.network_options is not None:
+                raise TypeError('Pass `network_options` only: `network` is its deprecated name.')
+            warn_argument_renamed('E2BSandbox', 'network', 'network_options', stacklevel=4)
+            self.network_options, self.network = self.network, None
         reject_defer_loading('E2BSandbox', self.defer_loading)
         check_integer('sandbox_timeout', self.sandbox_timeout)
         check_integer('idle_timeout', self.idle_timeout, optional=True)
         check_working_dir(self.working_dir)
-        check_path_authority(self.path_authority)
+        self.authority = workspace_authority('E2BSandbox', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.path_authority = None
         checked_desktop_size(self.desktop)
         try:
             check_env_types(self.env)
@@ -128,7 +141,7 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
         idle_timeout: int | None = None,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
-        authority: Authority = 'operator',
+        authority: Authority | Mapping[str, Authority] = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
         desktop: bool | tuple[int, int] = False,
     ) -> E2BSandbox[Any]:
@@ -171,8 +184,8 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
         await _backend.kill_sandbox(ref.id, client=self.client)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
-        return with_authority(self._run_backend(ctx, ref=ref), self.authority, self.path_authority)
+        """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
+        return authority_workspace(self._run_backend(ctx, ref=ref), self.authority)
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Build the backend for this run. No I/O here: it attaches or creates on first use."""
@@ -188,6 +201,6 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
             idle_timeout=self.idle_timeout,
             working_dir=self.working_dir,
             env=self.env,
-            network=self.network,
+            network=self.network_options,
             desktop=self.desktop,
         )

@@ -1,7 +1,7 @@
 """The `/mcp` command family, routed like Code Puppy's `MCPCommandHandler`."""
 
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +18,7 @@ from pydantic_ai_pax.plugins.sign_in import sign_in_now, sign_out_now
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal
+from pydantic_ai_pax.ui.rendering.duration import format_duration
 
 _GLYPHS: dict[State, str] = {'running': '+', 'ready': 'o', 'stopped': '-', 'error': '!'}
 SERVER_SUBCOMMANDS = ('start', 'stop', 'restart', 'status', 'logs', 'auth', 'edit', 'remove', 'tools')
@@ -51,13 +52,7 @@ Examples
 
 
 def _uptime(seconds: float | None) -> str:
-    if seconds is None:
-        return '-'
-    minutes, remaining_seconds = divmod(int(seconds), 60)
-    hours, minutes = divmod(minutes, 60)
-    return (
-        f'{hours}h {minutes}m' if hours else f'{minutes}m {remaining_seconds}s' if minutes else f'{remaining_seconds}s'
-    )
+    return '-' if seconds is None else format_duration(seconds)
 
 
 def _tail(path: Path, limit: int) -> tuple[int, list[str]]:
@@ -141,12 +136,12 @@ class MCPCommand:
             lines = ['No MCP servers yet. /mcp install adds a stdio, http, or sse server; /mcp help lists commands.']
             return '\n'.join([*lines, *([trust] if trust else [])])
         width = max(len(entry.name) for entry in entries)
-        lines = ['MCP servers', f'  {"NAME":<{width}}  TYPE   STATE    SOURCE   UPTIME   STATUS']
+        lines = ['MCP servers', f'  {"NAME":<{width}}  TYPE   STATE    SOURCE   UPTIME       STATUS']
         for entry in entries:
             state = self.servers.state(entry)
             lines.append(
                 f'{_GLYPHS[state]} {entry.name:<{width}}  {entry.server.type:<5}  {state:<7}  '
-                f'{entry.source:<7}  {_uptime(self.servers.uptime(entry)):<7}  {self._summary(entry, state)}'
+                f'{entry.source:<7}  {_uptime(self.servers.uptime(entry)):<11}  {self._summary(entry, state)}'
             )
         running = sum(self.servers.state(entry) == 'running' for entry in entries)
         usable = sum(self.servers.state(entry) in ('running', 'ready') for entry in entries)
@@ -289,6 +284,15 @@ class MCPCommand:
         entries = self.servers.entries()
         return '\n'.join([await self.servers.stop(entry.name) for entry in entries]) or 'No MCP servers to stop.'
 
+    def accept(self, reviewed: Mapping[Path, bytes | str] | None = None) -> str:
+        """Trust the project MCP files, as `reviewed` or else as they are now, and say which servers that loads."""
+        store = self.servers.store
+        paths = store.project_files()
+        store.trust(*paths, reviewed=reviewed)
+        names = ', '.join(name for servers in store.project_servers().values() for name in servers) or 'none'
+        listed = ', '.join(map(str, paths))
+        return f'Trusted {listed}. Servers loaded: {names}. Any edit to a file requires trusting it again.'
+
     async def _trust(self, args: list[str]) -> str:
         store = self.servers.store
         paths = store.project_files()
@@ -299,9 +303,7 @@ class MCPCommand:
             return 'No .pax/mcp_servers.json or .mcp.json between here and the repository root.'
         listed = ', '.join(map(str, paths))
         if action == 'accept':
-            store.trust(*paths)
-            names = ', '.join(name for servers in store.project_servers().values() for name in servers) or 'none'
-            return f'Trusted {listed}. Servers loaded: {names}. Any edit to a file requires trusting it again.'
+            return await to_thread.run_sync(self.accept)
         if action == 'revoke':
             revoked = store.revoke_project_files()
             await self.servers.sync()

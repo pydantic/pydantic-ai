@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -28,11 +29,12 @@ from anyio.to_thread import run_sync
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
-from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler
+from pydantic_ai_pax.builtin_plugins.run_waits import RunWaits, RunWaitsCapability
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     Plugin,
     PluginHost,
     SessionEnd,
@@ -157,8 +159,10 @@ def nested(pane_pid: int) -> bool:
         fields = line.split(None, 2)
         if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
             processes[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) == 3 else '')
-    pid = os.getpid()
-    while pid != pane_pid and pid in processes:
+    pid, seen = os.getpid(), set[int]()
+    # `ps` on macOS and BSD lists PID 0 as its own parent, so stop at the first PID seen twice.
+    while pid != pane_pid and pid in processes and pid not in seen:
+        seen.add(pid)
         pid = processes[pid][0]
         if pid in processes and _is_pax(processes[pid][1]):
             return True
@@ -277,6 +281,13 @@ class Mappings:
         finally:
             os.close(descriptor)
 
+    def forget(self, conversation_id: str) -> None:
+        """Remove each instance's record of `conversation_id`."""
+        for path in self.directory.iterdir() if self.directory.is_dir() else ():
+            with suppress(OSError):
+                if path.read_text(encoding='utf-8').strip() == conversation_id:
+                    path.unlink()
+
 
 class _CurrentSession(BaseModel):
     """The part of `aoe session current --json` this plugin reads."""
@@ -323,8 +334,7 @@ class _Reporter:
 
     host: PluginHost[None]
     running: int = 0
-    waiting: dict[str, str | None] = field(default_factory=dict[str, str | None])
-    """Open questions by request ID, with the run that asked each."""
+    waits: RunWaits = field(init=False)
     failed: bool = False
     hooks: HookFiles | None = None
     mappings: Mappings | None = None
@@ -335,9 +345,12 @@ class _Reporter:
     changed: anyio.Event = field(default_factory=anyio.Event)
     worker: asyncio.Task[None] | None = None
 
+    def __post_init__(self) -> None:
+        self.waits = RunWaits(on_change=self.update)
+
     @property
     def status(self) -> AoeStatus:
-        return 'waiting' if self.waiting else 'running' if self.running else 'error' if self.failed else 'idle'
+        return 'waiting' if self.waits.waiting else 'running' if self.running else 'error' if self.failed else 'idle'
 
     def foreground(self, ctx: RunContext[None]) -> bool:
         """A run of the shell's own conversation, rather than a background `/fork`."""
@@ -356,17 +369,7 @@ class _Reporter:
             return await handler()
         finally:
             self.running -= foreground
-            # An ended run can no longer be waiting on the questions it left open.
-            self.waiting = {request: run for request, run in self.waiting.items() if run != ctx.run_id}
             self.update()
-
-    def asked(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.waiting[event.request.id] = ctx.run_id
-        self.update()
-
-    def answered(self, event: AskUserAnsweredEvent) -> None:
-        self.waiting.pop(event.request_id, None)
-        self.update()
 
     async def attach(self, *, hooks: HookFiles, mappings: Mappings, aoe: str | None) -> None:
         self.hooks = hooks
@@ -452,20 +455,12 @@ class _Reporter:
 
 @dataclass
 class _Reporting(AbstractCapability[None]):
-    """Report foreground runs and open questions as they happen."""
+    """Report foreground runs as they happen."""
 
     reporter: _Reporter
 
     async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         return await self.reporter.run(ctx, handler)
-
-    @on_event(AskUserRequestedEvent)
-    async def _question(self, ctx: RunContext[None], event: AskUserRequestedEvent) -> None:
-        self.reporter.asked(ctx, event)
-
-    @on_event(AskUserAnsweredEvent)
-    async def _answered(self, ctx: RunContext[None], event: AskUserAnsweredEvent) -> None:
-        self.reporter.answered(event)
 
 
 class AoePlugin(Plugin[AoeSettings]):
@@ -483,7 +478,14 @@ class AoePlugin(Plugin[AoeSettings]):
             self.reporter.titles = settings.titles
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
-        return () if self.reporter is None else (_Reporting(self.reporter),)
+        return () if self.reporter is None else (self._waits, self._reporting)
+
+    def _waits(self, ctx: RunContext[None]) -> RunWaitsCapability | None:
+        # Per run, as `on_session_start` drops the reporter outside an AoE session.
+        return None if self.reporter is None else RunWaitsCapability(self.reporter.waits)
+
+    def _reporting(self, ctx: RunContext[None]) -> _Reporting | None:
+        return None if self.reporter is None else _Reporting(self.reporter)
 
     async def on_session_start(self, event: SessionStart) -> None:
         reporter, pane = self.reporter, self.pane
@@ -516,7 +518,7 @@ class AoePlugin(Plugin[AoeSettings]):
         if conversation_id is None or conversation.messages or conversation.title is not None:
             return
         try:
-            notice = await conversation.resume(conversation_id, allow_other_workspace=True)
+            notice = await conversation.resume(conversation_id, allow_other_directory=True)
         except (LookupError, ValueError, RuntimeError) as exc:
             _LOGGER.debug('aoe: could not resume %s', conversation_id, exc_info=True)
             notice = f'Could not resume conversation {conversation_id} of this AoE session: {exc}'
@@ -530,6 +532,11 @@ class AoePlugin(Plugin[AoeSettings]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if self.reporter is not None:
             self.reporter.update()
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        # A reused ID is in use again, so a mapping to it is current.
+        if event.reason == 'deleted':
+            await run_sync(Mappings(state_directory()).forget, event.conversation_id)
 
     async def on_session_end(self, event: SessionEnd) -> None:
         # Failed loads also call this, so it must tolerate a session that never started.

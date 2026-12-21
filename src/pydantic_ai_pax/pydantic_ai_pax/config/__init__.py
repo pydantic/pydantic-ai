@@ -59,8 +59,18 @@ DEFAULT_FOOTER_FIELDS: tuple[FooterField, ...] = tuple(name for name in FOOTER_F
 PermissionMode = Literal['full', 'auto', 'read-only']
 """harness `PermissionMode`, spelled out so reading settings imports no harness code."""
 PERMISSION_MODES: tuple[PermissionMode, ...] = get_args(PermissionMode)
+CodeModeBackend = Literal['monty', 'ipython']
+"""Code mode runner: the Monty sandbox or a local persistent IPython kernel."""
+CODE_MODE_BACKENDS: tuple[CodeModeBackend, ...] = get_args(CodeModeBackend)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
+INSTRUCTION_FILENAMES = ('AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md', '.claude/CLAUDE.md')
+"""Per directory, the first that exists: Codex reads `AGENTS.override.md`, then `AGENTS.md`, one file per directory.
+
+https://learn.chatgpt.com/docs/agent-configuration/agents-md and https://code.claude.com/docs/en/memory
+"""
+CLAUDE_GLOBAL_FILE = '~/.claude/CLAUDE.md'
+"""Claude Code's user-global file: only `global_files` loads it, never the walk-up as `~`'s `.claude/CLAUDE.md`."""
 DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
     '~/.claude/CLAUDE.md',
     '~/.agents/AGENTS.md',
@@ -185,11 +195,12 @@ class Settings(BaseModel):
         description='Keyboard labels only: neutral, mac or pc. Does not detect SSH keys.',
     )
     busy_delivery: BusyDelivery = Field(
-        default='after-turn',
+        default='next-checkpoint',
         description=(
-            'Busy composer prompts: after-turn queues a separate turn; next-checkpoint uses native steering '
-            'after current tool work, before the next feasible model request. Mixed queues and saved edits ask '
-            'whether to steer or keep queue position. Commands retain their own routing.'
+            'Busy composer prompts: next-checkpoint steers them in after current tool work, before the next '
+            'feasible model request, and the steer key queues one after the turn instead; after-turn queues a '
+            'separate turn, and the steer key steers. A prompt the run refuses is queued after the turn. '
+            'Commands retain their own routing.'
         ),
     )
     question_submit: QuestionSubmit = Field(
@@ -238,8 +249,15 @@ class Settings(BaseModel):
     code_mode: bool = Field(
         default=True,
         description=(
-            'Fold tools into a sandboxed run_code that runs each statement while the model writes. '
-            'Off, every tool is called natively.'
+            'Fold tools into a run_code tool, running in the Monty sandbox or a local IPython kernel per '
+            'run.code_mode_backend. Off, every tool is called natively.'
+        ),
+    )
+    code_mode_backend: CodeModeBackend = Field(
+        default='monty',
+        description=(
+            'Code mode runner: monty runs inside the Monty sandbox with eager execution; '
+            'ipython runs full CPython in a persistent local IPython kernel (requires pydantic-ai-pax[ipython]).'
         ),
     )
     speculative_code_mode: bool = Field(
@@ -252,16 +270,17 @@ class Settings(BaseModel):
     permissions: PermissionMode = Field(
         default='auto',
         description=(
-            'What runs without asking: full runs everything; auto asks before commands that delete, push, '
-            "install, or reach the network, always asks before changes to Pax's own settings, and gives run_code "
-            'the workspace read-only; read-only asks before every file write and command. /permissions sets it.'
+            'What runs without asking: full runs everything; auto has a reviewer model check commands and asks only '
+            'about those it flags as destructive or that delete, push, install, or reach the network, always asks '
+            "before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace "
+            'read-only; read-only asks before every file write and command. /permissions sets it.'
         ),
     )
     instructions: str = Field(
         default='',
         description=(
             "Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. "
-            '/system_prompt edits them.'
+            '/system-prompt edits them.'
         ),
     )
     repo_context_walk_up_roots: list[_UserPath] = Field(
@@ -307,6 +326,13 @@ class Settings(BaseModel):
             'Off, /resume claude and /resume codex still import them.'
         ),
     )
+    session_accept_messages: bool = Field(
+        default=True,
+        description=(
+            'User-only: let other local processes, such as `pax sessions send` or another agent, message your live '
+            "sessions. Their messages reach the model as a named peer's words, never as yours."
+        ),
+    )
     decision_model: str | None = Field(
         default=None,
         pattern=r'^(system-one|typesafe)(@[^:]+)?:.+',
@@ -331,6 +357,10 @@ class Settings(BaseModel):
             'Visible main-footer fields in display order, as a JSON list. An empty list hides the footer figures. '
             'Use /set to configure the layout or reset it. assistant_age is off by default.'
         ),
+    )
+    diff_blocks: bool = Field(
+        default=False,
+        description='Fill added and removed diff lines across the terminal width, instead of only behind their text.',
     )
     thinking: bool = Field(default=True, description="Show the model's thinking as it streams.")
     task_models: bool = Field(
@@ -397,6 +427,14 @@ class Settings(BaseModel):
     worktree_remove_commands: dict[str, list[str]] = Field(
         default={},
         description='Confirmed removal on exit: absolute Git common directory -> argv.',
+    )
+    acp_sub_agents: bool = Field(
+        default=False,
+        description=(
+            'Let Coder delegate tasks to itself in pax acp. Delegated tasks cannot ask the ACP client for '
+            'approval, so a delegated file write or command fails instead of running, and named sub-agents '
+            'are refused.'
+        ),
     )
 
     @field_validator('accounts')
@@ -467,6 +505,7 @@ SETTING_FIELDS = {
     'display.thinking': 'thinking',
     'display.task_models': 'task_models',
     'display.theme': 'theme',
+    'display.diff_blocks': 'diff_blocks',
     'display.spinner': 'spinner',
     'display.footer_fields': 'footer_fields',
     'display.splash': 'splash',
@@ -480,6 +519,7 @@ SETTING_FIELDS = {
     'display.smooth_seconds': 'smooth_seconds',
     'run.tool_retries': 'tool_retries',
     'run.code_mode': 'code_mode',
+    'run.code_mode_backend': 'code_mode_backend',
     'run.speculative_code_mode': 'speculative_code_mode',
     'run.permissions': 'permissions',
     'run.instructions': 'instructions',
@@ -489,6 +529,7 @@ SETTING_FIELDS = {
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
     'sessions.import_external': 'session_import_external',
+    'sessions.accept_messages': 'session_accept_messages',
     'run.decision_model': 'decision_model',
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
@@ -501,6 +542,7 @@ SETTING_FIELDS = {
     'input.question_submit': 'question_submit',
     'input.questions': 'question_placement',
     'input.busy_delivery': 'busy_delivery',
+    'acp.sub_agents': 'acp_sub_agents',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
@@ -519,6 +561,8 @@ USER_ONLY_SETTINGS = frozenset(
         'workspace_untrusted_paths',
         'worktree_remove_commands',
         'update_channel',
+        'acp_sub_agents',
+        'session_accept_messages',
     }
 )
 """`Settings` fields a project file cannot set, even with approval; a file that sets one stops startup."""
@@ -531,6 +575,7 @@ STRING_SETTINGS = frozenset(
         'input.question_submit',
         'input.questions',
         'input.busy_delivery',
+        'run.code_mode_backend',
         'run.permissions',
         'display.theme',
         'display.spinner',
@@ -542,7 +587,16 @@ STRING_SETTINGS = frozenset(
 """Keys whose typed value is taken as text rather than parsed as JSON."""
 
 NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
-"""Keys whose typed value is taken as text, except `null`, which resets them."""
+"""Keys whose typed value is taken as text, except `null`, which resets them, and a JSON string."""
+
+
+def parse_setting_text(key: str, raw: str) -> JsonValue:
+    """The value that text typed for `key` stands for, before it is checked against `Settings`."""
+    json_form = raw.strip() == 'null' or raw.lstrip().startswith('"')
+    if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and not json_form):
+        return raw
+    adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+    return adapter.validate_json(raw)
 
 
 _BINDING_ACTIONS: tuple[InputAction, ...] = ('send', 'steer', 'newline', 'question', 'queue')
