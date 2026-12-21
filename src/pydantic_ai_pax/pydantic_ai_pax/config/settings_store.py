@@ -39,6 +39,24 @@ _CURRENT_PACKAGE = re.compile(r'^pydantic_ai_pax(?=[.:]|$)')
 _LOGFIRE_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.logfire(?::\w+)?')
 _LOGFIRE_SERVICE_NAME = 'logfire-service-name'
 """The `applied_migrations` row recording that a saved Logfire `service_name` left the old default."""
+_SCHEMA_TABLES = frozenset(
+    {
+        'settings',
+        'plugins',
+        'model_settings',
+        'models',
+        'deferred_plugins',
+        'kept_worktrees',
+        'plugin_requirements',
+        'approved_files',
+        'approved_project_settings',
+        'model_chains',
+        'accounts',
+        'workspace_trust',
+        'applied_migrations',
+    }
+)
+"""Tables a current settings database holds; a database missing any is behind and gets the schema transaction."""
 _PLAYWRIGHT_BROWSER_FACTORY = re.compile(r'pydantic_(?:clai2|ai_pax)\.builtin_plugins\.browser(?::\w+)?')
 _EXTENDED_BINDINGS_KEY = 'input.bindings.v2'
 """Companion settings row for binding actions and keys added after v2.78/v2.79, which older builds ignore."""
@@ -179,62 +197,84 @@ class SettingsStore:
             version = connection.execute('PRAGMA user_version').fetchone()[0]
             if version not in (0, 1):
                 raise ValueError(f'Unsupported settings schema version: {version}')
-            connection.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
-            connection.execute('CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)'
-            )
-            connection.execute('CREATE TABLE IF NOT EXISTS models (name TEXT PRIMARY KEY)')
-            # Older builds ignore pending loads in this separate table, so user_version stays unchanged.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS deferred_plugins (conversation TEXT, plugin TEXT, PRIMARY KEY (conversation, plugin))'
-            )
-            # Older builds never read cleanup preferences, so this table needs no schema version bump.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS kept_worktrees (path TEXT PRIMARY KEY, checkout TEXT NOT NULL)'
-            )
-            # Requirement tags sit beside `plugins`, never inside a declaration: older builds validate
-            # declarations strictly and never look at this table. It needs no schema version bump,
-            # which those builds would refuse.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS plugin_requirements (id TEXT PRIMARY KEY, requirements_json TEXT NOT NULL)'
-            )
-            # The contents `/plugins enable` approved for each project file, by absolute path, sit beside
-            # `plugins` for the same reason: builds that do not check contents never read them.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS approved_files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL)'
-            )
-            # The project-file values `/project approve` approved, by the absolute folder holding `.pax` (or `.clai`) and
-            # `/set` key, sit beside the rest for the same reason: builds that do not ask never read them.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS approved_project_settings (root TEXT NOT NULL, key TEXT NOT NULL, '
-                'value_json TEXT NOT NULL, PRIMARY KEY (root, key))'
-            )
-            # Fallback chains are their own table for the same reason: builds without chains never read it.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS model_chains (name TEXT PRIMARY KEY, models_json TEXT NOT NULL)'
-            )
-            # Accounts hold no secrets: their order, label, and the plugin sign-in that owns them. The
-            # default account's profile is ''.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS accounts (provider TEXT NOT NULL, profile TEXT NOT NULL, label TEXT, '
-                'plugin_login TEXT, position INTEGER NOT NULL, PRIMARY KEY (provider, profile))'
-            )
-            # Folder trust decisions, by the absolute folder they were made for, sit beside the rest for the
-            # same reason. A repository's own files never reach this table: only `/trust` and the trust prompt write it.
-            connection.execute(
-                'CREATE TABLE IF NOT EXISTS workspace_trust (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL)'
-            )
-            connection.execute('PRAGMA user_version = 1')
-            # Data migrations are recorded here, not by raising `user_version`: `config.db` is shared with older
-            # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
-            connection.execute('CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)')
+            self._initialize_schema(connection, version)
+
+    def _initialize_schema(self, connection: sqlite3.Connection, version: int) -> None:
+        """Create a missing/behind schema, then run the Logfire migration if it has not run.
+
+        An already-current database (version 1, every table, migration row present) takes
+        neither write transaction, so reopening it is read-only.
+        """
+        tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        migrated = (
+            'applied_migrations' in tables
+            and connection.execute(
+                'SELECT 1 FROM applied_migrations WHERE name = ?', (_LOGFIRE_SERVICE_NAME,)
+            ).fetchone()
+            is not None
+        )
+        if version != 1 or not _SCHEMA_TABLES <= tables:
+            self._create_schema(connection)
+        if not migrated:
             connection.execute('BEGIN IMMEDIATE')
             if not connection.execute(
                 'SELECT 1 FROM applied_migrations WHERE name = ?', (_LOGFIRE_SERVICE_NAME,)
             ).fetchone():
                 _migrate_logfire_service_name(connection)
                 connection.execute('INSERT INTO applied_migrations VALUES (?)', (_LOGFIRE_SERVICE_NAME,))
+
+    @staticmethod
+    def _create_schema(connection: sqlite3.Connection) -> None:
+        """Create every settings table and stamp `user_version`, in one transaction.
+
+        One transaction: in autocommit every CREATE commits (and fsyncs) on its own.
+        """
+        connection.execute('BEGIN IMMEDIATE')
+        connection.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.execute('CREATE TABLE IF NOT EXISTS plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)'
+        )
+        connection.execute('CREATE TABLE IF NOT EXISTS models (name TEXT PRIMARY KEY)')
+        # Older builds ignore pending loads in this separate table, so user_version stays unchanged.
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS deferred_plugins (conversation TEXT, plugin TEXT, PRIMARY KEY (conversation, plugin))'
+        )
+        # Older builds never read cleanup preferences, so this table needs no schema version bump.
+        connection.execute('CREATE TABLE IF NOT EXISTS kept_worktrees (path TEXT PRIMARY KEY, checkout TEXT NOT NULL)')
+        # Requirement tags sit beside `plugins`, never inside a declaration: older builds validate
+        # declarations strictly and never look at this table. It needs no schema version bump,
+        # which those builds would refuse.
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS plugin_requirements (id TEXT PRIMARY KEY, requirements_json TEXT NOT NULL)'
+        )
+        # The contents `/plugins enable` approved for each project file, by absolute path, sit beside
+        # `plugins` for the same reason: builds that do not check contents never read them.
+        connection.execute('CREATE TABLE IF NOT EXISTS approved_files (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL)')
+        # The project-file values `/project approve` approved, by the absolute folder holding `.pax` (or `.clai`) and
+        # `/set` key, sit beside the rest for the same reason: builds that do not ask never read them.
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS approved_project_settings (root TEXT NOT NULL, key TEXT NOT NULL, '
+            'value_json TEXT NOT NULL, PRIMARY KEY (root, key))'
+        )
+        # Fallback chains are their own table for the same reason: builds without chains never read it.
+        connection.execute('CREATE TABLE IF NOT EXISTS model_chains (name TEXT PRIMARY KEY, models_json TEXT NOT NULL)')
+        # Accounts hold no secrets: their order, label, and the plugin sign-in that owns them. The
+        # default account's profile is ''.
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS accounts (provider TEXT NOT NULL, profile TEXT NOT NULL, label TEXT, '
+            'plugin_login TEXT, position INTEGER NOT NULL, PRIMARY KEY (provider, profile))'
+        )
+        # Folder trust decisions, by the absolute folder they were made for, sit beside the rest for the
+        # same reason. A repository's own files never reach this table: only `/trust` and the trust prompt write it.
+        connection.execute(
+            'CREATE TABLE IF NOT EXISTS workspace_trust (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL)'
+        )
+        connection.execute('PRAGMA user_version = 1')
+        # Data migrations are recorded here, not by raising `user_version`: `config.db` is shared with older
+        # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
+        connection.execute('CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)')
+        connection.commit()
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:

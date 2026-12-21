@@ -427,6 +427,44 @@ def test_a_store_without_logfire_settings_records_the_migration(tmp_path: Path) 
     assert stored_declarations(path) == {}
 
 
+def test_reopening_a_current_store_takes_no_write_lock(tmp_path: Path) -> None:
+    """An already-current database opens read-only: no schema or migration transaction runs."""
+    path = tmp_path / 'config.db'
+    SettingsStore(path).add_model(name='test')
+    with closing(sqlite3.connect(path)) as holder:
+        holder.execute('BEGIN IMMEDIATE')
+        try:
+            # A write transaction here would wait out the 5s busy timeout on the held lock.
+            assert SettingsStore(path).models() == ['test']
+        finally:
+            holder.rollback()
+
+
+def test_a_current_store_missing_a_table_gets_it_back(tmp_path: Path) -> None:
+    """A version-1 database missing a table is behind current, so the schema transaction recreates it."""
+    path = tmp_path / 'config.db'
+    SettingsStore(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('DROP TABLE models')
+    store = SettingsStore(path)
+    assert store.models() == []
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute('PRAGMA user_version').fetchone() == (1,)
+        assert applied_migrations(path) == ['logfire-service-name']
+
+
+def test_a_current_store_missing_the_migration_row_reruns_it(tmp_path: Path) -> None:
+    """A current-schema database without the migration row gets the migration (only) rerun."""
+    path = tmp_path / 'config.db'
+    SettingsStore(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('logfire', logfire_declaration('pydantic-clai2')))
+        connection.execute('DELETE FROM applied_migrations')
+    SettingsStore(path)
+    assert stored_declarations(path)['logfire'] == {'service_name': 'pydantic-ai-pax', 'include_content': True}
+    assert applied_migrations(path) == ['logfire-service-name']
+
+
 def test_full_screen_preference_defaults_off_and_survives_reopen(tmp_path: Path) -> None:
     path = tmp_path / 'config.db'
     with closing(sqlite3.connect(path)) as connection, connection:
