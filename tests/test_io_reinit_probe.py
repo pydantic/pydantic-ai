@@ -1,0 +1,104 @@
+"""Tests for `tests/io_reinit_probe.py`.
+
+They call the probe's pieces with a stub in place of `_imp.create_builtin`: creating `_io` again for real would replace
+the class `BytesIO` raises for the rest of this worker on Python 3.11, which is the failure the probe tracks.
+"""
+
+from __future__ import annotations as _annotations
+
+import os
+from importlib.machinery import ModuleSpec
+from io import StringIO
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from . import io_reinit_probe
+
+pytest_plugins = ['pytester']
+
+
+class _CreateBuiltin:
+    """Stands in for `_imp.create_builtin`, recording the specs it's called with."""
+
+    def __init__(self) -> None:
+        self.specs: list[str] = []
+
+    def __call__(self, spec: ModuleSpec, /) -> ModuleType:
+        self.specs.append(spec.name)
+        return ModuleType(spec.name)
+
+
+@pytest.fixture
+def unowned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No records directory set or owned, as at the start of an outer run."""
+    monkeypatch.delenv(io_reinit_probe.RECORDS_ENV, raising=False)
+    monkeypatch.setattr(io_reinit_probe, '_owner', None)
+
+
+def test_records_an_io_creation_with_the_running_test(tmp_path: Path) -> None:
+    create_builtin = _CreateBuiltin()
+
+    module = io_reinit_probe.recording(create_builtin, str(tmp_path))(ModuleSpec('_io', None))
+
+    assert module.__name__ == '_io'
+    assert create_builtin.specs == ['_io']
+    [record] = tmp_path.iterdir()
+    text = record.read_text(encoding='utf-8')
+    assert text.startswith('`_io` created again during tests/test_io_reinit_probe.py::')
+    assert 'test_records_an_io_creation_with_the_running_test' in text
+
+
+def test_does_not_record_other_modules(tmp_path: Path) -> None:
+    create_builtin = _CreateBuiltin()
+
+    io_reinit_probe.recording(create_builtin, str(tmp_path))(ModuleSpec('_json', None))
+
+    assert create_builtin.specs == ['_json']
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_record_it_cannot_write_does_not_fail_the_import(tmp_path: Path) -> None:
+    create_builtin = _CreateBuiltin()
+
+    module = io_reinit_probe.recording(create_builtin, str(tmp_path / 'missing'))(ModuleSpec('_io', None))
+
+    assert module.__name__ == '_io'
+    assert create_builtin.specs == ['_io']
+
+
+@pytest.mark.usefixtures('unowned')
+def test_only_the_run_that_created_the_directory_lists_and_removes_it(pytester: pytest.Pytester) -> None:
+    owner, nested = pytester.parseconfig(), pytester.parseconfig()
+    directory = Path(io_reinit_probe.claim_records_directory(owner))
+    # A nested run inherits the directory, but doesn't own it.
+    assert io_reinit_probe.claim_records_directory(nested) == str(directory)
+    (directory / '1-0.txt').write_text('`_io` created again during a test', encoding='utf-8')
+
+    assert io_reinit_probe.records(owner) == ['`_io` created again during a test']
+    assert io_reinit_probe.records(nested) == []
+
+    output = StringIO()
+    io_reinit_probe.pytest_terminal_summary(pytest.TerminalReporter(owner, output), owner)
+    assert '`_io` was created again (#19269)' in output.getvalue()
+    assert '`_io` created again during a test' in output.getvalue()
+
+    io_reinit_probe.pytest_unconfigure(nested)
+    assert directory.exists()
+    io_reinit_probe.pytest_unconfigure(owner)
+    assert not directory.exists()
+    assert io_reinit_probe.RECORDS_ENV not in os.environ
+
+
+@pytest.mark.usefixtures('unowned')
+def test_a_run_without_records_lists_nothing(pytester: pytest.Pytester) -> None:
+    config = pytester.parseconfig()
+    directory = Path(io_reinit_probe.claim_records_directory(config))
+
+    output = StringIO()
+    io_reinit_probe.pytest_terminal_summary(pytest.TerminalReporter(config, output), config)
+
+    assert output.getvalue() == ''
+    io_reinit_probe.pytest_unconfigure(config)
+    assert not directory.exists()

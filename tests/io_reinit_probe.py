@@ -21,17 +21,18 @@ import shutil
 import sys
 import tempfile
 import traceback
+from collections.abc import Callable
 from contextlib import suppress
+from importlib.machinery import ModuleSpec
 from itertools import count
 from pathlib import Path
 from types import ModuleType
-from typing import Any
 
 import pytest
 
 PLUGIN_NAME = 'pydantic_ai_io_reinit_probe'
 
-_RECORDS_ENV = 'PYDANTIC_AI_IO_REINIT_RECORDS'
+RECORDS_ENV = 'PYDANTIC_AI_IO_REINIT_RECORDS'
 """The directory the records go to, set by the controller so the `pytest-xdist` workers it starts inherit it."""
 
 _record_numbers = count()
@@ -42,53 +43,64 @@ _owner: tuple[pytest.Config, str] | None = None
 _installed = False
 
 
-def _record(directory: str) -> None:  # pragma: lax no cover
-    test = os.environ.get('PYTEST_CURRENT_TEST', 'outside a test')
-    stack = ''.join(traceback.format_stack()[:-2])
-    path = Path(directory) / f'{os.getpid()}-{next(_record_numbers)}.txt'
-    path.write_text(f'`_io` created again during {test} (pid {os.getpid()}):\n{stack}', encoding='utf-8')
+def recording(
+    create_builtin: Callable[[ModuleSpec], ModuleType], directory: str
+) -> Callable[[ModuleSpec], ModuleType]:
+    """Wrap `_imp.create_builtin` to write a record to `directory` whenever it creates `_io`."""
 
-
-def _install(directory: str) -> None:  # pragma: lax no cover
-    import _imp
-
-    create_builtin = _imp.create_builtin
-
-    def recording_create_builtin(spec: Any, /) -> ModuleType:
-        if getattr(spec, 'name', None) == '_io':
+    def recording_create_builtin(spec: ModuleSpec, /) -> ModuleType:
+        if spec.name == '_io':
             # A probe that can't write its record must not fail the import it observes.
             with suppress(Exception):
-                _record(directory)
+                test = os.environ.get('PYTEST_CURRENT_TEST', 'outside a test')
+                stack = ''.join(traceback.format_stack()[:-1])
+                path = Path(directory) / f'{os.getpid()}-{next(_record_numbers)}.txt'
+                path.write_text(f'`_io` created again during {test} (pid {os.getpid()}):\n{stack}', encoding='utf-8')
         return create_builtin(spec)
 
-    _imp.create_builtin = recording_create_builtin
+    return recording_create_builtin
+
+
+def claim_records_directory(config: pytest.Config) -> str:
+    """The records directory, created and owned by `config`'s run unless an outer run already set one.
+
+    Only the run that creates it lists and removes it: a nested pytest run inherits the variable, and removing the
+    directory there would lose records its parent hasn't listed yet.
+    """
+    global _owner
+    directory = os.environ.get(RECORDS_ENV)
+    if directory is None:
+        directory = os.environ[RECORDS_ENV] = tempfile.mkdtemp(prefix='pydantic-ai-io-reinit-')
+        _owner = (config, directory)
+    return directory
+
+
+def records(config: pytest.Config) -> list[str]:
+    """The records in the directory `config`'s run owns, or none when it doesn't own one."""
+    if _owner is None or _owner[0] is not config:
+        return []
+    return [path.read_text(encoding='utf-8') for path in sorted(Path(_owner[1]).glob('*.txt'))]
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    global _owner, _installed
-    if sys.version_info >= (3, 12):  # pragma: lax no cover
+    global _installed
+    if sys.version_info >= (3, 12) or _installed:  # pragma: lax no cover
         return
-    directory = os.environ.get(_RECORDS_ENV)  # pragma: lax no cover
-    if directory is None:  # pragma: lax no cover
-        # Only the process that creates the directory lists and removes it: a nested pytest run inherits the variable,
-        # and removing the directory there would lose records its parent hasn't listed yet.
-        directory = os.environ[_RECORDS_ENV] = tempfile.mkdtemp(prefix='pydantic-ai-io-reinit-')
-        _owner = (config, directory)
-    if not _installed:  # pragma: lax no cover
-        _installed = True
-        _install(directory)
+    import _imp  # pragma: lax no cover
+
+    _installed = True  # pragma: lax no cover
+    _imp.create_builtin = recording(_imp.create_builtin, claim_records_directory(config))  # pragma: lax no cover
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    if _owner is not None and _owner[0] is config:  # pragma: lax no cover
+    if _owner is not None and _owner[0] is config:
         shutil.rmtree(_owner[1], ignore_errors=True)
+        # A later run in this interpreter creates a directory of its own.
+        os.environ.pop(RECORDS_ENV, None)
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
-    if _owner is None or _owner[0] is not config:
-        return
-    records = sorted(Path(_owner[1]).glob('*.txt'))  # pragma: lax no cover
-    if records:  # pragma: lax no cover
+    if found := records(config):
         terminalreporter.section('`_io` was created again (#19269)', yellow=True)
-        for record in records:
-            terminalreporter.write_line(record.read_text(encoding='utf-8'))
+        for record in found:
+            terminalreporter.write_line(record)
