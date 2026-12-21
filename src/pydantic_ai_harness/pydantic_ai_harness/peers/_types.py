@@ -105,9 +105,9 @@ class PeerMessageBatch:
 class PeerEndpoint(Protocol):
     """One authenticated address's bound handle for peer discovery, sending, and inbox reading.
 
-    The host constructs an endpoint through `PeerNetwork.endpoint(address)` (or a per-run factory
-    passed to `Peers`), binding sender identity and recipient mailbox together so a run can only
-    read its own inbox and send as itself.
+    The host constructs an endpoint through `PeerNetwork.endpoint(address)` (using
+    `Peers(network, address=lambda ctx: ...)` when addresses vary per run), binding sender identity
+    and recipient mailbox together so a run can only read its own inbox and send as itself.
     """
 
     async def list_peers(self) -> Sequence[PeerInfo]:

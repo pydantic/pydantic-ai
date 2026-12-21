@@ -2009,7 +2009,7 @@ def plugin_tool_names(loaded: LoadedPlugin[DepsT]) -> list[str] | None:
     `None` when some of the names can't be told before a run, so a list is never missing a tool: a capability
     or toolset function, built per run; a toolset other than a `FunctionToolset`, such as an MCP server;
     a wrapper toolset, such as `prefixed()`, that can rename its tools; or a capability whose `get_toolset`
-    fails before `for_agent` binds it, such as `Peers` over an in-memory network.
+    fails before `for_agent` binds it.
     """
     capabilities: list[AbstractCapability[DepsT]] = []
     for contributed in loaded.capabilities:

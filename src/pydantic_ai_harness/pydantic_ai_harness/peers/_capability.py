@@ -17,7 +17,7 @@ from pydantic_ai._agent_graph import AgentNode, SetFinalResult
 from pydantic_ai._enqueue import resumes_suspended_response
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapRunHandler, durable_operation, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelResponse
+from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest, ModelResponse
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset, ToolsetTool
@@ -27,7 +27,7 @@ from pydantic_ai_harness.peers._inbox import (
     LocalPeerInbox,  # pyright: ignore[reportDeprecated]
     _LocalPeerInbox,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai_harness.peers._message import make_peer_message
+from pydantic_ai_harness.peers._message import make_peer_message, read_peer_message
 from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
@@ -131,6 +131,16 @@ class _LegacyAdapterNetwork:
 
     def endpoint(self, address: str) -> PeerEndpoint:
         return self._endpoint
+
+
+def _history_peer_message_ids(messages: Sequence[ModelMessage]) -> set[str]:
+    return {
+        peer_msg.id
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if (peer_msg := read_peer_message(part)) is not None
+    }
 
 
 def _is_durable_suspension(ctx: RunContext[object], exc: BaseException) -> bool:
@@ -585,7 +595,11 @@ class Peers(AbstractCapability[AgentDepsT]):
         state.reading = True
         if batch.claim_token is not None:
             state.claim_token = batch.claim_token
+        seen_in_history = _history_peer_message_ids(ctx.messages)
         for message in batch.messages:
+            if message.id in seen_in_history:
+                state.pending_ack.append(message.id)
+                continue
             enqueue_id = ctx.enqueue(make_peer_message(message), priority='asap')
             assert enqueue_id is not None
             state.delivering[enqueue_id] = message.id

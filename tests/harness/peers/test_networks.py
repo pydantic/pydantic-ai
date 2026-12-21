@@ -25,6 +25,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    capture_run_messages,
 )
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import RetryModelRequest, UserError
@@ -512,6 +513,50 @@ class TestPeerNetworkConformance:
 
         # Because attempt 1 was rejected by RetryModelRequest and attempt 2 crashed, message stays pending!
         assert [m.text for m in await net.list_pending('bob')] == ['keep-on-retry']
+
+    async def test_restart_from_persisted_history_does_not_duplicate_unacked_peer_message(
+        self, kind: str, tmp_path: Path
+    ) -> None:
+        net = _make_network(kind, tmp_path)
+        await net.deliver(
+            sender=PeerSender(id='a', handle='a'), recipient='bob', text='once-in-history', idempotency_key='k1'
+        )
+
+        fail_once = {'active': True}
+
+        class _CrashOnceAfterModelResponse(AbstractCapability[None]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                if fail_once['active']:
+                    fail_once['active'] = False
+                    raise RuntimeError('crash after request entered history')
+                return response
+
+        def ok_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(ok_model, stream_function=_stream_fn(ok_model)),
+            name='bob',
+            deps_type=type(None),
+            capabilities=[Peers(net, tools=()), _CrashOnceAfterModelResponse()],
+        )
+        with capture_run_messages() as captured, pytest.raises(RuntimeError, match='crash after request'):
+            await agent.run('hi')
+
+        # The peer message is already in captured history, yet still pending because `after_node_run` never ran.
+        assert _peer_texts(captured) == ['a:once-in-history']
+        assert [m.text for m in await net.list_pending('bob')] == ['once-in-history']
+
+        # Restarting from that persisted history does not enqueue a duplicate, and acknowledges it on success.
+        result = await agent.run('continue', message_history=captured)
+        assert _peer_texts(result.all_messages()) == ['a:once-in-history']
+        assert await net.list_pending('bob') == []
 
     async def test_model_error_and_cancellation_preserve_unacked_messages(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
