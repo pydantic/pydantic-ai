@@ -382,11 +382,16 @@ def test_a_session_that_switches_conversation_takes_its_watchers(make_fleet: Mak
         connected(socket)
         watch(socket, b)
         fleet.post(f'/api/sessions/{b}/input', {'text': '/new'})
-        snapshot = messages(socket, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') != b)[-1]
+        received = messages(socket, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') != b)
+        snapshot = received[-1]
         renamed = at(snapshot, 'session', 'id')
         assert isinstance(renamed, str)
         assert renamed != b and snapshot['items'] == []
         assert snapshot['replaces'] == b, 'it names the conversation it replaces, for a browser keeping several'
+        # #18609: until the snapshot replaces it, `live` still names the conversation the browser shows. A `live`
+        # frame naming the new one first left the page showing none, and it filed the snapshot as a background one.
+        lives = [live_states(frame) for frame in received if frame['type'] == 'live']
+        assert all(b in live and renamed not in live for live in lives), lives
         assert renamed in live_states(
             messages(socket, until=lambda m: m['type'] == 'live' and renamed in live_states(m))[-1]
         )
