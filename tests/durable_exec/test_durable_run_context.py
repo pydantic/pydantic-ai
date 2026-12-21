@@ -978,7 +978,7 @@ class LabelledComputedA(BaseModel):
     @computed_field
     @property
     def double(self) -> int:
-        return self.x * 2
+        return self.x * 2  # pragma: no cover
 
 
 class LabelledComputedB(BaseModel):
@@ -990,7 +990,7 @@ class LabelledComputedB(BaseModel):
     @computed_field
     @property
     def double(self) -> int:
-        return self.x * 2
+        return self.x * 2  # pragma: no cover
 
 
 def labelled_computed(labelled: Annotated[LabelledComputedA, Tag('a')] | Annotated[LabelledComputedB, Tag('b')]) -> str:
@@ -1065,6 +1065,16 @@ async def test_dump_json_function_args_sends_secret_behind_a_reordering_serializ
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
     assert revalidated['labelled'].keys == {'a': SecretBytes(b'a-secret'), 'b': SecretBytes(b'b-secret')}
 
+    # The other labelled choice behaves the same way.
+    toolset = FunctionToolset[None]([labelled_reordering_serializer])
+    tool = (await toolset.get_tools(ctx))['labelled_reordering_serializer']
+    validated_a = tool.args_validator.validate_python(
+        {'labelled': {'kind': 'a', 'keys': {'a': b'a-secret', 'b': b'b-secret'}}}
+    )
+    assert dump_json_function_args(toolset, tool, validated_a, by_alias=True) == {
+        'labelled': {'kind': 'a', 'keys': {'b': b'b-secret', 'a': b'a-secret'}}
+    }
+
 
 class LabelledReversedListA(BaseModel):
     kind: Literal['a'] = 'a'
@@ -1113,6 +1123,14 @@ async def test_dump_json_function_args_keeps_a_secret_behind_a_reversing_list_se
         dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
     assert dumped == snapshot({'labelled': {'kind': 'b', 'keys': ['**********', '**********']}})
+
+    # The other labelled choice behaves the same way.
+    toolset = FunctionToolset[None]([labelled_reversing_list_serializer])
+    tool = (await toolset.get_tools(ctx))['labelled_reversing_list_serializer']
+    validated_a = tool.args_validator.validate_python({'labelled': {'kind': 'a', 'keys': [b'one', b'two']}})
+    with pytest.warns(UserWarning, match='`labelled.keys`'):
+        dumped_a = dump_json_function_args(toolset, tool, validated_a, by_alias=True)
+    assert dumped_a == {'labelled': {'kind': 'a', 'keys': ['**********', '**********']}}
 
 
 class Credential(BaseModel):
