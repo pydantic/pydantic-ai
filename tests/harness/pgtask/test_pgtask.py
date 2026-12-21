@@ -22,7 +22,7 @@ from fastmcp import FastMCP
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
 from opentelemetry.trace import StatusCode
-from pgtask import Task, TaskSuspended, get_current_task
+from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Capability, Instrumentation, durable_operation
@@ -58,7 +58,7 @@ from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolse
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability, ReplayDivergenceError
-from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.pgtask._context import TaskSuspended, _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
