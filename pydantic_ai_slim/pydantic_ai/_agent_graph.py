@@ -459,6 +459,7 @@ async def _cancel_stopped_request(
     handler_task: asyncio.Task[Any] | None,
     handler_left_wait: anyio.Event,
     stream_done: anyio.Event,
+    already_cancelled: Collection[asyncio.Task[Any]] = (),
 ) -> None:
     """Cancel the request of a stream its consumer stopped, signal the handler the stream is done, and wait for the end.
 
@@ -469,12 +470,17 @@ async def _cancel_stopped_request(
     handler whose wrapper doesn't pass the cancel on, such as one that shields it, is released as it is when the stream
     is done, rather than never. The drain doesn't cancel again, since a second cancel would cut the cleanup the first
     one started.
+
+    A `wrap_task` a hook already cancelled itself with `RunContext.cancel()` (`already_cancelled`) isn't cancelled
+    again either: that cancel landed in the hook, and a second one from this teardown would cut the cleanup it started,
+    shielded or not, if the consumer took passes to unwind here.
     """
     if handler_task is wrap_task or wrap_task.done():
         stream_done.set()
-        await cancel_and_drain(wrap_task)
+        await cancel_and_drain(wrap_task, already_cancelled=already_cancelled)
         return
-    wrap_task.cancel()
+    if wrap_task not in already_cancelled:
+        wrap_task.cancel()
     try:
         with anyio.CancelScope(shield=True):
             for _ in range(_CANCEL_DELIVERY_PASSES):
@@ -4527,7 +4533,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     # Graph teardown may already be under cancellation. Drain the wrapper task so its model
                     # stream cleanup finishes before the event iterator is closed below.
                     await _cancel_stopped_request(
-                        wrap.task, handler_task, handler_left_wait, handler_verdict.attempt.stream_done
+                        wrap.task,
+                        handler_task,
+                        handler_left_wait,
+                        handler_verdict.attempt.stream_done,
+                        already_cancelled=ctx.deps.cancellation.issued_tasks(),
                     )
                     # Capture the partial response so `capture_run_messages` and `all_messages()`
                     # include what was streamed before the interruption.

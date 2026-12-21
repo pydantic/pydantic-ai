@@ -3873,3 +3873,182 @@ async def test_a_task_started_by_a_streamed_hook_is_left_running(surface: str):
     assert raised == [True]
     assert log == ['audit written']
     assert calls == []
+
+
+class _PostHandlerStopper(AbstractCapability[None]):
+    """Cancel after `handler()` (or in `after_model_request`) and clean up behind a gate, while the consumer
+    unwinds behind another gate."""
+
+    def __init__(
+        self,
+        position: str,
+        *,
+        shielded: bool,
+        long_await: bool,
+        raised: list[bool],
+        log: list[str],
+        hook_started: anyio.Event,
+        hook_gate: anyio.Event,
+        cleanup_started: anyio.Event,
+        cleanup_gate: anyio.Event,
+    ) -> None:
+        self.position = position
+        self.shielded = shielded
+        self.long_await = long_await
+        self.raised = raised
+        self.log = log
+        self.hook_started = hook_started
+        self.hook_gate = hook_gate
+        self.cleanup_started = cleanup_started
+        self.cleanup_gate = cleanup_gate
+
+    async def _act(self, ctx: RunContext[None]) -> None:
+        ctx.cancel()
+        self.hook_started.set()
+        try:
+            if self.long_await:
+                await self.hook_gate.wait()
+            else:
+                await asyncio.sleep(0)
+            self.raised.append(False)
+        except asyncio.CancelledError:
+            self.raised.append(True)
+            raise
+        finally:
+            self.cleanup_started.set()
+            try:
+                with anyio.CancelScope(shield=self.shielded):
+                    await self.cleanup_gate.wait()
+            except asyncio.CancelledError:
+                self.log.append('cleanup cut')
+                raise
+            self.log.append('cleanup done')
+
+    async def wrap_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        response = await handler(request_context)
+        if self.position == 'wrap-post':
+            await self._act(ctx)
+        return response  # pragma: no cover
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if self.position == 'after':
+            await self._act(ctx)
+        return response  # pragma: no cover
+
+
+async def _drive_slow_consumer(agent: Agent[Any, Any], surface: str, consumer_gate: anyio.Event) -> None:
+    async def handler(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+        try:
+            async for _ in events:
+                pass
+        finally:
+            await consumer_gate.wait()
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        if surface == 'run_stream':
+            async with agent.run_stream('go') as result:
+                try:
+                    await result.get_output()
+                finally:
+                    await consumer_gate.wait()
+        else:
+            await agent.run('go', event_stream_handler=handler)
+
+
+@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
+@pytest.mark.parametrize('position', ['wrap-post', 'after'])
+@pytest.mark.parametrize('shielded', [False, True])
+async def test_a_post_handler_hooks_cleanup_survives_a_slow_consumer_unwind(
+    surface: str, position: str, shielded: bool
+):
+    """A hook that cancels after `handler()` and awaits for a long time is cancelled by the teardown on main, and
+    by its own claim now; either way its cleanup finishes, because teardown doesn't cancel the `wrap` task again
+    while the consumer unwinds (#16497)."""
+    raised: list[bool] = []
+    log: list[str] = []
+    hook_started, hook_gate = anyio.Event(), anyio.Event()
+    cleanup_started, cleanup_gate = anyio.Event(), anyio.Event()
+    consumer_gate = anyio.Event()
+    calls: list[int] = []
+    agent = _streamed_agent(
+        _PostHandlerStopper(
+            position,
+            shielded=shielded,
+            long_await=True,
+            raised=raised,
+            log=log,
+            hook_started=hook_started,
+            hook_gate=hook_gate,
+            cleanup_started=cleanup_started,
+            cleanup_gate=cleanup_gate,
+        ),
+        calls,
+    )
+
+    async def orchestrate() -> None:
+        await hook_started.wait()
+        consumer_gate.set()
+        await cleanup_started.wait()
+        for _ in range(20):
+            await anyio.lowlevel.checkpoint()
+        cleanup_gate.set()
+
+    orchestrator = asyncio.create_task(orchestrate())
+    with pytest.raises(RunCancelled):
+        await _drive_slow_consumer(agent, surface, consumer_gate)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await orchestrator
+
+    assert log == ['cleanup done']
+    assert calls == [1]
+
+
+@pytest.mark.parametrize('surface', ['event_stream_handler', 'run_stream'])
+@pytest.mark.parametrize('position', ['wrap-post', 'after'])
+@pytest.mark.parametrize('shielded', [False, True])
+async def test_a_post_handler_hooks_short_await_cancels_and_cleanup_survives_a_slow_consumer_unwind(
+    surface: str, position: str, shielded: bool
+):
+    """With a short await after `ctx.cancel()`, the claim cancels the post-`handler()` hook at that await (it ran
+    on past it on main), and its cleanup still finishes while the consumer unwinds (#16497)."""
+    raised: list[bool] = []
+    log: list[str] = []
+    hook_started, hook_gate = anyio.Event(), anyio.Event()
+    cleanup_started, cleanup_gate = anyio.Event(), anyio.Event()
+    consumer_gate = anyio.Event()
+    calls: list[int] = []
+    agent = _streamed_agent(
+        _PostHandlerStopper(
+            position,
+            shielded=shielded,
+            long_await=False,
+            raised=raised,
+            log=log,
+            hook_started=hook_started,
+            hook_gate=hook_gate,
+            cleanup_started=cleanup_started,
+            cleanup_gate=cleanup_gate,
+        ),
+        calls,
+    )
+
+    async def orchestrate() -> None:
+        await cleanup_started.wait()
+        consumer_gate.set()
+        for _ in range(20):
+            await anyio.lowlevel.checkpoint()
+        cleanup_gate.set()
+
+    orchestrator = asyncio.create_task(orchestrate())
+    with pytest.raises(RunCancelled):
+        await _drive_slow_consumer(agent, surface, consumer_gate)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await orchestrator
+
+    assert raised == [True]
+    assert log == ['cleanup done']
+    assert calls == [1]
