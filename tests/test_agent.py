@@ -647,7 +647,7 @@ def test_mixed_text_and_tool_output_retries_share_budget(end_strategy: EndStrate
             return ModelResponse(parts=[])
         if model_request_count == 3:
             return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": "not an int", "b": "foo"}')])
-        return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": 1, "b": "foo"}')])
+        return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": 1, "b": "foo"}')])  # pragma: no cover
 
     agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': 2}, end_strategy=end_strategy)
     with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
@@ -740,7 +740,9 @@ def test_early_strategy_submit_output_counts_against_shared_budget():
                     ToolCallPart('submit_bad', {}, tool_call_id='fn-1'),
                 ]
             )
-        return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": 1, "b": "foo"}', tool_call_id='good-out')])
+        return ModelResponse(  # pragma: no cover
+            parts=[ToolCallPart(output_tool, '{"a": 1, "b": "foo"}', tool_call_id='good-out')]
+        )
 
     agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': 1}, end_strategy='early')
 
@@ -774,7 +776,9 @@ async def test_mixed_streamed_output_retries_share_budget(end_strategy: EndStrat
             yield ''
         else:  # pragma: no cover
             assert info.output_tools is not None
-            yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"a": 1, "b": "foo"}')}
+            yield {
+                0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"a": 1, "b": "foo"}')
+            }  # pragma: no cover
 
     agent = Agent(
         FunctionModel(stream_function=stream_function),
