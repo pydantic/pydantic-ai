@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
@@ -31,7 +32,8 @@ def terminal_attempt_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr('pydantic_ai._agent_graph.MAX_MODEL_REQUEST_ATTEMPTS', 2)
 
 
-Orchestrator = Callable[[task.OrchestrationContext, object], Generator[task.Task[object], object, str]]
+if TYPE_CHECKING:
+    Orchestrator = Callable[[task.OrchestrationContext, object], Generator[task.Task[object], object, str]]
 
 
 def _is_refusal(response: ModelResponse) -> bool:
