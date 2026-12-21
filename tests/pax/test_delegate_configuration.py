@@ -11,7 +11,7 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelQuotaExceededError, ModelRetry
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -30,14 +30,15 @@ from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest, SubAgents
 from pydantic_ai_pax import open_stock_agent
+from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import Settings, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
-from pydantic_ai_pax.runtime.session import ClampOversizedParts
-from pydantic_ai_pax.runtime.tasks import review_workspace
+from pydantic_ai_pax.runtime.session import ClampOversizedParts, Session
+from pydantic_ai_pax.runtime.tasks import review_workspace, specialists
 from tests.pax.pretend_windows import pretend_windows
 
 
@@ -584,3 +585,133 @@ def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
     (coder,) = [cap for cap in capabilities if isinstance(cap, Coder)]
     (delegation,) = [cap for cap in coder.capabilities if isinstance(cap, SubAgents)]
     assert any(isinstance(cap, ClampOversizedParts) for cap in delegation.shared_capabilities)
+
+
+async def test_delegation_hides_saved_models_for_signed_out_accounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saved models whose subscription, connection, or profile has no credentials are omitted from delegation."""
+
+    def _has_creds(*, account: str) -> bool:
+        return account == 'openai-codex@signed-in'
+
+    monkeypatch.setattr(credential_store, 'has_credentials', _has_creds)
+    monkeypatch.setattr(credential_store, 'profile_accounts', lambda: ['openai-codex@signed-in'])
+    monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.coder.has_credentials', _has_creds)
+
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='dead', models=['openai-codex:gpt-unavailable', 'github-copilot:claude-sonnet-4'])
+    store.save_chain(name='live', models=['openai-codex:gpt-unavailable', 'openai-codex@signed-in:gpt-ok'])
+    for name in (
+        'fixture:active',
+        'fixture:other',
+        'openai-codex:gpt-unavailable',
+        'openai-codex@signed-out:gpt-nope',
+        'openai-codex@signed-in:gpt-ok',
+        'github-copilot:claude-sonnet-4',
+        'openai@work:gpt-5',
+        'github-copilot@*:claude-sonnet-4',
+        'openai@bad profile:gpt-5',
+    ):
+        store.add_model(name=name)
+
+    host = PluginHost[object](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+        settings_database=store.path,
+        default_model_name=lambda: _async_value('fixture:active'),
+    )
+    schemas: list[JsonValue] = []
+
+    def parent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        delegation = next(tool for tool in info.function_tools if tool.name == 'delegate_task')
+        schemas.append(delegation.parameters_json_schema['properties']['model'])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = await _stock_agent(host, FunctionModel(parent))
+    await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert schemas == [
+        {
+            'type': 'string',
+            'enum': ['chain:live', 'fixture:active', 'fixture:other', 'openai-codex@signed-in:gpt-ok'],
+            'description': (
+                'Which model to run the sub-agent on, as one of the keys listed in the instructions. '
+                "Omit it to use the sub-agent's default model."
+            ),
+        }
+    ]
+
+
+async def _async_value(value: str | None) -> str | None:
+    return value
+
+
+@pytest.mark.parametrize('agent_name', ['Explore', 'self'])
+async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error(
+    tmp_path: Path, agent_name: str
+) -> None:
+    """When the parent runs on a fallback chain, delegates inheriting its model fall back on quota errors."""
+    primary_calls = 0
+    backup_calls = 0
+    parent_step = 0
+
+    async def primary_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal primary_calls, parent_step
+        primary_calls += 1
+        if messages[0].parts and 'delegate now' in str(messages[0].parts[0]):
+            parent_step += 1
+            if parent_step == 1:
+                yield {
+                    0: DeltaToolCall(name='delegate_task', json_args=f'{{"agent_name":"{agent_name}","task":"check"}}')
+                }
+            else:
+                yield 'parent finished'
+            return
+        raise ModelQuotaExceededError(message='usage limit reached', model_name='fixture:primary')
+
+    async def backup_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal backup_calls
+        backup_calls += 1
+        yield 'explored on backup'
+
+    primary = FunctionModel(stream_function=primary_stream, model_name='fixture:primary')
+    backup = FunctionModel(stream_function=backup_stream, model_name='fixture:backup')
+    models: dict[str, Model] = {'fixture:primary': primary, 'fixture:backup': backup}
+
+    async def resolve_model(name: str) -> Model | str:
+        return models[name]
+
+    host = PluginHost[None](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={'repo_context': False, 'skill_folders': [], 'agent_folders': []},
+        resolve_model=resolve_model,
+    )
+    plugin = CoderPlugin[None].from_host(host)
+    await plugin.prepare()
+
+    session = Session[None, str](
+        create_stock_agent(None),
+        deps=None,
+        workspace=tmp_path,
+        plugins=plugin.get_capabilities(),
+    )
+    session.model = 'chain:primary-then-backup'
+    session.resolve_model = resolve_model
+    session.expand_model = lambda name: (
+        ['fixture:primary', 'fixture:backup'] if name == 'chain:primary-then-backup' else [name]
+    )
+    async with DelegationTasks(agents=specialists()).opened() as owner:
+        session.delegations = owner
+        result = await session.prompt('delegate now')
+
+    assert result.output == 'parent finished'
+    assert primary_calls >= 2
+    assert backup_calls == 1
+    assert any(
+        'explored on backup' in str(part.content)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    )

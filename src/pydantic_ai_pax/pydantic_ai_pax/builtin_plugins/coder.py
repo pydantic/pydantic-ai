@@ -6,7 +6,7 @@ import json
 import os
 import unicodedata
 import warnings
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import groupby
@@ -54,9 +54,14 @@ from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import INSTRUCTION_FILENAMES
+from pydantic_ai_pax.config.credential_store import has_credentials
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models.profiles import parse_model
+from pydantic_ai_pax.models import CONNECTIONS, LOGINS
+from pydantic_ai_pax.models.accounts import pool
+from pydantic_ai_pax.models.chains import chain_name
+from pydantic_ai_pax.models.model_catalog import runnable_providers
+from pydantic_ai_pax.models.profiles import ALL, DEFAULT, account, parse_model
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     DepsT,
@@ -70,6 +75,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
+    InheritedSelectionFallback,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -164,6 +170,24 @@ def _expand_home(value: str, *, home: Path) -> str:
 
 def _is_clean_name(value: str) -> bool:
     return bool(value) and value == value.strip() and value.isprintable()
+
+
+def _usable_delegate_model(name: str, *, store: SettingsStore, chains: Mapping[str, Sequence[str]]) -> bool:
+    """Whether `name` can run with the currently signed-in accounts and saved credentials."""
+    if (chain := chain_name(name)) is not None:
+        members = chains.get(chain)
+        return True if members is None else any(_usable_delegate_model(m, store=store, chains=chains) for m in members)
+    try:
+        ref = parse_model(name)
+    except ValueError:
+        return False
+    if ref.profile == ALL:
+        return bool(pool(store, ref.provider))
+    if ref.provider in (*LOGINS, *CONNECTIONS) and ref.profile in (None, DEFAULT):
+        return has_credentials(account=ref.provider)
+    if ref.profile not in (None, DEFAULT) and ref.provider in (*LOGINS, *CONNECTIONS, *runnable_providers()):
+        return has_credentials(account=account(ref.provider, ref.profile))
+    return True
 
 
 class CoderSettings(BaseModel):
@@ -630,14 +654,24 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
         Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Excludes saved models whose signed-in account or profile credentials are missing.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
-        names = await anyio.to_thread.run_sync(SettingsStore(database).models)
-        names = [name for name in names if _is_clean_name(name)]
+
+        def load_usable() -> list[str]:
+            store = SettingsStore(database)
+            chains = store.chains()
+            return [
+                name
+                for name in store.models()
+                if _is_clean_name(name) and _usable_delegate_model(name, store=store, chains=chains)
+            ]
+
+        names = await anyio.to_thread.run_sync(load_usable)
         try:
             configured = self.host.setting('model')
         except KeyError:
@@ -649,7 +683,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         settings = self.settings
         if not settings.sub_agents:
             return None
-        has_options = bool(settings.sub_agent_models or self._saved_models or settings.review_agent)
         agents: list[SubAgent[object]] = []
         if settings.review_agent:
             reviewer = Agent(
@@ -683,12 +716,12 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             }
         elif self._saved_models:
             models = {name: ModelOption(name) for name in self._saved_models}
-        shared: list[AgentCapability[DepsT]] = (
-            [SessionModels[DepsT](self._resolve_delegate_model), ModelDefaults[DepsT](self.host.model_settings)]
-            if has_options
-            else []
-        )
-        shared.append(ClampOversizedParts[DepsT]())
+        shared: list[AgentCapability[DepsT]] = [
+            SessionModels[DepsT](self._resolve_delegate_model),
+            ModelDefaults[DepsT](self.host.model_settings),
+            InheritedSelectionFallback[DepsT](),
+            ClampOversizedParts[DepsT](),
+        ]
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
         return SubAgents[DepsT](

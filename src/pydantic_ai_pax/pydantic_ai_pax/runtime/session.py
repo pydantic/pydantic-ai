@@ -201,6 +201,8 @@ _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed
 """The `_reselect` tokens of session `SelectionFallback`s to keep off for one override run (core runs a per-run
 copy, which shares the token). Delegated tasks run under a child id and keep the session fallback.
 """
+_ACTIVE_FALLBACK: ContextVar['SelectionFallback[object] | None'] = ContextVar('pax_active_fallback', default=None)
+"""The active turn's `SelectionFallback`, inherited by non-`self` delegates via `InheritedSelectionFallback`."""
 
 
 @contextmanager
@@ -213,6 +215,15 @@ def _suppressed_fallback(suppressed: frozenset[object]) -> Generator[None]:
         yield
     finally:
         _SUPPRESSED_FALLBACK.reset(token)
+
+
+@contextmanager
+def _active_fallback(fallback: 'SelectionFallback[object] | None') -> Generator[None]:
+    token = _ACTIVE_FALLBACK.set(fallback)
+    try:
+        yield
+    finally:
+        _ACTIVE_FALLBACK.reset(token)
 
 
 async def workspace_authority(directory: str | Path) -> Authority:
@@ -1007,6 +1018,25 @@ class SelectionFallback(ModelFallback[DepsT]):
         if not self._on_selection:
             return response
         return await super().after_model_request(ctx, request_context=request_context, response=response)
+
+
+@dataclass
+class InheritedSelectionFallback(AbstractCapability[DepsT]):
+    """Attach the parent session's active `SelectionFallback` to delegates that do not bind it themselves."""
+
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        fallback = _ACTIVE_FALLBACK.get()
+        if fallback is None:
+            return CombinedCapability([])
+        if ctx.agent is not None:  # pragma: no branch
+            bound: list[AbstractCapability[DepsT]] = []
+            ctx.agent.root_capability.apply(bound.append)
+            if any(
+                isinstance(cap, SelectionFallback) and cap._reselect is fallback._reselect  # pyright: ignore[reportPrivateUsage]
+                for cap in bound
+            ):
+                return CombinedCapability([])
+        return cast('AbstractCapability[DepsT]', await fallback.for_run(cast('RunContext[object]', ctx)))
 
 
 ModelNameResolver = Callable[[str], Model | str | Awaitable[Model | str]]
@@ -3418,7 +3448,14 @@ class Session(Generic[DepsT, OutputT]):
         suppressed: frozenset[object] = frozenset()
         if model is not None and (token := self._reselect_for_override(active_models)) is not None:
             suppressed = frozenset({token})
-        with _suppressed_fallback(suppressed):
+        override_fallback = next(
+            (cast('SelectionFallback[DepsT]', c) for c in capabilities if isinstance(c, SelectionFallback)), None
+        )
+        fallback = override_fallback if override_fallback is not None else self._bound_fallback
+        with (
+            _suppressed_fallback(suppressed),
+            _active_fallback(cast('SelectionFallback[object] | None', fallback)),
+        ):
             return await self.agent.run(
                 content,
                 deps=self.deps,

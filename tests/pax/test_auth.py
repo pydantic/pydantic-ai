@@ -411,6 +411,25 @@ async def test_codex_login_adds_the_account_models(
     ] == [('chatgpt.com', '/backend-api/codex/models', '0.170.0', 'Bearer fake-access', 'fake-account')]
 
 
+async def test_codex_login_prunes_stale_models_for_that_account(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Re-signing in removes previously saved models that the account's live catalog no longer serves."""
+    serve_codex_models(monkeypatch)
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai-codex:gpt-unavailable')
+    store.add_model(name='openai-codex:gpt-6.2-sol')
+    store.add_model(name='openai-codex@other:gpt-keep')
+    store.add_model(name='openai-codex@BAD:gpt')
+    await login_command(['codex'], codex=codex_signs_in(monkeypatch), store=store)
+    assert store.models() == [
+        'openai-codex:gpt-6.1-terra',
+        'openai-codex:gpt-6.2-sol',
+        'openai-codex@BAD:gpt',
+        'openai-codex@other:gpt-keep',
+    ]
+
+
 async def test_codex_login_falls_back_to_the_static_models(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     serve_codex_models(monkeypatch, status=500)
     store = SettingsStore(tmp_path / 'config.db')
