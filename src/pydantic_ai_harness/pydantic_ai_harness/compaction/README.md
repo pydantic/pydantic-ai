@@ -1342,6 +1342,10 @@ unset, it uses the run's model. Durable execution recovers the operation by the 
 default `id`. Overriding it orphans recorded operations of in-flight workflows, so keep it fixed
 once a workflow is live.
 
+With `count_tokens_before_request=True`, a summarizer model that can't count tokens, such as an
+`openai-codex:` or `openai-chatgpt:` model, writes the summary without the up-front count, and the
+token and cost limits are checked against its response instead.
+
 ## `DeduplicateFileReads.file_key`
 
 When a file is read more than once, only the latest read keeps its content; earlier reads are

@@ -622,6 +622,8 @@ Because the nested summary run inherits the limits, [`count_tokens_before_reques
 
 With a durable-execution capability attached, the summary call runs as a contributed durable operation, so replay uses the recorded summary instead of calling the model again (an operation retried before its result was recorded calls it again, once per chunk for a [chunked](#a-history-larger-than-the-summarizers-window) summary); with `model` unset, it uses the run's model. Durable execution recovers the operation by the capability's stable default `id`. Overriding it orphans recorded operations of in-flight workflows, so keep it fixed once a workflow is live.
 
+With [`count_tokens_before_request=True`][pydantic_ai.usage.UsageLimits.count_tokens_before_request], a summarizer model that can't count tokens, such as an `openai-codex:` or `openai-chatgpt:` model, writes the summary without the up-front count, and the token and cost limits are checked against its response instead.
+
 ## `InContextCompaction`: the conversation's model compacts in place
 
 `InContextCompaction` is a [`compact_history`](../capabilities/compaction.md) handler that sends the history before the turn being answered, with the conversation's own model, settings and tools, plus one message asking for a compaction record. That prefix is what the last request cached, so only the instruction and the record are new tokens: while the cache is warm, it costs a fraction of a separate summarizer's call that reads the whole history uncached. With a cold cache (an expired TTL, a resumed session, a model switch) it has no cost edge.

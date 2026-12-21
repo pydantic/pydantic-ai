@@ -88,6 +88,8 @@ _SCHEMA: dict[str, str] = {
     # Folder trust decisions, by the absolute folder they were made for, sit beside the rest for the
     # same reason. A repository's own files never reach this table: only `/trust` and the trust prompt write it.
     'workspace_trust': ('CREATE TABLE IF NOT EXISTS workspace_trust (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL)'),
+    # Quota cooldowns sit beside `model_settings`: older builds ignore this table, so user_version stays 1.
+    'model_cooldowns': 'CREATE TABLE IF NOT EXISTS model_cooldowns (model TEXT PRIMARY KEY, resets_at REAL NOT NULL)',
     # Data migrations are recorded here, not by raising `user_version`: `config.db` is shared with older
     # installs, which refuse to open any version but 0 and 1. Older builds never read this table.
     'applied_migrations': 'CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY)',
@@ -759,6 +761,26 @@ class SettingsStore:
                 'ON CONFLICT(model) DO UPDATE SET settings_json = excluded.settings_json',
                 (model, _JSON_OBJECT.dump_json(settings).decode()),
             )
+
+    def model_cooldowns(self) -> dict[str, float]:
+        """Persisted quota cooldown reset timestamps by model ID."""
+        with self._connect() as connection:
+            rows = connection.execute('SELECT model, resets_at FROM model_cooldowns').fetchall()
+        return {model: float(resets_at) for model, resets_at in rows}
+
+    def save_model_cooldown(self, model: str, resets_at: float) -> None:
+        """Persist a model's quota cooldown reset timestamp."""
+        with self._connect() as connection:
+            connection.execute(
+                'INSERT INTO model_cooldowns VALUES (?, ?) '
+                'ON CONFLICT(model) DO UPDATE SET resets_at = excluded.resets_at',
+                (model, float(resets_at)),
+            )
+
+    def clear_model_cooldown(self, model: str) -> None:
+        """Remove any persisted quota cooldown for `model`."""
+        with self._connect() as connection:
+            connection.execute('DELETE FROM model_cooldowns WHERE model = ?', (model,))
 
     @property
     def plugins_dir(self) -> Path:

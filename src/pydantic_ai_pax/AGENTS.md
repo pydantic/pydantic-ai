@@ -67,13 +67,16 @@ they agree in the same PR.
 - **A built-in that moves some conversations elsewhere, as `workspace` does,
   subclasses `ConversationWorkspace`** and answers `supplies` from the run's own
   history, the same history `get_workspace` resolves from. It answers
-  `shell_line_workspace` from that history too, so `!` lines run where the runs do.
+  `shell_line_workspace` from that history too, so `!` lines run where the runs do
+  (and overrides `shell_line_workspace_name` with the same name so the composer
+  names the workspace without opening it).
   `get_workspace` does no I/O: what it needs that reads keys, files or the network
   goes in the async `attach` (blocking reads in a worker thread), which Pax awaits
   before each run and each `!` line, so `shell_line_workspace` does none either.
   To change how commands run in the session's own folder while keeping each
   conversation there, as `/workspace bubblewrap` does, return a wrapper from
-  `local_wrapper` instead of supplying the workspace, and wrap `!` lines alike in
+  `local_wrapper` instead of supplying the workspace (and name it in
+  `local_wrapper_name`), and wrap `!` lines alike in
   `local_shell_line_workspace`. It wraps the agent's own
   `LocalWorkspace` in the folder Pax picked too, with that workspace's `id`,
   `env` and root (the agent's folder under `--agent`); the footer's
