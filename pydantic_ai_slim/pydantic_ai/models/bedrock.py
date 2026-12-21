@@ -952,10 +952,10 @@ class BedrockConverseModel(Model[BaseClient]):
     # Only Nova's own code interpreter goes back as a server tool block, so another provider's native tool parts go as
     # function tool calls.
     _replays_foreign_native_tool_parts = False
-    # Converse rejects `toolUse` and `toolResult` blocks without a `toolConfig`, so a request without tools declares a
-    # stub for each of another provider's native tools that its history calls. Claude also gets a native
-    # `tool_choice: {'type': 'none'}` (`_build_additional_model_request_fields`).
-    _declares_history_tool_stubs = True
+    # Converse rejects `toolUse` and `toolResult` blocks without a `toolConfig`, so each request goes through
+    # `Model._with_history_tool_stubs`, which on a request without tools declares a stub for each tool its history
+    # calls, such as another provider's native tools. Claude also gets a native `tool_choice: {'type': 'none'}`
+    # (`_build_additional_model_request_fields`).
 
     unsupported_settings = frozenset(
         {

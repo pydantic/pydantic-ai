@@ -1767,10 +1767,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         and its result that tool's return, in a request right after the call (see `native_tool_parts_as_tool_calls`),
         so the model sees what the other provider's tools did where they did it, rather than an answer with no record of
         it. The call is the assistant's own, and the result is data in the tool result channel, which the lookalike
-        check reads as that tool's. A tool name that one of this request's tools or native tools already has is
-        prefixed with the provider's name (`history_tool_name`), so the same history renders the same bytes only with
-        the same tools: a tool added with that name renames the earlier calls. A message without such a part is
-        returned as it is.
+        check reads as that tool's. A tool name that one of this request's tools or native tools, or a function tool
+        call in `messages`, already has is prefixed with the provider's name (`history_tool_name`), so the same history
+        renders the same bytes only with the same tools: a tool added with that name renames the earlier calls. A
+        message without such a part is returned as it is.
 
         Unless the `framing_announcement` is `'never'`, `NATIVE_TOOL_HISTORY_ANNOUNCEMENT` goes with the first response
         with such a call, as a note in the application's voice, which a model without inline system messages gets as a
@@ -1787,7 +1787,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         converts = self._sends_native_tool_part_as_tool_call
         messages = _standing_prompt_ahead_of(messages, converts, standing_prompt_count)
         converted = native_tool_parts_as_tool_calls(
-            messages, converts, taken_names=_taken_tool_names(model_request_parameters)
+            messages, converts, taken_names=_taken_tool_names(model_request_parameters, messages)
         )
         if converted is messages or self._framing_announcement(model_request_parameters) == 'never':
             return converted
@@ -1805,32 +1805,29 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
         return _with_native_tool_history_note(converted, first, note)
 
-    _declares_history_tool_stubs: ClassVar[bool] = False
-    """Whether the adapter declares a stub for each history tool on a request that declares no tools.
-
-    `True` for an API that rejects tool calls and results in the history of a request without tools, which another
-    provider's native tool calls become (`_native_tool_parts_as_tool_calls`). See `_with_history_tool_stubs`.
-    """
-
     def _with_history_tool_stubs(
         self,
         messages: Sequence[ModelMessage],
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> tuple[ModelSettings | None, ModelRequestParameters]:
-        """The settings and parameters for a request of `messages`, with a stub for each history tool, if needed.
+        """The settings and parameters for a request of `messages`, with a stub for each tool they call, if needed.
 
-        Only on a model that sets `_declares_history_tool_stubs`, for a request that declares no tools or native tools
-        and whose `messages` have calls `_native_tool_parts_as_tool_calls` made: each name they call is declared as a
-        tool with no parameters whose description says it can't be called, and `tool_choice` is `'none'`, which an
-        adapter sends where its API has a native way to say it. A model that calls a stub anyway is told the tool
-        doesn't exist, like for any unknown tool. Every other request is returned as it is.
+        For an API that rejects tool calls and results in the history of a request without tools, which another
+        provider's native tool calls become (`_native_tool_parts_as_tool_calls`), and which a run without the tools of
+        an earlier one has too: Converse, so `BedrockConverseModel` calls it where it prepares a request. The Messages
+        API takes them, so `AnthropicModel` doesn't. Only for a request that declares no tools or native tools and
+        whose `messages` have function tool calls: each name they call is declared as a tool with no parameters
+        whose description says it can't be called, and `tool_choice` is `'none'`, which an adapter sends where its API
+        has a native way to say it. A model that calls a stub anyway is told the tool doesn't exist, like for any
+        unknown tool. Every other request is returned as it is: one with tools gets no stubs next to them, so nothing
+        the request doesn't offer becomes callable, and the API takes calls to undeclared names in its history.
+
+        The names are read from every `ToolCallPart`, not only the calls `_native_tool_parts_as_tool_calls` made: under
+        durable execution the prepared messages are serialized before the request, which turns those into plain
+        `ToolCallPart`s, and a call to a tool an earlier run had needs a definition just the same.
         """
-        if (
-            not self._declares_history_tool_stubs
-            or model_request_parameters.tool_defs
-            or model_request_parameters.native_tools
-        ):
+        if model_request_parameters.tool_defs or model_request_parameters.native_tools:
             return model_settings, model_request_parameters
         stubs = _history_tool_stubs(messages)
         if not stubs:
@@ -3846,14 +3843,32 @@ class _FrameworkInstructionPart(InstructionPart, _FrameworkAdded):
     """The announcement at the start of the instructions, on a model without inline system messages."""
 
 
-def _taken_tool_names(model_request_parameters: ModelRequestParameters | None) -> set[str]:
-    """The tool names a request already uses: each tool's, and each native tool's kind and ID."""
+def _taken_tool_names(
+    model_request_parameters: ModelRequestParameters | None, messages: Sequence[ModelMessage]
+) -> set[str]:
+    """The tool names a request already uses: each tool's, each native tool's kind and ID, and each call's in history.
+
+    A call in the history keeps its name, so another provider's native tool call doesn't go under the same name as a
+    function tool the conversation called before.
+    """
+    names = set(_tool_call_names(messages))
     if model_request_parameters is None:
-        return set()
-    names = set(model_request_parameters.tool_defs)
+        return names
+    names.update(model_request_parameters.tool_defs)
     for tool in model_request_parameters.native_tools:
         names.update((tool.kind, safe_tool_name(tool.unique_id)))
     return names
+
+
+def _tool_call_names(messages: Sequence[ModelMessage]) -> dict[str, None]:
+    """The name of each function tool `messages` call, in order of first call."""
+    return dict.fromkeys(
+        part.tool_name
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    )
 
 
 def _has_history_tool_call(message: ModelMessage) -> bool:
@@ -3862,21 +3877,14 @@ def _has_history_tool_call(message: ModelMessage) -> bool:
 
 
 def _history_tool_stubs(messages: Sequence[ModelMessage]) -> list[ToolDefinition]:
-    """A stub for each tool name the calls `native_tool_parts_as_tool_calls` made in `messages` call, in order."""
-    names = dict.fromkeys(
-        part.tool_name
-        for message in messages
-        if isinstance(message, ModelResponse)
-        for part in message.parts
-        if isinstance(part, HistoryToolCallPart)
-    )
+    """A stub for each function tool `messages` call, in order of first call."""
     return [
         ToolDefinition(
             name=name,
             parameters_json_schema={'type': 'object', 'properties': {}},
             description=HISTORY_TOOL_STUB_DESCRIPTION,
         )
-        for name in names
+        for name in _tool_call_names(messages)
     ]
 
 

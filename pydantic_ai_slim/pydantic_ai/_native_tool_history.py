@@ -81,10 +81,12 @@ NATIVE_TOOL_BODY_TRUNCATED: Final = ' [truncated]'
 NO_RESULT_RECORDED: Final = 'No result was recorded.'
 """The return of a native tool call whose result isn't in its response, so the call still has the result it needs."""
 
-HISTORY_TOOL_STUB_DESCRIPTION: Final = (
-    "Not available. Records a tool another provider ran earlier in this conversation; don't call it."
-)
-"""The description of a history tool's stub on a request without tools (`Model._with_history_tool_stubs`)."""
+HISTORY_TOOL_STUB_DESCRIPTION: Final = "Not available in this request. Earlier turns used it; don't call it."
+"""The description of the stub for a tool the history calls, on a request without tools.
+
+See `Model._with_history_tool_stubs`. The tool can be another provider's native tool or a function tool an earlier
+run had, so it says neither.
+"""
 
 CITATION_MARKER: Final = r'\ue200cite(?:\ue202\w+)+\ue201'
 """OpenAI's private citation syntax in web search results, which only the response that ran the search resolves."""
@@ -224,8 +226,9 @@ class HistoryToolCallPart(ToolCallPart):
     """A call `native_tool_parts_as_tool_calls` made from another provider's native tool call, for one request.
 
     A private subclass made fresh on every request and never stored, which lowers exactly like its base type, and
-    compares equal to a `ToolCallPart` with the same fields. It tells an adapter whose API rejects tool calls in
-    history without a declared tool which names to declare a stub for (see `Model._with_history_tool_stubs`).
+    compares equal to a `ToolCallPart` with the same fields. Only `Model._native_tool_parts_as_tool_calls` reads the
+    type, to place the announcement, in the same call that made the part. Nothing after that does: the messages it
+    returns can be serialized, such as into a durable execution activity, which turns the part into a `ToolCallPart`.
     """
 
     def __eq__(self, other: object) -> bool:

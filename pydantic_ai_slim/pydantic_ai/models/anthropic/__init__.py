@@ -932,10 +932,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     _supported_media_types = {'document': frozenset({'application/pdf', 'text/plain'})}
-    # The Messages API rejects `tool_use` and `tool_result` blocks on a request without `tools`, so a request without
-    # tools declares a stub for each of another provider's native tools that its history calls, with
-    # `tool_choice: {'type': 'none'}`.
-    _declares_history_tool_stubs = True
+    # The Messages API takes `tool_use` and `tool_result` blocks on a request without `tools`, so a history's tool
+    # calls, including another provider's native tool calls sent as function tool calls, need no stubs, unlike on
+    # Converse.
+    # Recorded in `test_claude_toolset_calls_go_back_to_a_request_without_the_computer_tool` (harness computer use) and
+    # `test_gemini_web_search_continued_on_claude_without_tools` (`tests/models/test_native_tool_history_live.py`).
 
     _model_name: AnthropicModelName = field(repr=False)
     _provider: Provider[AsyncAnthropicClient] = field(repr=False)
@@ -1309,9 +1310,6 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             model_settings,
             model_request_parameters,
         )
-        model_settings, model_request_parameters = self._with_history_tool_stubs(
-            messages, model_settings, model_request_parameters
-        )
         model_settings = cast(AnthropicModelSettings, model_settings or {})
         thread_record = ThreadRecord()
         response = await self._messages_create(
@@ -1410,9 +1408,6 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             request_context.model_settings,
             request_context.model_request_parameters,
         )
-        model_settings, model_request_parameters = self._with_history_tool_stubs(
-            request_context.messages, model_settings, model_request_parameters
-        )
         model_settings = cast(AnthropicModelSettings, model_settings or {})
         compaction = BetaCompactionConfigParam(type='summarize')
         if instructions and (focus := instructions.strip()):
@@ -1448,9 +1443,6 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             model_settings,
             model_request_parameters,
         )
-        model_settings, model_request_parameters = self._with_history_tool_stubs(
-            messages, model_settings, model_request_parameters
-        )
 
         response = await self._messages_count_tokens(
             messages, cast(AnthropicModelSettings, model_settings or {}), model_request_parameters
@@ -1470,9 +1462,6 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         model_settings, model_request_parameters = self.prepare_request(
             model_settings,
             model_request_parameters,
-        )
-        model_settings, model_request_parameters = self._with_history_tool_stubs(
-            messages, model_settings, model_request_parameters
         )
         model_settings = cast(AnthropicModelSettings, model_settings or {})
         thread_record = ThreadRecord()

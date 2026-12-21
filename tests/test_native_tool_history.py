@@ -9,6 +9,7 @@ web search to OpenAI is `test_anthropic_web_search_on_openai_responses` in
 
 from __future__ import annotations as _annotations
 
+import io
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -37,7 +38,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.native_tools import WebSearchTool
+from pydantic_ai.native_tools import CodeExecutionTool, WebSearchTool
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 
@@ -64,6 +65,9 @@ with try_import() as xai_imports_successful:
     from pydantic_ai.models.xai import XaiModel
     from pydantic_ai.providers.xai import XaiProvider
 with try_import() as bedrock_imports_successful:
+    from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
+    from urllib3 import HTTPResponse
+
     from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
     from pydantic_ai.providers.bedrock import BedrockProvider
 with try_import() as groq_imports_successful:
@@ -1835,7 +1839,6 @@ async def anthropic_request_tools(
 ) -> dict[str, Any]:
     assert isinstance(model, AnthropicModel)
     settings, params = model.prepare_request(None, params)
-    settings, params = model._with_history_tool_stubs(messages, settings, params)  # pyright: ignore[reportPrivateUsage]
     anthropic_settings = cast(AnthropicModelSettings, settings or {})
     prepared = await model._prepare_messages_create(messages, anthropic_settings, params)  # pyright: ignore[reportPrivateUsage]
     return {'tools': prepared.tools, 'tool_choice': prepared.tool_choice}
@@ -1863,18 +1866,6 @@ STUB_PARAMETERS = {'type': 'object', 'properties': {}}
 @pytest.mark.parametrize(
     'make_model, request_tools, expected',
     [
-        pytest.param(
-            lambda: AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test-key')),
-            anthropic_request_tools,
-            {
-                'tools': [
-                    {'name': 'x_search', 'description': HISTORY_TOOL_STUB_DESCRIPTION, 'input_schema': STUB_PARAMETERS}
-                ],
-                'tool_choice': {'type': 'none'},
-            },
-            id='anthropic',
-            marks=needs_anthropic,
-        ),
         pytest.param(
             claude_on_bedrock,
             bedrock_request_tools,
@@ -1924,9 +1915,9 @@ async def test_a_request_without_tools_declares_a_stub_for_each_history_tool(
     request_tools: Callable[[Model, list[ModelMessage], ModelRequestParameters], Awaitable[dict[str, Any]]],
     expected: dict[str, Any],
 ):
-    """Anthropic and Converse reject tool blocks on a request without tools, so the history tools get stubs.
+    """Converse rejects tool blocks on a request without a `toolConfig`, so the history tools get stubs.
 
-    Each says it can't be called, and the tool choice is `'none'` where the API has a native way to say it: Claude
+    Each says it isn't available, and the tool choice is `'none'` where the model has a native way to say it: Claude
     honors it, and Nova, which has none, is told a stub doesn't exist if it calls one anyway.
     """
     model = make_model()
@@ -1967,22 +1958,158 @@ async def test_a_request_with_tools_declares_no_stubs(
     request_tools: Callable[[Model, list[ModelMessage], ModelRequestParameters], Awaitable[dict[str, Any]]],
     expected: dict[str, Any],
 ):
-    """With a tool declared, the APIs take a call to an undeclared name in history, so only the request's tools go."""
+    """With a tool declared, the APIs take a call to an undeclared name in history, so only the request's tools go.
+
+    No stub is added next to them, so nothing the request doesn't offer becomes callable.
+    """
     model = make_model()
     params = ModelRequestParameters(function_tools=[ToolDefinition(name='get')])
     assert await request_tools(model, model.prepare_messages(search_history(), params), params) == expected
 
 
 @needs_anthropic
-async def test_a_request_without_history_tools_declares_no_stubs():
-    """A request without tools and without converted calls in its history is left as it is."""
+async def test_anthropic_declares_no_stubs_for_history_tools():
+    """The Messages API takes tool blocks on a request without tools, so Claude gets the history's calls as they are.
+
+    Recorded in `test_claude_toolset_calls_go_back_to_a_request_without_the_computer_tool` and
+    `test_gemini_web_search_continued_on_claude_without_tools`.
+    """
     model = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test-key'))
-    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hi.')])]
     params = ModelRequestParameters()
-    assert await anthropic_request_tools(model, model.prepare_messages(history, params), params) == {
+    assert await anthropic_request_tools(model, model.prepare_messages(search_history(), params), params) == {
         'tools': [],
         'tool_choice': None,
     }
+
+
+@needs_bedrock
+async def test_a_request_with_only_native_tools_declares_no_stubs():
+    """A `toolConfig` with Nova's code interpreter is already there, so Converse gets only the request's own tools."""
+    model = BedrockConverseModel(
+        'global.amazon.nova-2-lite-v1:0', provider=BedrockProvider(api_key='test-key', region_name='us-east-1')
+    )
+    params = ModelRequestParameters(native_tools=[CodeExecutionTool()])
+    sent = await bedrock_request_tools(model, model.prepare_messages(search_history(), params), params)
+    assert sent['toolConfig'] == {
+        'tools': [{'systemTool': {'name': 'nova_code_interpreter'}}],
+        'toolChoice': {'auto': {}},
+    }
+
+
+@needs_bedrock
+async def test_a_request_without_history_tools_declares_no_stubs():
+    """A request without tools and without tool calls in its history is left as it is."""
+    model = claude_on_bedrock()
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hi.')])]
+    params = ModelRequestParameters()
+    assert await bedrock_request_tools(model, model.prepare_messages(history, params), params) == {
+        'toolConfig': None,
+        'additionalModelRequestFields': None,
+    }
+
+
+@needs_bedrock
+async def test_a_request_without_tools_declares_a_stub_for_a_tool_an_earlier_run_called():
+    """A function tool call whose tool this request doesn't have gets a stub too, as Converse rejects it otherwise.
+
+    The stubs are read from every function tool call, so they don't depend on the private type of the calls another
+    provider's native tool calls become, which a durable execution activity's payload doesn't keep.
+    """
+    model = claude_on_bedrock()
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Weather?')]),
+        ModelResponse(parts=[ToolCallPart('get_weather', {'city': 'Utrecht'}, tool_call_id='call_1')]),
+        ModelRequest(parts=[ToolReturnPart('get_weather', 'Sunny.', tool_call_id='call_1')]),
+        ModelResponse(parts=[TextPart('Sunny.')]),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    params = ModelRequestParameters()
+    stub = {'name': 'get_weather', 'inputSchema': {'json': STUB_PARAMETERS}}
+    assert await bedrock_request_tools(model, model.prepare_messages(history, params), params) == {
+        'toolConfig': {'tools': [{'toolSpec': {**stub, 'description': HISTORY_TOOL_STUB_DESCRIPTION}}]},
+        'additionalModelRequestFields': {'tool_choice': {'type': 'none'}},
+    }
+
+
+@needs_bedrock
+async def test_a_call_to_a_stub_is_answered_as_a_call_to_an_unknown_tool(allow_model_requests: None):
+    """A model that calls a history tool's stub anyway gets the retry any unknown tool gets, and the run goes on.
+
+    Nova has no native way to say tool choice `'none'`, so it can call a stub. Its responses are injected at
+    `before-send`, as no model calls a stub on demand.
+    """
+    model = BedrockConverseModel(
+        'us.amazon.nova-pro-v1:0',
+        provider=BedrockProvider(
+            region_name='us-east-1',
+            aws_access_key_id='AKIA6666666666666666',
+            aws_secret_access_key='6666666666666666666666666666666666666666',
+        ),
+    )
+    replies: list[dict[str, Any]] = [
+        {'toolUse': {'toolUseId': 'tooluse_1', 'name': 'x_search', 'input': {'query': 'again'}}},
+        {'text': 'Ran.'},
+    ]
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+        sent.append(json.loads(cast(bytes, request.body)))
+        body = {
+            'output': {'message': {'role': 'assistant', 'content': [replies[len(sent) - 1]]}},
+            'stopReason': 'tool_use' if len(sent) == 1 else 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+            'metrics': {'latencyMs': 1},
+        }
+        raw = HTTPResponse(body=io.BytesIO(json.dumps(body).encode()), preload_content=False)
+        return AWSResponse(request.url, 200, HTTPHeaders(), raw)
+
+    # botocore sends the response a `before-send` handler returns instead of the request.
+    model.client.meta.events.register_last('before-send.bedrock-runtime', respond)  # pyright: ignore[reportArgumentType]
+    result = await Agent(model).run('And?', message_history=search_history())
+
+    assert [tool['toolSpec']['name'] for tool in sent[0]['toolConfig']['tools']] == ['x_search']
+    assert result.output == 'Ran.'
+    feedback = [
+        (part.tool_name, part.content)
+        for message in result.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert feedback == snapshot([('x_search', "Unknown tool name: 'x_search'. No tools available.")])
+    assert sent[1]['messages'][-1] == snapshot(
+        {
+            'role': 'user',
+            'content': [
+                {
+                    'toolResult': {
+                        'toolUseId': 'tooluse_1',
+                        'content': [{'text': "Unknown tool name: 'x_search'. No tools available."}],
+                        'status': 'error',
+                    }
+                }
+            ],
+        }
+    )
+
+
+@needs_openai
+def test_a_history_tool_takes_the_prefixed_name_where_an_earlier_call_has_the_plain_one():
+    """A function tool call earlier in the history keeps its name, so another provider's call doesn't merge with it."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        ModelResponse(parts=[ToolCallPart('web_search', {'query': 'own'}, tool_call_id='call_own')]),
+        ModelRequest(parts=[ToolReturnPart('web_search', 'Own result.', tool_call_id='call_own')]),
+        search_response('anthropic', 'Found it.'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+    prepared = chat_model().prepare_messages(history, ModelRequestParameters())
+    assert [
+        part.tool_name
+        for message in prepared
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    ] == ['web_search', 'anthropic_web_search']
 
 
 def lookalike_search_history(title: str) -> list[ModelMessage]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
 import sys
@@ -36,6 +37,8 @@ from pydantic_ai import (
     ModelResponse,
     ModelSettings,
     MultiModalContent,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     RequestUsage,
     RunContext,
     RunUsage,
@@ -2578,6 +2581,94 @@ async def test_temporal_request_activity_keeps_an_unforced_output_tool_choice(
         )
 
     assert sent == ['auto' if unforced else 'required']
+
+
+async def test_temporal_request_activity_declares_stubs_for_another_providers_native_tool_calls(
+    allow_model_requests: None,
+) -> None:
+    """Another provider's native tool calls, prepared in the workflow, still get their stubs in the activity's request.
+
+    The workflow sends them to Nova as function tool calls, which the activity payload carries as plain `ToolCallPart`s,
+    and Converse rejects a `toolUse` block on a request without a `toolConfig`. The response is injected at
+    `before-send`, as the claim is about the request the activity builds.
+    """
+    pytest.importorskip('botocore')
+    from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
+    from urllib3 import HTTPResponse
+
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+        sent.append(json.loads(cast(bytes, request.body)))
+        body = {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'ok'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+            'metrics': {'latencyMs': 1},
+        }
+        raw = HTTPResponse(body=io.BytesIO(json.dumps(body).encode()), preload_content=False)
+        return AWSResponse(request.url, 200, HTTPHeaders(), raw)
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Search.'),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart('web_search', {'query': 'q'}, tool_call_id='ws_1', provider_name='openai'),
+                NativeToolReturnPart('web_search', {'sources': []}, tool_call_id='ws_1', provider_name='openai'),
+                TextPart('Found it.'),
+            ],
+            provider_name='openai',
+        ),
+        ModelRequest.user_text_prompt('And?'),
+    ]
+    model = BedrockConverseModel(
+        'us.amazon.nova-pro-v1:0',
+        provider=BedrockProvider(
+            region_name='us-east-1',
+            aws_access_key_id='AKIA6666666666666666',
+            aws_secret_access_key='6666666666666666666666666666666666666666',
+        ),
+    )
+    # botocore sends the response a `before-send` handler returns instead of the request.
+    model.client.meta.events.register_last('before-send.bedrock-runtime', respond)  # pyright: ignore[reportArgumentType]
+    temporal_model = TemporalModel(
+        model,
+        activity_name_prefix='test__history_tool_stubs',
+        activity_config={'start_to_close_timeout': timedelta(seconds=60)},
+        deps_type=object,
+    )
+    deps = object()
+    ctx = RunContext[object](deps=deps, model=model, usage=RunUsage())
+    params = ModelRequestParameters()
+    payload = _RequestParams(
+        messages=model.prepare_messages(history, params),
+        model_settings=None,
+        model_request_parameters=params,
+        serialized_run_context=TemporalRunContext.serialize_run_context(ctx),
+    )
+    wire = TypeAdapter(_RequestParams).dump_python(payload, mode='json')
+    received = TypeAdapter(_RequestParams).validate_python(wire)
+    calls = [part for message in received.messages for part in message.parts if isinstance(part, ToolCallPart)]
+    assert [type(part) for part in calls] == [ToolCallPart]
+    await ActivityEnvironment().run(temporal_model.request_activity, received, deps)
+
+    [body] = sent
+    assert body['toolConfig'] == snapshot(
+        {
+            'tools': [
+                {
+                    'toolSpec': {
+                        'name': 'web_search',
+                        'inputSchema': {'json': {'type': 'object', 'properties': {}}},
+                        'description': "Not available in this request. Earlier turns used it; don't call it.",
+                    }
+                }
+            ]
+        }
+    )
 
 
 @pytest.mark.parametrize('legacy_payload', [True, False])
