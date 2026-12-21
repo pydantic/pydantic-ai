@@ -3697,7 +3697,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _map_code_execution_as_function_call(
         self,
         item: NativeToolCallPart,
-        code: Any,
+        code: object,
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
     ) -> None:
