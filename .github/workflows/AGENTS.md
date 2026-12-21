@@ -587,7 +587,10 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   private triage Slack webhook, escaped and quoted in a code block because the model wrote it. Result
   artifacts are public, so they carry no private report. A
   review job also leaves out a finding on a file outside its check or on a line the pull request did
-  not add or remove, and its result keeps only how many it dropped of each severity.
+  not add or remove, and its result keeps only how many it dropped of each severity. The
+  `tests-and-dependencies` review job also leaves out, uncounted, a finding that claims a syntax
+  error in a changed `with pytest.raises(..., match=f'...')` line by quoting it as `mat'...'`, when
+  that line in the head has no such text and the file compiles.
 - `publish` validates every finding against its check's files, and drops a finding on a line outside
   GitHub's patch for its file, unless GitHub returned no patch for that file, such as a diff too
   large to show. The review body carries every finding on such a file. The job log counts every
