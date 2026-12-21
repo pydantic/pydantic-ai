@@ -165,9 +165,26 @@ def test_display_label_ignores_a_non_string_saved_label(tmp_path: Path) -> None:
     assert display_label(context.store, 'openai:odd') == 'openai:odd'
 
 
-@pytest.mark.parametrize('provider', ['', 'openai:model', 'open ai', 'openai\x1b[0m', 'openai@Invalid', 'chain'])
-def test_custom_provider_validation(provider: str) -> None:
-    assert provider_problem(provider)
+@pytest.mark.parametrize(
+    ('provider', 'expected'),
+    [
+        ('', 'Enter a provider prefix, without a colon, spaces, or control characters.'),
+        ('openai:model', 'Enter a provider prefix, without a colon, spaces, or control characters.'),
+        ('open ai', 'Enter a provider prefix, without a colon, spaces, or control characters.'),
+        (
+            'openai\x1b[0m',
+            'Enter a provider prefix, without a colon, spaces, or control characters.',
+        ),
+        (
+            'openai@Invalid',
+            "Profile 'Invalid' must be 1 to 32 lowercase letters, digits, hyphens, or underscores, "
+            'starting with a letter or digit.',
+        ),
+        ('chain', 'Use /model chains to create a fallback chain.'),
+    ],
+)
+def test_custom_provider_validation(provider: str, expected: str) -> None:
+    assert provider_problem(provider) == expected
 
 
 async def test_terminal_custom_model_opens_settings_then_selects_it(

@@ -760,6 +760,14 @@ def test_duplicate_refuses_to_pin_a_key_on_a_provider_that_takes_none(tmp_path: 
     assert context.store.model_settings('github-copilot:copy') == {}
 
 
+def test_refuses_saved_key_fails_closed_when_the_provider_check_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(provider: str) -> bool:
+        raise ImportError(provider)
+
+    monkeypatch.setattr('pydantic_ai_pax.models.key_profiles.takes_key', broken)
+    assert refuses_saved_key('openai:gpt')
+
+
 def test_duplicate_to_a_pooled_name_without_a_key_succeeds(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:src', settings={'max_tokens': 64})
