@@ -32,7 +32,7 @@ from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceR
 from pydantic_ai_pax import open_stock_agent
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin, CoderSettings, CoderSource
-from pydantic_ai_pax.config import Settings, credential_store
+from pydantic_ai_pax.config import Settings, api_keys, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -590,7 +590,7 @@ def test_delegates_clamp_oversized_parts(cache_notices: bool) -> None:
 async def test_delegation_hides_saved_models_for_signed_out_accounts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Saved models whose subscription, connection, or profile has no credentials are omitted from delegation.
+    """Saved models whose subscription, connection, profile, `/keys` entry or chain member lacks credentials are omitted.
 
     Not a VCR test: exercises local `FunctionModel` tool-schema assembly and saved-model filtering against an
     isolated settings database and credential store without making provider requests.
@@ -603,8 +603,12 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
 
     store = SettingsStore(tmp_path / 'config.db')
     store.save_chain(name='dead', models=['openai-codex:gpt-unavailable', 'github-copilot:claude-sonnet-4'])
-    store.save_chain(name='live', models=['openai-codex:gpt-unavailable', 'openai-codex@signed-in:gpt-ok'])
+    store.save_chain(name='mixed', models=['openai-codex:gpt-unavailable', 'openai-codex@signed-in:gpt-ok'])
+    store.save_chain(name='live', models=['openai-codex@signed-in:gpt-ok', 'openai-codex@backup:gpt-ok'])
+    api_keys.save_key(name='WORK_KEY', value='work')
+    api_keys.save_key(name='OR_KEY', value='or')
     store.save_model_settings('openai@work:gpt-keyed', {'api_key': 'WORK_KEY'})
+    store.save_model_settings('openai@work:gpt-stale-key', {'api_key': 'DELETED_KEY'})
     store.save_model_settings('openrouter:keyed-conn', {'api_key': 'OR_KEY'})
     for name in (
         'fixture:active',
@@ -621,6 +625,7 @@ async def test_delegation_hides_saved_models_for_signed_out_accounts(
         'openrouter@default:keyed-conn',
         'openai@work:gpt-5',
         'openai@work:gpt-keyed',
+        'openai@work:gpt-stale-key',
         'openai@bad profile:gpt-5',
     ):
         store.add_model(name=name)

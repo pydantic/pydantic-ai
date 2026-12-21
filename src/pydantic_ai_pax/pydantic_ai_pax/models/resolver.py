@@ -70,11 +70,12 @@ def _saved_api_key(store: SettingsStore, name: str) -> str | None:
 
 def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str) -> bool:
     """Whether the single account named by `ref` has stored, env, or model-level credentials."""
+    from pydantic_ai_pax.config.api_keys import load_keys
     from pydantic_ai_pax.config.credential_store import has_credentials
     from pydantic_ai_pax.models.profiles import account
 
-    if _saved_api_key(store, name) is not None and ref.provider not in LOGINS:
-        return True
+    if (key := _saved_api_key(store, name)) is not None and ref.provider not in LOGINS:
+        return key in load_keys()
     if ref.profile in (None, DEFAULT):
         if ref.provider == 'github-copilot':
             return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
@@ -117,20 +118,13 @@ def model_has_credentials(
 
     all_chains = store.chains() if chains is None else chains
     if (chain := chain_name(name)) is not None:
+        # Resolving a chain builds every member, so one unusable member fails it.
         members = all_chains.get(chain)
-        return (
-            True
-            if members is None
-            else any(
-                model_has_credentials(
-                    store,
-                    member,
-                    pool_accounts=pool_accounts,
-                    listed_accounts=listed_accounts,
-                    chains=all_chains,
-                )
-                for member in members
+        return members is None or all(
+            model_has_credentials(
+                store, member, pool_accounts=pool_accounts, listed_accounts=listed_accounts, chains=all_chains
             )
+            for member in members
         )
     try:
         ref = parse_model(name)
