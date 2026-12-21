@@ -240,7 +240,7 @@ def _resolve_failures(leg: Path) -> list[tuple[str, str, str]]:
         return [('canary resolve job fails before its resolve step', '', '')]
     if outcome.resolve == 'failure':
         return [('dependency resolution fails', '', '')]
-    return []
+    return [('canary resolve job fails after its resolve step', '', '')]
 
 
 def collect(reports: Path, root: Path) -> Observation:

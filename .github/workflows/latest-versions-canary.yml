@@ -185,13 +185,14 @@ jobs:
           cp uv.lock "${RUNNER_TEMP}/canary-lock/uv.lock"
 
       # Named outside `latest-versions-canary-*` so `latest-versions-canary-nightly.yml`'s
-      # report download pattern never fetches the lock artifact.
+      # report download pattern never fetches the lock artifact. Retained for GitHub's 30-day
+      # rerun window so rerunning a failed shard still finds the lock.
       - name: Upload the resolved lock
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canary-resolved-lock
           path: ${{ runner.temp }}/canary-lock/
-          retention-days: 1
+          retention-days: 30
 
       - name: Record resolution failure
         if: failure() || cancelled()

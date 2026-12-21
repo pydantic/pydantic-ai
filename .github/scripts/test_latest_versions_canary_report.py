@@ -405,6 +405,14 @@ def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
     )
     assert list(report.collect(cancelled, root).failures) == ['resolve step times out or is cancelled']
 
+    after_resolve = tmp_path / 'resolve-upload-fail'
+    after_resolve_dir = after_resolve / 'latest-versions-canary-resolve'
+    after_resolve_dir.mkdir(parents=True)
+    (after_resolve_dir / 'outcome.json').write_text(
+        json.dumps({'resolve': 'success', 'install': 'skipped', 'test': 'skipped', 'legs': 1, 'pytest_exit': None})
+    )
+    assert list(report.collect(after_resolve, root).failures) == ['canary resolve job fails after its resolve step']
+
     reports = tmp_path / 'more'
     write_leg(reports, '3.11', suite='all-extras-1', install='failure', test='skipped')
     write_leg(reports, '3.12', suite='all-extras-2', test='cancelled')
