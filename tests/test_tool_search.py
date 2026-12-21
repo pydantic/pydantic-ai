@@ -4488,6 +4488,51 @@ async def test_openai_replays_legacy_tool_search_history_call_only(
     assert openai_messages == [expected_call]
 
 
+async def test_openai_hosted_tool_search_replay_key_follows_provider_profile() -> None:
+    """`OpenAIProvider` sends `paths`; a plain `openai_model_profile` provider sends `queries`.
+
+    The plain arm stands in for the Azure fallback, whose profile is `openai_model_profile`:
+    the hosted contract is verified only on the OpenAI surface, so the signed-in OpenAI
+    provider opts into `paths` and every other surface keeps the recorded `queries`. Checked
+    on the wire through the mapper because no recording covers the plain-profile surface.
+    """
+
+    class PlainOpenAIProfileProvider(OpenAIProvider):
+        @staticmethod
+        def model_profile(model_name: str) -> ModelProfile | None:
+            return openai_model_profile(model_name)
+
+    history: list[ModelMessage] = [
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    args={'queries': ['get_exchange_rate']},
+                    tool_call_id='ts_1',
+                    id='ts_1',
+                    provider_name='openai',
+                    provider_details={'call_id': None, 'execution': 'server', 'status': 'completed'},
+                )
+            ],
+            provider_name='openai',
+        )
+    ]
+    cases = [
+        (OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(())), 'paths'),
+        (PlainOpenAIProfileProvider(openai_client=MockOpenAIResponses.create_mock(())), 'queries'),
+    ]
+    for provider, expected_key in cases:
+        model = OpenAIResponsesModel('gpt-5.4', provider=provider)
+        if expected_key == 'paths':
+            assert model.profile.get('openai_hosted_tool_search_replay_key') == 'paths'
+        _, openai_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+            history,
+            OpenAIResponsesModelSettings(),
+            ModelRequestParameters(native_tools=[ToolSearchTool()]),
+        )
+        [call] = [item for item in openai_messages if isinstance(item, dict) and item.get('type') == 'tool_search_call']
+        assert call.get('arguments') == {expected_key: ['get_exchange_rate']}
+
+
 async def test_openai_replay_falls_back_from_invalid_provider_call_id() -> None:
     """Malformed persisted provider metadata must not leak into the request payload."""
     history: list[ModelMessage] = [

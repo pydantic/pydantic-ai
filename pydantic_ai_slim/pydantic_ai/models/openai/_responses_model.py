@@ -3578,7 +3578,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # Hosted tool search takes `paths`.
             # https://developers.openai.com/api/docs/guides/tools-tool-search#hosted-tool-search
             # Stored history keeps them canonically as `queries`.
-            replay_key = self.profile.get('openai_hosted_tool_search_replay_key', 'paths')
+            replay_key = self.profile.get('openai_hosted_tool_search_replay_key', 'queries')
             search_args = {replay_key if k == 'queries' else k: v for k, v in (item.args_as_dict() or {}).items()}
             tool_search_call = responses.response_input_item_param.ToolSearchCall(
                 call_id=call_id,
