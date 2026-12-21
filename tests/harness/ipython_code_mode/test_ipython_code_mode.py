@@ -1392,11 +1392,9 @@ class TestIPythonCodeModeConfiguration:
         child = Agent(_scripted(code), name='worker', capabilities=[IPythonCodeMode(kernel=kernel)])
 
         def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
-                return ModelResponse(
-                    parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'go'}, tool_call_id='c0')]
-                )
-            return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'go'}, tool_call_id='c0')]
+            )
 
         parent = Agent(
             FunctionModel(parent_model),
