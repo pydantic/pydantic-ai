@@ -42,7 +42,13 @@ from pydantic_ai._utils import copy_dataclass_fields, is_str_dict
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
-from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ReinjectSystemPrompt
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    DurableTraits,
+    DynamicCapability,
+    ReinjectSystemPrompt,
+    WrapperCapability,
+)
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationStore
@@ -677,7 +683,7 @@ def _take_new_turn(
     *,
     regenerate: bool = False,
     waiting_on: DeferredToolRequests | None = None,
-    plainly_deferred_ids: frozenset[str] = frozenset(),
+    plainly_deferred_ids: frozenset[str] | None = None,
 ) -> _ServerHeldTurn:
     """Take the client's new turn under `manage_message_history='server'`, and the stored history it continues.
 
@@ -836,12 +842,15 @@ def _waiting_for_results(pending: set[str], waiting_on: DeferredToolRequests | N
     return pending if waiting_on is None else pending & {call.tool_call_id for call in waiting_on.calls}
 
 
-def _only_the_loader_completes(call: ToolCallPart, plainly_deferred_ids: frozenset[str]) -> bool:
+def _only_the_loader_completes(call: ToolCallPart, plainly_deferred_ids: frozenset[str] | None) -> bool:
     """Whether a client's result for `call` is refused, as only the server's loader may complete it.
 
-    That's a `load_capability` call, unless it loads a capability in `plainly_deferred_ids`: one with
+    `None` means the agent and run can have no `'require_approval'` capability, so nothing is refused. Otherwise a
+    `load_capability` call is refused unless it loads a capability in `plainly_deferred_ids`: one with
     `defer_loading=True`, which the model loads without an approval, so a client's result for it skips nothing.
     """
+    if plainly_deferred_ids is None:
+        return False
     return call.tool_name == LOAD_CAPABILITY_TOOL_NAME and call.args_as_dict().get('id') not in plainly_deferred_ids
 
 
@@ -850,7 +859,7 @@ def _reject_answers_for_calls_not_pending(
     deferred_tool_results: DeferredToolResults,
     *,
     waiting_on: DeferredToolRequests | None = None,
-    plainly_deferred_ids: frozenset[str] = frozenset(),
+    plainly_deferred_ids: frozenset[str] | None = None,
 ) -> None:
     """Raise a `UserError` when `deferred_tool_results` answers a tool call `turn` isn't waiting on.
 
@@ -2055,22 +2064,34 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
 
         return stream_events()
 
-    def _plainly_deferred_ids(self, capabilities: Sequence[AbstractCapability[AgentDepsT]] | None) -> frozenset[str]:
+    def _plainly_deferred_ids(
+        self, capabilities: Sequence[AbstractCapability[AgentDepsT]] | None
+    ) -> frozenset[str] | None:
         """The ids of the agent's and the run's capabilities with `defer_loading=True` and none that needs approval.
 
-        A client's result for a pending load of one of them is taken as before `'require_approval'` existed. Any
-        other load, including of a capability the run only gets once it starts, is completed by the server's loader.
+        Returns `None` (nothing excluded) when no capability in the agent's or the run's tree requires load approval
+        and none is a per-run `DynamicCapability`, so runs without `'require_approval'` keep main's behavior even for
+        `per_run_step=True` dynamic capabilities. Otherwise, a client's result for a pending load of a plainly deferred
+        capability is taken as before, and any other load is completed only by the server's loader.
         """
+        may_have_load_approval = False
         plain: set[str] = set()
         gated: set[str] = set()
         for root in (self.agent.effective_root_capability, *(capabilities or ())):
             for capability in leaf_capabilities(root):
-                if capability.id is None:
-                    continue
+                inner: AbstractCapability[Any] = capability
+                while isinstance(inner, WrapperCapability):
+                    inner = inner.wrapped
                 if requires_load_approval(capability):
-                    gated.add(capability.id)
-                elif capability.defer_loading is True:
+                    may_have_load_approval = True
+                    if capability.id is not None:  # pragma: no branch
+                        gated.add(capability.id)
+                elif isinstance(inner, DynamicCapability) and not inner.per_run_step:
+                    may_have_load_approval = True
+                elif capability.defer_loading is True and capability.id is not None:
                     plain.add(capability.id)
+        if not may_have_load_approval:
+            return None
         return frozenset(plain - gated)
 
     def _load_approval_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:

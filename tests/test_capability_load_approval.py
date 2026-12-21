@@ -36,10 +36,6 @@ from pydantic_ai.capabilities import (
     PrefixTools,
     WebSearch,
 )
-from pydantic_ai.capabilities._ordering import find_capability
-from pydantic_ai.capabilities.abstract import (
-    _combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
-)
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.messages import InstructionDeltaPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
@@ -383,7 +379,7 @@ async def test_unload_from_code_unloads_an_approval_gated_capability() -> None:
 
 @pytest.mark.parametrize('other', [False, True, 'require_approval'])
 @pytest.mark.parametrize('gated_first', [True, False], ids=['gated-first', 'gated-last'])
-def test_combining_keeps_the_approval_of_what_it_merged(other: DeferLoading, gated_first: bool) -> None:
+async def test_combining_keeps_the_approval_of_what_it_merged(other: DeferLoading, gated_first: bool) -> None:
     """A `'require_approval'` capability merged with a duplicate still needs approval, whichever comes first."""
     capabilities: list[AbstractCapability[object]] = [
         WebSearch(defer_loading='require_approval'),
@@ -392,12 +388,16 @@ def test_combining_keeps_the_approval_of_what_it_merged(other: DeferLoading, gat
     if not gated_first:
         capabilities.reverse()
 
-    combined = find_capability(
-        [_combine_duplicate_capabilities(CombinedCapability(capabilities), [capabilities])], WebSearch
-    )
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(LOAD_CAPABILITY_TOOL_NAME, {'id': 'web_search'}, tool_call_id='load-1')]
+        )
 
-    assert combined is not None
-    assert combined.defer_loading == 'require_approval'
+    agent = Agent(FunctionModel(model), capabilities=capabilities, output_type=[str, DeferredToolRequests])
+    result = await agent.run('Search.')
+
+    assert isinstance(result.output, DeferredToolRequests)
+    assert [call.tool_call_id for call in result.output.approvals] == ['load-1']
 
 
 async def test_catalog_line_says_loading_needs_approval() -> None:
