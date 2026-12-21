@@ -65,7 +65,7 @@ def run_code_model(*snippets: str) -> FunctionModel:
             return ModelResponse(
                 parts=[ToolCallPart('run_code', {'code': snippets[step]}, tool_call_id=f'call-{step}')]
             )
-        return ModelResponse(parts=[TextPart('a turn after the code')])  # pragma: no cover
+        return ModelResponse(parts=[TextPart('a turn after the code')])
 
     return FunctionModel(model)
 
