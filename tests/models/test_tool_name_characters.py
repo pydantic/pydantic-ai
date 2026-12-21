@@ -14,31 +14,38 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
-from anthropic import AsyncAnthropicBedrock
-from openai.types.chat import ChatCompletionMessage
 
 from pydantic_ai import Agent, ModelProfile, Tool
 from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.bedrock import BedrockConverseModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.google import (
-    GoogleModel,
-    _function_declaration_from_tool as _google_function_declaration_from_tool,  # pyright: ignore[reportPrivateUsage]
-)
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-from pydantic_ai.providers._gateway_doubleword import doubleword_model_profile
-from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.providers.bedrock import BedrockProvider
-from pydantic_ai.providers.google import GoogleProvider
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.tools import ToolDefinition
 
-from .mock_openai import MockOpenAI, completion_message as openai_completion_message
+from ..conftest import try_import
+
+with try_import() as imports_successful:
+    from anthropic import AsyncAnthropicBedrock
+    from openai.types.chat import ChatCompletionMessage
+
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.models.google import (
+        GoogleModel,
+        _function_declaration_from_tool as _google_function_declaration_from_tool,  # pyright: ignore[reportPrivateUsage]
+    )
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers._gateway_doubleword import doubleword_model_profile
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+    from pydantic_ai.providers.bedrock import BedrockProvider
+    from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+    from .mock_openai import MockOpenAI, completion_message as openai_completion_message
+
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='one or more provider SDKs not installed')
 
 DOTTED = 'admin.tools.list'
 
