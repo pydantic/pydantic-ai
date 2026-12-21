@@ -5,6 +5,12 @@ runs for, or the history `process_history` processes. What it adds to them or ch
 the run and sent from then on, so each hook call is one `HeldEdit`: it records what those messages said when the hook
 began, and when the hook hands on to its handler, returns or raises, it holds what the hook added since to the
 capability's ceiling, as `ctx.enqueue` holds it, with `hold_added_messages`.
+
+The snapshot covers every message of those lists, not only the ones the hook read: lowered code can reach the run's
+history objects outside them too, through a node hook's `node` (`CallToolsNode.model_response`, a `ModelRequestNode`'s
+request once it's in the history), the `after_model_request` response, the responses a `wrap_model_request` handler
+returns, a `SkipModelRequest`'s response, or a reference it kept from an earlier hook. Comparing only what the hook read
+would miss an edit made through any of those.
 """
 
 from __future__ import annotations
