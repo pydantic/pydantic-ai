@@ -47,12 +47,8 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.durable_exec import _patches as patches
-from pydantic_ai.durable_exec._codec import JSON_CODEC
 from pydantic_ai.durable_exec._patches import replay_patched
-from pydantic_ai.durable_exec._toolset import (
-    CallToolResult,
-    _ToolReturn,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
@@ -80,8 +76,6 @@ from pydantic_ai_harness.absurd._operation_backend import (
     _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
-    _from_checkpoint,  # pyright: ignore[reportPrivateUsage]
-    _to_checkpoint,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
@@ -1974,12 +1968,9 @@ async def test_replay_patch_recording_that_failed_fails_the_attempt(
     ]
 
 
-def test_tool_return_alias_keys_survive_absurd_raw_checkpoint():
-    """An aliased model tool return checkpoints its raw value with alias keys and reloads with
-    alias text; a legacy field-name raw checkpoint still loads.
-
-    The raw checkpoint payload shape has no public surface, so this drives the codec
-    boundary directly instead of through an `AbsurdDurability` run.
+async def test_tool_return_alias_keys_survive_absurd_checkpoint(absurd: AsyncAbsurd) -> None:
+    """An aliased model tool return checkpoints with alias keys, and the resumed run's
+    tool-result text carries the aliases the first run saw.
     """
 
     class Order(BaseModel):
@@ -1987,13 +1978,36 @@ def test_tool_return_alias_keys_survive_absurd_raw_checkpoint():
         order_id: int
         customer_name: str
 
-    payload = JSON_CODEC.dump(_ToolReturn, _ToolReturn(Order(order_id=1, customer_name='Ann')))
-    loaded = JSON_CODEC.load(_ToolReturn, _from_checkpoint(_to_checkpoint(payload)))
-    part = ToolReturnPart('get_order', loaded.result, tool_call_id='c1')
-    assert part.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
+    seen_texts: list[str] = []
 
-    legacy = _from_checkpoint(
-        _to_checkpoint({'result': {'order_id': 1, 'customer_name': 'Ann'}, 'kind': 'tool_return'})
+    def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tool_returns = [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        seen_texts.extend(part.model_response_str() for part in tool_returns)
+        if tool_returns:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('get_order', {})])
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(model_func, model_name='fn'),
+        name='alias-order',
+        deps_type=type(None),
+        capabilities=[AbsurdDurability()],
     )
-    legacy_loaded = JSON_CODEC.load(_ToolReturn, legacy)
-    assert legacy_loaded.result == {'order_id': 1, 'customer_name': 'Ann'}
+
+    @agent.tool_plain
+    def get_order() -> Order:
+        return Order(order_id=1, customer_name='Ann')
+
+    async with running_task_context(absurd, 'alias-order') as ctx:
+        assert (await agent.run('go')).output == 'done'
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert (await agent.run('go')).output == 'done'
+
+    assert seen_texts
+    assert all(text == '{"orderId":1,"customerName":"Ann"}' for text in seen_texts)

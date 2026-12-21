@@ -1556,6 +1556,7 @@ def _should_dump_content_by_alias(value: Any, info: pydantic.FieldSerializationI
     """
     return (
         info.mode_is_json()
+        and getattr(info, 'by_alias', None) is not False
         and not _needs_handler_form(value, exclude_computed_fields=info.exclude_computed_fields)
         and not isinstance(info.include, bool)
         and not isinstance(info.exclude, bool)
@@ -2544,6 +2545,24 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
         return pydantic.TypeAdapter(self._content) if self._content is not None else None
 
     @cached_property
+    def _content_alias_only_keys(self) -> frozenset[tuple[str, str]] | None:
+        """`(serialization alias, field name)` pairs of the content shape, alias not a field name.
+
+        `None` when the shape isn't a model class whose aliases can be enumerated this way.
+        """
+        shape = self._content
+        if not (isinstance(shape, type) and issubclass(shape, pydantic.BaseModel)):
+            return None
+        field_names = set(shape.model_fields)
+        pairs: set[tuple[str, str]] = set()
+        for field_name, model_field in shape.model_fields.items():
+            aliases = _alias_key_strings(model_field.serialization_alias) or _alias_key_strings(
+                model_field.validation_alias
+            )
+            pairs.update((alias, field_name) for alias in aliases if alias not in field_names)
+        return frozenset(pairs) or None
+
+    @cached_property
     def _metadata_adapter(self) -> pydantic.TypeAdapter[Any] | None:
         return pydantic.TypeAdapter(self._metadata) if self._metadata is not None else None
 
@@ -2551,27 +2570,87 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
         """`args` validated against the declared shape (a dictionary without one), or `None` if incomplete or not fitting."""
         return _validate_args(self._args_adapter, args)
 
+    def _alias_keyed_field_names(self, content: Any) -> set[str] | None:
+        """The field names whose serialization-alias keys `content` carries.
+
+        `content` is a mapping, or a JSON string of one, carrying no field-name keys for
+        those fields. Those are keys a by-name plain validation would ignore — filling defaults instead of
+        failing — so alias-keyed content must validate by alias, never by the plain path first.
+        Dual-spelled content (both spellings present) is not alias-keyed: it keeps the plain
+        path's precedence, as histories stored before the alias dump load.
+        """
+        alias_pairs = self._content_alias_only_keys
+        if alias_pairs is None:
+            return None
+        if isinstance(content, Mapping):
+            keys: Iterable[Any] = cast(Iterable[Any], content.keys())
+        elif isinstance(content, str):
+            try:
+                parsed = json.loads(content)
+            except ValueError:
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            keys = cast(Iterable[Any], parsed.keys())
+        else:
+            return None
+        present = set(keys)
+        aliased_names = {name for alias, name in alias_pairs if alias in present}
+        if not aliased_names or any(name in present for _, name in alias_pairs):
+            return None
+        return aliased_names
+
+    def _validate_alias_keyed_content(
+        self, adapter: pydantic.TypeAdapter[Any], content: Any, aliased_names: set[str]
+    ) -> ContentT_co | None:
+        """Alias-keyed `content` validated by alias, or `None` when it doesn't fit that way.
+
+        A plain validation by field name would ignore the alias keys — with defaults present
+        it succeeds on the defaults instead of failing, silently replacing the stored values.
+        Validate by alias only, and only count it when the alias keys were actually consumed:
+        a shape they don't validate by (a lone `serialization_alias`) fills defaults under
+        `by_alias=True` too, and must reload untyped rather than typed-with-defaults.
+        """
+        try:
+            validated: Any = (
+                adapter.validate_json(content, by_alias=True)
+                if isinstance(content, str)
+                else adapter.validate_python(content, by_alias=True)
+            )
+        except pydantic.ValidationError:
+            return None
+        if isinstance(validated, pydantic.BaseModel) and not aliased_names <= validated.model_fields_set:
+            return None
+        return cast(ContentT_co, validated)
+
     def _validate_content(self, content: Any) -> ContentT_co | None:
         """`content` validated against the declared shape (as is without one), or `None` if it doesn't fit.
 
-        Content that doesn't validate as it is gets a retry validating by serialization alias,
-        and content that doesn't validate as it is but is a JSON string is parsed and validated
-        again, also by alias.
+        Content already carrying serialization aliases (the form a JSON history dump writes)
+        validates by alias only. Other content gets the plain form first, then a retry by
+        serialization alias — the runtime flags reach nested models through the shared
+        validation state and override their config, so that retry accepts alias-keyed content
+        at every level. JSON-string content gets the plain then the alias form, mirroring the
+        mapping order.
         """
         adapter = self._content_adapter
         if adapter is None:
             return content
+        aliased_names = self._alias_keyed_field_names(content)
+        if aliased_names is not None:
+            return self._validate_alias_keyed_content(adapter, content, aliased_names)
         try:
             return adapter.validate_python(content)
         except pydantic.ValidationError:
             pass
+        if isinstance(content, str):
+            try:
+                return adapter.validate_json(content)
+            except pydantic.ValidationError:
+                pass
         try:
-            # Stored content may carry serialization aliases (the form a JSON history dump
-            # writes) while the declared shape validates by field name. The runtime flags reach
-            # nested models through the shared validation state and override their config, so
-            # this one retry accepts alias-keyed content at every level. Field-name content is
-            # left to the plain path above, so histories stored before the alias dump load
-            # exactly as they did.
+            # Field-name content is left to the plain paths above, so histories stored before
+            # the alias dump load exactly as they did.
             return adapter.validate_python(content, by_alias=True)
         except pydantic.ValidationError:
             pass
@@ -2591,6 +2670,15 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
             return adapter.validate_python(metadata)
         except pydantic.ValidationError:
             return None
+
+
+def _alias_key_strings(alias: Any) -> tuple[str, ...]:
+    """The plain string keys an alias declaration can be matched by (paths are not keys)."""
+    if isinstance(alias, str):
+        return (alias,)
+    if isinstance(alias, pydantic.AliasChoices):
+        return tuple(choice for choice in alias.choices if isinstance(choice, str))
+    return ()
 
 
 def _validate_args(adapter: pydantic.TypeAdapter[Any], args: str | Mapping[str, Any] | None) -> Any:

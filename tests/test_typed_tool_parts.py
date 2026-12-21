@@ -499,6 +499,87 @@ def test_serialization_alias_only_content_reloads_untyped_with_alias_text() -> N
     assert part.model_response_str() == '{"orderId":1,"customerName":"Ann"}'
 
 
+def test_alias_keyed_content_with_defaults_reloads_stored_values() -> None:
+    """A by-name shape whose fields have defaults reloads alias-keyed stored content with the
+    stored values: plain validation would ignore the alias keys and silently fill the defaults
+    instead of failing, so alias-keyed content never reaches the plain path.
+    """
+
+    class DefaultedOrder(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
+        order_id: int = 0
+        customer_name: str = '?'
+
+    kind = ToolKind('test', 'alias-defaults', content=DefaultedOrder)
+
+    class DefaultedReturnPart(ToolReturnPart[DefaultedOrder], kind=kind):
+        pass
+
+    original = ToolReturnPart(
+        'get_order', DefaultedOrder(order_id=1, customer_name='Ann'), tool_call_id='c1', tool_kind='test.alias-defaults'
+    )
+    reloaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[original])])
+    )
+    (part,) = reloaded[0].parts
+    assert isinstance(part, DefaultedReturnPart)
+    assert part.typed_content == DefaultedOrder(order_id=1, customer_name='Ann')
+
+
+def test_seronly_content_with_defaults_reloads_untyped() -> None:
+    """The `serialization_alias`-only shape with defaults reloads untyped from alias-keyed
+    content, not typed-with-defaults: the alias keys validate by no name the shape accepts.
+    """
+
+    class SerOnlyDefaulted(BaseModel):
+        order_id: int = Field(default=0, serialization_alias='orderId')
+        customer_name: str = Field(default='?', serialization_alias='customerName')
+
+    kind = ToolKind('test', 'alias-seronly-defaults', content=SerOnlyDefaulted)
+
+    class SerOnlyDefaultedPart(ToolReturnPart[SerOnlyDefaulted], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_order',
+            {'orderId': 1, 'customerName': 'Ann'},
+            tool_call_id='c1',
+            tool_kind='test.alias-seronly-defaults',
+        )
+    )
+    assert not isinstance(part, SerOnlyDefaultedPart)
+    assert part.typed_content == {'orderId': 1, 'customerName': 'Ann'}
+
+
+def test_dual_spelled_json_string_content_keeps_field_name_precedence() -> None:
+    """JSON-string content carrying both spellings resolves by field name, as the plain
+    `validate_json` did before the alias retry existed (dual-spelled mapping content likewise
+    keeps the plain path's precedence).
+    """
+
+    class DualOrder(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False)
+        order_id: int
+        customer_name: str
+
+    kind = ToolKind('test', 'alias-dualstring', content=DualOrder)
+
+    class DualReturnPart(ToolReturnPart[DualOrder], kind=kind):
+        pass
+
+    part = ToolReturnPart.narrow_type(
+        ToolReturnPart(
+            'get_order',
+            '{"order_id":1,"orderId":999,"customer_name":"Ann","customerName":"Bob"}',
+            tool_call_id='c1',
+            tool_kind='test.alias-dualstring',
+        )
+    )
+    assert isinstance(part, DualReturnPart)
+    assert part.typed_content == DualOrder(order_id=1, customer_name='Ann')
+
+
 def test_serialization_alias_migration_shape_reloads_typed() -> None:
     """Adding the serialization alias to the names a field validates by (`AliasChoices`) makes
     the same shape reload typed from a new JSON history, aliases intact.
