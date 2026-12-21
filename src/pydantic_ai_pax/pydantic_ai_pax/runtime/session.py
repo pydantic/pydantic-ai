@@ -35,6 +35,7 @@ from pydantic_ai import (
     CompactionRunResult,
     ModelRequestNode,
     RunContext,
+    SkipModelRequest,
     capture_run_messages,
 )
 from pydantic_ai._context_size import context_tokens
@@ -138,6 +139,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.runtime.search_index import SearchIndex
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -301,6 +303,12 @@ class SessionStepStore(SqliteStepStore):
     and dropped rather than failing the tool call or the turn. Resume then uses an earlier checkpoint.
     """
 
+    search_index: SearchIndex | None = None
+    """The process's search index over this `sessions.db` (`PaxProcess.search_index`), which conversation search uses.
+
+    `Session` sets it from its `search_index` argument.
+    """
+
     async def register_run(self, record: RunRecord) -> None:
         await _unless_locked('run', super().register_run(record))
 
@@ -370,6 +378,16 @@ LocalBackend = LocalWorkspaceBackend | WindowsWorkspaceBackend
 def local_workspace_backend(directory: str | Path) -> LocalBackend:
     """The folder backend Pax gives runs on this platform, in `directory`."""
     return LocalWorkspaceBackend(directory) if supports_local_workspace() else WindowsWorkspaceBackend(directory)
+
+
+@dataclass
+class _RunStarted(AbstractCapability[DepsT]):
+    """Calls `started` once the run has bound every capability, so each has taken the input pending for it."""
+
+    started: Callable[[], None]
+
+    async def before_run(self, ctx: RunContext[DepsT]) -> None:
+        self.started()
 
 
 @dataclass
@@ -1778,6 +1796,7 @@ class Session(Generic[DepsT, OutputT]):
         workspace: Path | None = None,
         on_stream_event: Callable[[AgentStreamEvent], Awaitable[None]] | None = None,
         summary: ConversationSummary | None = None,
+        search_index: SearchIndex | None = None,
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.shell_jobs: ShellJobWatcher | None = None
@@ -1817,6 +1836,8 @@ class Session(Generic[DepsT, OutputT]):
         """Told what shielded cleanup step a cancelled turn is waiting on."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
+        if isinstance(self.step_store, SessionStepStore):
+            self.step_store.search_index = search_index
         self.auxiliary_store: AuxiliaryUsageStore | None = (
             AuxiliaryUsageStore(database=conversations.database) if conversations else None
         )
@@ -1906,6 +1927,8 @@ class Session(Generic[DepsT, OutputT]):
         self.plugins: Sequence[AgentCapability[DepsT]] = tuple(plugins)
         self.usage_limits = usage_limits
         self.on_stream_event = on_stream_event
+        self.on_run_start: Callable[[], None] | None = None
+        """Called when a prompt's run starts, after its capabilities took their pending input, before its first request."""
         self._messages: list[ModelMessage] = list(message_history)
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
@@ -3200,6 +3223,8 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(self.tool_reports())
         if self.usage_limits is not None:
             capabilities.append(_FallbackWrapUp[DepsT]())
+        if self.on_run_start is not None:
+            capabilities.append(_RunStarted[DepsT](self.on_run_start))
 
     def _run_workspace(self, previous: Sequence[ModelMessage], *, added_local: bool) -> Literal['new'] | None:
         """A run's `workspace`: `'new'` when `previous` last worked in a local directory none of its roots are.
@@ -3430,6 +3455,10 @@ class Session(Generic[DepsT, OutputT]):
                     captured = _cancelled_messages(messages, previous=previous, submitted=submitted, run_id=run_id)
                     await self._save_cancelled_turn(cancelled, captured, run_id=run_id)
                     raise
+                except SkipModelRequest as skip:
+                    refused = self._with_skip_response(skip, messages, run_id=run_id)
+                    await self._save_failed_turn(skip, refused, run_id=run_id)
+                    raise
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id)
                     raise
@@ -3440,6 +3469,42 @@ class Session(Generic[DepsT, OutputT]):
             self.steering_reported = bool(
                 self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
             )
+
+    def _with_skip_response(
+        self, skip: SkipModelRequest, messages: list[ModelMessage], *, run_id: str
+    ) -> list[ModelMessage]:
+        """`messages` ending with the response of a skip that the run raised instead of ending its request with it.
+
+        A parallel `InputGuardrail` can block the prompt only once a fast model's response has streamed in full.
+        Core then raises the guard's refusal, since the run's stream handler may have acted on that response, and
+        doesn't keep the response. The turn still fails, but its history ends with the refusal, as it does when
+        the block comes first, rather than with the prompt left unanswered for the next request to answer.
+
+        Core stamps a kept response with its model and workspace, but not one it raises. The refusal names the
+        workspace the history's latest response did, so the next turn continues where the history left off, in a
+        sandbox it worked in for example, as it did when the history still ended on the prompt.
+
+        Only a history that ends on the request holding the prompt, with no answer from this run's model yet, gets
+        the refusal. A skip raised anywhere else, such as by a tool that runs a sub-agent with its own guard, or by an
+        approved call a resumed turn runs before its first request, isn't a response to the prompt, so `messages`
+        are kept as they are and the turn fails as with any other error.
+        """
+        last = messages[-1] if messages else None
+        if (
+            not isinstance(last, ModelRequest)
+            or not any(isinstance(part, UserPromptPart) for part in last.parts)
+            or any(isinstance(message, ModelResponse) and message.run_id == run_id for message in messages)
+        ):
+            return messages
+        context = self._last_context
+        refusal = replace(
+            skip.response,
+            run_id=run_id,
+            conversation_id=self.summary.id,
+            model_id=skip.response.model_id or (requested_model(context) if context is not None else None),
+            workspace_ref=skip.response.workspace_ref or latest_workspace_ref(messages),
+        )
+        return [*messages, refusal]
 
     async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
         """Record prompts popped for a turn cancelled before `prompt()` ran its own save, with the interrupt note."""

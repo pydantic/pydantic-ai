@@ -99,6 +99,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax sessions --json` | On Unix, print every live session's status as one versioned JSON record; see [Sessions](#sessions) |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
 | `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.81, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
@@ -2434,7 +2435,7 @@ streaming):
   (naming any failures inside the folded span).
 - In the interactive prompt, Ctrl+O expands the full chronological turn process (thinking,
   intermediate text, tool headers, shell status and masked output clipped to `display.shell_lines`,
-  and syntax-highlighted diffs) and collapses it again. `/resume` replays saved turns in the same layout.
+  syntax-highlighted diffs, and compaction summaries) and collapses it again. `/resume` replays saved turns in the same layout.
 
 `/set` previews both `full` and `compact` styles when you pick `display.transcript`. The default is
 `full`, which leaves existing `display.tool_calls` behavior unchanged.
@@ -3149,6 +3150,12 @@ can be asked in denies them. Commands are matched by their words, so one that bu
 `cd .pax && ...` or a script the agent wrote, or a relative path after an approved `cd` into such a folder, is not caught: like the command patterns, this is a convenience, not
 a sandbox. `full` lets these run too.
 
+The question says what held the call: Pax's own settings or session records, a repository's Git config, hooks or
+remotes, the web orchestrator's state, or the folders `pax sessions` finds running sessions through, which a
+command naming the folder that holds them, as `cd` into it does, matches too. A command held without a known
+file, such as one too long to check or one naming a variable, says that it may change a protected file Pax can't
+show.
+
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
 [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does. To add your own pre-action check alongside
@@ -3304,7 +3311,14 @@ the prompt cache, and replaces it with an opaque compaction, keeping only the tu
 with `native` set to `false`, the chain above runs instead.
 
 The chain runs automatically before requests above `threshold` (85% of the context
-window by default). To change when, run `/auto-compact`, or `/plugins configure compaction`: both
+window by default). While automatic compaction runs, the status row shows `compacting` and both the
+terminal and web UI show `Compacting history (<reason>)...`, then update in place to a collapsed
+marker with the message count, handler, and reason (`Compacted N messages down to M (<handler>,
+<reason>)`). On `/resume`, `/fork`, and web reload, each saved `CompactionPart` renders the shorter
+part-only marker (`Compacted history (summary)`, `(native, <provider>)`, or `(truncated)`), because
+the saved part does not store the live message counts or trigger reason. Press Ctrl+O in the
+interactive prompt (or click the row in the web UI) to expand and read a compaction's summary. To
+change when automatic compaction runs, run `/auto-compact`, or `/plugins configure compaction`: both
 open the compaction settings, with **Compact at** first.
 
 ```text
@@ -3931,6 +3945,25 @@ The listing is a convenience for one user, not a monitor. Outside `/permissions 
 to the files it reads asks first, like a change to Pax's own settings, but an agent running as
 you can still remove its own process from the listing with a command that builds their path
 when it runs.
+
+For a script or supervisor, `pax sessions --json` prints one JSON object, read from each session's
+state rather than its terminal:
+
+```json
+{"version": 1, "sessions": [{"id": "...", "name": "app", "conversation_id": "...", "title": "...",
+  "workspace": "/src/app", "model": "anthropic:claude-sonnet-4-5", "status": "waiting",
+  "waiting_for": "a tool approval", "status_since": "2026-12-17T10:02:11Z", "queued": 1}]}
+```
+
+- `status`: `idle`, `running`, or `waiting` for you, and `status_since` when it last changed.
+- `waiting_for`: a sentence for people saying what it waits on, such as `a tool approval`; plugins
+  write their own, so test whether it is `null` (no open wait) rather than match its text.
+- `queued`: inputs waiting for the running turn or command to end, including a queued prompt you
+  are editing.
+
+`version` changes only when a field is removed or changes meaning; new fields keep it, so read the
+ones you know and ignore the rest. A session in an older Pax does not report `queued`, and this
+command shows it as `null`: unknown, not empty. An older `pax` does not know `--json` and refuses it.
 
 Saved conversations that are not open remain available through `/resume`.
 
@@ -5064,12 +5097,20 @@ On Windows, the agent's workspace is a `WindowsWorkspace` on the launch director
 in PowerShell; Pax does not provide repository context or skills there yet.
 `coder` clears old tool results as the context fills, and exposes Harness
 [Conversation Search](../../../docs/harness/conversation-search.md) (`search_conversation_history`)
-scoped to the current conversation and earlier unarchived saved sessions in the same repository
-(including verified linked and removed worktrees) or directory outside Git, so the model can recall
-turns compaction dropped or prior decisions without reaching other repositories. While **Conversation
+over the current conversation and every earlier unarchived saved session that Pax has run, so the model can recall
+turns compaction dropped or prior decisions from any repository. It searches a full-text index in
+`sessions.db` that Pax builds in the background from session start; on a large existing `sessions.db`
+the first build can take many minutes, and until it finishes, search covers the
+current conversation and the saved sessions in the same repository (including verified linked and
+removed worktrees) or directory outside Git. Imported sessions that were never continued have no
+records to index, so only that search before the build finishes finds them. A build that is cut short, by quitting for example,
+resumes where it stopped the next time Pax starts. The index needs a Python whose SQLite has FTS5;
+without it, search keeps covering only this repository's sessions. Deleting a session and
+`pax sessions prune` remove what they delete from the index too. While **Conversation
 search** (`conversation_search`, saved as `session_recall`; on by default) is unsaved, earlier sessions are restricted to those held
 with the current model (excluding imported sessions whose model is unknown); saving `true` in
-`/plugins configure coder` searches across all models in the repository, and `false` turns recall off.
+`/plugins configure coder` searches sessions held with any model (every saved session once the index
+is built, and the repository's until then), and `false` turns recall off.
 Pax sends every tool, MCP tool, and output tool that leaves `strict` unset with strict mode off,
 whatever the provider, and relies on argument repair and retries instead. A tool that sets `strict`
 keeps it (on Gemini, whose mode is request-wide, only while no tool is non-strict), and a `NativeOutput` schema keeps the provider's mode, as Anthropic and Bedrock only offer native output in strict mode. The built-in `compaction`
