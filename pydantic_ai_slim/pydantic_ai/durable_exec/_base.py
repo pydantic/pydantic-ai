@@ -157,6 +157,7 @@ from ._operation_backend import (
     DurableOperationBackend,
     RegisteredOperationBackend,
 )
+from ._patches import replay_patched
 from ._runtime_toolsets import (
     all_tools_opt_out,
     cancellation_token_unsupported_error,
@@ -435,6 +436,14 @@ REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
 A history recorded before ended the run on that output, and its end-of-run drain sent the queued content in another
 model request. The same units follow, but the request carries a refusal in place of the accepted output, so engines
 with a patch primitive (Temporal, DBOS) refuse only where it is set. Probed only when the refusal would apply.
+"""
+
+LABELLED_UNION_SECRET_PATCH = 'pydantic_ai:labelled_union_secret_dump'
+"""Patch ID marking durable histories in which a tool argument is dumped with secrets revealed inside labelled-union choices.
+
+A history recorded before sent those secrets masked, so its tool call's recorded input holds the mask. Engines with a
+patch primitive (Temporal, DBOS) dump only where it is set, so a replay of such a history hands the tool call the
+input it recorded. Asked at each tool call, before its arguments are dumped.
 """
 
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
@@ -2473,7 +2482,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
-            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
+            if await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH):
+                tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -2488,7 +2498,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
-            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
+            if await replay_patched(ctx, LABELLED_UNION_SECRET_PATCH):
+                tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config

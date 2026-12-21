@@ -15,11 +15,11 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Self, cast
+from typing import Annotated, Any, Literal, Self, cast
 
 import anyio
 import pytest
-from pydantic import BaseModel, ConfigDict, Json, ValidationError, computed_field
+from pydantic import BaseModel, ConfigDict, Json, SecretStr, Tag, ValidationError, computed_field
 
 from pydantic_ai import (
     Agent,
@@ -222,6 +222,8 @@ class Scenario:
     run: Standalone[Prompt, dict[str, Any]]
     calls: list[str]
     workflows: list[Any]
+    agent: Any = None
+    tool_fn: Any = None
 
 
 @dataclass
@@ -277,6 +279,7 @@ class App:
     content_flags: dict[bool, ContentFlagScenario]
     cut_short: Scenario
     replay_patch: Scenario
+    labelled_secret_replay: Scenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -394,6 +397,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         },
         cut_short=_build_cut_short(hatchet),
         replay_patch=_build_replay_patch(hatchet),
+        labelled_secret_replay=_build_labelled_secret_replay(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -418,6 +422,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
         *app.cut_short.workflows,
         *app.replay_patch.workflows,
+        *app.labelled_secret_replay.workflows,
     ]
     return app, workflows
 
@@ -1483,6 +1488,62 @@ async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkey
     assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
         (entry.node_id, entry.kind.value) for entry in log
     ]
+
+
+async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dump(
+    app: App, monkeypatch: pytest.MonkeyPatch
+):
+    """A run recorded with the mask replays on code that dumps the value, and a fresh run sends the value.
+
+    The recorded run's tool was built with the pre-fix schema search, so its call carried the mask, and its code
+    took every patch without recording a marker. The upgrade swaps in the serializers the fixed search builds;
+    the gated dump then stays off on replay (no marker was recorded) and is on for a fresh run. Not a VCR test:
+    the model is a `FunctionModel`.
+    """
+    from pydantic_ai._function_schema import function_schema
+    from pydantic_ai.tools import GenerateToolJsonSchema
+
+    async def take_every_patch(self: HatchetDurability[None], patch_id: str) -> bool:
+        return True
+
+    scenario = app.labelled_secret_replay
+    agent = scenario.agent
+    schema = agent._function_toolset.tools['store_labelled_secret'].function_schema
+    with monkeypatch.context() as old_code:
+        old_code.setattr(HatchetDurability, '_patched', take_every_patch)
+        ref = await start(scenario.run, 'labelled secret replay')
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    assert first == {'output': 'done'}
+    assert scenario.calls == ['tool:**********']
+
+    upgraded = function_schema(scenario.tool_fn, GenerateToolJsonSchema)
+    fields = [name for name in _LABELLED_SECRET_FIELDS if hasattr(upgraded, name)]
+    saved = {name: getattr(schema, name) for name in fields if hasattr(schema, name)}
+    for name in fields:
+        setattr(schema, name, getattr(upgraded, name))
+    try:
+        details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+        (task_run,) = details.task_runs.values()
+        log = await durable_event_log(app.hatchet, task_run.external_id)
+        await app.hatchet.runs.aio_reset_durable_task(
+            task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+        assert outputs['pydantic_ai_test_labelled_secret_replay'] == first
+        assert scenario.calls == ['tool:**********']
+
+        schema.warned_of_masked_secret = False
+        fresh = await start(scenario.run, 'labelled secret fresh')
+        await finished_in_olap(app.hatchet, fresh.workflow_run_id)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            assert await fresh.aio_result() == {'output': 'done'}
+        assert scenario.calls == ['tool:**********', 'tool:dummy-replay-secret']
+    finally:
+        for name, value in saved.items():
+            setattr(schema, name, value)
 
 
 async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App, monkeypatch: pytest.MonkeyPatch):
@@ -2558,6 +2619,100 @@ EARLIER_PATCH = 'pydantic_ai_test:earlier_change'
 REPLAY_PATCH = 'pydantic_ai_test:gated_change'
 # Released before Hatchet versioning, so runs recorded before then took it without a marker.
 RELEASED_PATCH = 'pydantic_ai:compacted_size'
+
+
+class LabelledSecretA(BaseModel):
+    kind: Literal['a'] = 'a'
+    key: SecretStr
+
+
+class LabelledSecretB(BaseModel):
+    kind: Literal['b'] = 'b'
+    key: SecretStr
+
+
+_LABELLED_SECRET_FIELDS = (
+    'json_parameter_serializers',
+    'json_kwargs_serializer',
+    'secret_parameter_serializers',
+    'secret_kwargs_serializer',
+    'secret_moving_parameters',
+    'secret_moving_kwargs',
+    'secret_bytes_modes',
+    'secret_bytes_kwargs_mode',
+    'secret_masked_parameters',
+    'secret_masked_kwargs',
+    'computed_parameter_serializers',
+    'computed_kwargs_serializer',
+    'computed_field_names',
+)
+
+
+def _build_labelled_secret_replay(hatchet: Hatchet) -> Scenario:
+    """A run recorded with the pre-fix schema search, whose tool takes a secret in a labelled-union choice.
+
+    The agent is built with the merge-base `_contains_schema` (lists and dicts only), so the recorded run's
+    tool call carries the mask, as a run recorded before the fix did.
+    """
+    import pydantic_ai._function_schema as fs
+    from pydantic_ai._utils import is_list, is_str_dict
+
+    calls: list[str] = []
+
+    def main_contains_schema(schema: Any, matches: Any, definitions: dict[str, Any], seen: set[str]) -> bool:
+        if is_list(schema):
+            return any(main_contains_schema(item, matches, definitions, seen) for item in schema)
+        if not is_str_dict(schema):
+            return False
+        if matches(schema):
+            return True
+        if schema.get('type') == 'definition-ref' and (ref := schema['schema_ref']) not in seen:
+            seen.add(ref)
+            return main_contains_schema(definitions.get(ref), matches, definitions, seen)
+        return any(
+            main_contains_schema(value, matches, definitions, seen)
+            for key, value in schema.items()
+            if key not in fs._NON_SCHEMA_KEYS  # pyright: ignore[reportPrivateUsage]
+        )
+
+    async def store_labelled_secret(
+        choice: Annotated[LabelledSecretA, Tag('a')] | Annotated[LabelledSecretB, Tag('b')],
+    ) -> str:
+        calls.append(f'tool:{choice.key.get_secret_value()}')
+        return 'ok'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    'store_labelled_secret',
+                    {'choice': {'kind': 'b', 'key': 'dummy-replay-secret'}},
+                    tool_call_id='c1',
+                )
+            ]
+        )
+
+    patched_contains, fs._contains_schema = fs._contains_schema, main_contains_schema  # pyright: ignore[reportPrivateUsage]
+    try:
+        durability = HatchetDurability[None](hatchet)
+        agent = Agent(
+            FunctionModel(respond), name='labelled_secret_replay', deps_type=type(None), capabilities=[durability]
+        )
+        agent.tool_plain(store_labelled_secret)
+    finally:
+        fs._contains_schema = patched_contains  # pyright: ignore[reportPrivateUsage]
+
+    @hatchet.durable_task(
+        name='pydantic_ai_test_labelled_secret_replay', input_validator=Prompt, idempotency=one_run_per_prompt()
+    )
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        return {'output': (await agent.run(input.prompt)).output}
+
+    return Scenario(
+        run=run, calls=calls, workflows=[run, *durability.workflows], agent=agent, tool_fn=store_labelled_secret
+    )
 
 
 def _build_replay_patch(hatchet: Hatchet) -> Scenario:

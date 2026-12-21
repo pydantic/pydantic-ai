@@ -2464,12 +2464,6 @@ SHARED_KEY = SecretBytes(b'text')
             id='union-with-an-ordered-dict',
         ),
         pytest.param(
-            union_with_a_shared_type,
-            {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}},
-            {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}},
-            id='union-with-a-shared-type',
-        ),
-        pytest.param(
             one_object_in_two_modes,
             {'pair': (Base64Pointer(key=SHARED_KEY), Utf8Keys(key=SHARED_KEY))},
             {'pair': [{'key': b'text'}, {'key': b'text'}]},
@@ -2551,6 +2545,25 @@ async def test_dump_json_function_args_sends_secret_bytes_as_they_are_where_the_
     assert dump_json_function_args(toolset, tool, validated, by_alias=True) == sent
 
 
+async def test_dump_json_function_args_keeps_secret_masked_when_a_shared_type_union_choices_disagree():
+    """A union of a base64 choice and a plain choice over a shared type keeps its secret masked, with a warning.
+
+    The other parameter, of the plain choice alone, keeps its bytes as they are. Not a VCR test: no model
+    request is involved.
+    """
+    toolset = FunctionToolset[None]([union_with_a_shared_type])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['union_with_a_shared_type']
+    validated = tool.args_validator.validate_python(
+        {'item': {'kind': 'stored', 'key': b'text'}, 'backup': {'kind': 'stored', 'key': b'text'}}
+    )
+
+    with pytest.warns(UserWarning, match='`item.key`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'item': {'kind': 'stored', 'key': '**********'}, 'backup': {'kind': 'stored', 'key': b'text'}}
+
+
 def encode_each(first: Base64Pointer, second: Utf8Keys) -> str:
     return 'ok'  # pragma: no cover
 
@@ -2568,6 +2581,131 @@ async def test_dump_json_function_args_decides_a_mode_for_each_parameter():
     dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
 
     assert dumped == {'first': {'key': 'dGV4dA=='}, 'second': {'key': b'text'}}
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class B64LabelledA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class B64LabelledB(TypedDict):
+    kind: Literal['b']
+    key: SecretBytes
+
+
+@with_config(ConfigDict(val_json_bytes='hex'))
+class HexLabelledA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+@with_config(ConfigDict(val_json_bytes='hex'))
+class HexLabelledB(TypedDict):
+    kind: Literal['b']
+    key: SecretBytes
+
+
+class Utf8LabelledA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+def store_labelled_b64(item: Annotated[B64LabelledA, Tag('a')] | Annotated[B64LabelledB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def store_labelled_hex(item: Annotated[HexLabelledA, Tag('a')] | Annotated[HexLabelledB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def store_plain_b64(item: B64LabelledA | B64LabelledB) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def store_plain_hex(item: HexLabelledA | HexLabelledB) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def store_labelled_disagree(item: Annotated[Utf8LabelledA, Tag('a')] | Annotated[HexLabelledB, Tag('b')]) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'function,mode,encoded',
+    [
+        pytest.param(store_labelled_b64, 'base64', 'dGV4dA==', id='labelled-choice-base64'),
+        pytest.param(store_labelled_hex, 'hex', '74657874', id='labelled-choice-hex'),
+        pytest.param(store_plain_b64, 'base64', 'dGV4dA==', id='plain-union-base64'),
+        pytest.param(store_plain_hex, 'hex', '74657874', id='plain-union-hex'),
+    ],
+)
+async def test_dump_json_function_args_encodes_secret_bytes_read_in_a_union_choice(
+    function: Callable[..., str], mode: str, encoded: str
+):
+    """A secret in one union choice model is encoded as that model reads it, labelled or not.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    assert toolset.tools[function.__name__].function_schema.secret_bytes_modes == {'item': mode}
+    validated = tool.args_validator.validate_python({'item': {'kind': 'b', 'key': b'text'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'item': {'kind': 'b', 'key': encoded}}
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+async def test_dump_json_function_args_keeps_secret_bytes_masked_when_union_choices_disagree_on_the_mode():
+    """Secrets whose union choices read them with different modes stay masked, with one warning.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([store_labelled_disagree])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['store_labelled_disagree']
+    validated = tool.args_validator.validate_python({'item': {'kind': 'b', 'key': b'text'}})
+
+    with pytest.warns(UserWarning, match='`item.key`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'item': {'kind': 'b', 'key': '**********'}}
+
+
+@with_config(ConfigDict(val_json_bytes='base64'))
+class B64SecretUnion(TypedDict):
+    k: Secret[Annotated[bytes, Tag('a')] | Annotated[bytes, Tag('b')]]
+
+
+def store_secret_union(cfg: B64SecretUnion) -> str:
+    return 'ok'  # pragma: no cover
+
+
+async def test_dump_json_function_args_encodes_a_secret_of_a_labelled_union_of_bytes():
+    """A `Secret[T]` whose `T` is a labelled union of bytes is encoded as the enclosing model reads it.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([store_secret_union])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['store_secret_union']
+    validated = tool.args_validator.validate_python({'cfg': {'k': 'dGV4dA=='}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'cfg': {'k': 'dGV4dA=='}}
 
 
 def use_base64(keys: Base64Keys) -> str:
