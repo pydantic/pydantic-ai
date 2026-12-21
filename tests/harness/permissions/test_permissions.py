@@ -5558,7 +5558,7 @@ class TestRulesMatchTheFileACallReaches:
         def save(path: str, content: str) -> str:
             raise NotImplementedError
 
-        rules = [PermissionRule[None]('deny', tools=['save'], args={'path': glob})]
+        rules = [PermissionRule('deny', tools=['save'], args={'path': glob})]
         agent = _rules_agent(
             _calls(('save', {'path': 'link\\key', 'content': 'x'})),
             rules,
