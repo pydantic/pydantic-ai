@@ -1493,7 +1493,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
         See `capability_ceiling`; the capability is named by its run id.
         """
         capability = self._own_capability()
-        return None if capability is None else capability_ceiling(capability, self._calling_capability_id(), hook)
+        if capability is None:
+            return None
+        # Read via `__dict__`, as `_own_capability` is: a durable unit's context, such as a `TemporalRunContext` in an
+        # activity, doesn't carry the registry and raises on regular attribute access.
+        registry: dict[str, AbstractCapability[Any]] = self.__dict__.get('capabilities') or {}
+        capability_id = next((run_id for run_id, cap in registry.items() if cap is capability), capability.id)
+        return capability_ceiling(capability, capability_id, hook)
 
     def _tool_owner_unresolved(self) -> bool:
         """Whether this context's tool may belong to a capability it can't name, so `attributed_to` must fail closed."""

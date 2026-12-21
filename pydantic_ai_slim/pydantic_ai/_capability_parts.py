@@ -97,7 +97,8 @@ def system_prompts_below_operator_as_data(messages: Sequence[ModelMessage]) -> l
     `Model.prepare_messages` applies it first, and so does a realtime session to what it seeds and sends.
     """
     if not any(isinstance(m, ModelRequest) and any(map(_is_lowered_system_prompt_part, m.parts)) for m in messages):
-        return list(messages)
+        # The same list when nothing changes, so `prepare_messages` still returns the history it was given then.
+        return messages if isinstance(messages, list) else list(messages)
     return [
         replace(
             m,

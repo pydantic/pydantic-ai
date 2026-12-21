@@ -62,7 +62,7 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + '_system_prompt.py', 'resolve_system_prompts#3', SYSTEM_PART): (
         'the result of a static `@agent.system_prompt` function, run once: operator-authored'
     ),
-    (CORE + '_system_prompt.py', 'reevaluate_dynamic_system_prompts', SYSTEM_PART): (
+    (CORE + '_system_prompt.py', '_reevaluate_dynamic_system_prompts', SYSTEM_PART): (
         'a dynamic `@agent.system_prompt` function run again: operator-authored'
     ),
     (CORE + '_system_prompt.py', '_reevaluate_request_parts', SYSTEM_PART): (
