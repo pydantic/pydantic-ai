@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FooterField, PermissionMode, TrustLevel
 from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
+from pydantic_ai_pax.ui.prompt.interrupts import InterruptStage
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_call, native_stream_event
@@ -118,7 +119,7 @@ class Status:
     """Whether omitted response usage makes the retained-history cost a lower bound."""
     streamed_chars: int = 0
     activity: str = 'ready'
-    interrupting: str | None = None
+    interrupting: InterruptStage | None = None
     """The cleanup stage while a turn stops after Esc, `''` before one is named; `None` otherwise."""
     status_segments: tuple[StatusSegment, ...] = ()
     """Fragments in the main footer's configurable `plugins` group; the shell fills this in each turn."""
@@ -225,7 +226,7 @@ class Status:
             self.text_updates += 1
             self._streamed_text = True
 
-    def set_interrupting(self, stage: str | None) -> None:
+    def set_interrupting(self, stage: InterruptStage | None) -> None:
         """Hold `activity` on the interrupt and its cleanup `stage`, or release it with `None`."""
         self.interrupting = stage
         self.activity = 'ready' if stage is None else f'interrupting: {stage}' if stage else 'interrupting'

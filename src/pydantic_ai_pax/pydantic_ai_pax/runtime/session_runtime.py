@@ -194,7 +194,7 @@ from pydantic_ai_pax.ui.menus.theme_picker import theme_command
 from pydantic_ai_pax.ui.menus.update_menu import update_menu
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.input_history import input_history
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.interrupts import STILL_INTERRUPTING, Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptRewind
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
 from pydantic_ai_pax.ui.prompt.prompt_queue import (
@@ -2619,7 +2619,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.status.set_interrupting(None)
         self.live_session.changed()
         if self.editor is not None:
-            if not self.interrupts.interrupting and self.editor.notice.startswith('Still interrupting'):
+            if not self.interrupts.interrupting and self.editor.notice.startswith(STILL_INTERRUPTING):
                 self.editor.notice = ''
             self.editor.paint()
 

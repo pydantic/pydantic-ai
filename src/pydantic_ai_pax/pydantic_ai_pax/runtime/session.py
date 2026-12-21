@@ -150,6 +150,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
 )
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.prompt.interrupts import CancelStage
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
@@ -1751,7 +1752,7 @@ class Session(Generic[DepsT, OutputT]):
         """Reserves a conversation for `resume`, raising `ValueError` when another live session holds it."""
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
-        self.on_cancel_stage: Callable[[str], None] | None = None
+        self.on_cancel_stage: Callable[[CancelStage], None] | None = None
         """Told what shielded cleanup step a cancelled turn is waiting on."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None

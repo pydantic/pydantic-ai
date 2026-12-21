@@ -32,7 +32,7 @@ from pydantic_ai_pax.ui.control_hints import ControlHints, fit_hints, keyboard_h
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from pydantic_ai_pax.ui.prompt.image_input import ATTACHED, ImageInput, clipboard_images, pasted_paths, read_images
 from pydantic_ai_pax.ui.prompt.input_setup import InputContext, PromptCalibration, SendRoute, describe_send_route
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.interrupts import STILL_INTERRUPTING, Interrupts
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys, ctrl_enter_steers
@@ -778,7 +778,7 @@ class LivePrompt:
         telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
         if already:
             stage = self.interrupts.stage
-            self.notice = f'Still interrupting ({stage})...' if stage else 'Still interrupting...'
+            self.notice = f'{STILL_INTERRUPTING} ({stage})...' if stage else f'{STILL_INTERRUPTING}...'
 
     def escape(self) -> None:
         """Stop editing a queued prompt, then cancel or dismiss; only consecutive idle presses request a rewind."""

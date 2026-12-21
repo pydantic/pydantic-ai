@@ -33,7 +33,11 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts, _drain  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.ui.prompt.interrupts import (
+    Interrupts,
+    InterruptStage,
+    _drain,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_pax.ui.rendering.status import Status
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_live_prompt import editor
@@ -527,7 +531,7 @@ async def test_interrupt_tracks_interrupting_state_stage_and_visibility() -> Non
     assert len(changes) == before
     hidden_done.set()
     assert await hidden_task
-    interrupts.set_stage('after')
+    interrupts.set_stage('closing model')
     assert interrupts.stage == ''
 
 
@@ -629,7 +633,7 @@ async def test_session_interrupt_updates_status_activity_and_hides_turn_end_work
 
 
 @pytest.mark.parametrize(('stage', 'activity'), [('', 'interrupting'), ('saving turn', 'interrupting: saving turn')])
-def test_status_observe_preserves_interrupting_activity(stage: str, activity: str) -> None:
+def test_status_observe_preserves_interrupting_activity(stage: InterruptStage, activity: str) -> None:
     status = Status()
     status.set_interrupting(stage)
     call = ToolCallPart('shell', {}, tool_call_id='c')

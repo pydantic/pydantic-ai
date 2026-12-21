@@ -9,9 +9,18 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import FrameType
-from typing import TypeAlias
+from typing import Literal, TypeAlias
 
 import anyio
+
+CancelStage: TypeAlias = Literal['saving turn', 'closing model']
+"""The cleanup step a cancelled turn waits on, which the rule and `Status.activity` name."""
+
+InterruptStage: TypeAlias = CancelStage | Literal['']
+"""A `CancelStage`, or `''` while a stopping operation has named none yet."""
+
+STILL_INTERRUPTING = 'Still interrupting'
+"""How the notice for a repeat Esc during cleanup starts, so it can be told apart and cleared."""
 
 
 class Interrupts:
@@ -66,11 +75,11 @@ class Interrupts:
         return self._clock() - interrupted_at
 
     @property
-    def stage(self) -> str:
+    def stage(self) -> InterruptStage:
         """What cleanup step the newest active operation is waiting on; empty when none is reported."""
         return self._runs[-1].stage if self._runs else ''
 
-    def set_stage(self, stage: str) -> None:
+    def set_stage(self, stage: InterruptStage) -> None:
         """Report the cleanup step the newest active operation is waiting on."""
         if not self._runs or self._runs[-1].stage == stage:
             return
@@ -190,7 +199,7 @@ class _Run:
     visible: bool = True
     interrupted: bool = False
     interrupted_at: float | None = None
-    stage: str = ''
+    stage: InterruptStage = ''
 
 
 @dataclass(kw_only=True, eq=False)
