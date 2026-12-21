@@ -1133,10 +1133,10 @@ async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[Workspace
     return (None if asked.action == 'tool' else workspace.ref), target
 
 
-def _from_root(paths: WorkspacePaths, location: str, root: str | None) -> str:
+def _from_root(paths: WorkspacePaths, location: str, root: str) -> str:
     """`location` relative to the working directory `root` when inside it, else as it is."""
-    inside = root is not None and (location == root or location.startswith(paths.join(root, '')))
-    return paths.relpath(location, root) if inside and root is not None else location
+    inside = location == root or location.startswith(paths.join(root, ''))
+    return paths.relpath(location, root) if inside else location
 
 
 def _remembered_in(messages: Sequence[ModelMessage], remembered: _Remembered, tool_name: str) -> bool:
