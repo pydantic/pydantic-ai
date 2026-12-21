@@ -1455,7 +1455,7 @@ class TestIPythonCodeModeConfiguration:
         """
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
         with pytest.raises(UserError) as exc_info:
-            await agent.run('Hi', workspace=UnavailableWorkspace('No workspace on purpose.'))
+            await agent.run('Hi', workspace=UnavailableWorkspace('No workspace on purpose'))
         assert str(exc_info.value) == snapshot(
             '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with this workspace. '
             'No workspace on purpose. Use `CodeMode` to run code in a sandbox instead.'
