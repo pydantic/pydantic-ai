@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import json
 import operator
 import re
 import warnings
@@ -819,6 +820,44 @@ def test_usage_details_none_deserialization(
     loaded = TypeAdapter(usage_type).validate_python({'details': None})
 
     assert loaded.details == {}
+
+
+@pytest.mark.parametrize('usage_type', [RequestUsage, RunUsage])
+def test_usage_legacy_token_aliases_deserialization(
+    usage_type: type[RequestUsage] | type[RunUsage],
+):
+    """Usage stored under the pre-rename token names still counts on both usage classes.
+
+    `RunUsage` redeclared the token fields without the validation aliases `UsageBase` carries, so a
+    stored payload read back with zeroed counts and a `UsageLimits` check let a run spend past a budget
+    the stored totals had already crossed. Parametrizing over both classes pins their parity.
+
+    Not a VCR test: this exercises stored-payload validation and the `UsageLimits` check entirely
+    in-process, with no provider request, so no cassette applies.
+    """
+    adapter = TypeAdapter(usage_type)
+    legacy = adapter.validate_json(b'{"request_tokens":15,"response_tokens":6}')
+
+    assert legacy == usage_type(input_tokens=15, output_tokens=6)
+    assert legacy.total_tokens == 21
+
+    # The current names win when a payload carries both spellings, and a `None` legacy count reads as zero.
+    assert adapter.validate_python(
+        {'input_tokens': 7, 'request_tokens': 15, 'output_tokens': 8, 'response_tokens': 6}
+    ) == usage_type(input_tokens=7, output_tokens=8)
+    assert adapter.validate_python({'request_tokens': None, 'response_tokens': None}) == usage_type()
+
+    # Stored usage is written back under the current names only.
+    serialized = json.loads(adapter.dump_json(legacy))
+    assert (serialized['input_tokens'], serialized['output_tokens']) == (15, 6)
+    assert 'request_tokens' not in serialized
+    assert 'response_tokens' not in serialized
+
+    if usage_type is RunUsage:
+        with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 20'):
+            UsageLimits(total_tokens_limit=20).check_before_request(
+                RunUsage(requests=1, input_tokens=15, output_tokens=6)
+            )
 
 
 def test_usage_arbitrary_fields_pydantic_serialization_filters():

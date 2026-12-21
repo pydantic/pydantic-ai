@@ -12,7 +12,15 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel, SerializationInfo, TypeAdapter, field_serializer
 
-from pydantic_ai import Agent, AgentRunResult, Conversation, ConversationTypeAdapter, RunUsage
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    Conversation,
+    ConversationTypeAdapter,
+    RunUsage,
+    UsageLimitExceeded,
+    UsageLimits,
+)
 from pydantic_ai.exceptions import CallDeferred, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -80,6 +88,27 @@ def test_round_trips_through_pydantic() -> None:
     assert reloaded.usage == result.usage
     assert reloaded.usage.tool_calls == 3
     assert reloaded.conversation_id == result.conversation_id
+
+
+def test_legacy_token_aliases_survive_persisted_conversation_round_trip() -> None:
+    """A conversation stored before the rename restores its token totals, and is re-saved under current names.
+
+    Not a VCR test: this exercises stored-payload validation entirely in-process, with no provider
+    request, so no cassette applies.
+    """
+    stored = b'{"messages":[],"usage":{"requests":1,"request_tokens":15,"response_tokens":6}}'
+
+    conversation = ConversationTypeAdapter.validate_json(stored)
+
+    assert conversation.usage == RunUsage(requests=1, input_tokens=15, output_tokens=6)
+    with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 20'):
+        UsageLimits(total_tokens_limit=20).check_before_request(conversation.usage)
+
+    dumped_usage = json.loads(ConversationTypeAdapter.dump_json(conversation))['usage']
+    assert (dumped_usage['input_tokens'], dumped_usage['output_tokens']) == (15, 6)
+    assert 'request_tokens' not in dumped_usage
+    assert 'response_tokens' not in dumped_usage
+    assert ConversationTypeAdapter.validate_json(ConversationTypeAdapter.dump_json(conversation)) == conversation
 
 
 def test_usable_as_a_field_on_a_model() -> None:
