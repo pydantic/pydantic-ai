@@ -3064,7 +3064,7 @@ class Session(Generic[DepsT, OutputT]):
         return self._set_up_root[1] if self._set_up_root and self._set_up_root[0] == folder else None
 
     def note_user_interrupt(self) -> None:
-        """Tell the model, before this conversation's next prompt, that the user stopped the turn."""
+        """Tell the model, in this conversation's next run, that the user stopped the turn."""
         self._interrupted.add(self.summary.id)
 
     def _take_interrupt_note(self) -> list[InterruptNotePart]:

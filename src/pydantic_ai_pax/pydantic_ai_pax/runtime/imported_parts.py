@@ -343,7 +343,7 @@ INTERRUPT_NOTE = (
     'The user interrupted your previous turn. Do not continue that work unless they ask you to. Tool calls that were '
     'running may have partly run: check their effects before retrying any of them.'
 )
-"""What the model is told before the next run's prompt once the user stopped a turn."""
+"""What the model is told in the next run's first request once the user stopped a turn."""
 
 
 @dataclass(kw_only=True)

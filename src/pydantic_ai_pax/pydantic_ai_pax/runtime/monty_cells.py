@@ -63,7 +63,7 @@ class MontyCellPart(
 
 @dataclass
 class PromptNotes(AbstractCapability[AgentDepsT]):
-    """Sends the notes `take` returns before a run's prompt; a turn that fails before its first request keeps them."""
+    """Sends the notes `take` returns with a run's first request, at `placement`; a turn that fails before it keeps them."""
 
     take: Callable[[], Sequence[CapabilityPart]]
     placement: PendingMessagePlacement = 'before_prompt'
