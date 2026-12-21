@@ -204,15 +204,16 @@ class CompactStreamRenderer(StreamRenderer):
             await self._fold_provisional_text()
             self._compact.add_tool_call(event)
 
-    async def _prepare_standalone_output(self) -> None:
+    async def _prepare_standalone_block(self) -> None:
+        """Flush the current compact segment before a standalone transcript block."""
         self._end_compact_thinking()
         await self._drain()
         self._flush_compact_segment(break_only=True)
-        self.stop_loading()
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Flush the current compact segment and print a standalone renderable followed by a blank line."""
-        await self._prepare_standalone_output()
+        await self._prepare_standalone_block()
+        self.stop_loading()
         self.console.print(renderable)
         self.console.print()
 

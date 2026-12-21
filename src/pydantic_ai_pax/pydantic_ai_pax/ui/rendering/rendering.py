@@ -48,6 +48,7 @@ from pydantic_ai import (
 )
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_harness.sub_agents import TaskOutputPart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
@@ -58,6 +59,7 @@ from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
+from pydantic_ai_pax.ui.rendering.task_reports import print_task_report
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
     BackgroundCompletionLookup,
@@ -579,25 +581,33 @@ class StreamRenderer:
             case _:
                 pass
 
-    async def _prepare_standalone_output(self) -> None:
-        """Finish open output before printing a standalone row (peer message or background tool completion)."""
-        await self.finish()
-        self.stop_loading()
-
     async def _render_enqueued_messages(self, event: EnqueuedMessagesEvent) -> None:
-        """Print a row for each peer message or settled background tool result `event` delivered."""
+        """Print a row for each peer message, settled background tool result or background task report `event` delivered."""
         for message in event.messages:
             for part in message.parts:
                 if isinstance(part, PeerMessagePart):
                     await self.print_renderable(peer_message_row(part))
                 elif isinstance(part, BackgroundToolResultPart):
-                    await self._prepare_standalone_output()
+                    await self._prepare_standalone_block()
+                    self.stop_loading()
                     info = (
                         self._background_completion(event.enqueue_id)
                         if self._background_completion is not None
                         else None
                     )
                     self._tool_output.render_background_completion(part, info)
+                elif isinstance(part, TaskOutputPart):
+                    await self.render_task_report(part)
+
+    async def _prepare_standalone_block(self) -> None:
+        """Flush open output before a standalone transcript block."""
+        await self.finish()
+
+    async def render_task_report(self, part: TaskOutputPart) -> None:
+        """Render a delivered or replayed background task report."""
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        print_task_report(self.console, part, render_markdown=render_markdown)
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
@@ -700,7 +710,8 @@ class StreamRenderer:
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Finish open output and print a standalone renderable followed by a blank line."""
-        await self._prepare_standalone_output()
+        await self.finish()
+        self.stop_loading()
         self.console.print(renderable)
         self.console.print()
 
