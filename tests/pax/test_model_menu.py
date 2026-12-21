@@ -818,7 +818,7 @@ async def test_duplicate_model_name_taken_at_save_creates_nothing(
     context.store.save_model_settings('openai:source', {'max_tokens': 64})
 
     def taken(*, source: str, name: str, live_models: Iterable[str] = ()) -> None:
-        raise ValueError(f'{name} already has a saved entry or settings. Nothing was changed.')
+        raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
 
     monkeypatch.setattr(context.store, 'duplicate_model', taken)
     script = Script(

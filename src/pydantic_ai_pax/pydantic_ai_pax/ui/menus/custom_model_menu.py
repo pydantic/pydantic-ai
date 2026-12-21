@@ -55,6 +55,7 @@ async def create_custom_model(context: CommandContext, dialogs: Dialogs, *, prov
         if label is None:
             return None
         name = f'{provider}:{model_id}'
+        label = label.strip()
         settings: dict[str, JsonValue] = {DISPLAY_NAME: label} if label else {}
         try:
             await to_thread.run_sync(partial(context.store.add_model, name=name, settings=settings))

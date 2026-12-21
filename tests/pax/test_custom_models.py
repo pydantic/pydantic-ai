@@ -55,6 +55,19 @@ async def test_create_custom_model_and_select_without_command_syntax(tmp_path: P
     assert picker.highlighted is not None and picker.highlighted.label.startswith('Work (openai:my-deployment)')
 
 
+@pytest.mark.parametrize(
+    ('label', 'stored'),
+    [('  Foo  ', {'display_name': 'Foo'}), ('   ', {})],
+)
+async def test_custom_model_label_is_stripped_before_saving(tmp_path: Path, label: str, stored: dict[str, str]) -> None:
+    context, _ = make_context(tmp_path)
+    dialogs = ScriptedDialogs([Type(text='my-deployment'), Type(text=label)])
+    name = await create_custom_model(context, dialogs, provider='openai')
+    assert not dialogs.unused
+    assert name == 'openai:my-deployment'
+    assert context.store.model_settings(name) == stored
+
+
 @pytest.mark.parametrize('step', [0, 1, 2])
 async def test_custom_model_wizard_cancel_is_atomic(tmp_path: Path, step: int) -> None:
     context, _ = make_context(tmp_path)

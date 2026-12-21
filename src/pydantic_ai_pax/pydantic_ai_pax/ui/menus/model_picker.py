@@ -340,7 +340,7 @@ async def model_command(
 
 async def _edited_model(context: CommandContext, value: object, runners: Runners) -> tuple[str, list[str]] | None:
     """Run a picker edit or duplicate request, returning the next focus and its messages."""
-    if isinstance(value, EditModelSettings | EditDisplayLabel):
+    if isinstance(value, (EditModelSettings, EditDisplayLabel)):
         return await _edit_model(context, value, runners)
     if isinstance(value, DuplicateModel):
         return await _duplicate_model(context, value, runners)
