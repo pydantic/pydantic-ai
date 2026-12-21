@@ -1109,12 +1109,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         record_resolution(self, resolved)
         return resolved
 
-    async def _for_run_keeping_authority(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+    async def _for_run_keeping_authority(
+        self, ctx: RunContext[AgentDepsT], *, attribute: bool = True
+    ) -> AbstractCapability[AgentDepsT]:
         """`for_run`, keeping the authority `with_authority` lowered this instance to.
 
-        `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority.
+        `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority. With
+        `attribute=False` it gets `ctx` as given, for a capability whose code runs as the wrapper the run knows it by.
         """
-        attributed = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
+        attributed = ctx._attributed_to(self) if attribute else ctx  # pyright: ignore[reportPrivateUsage]
         with running_capability_code(attributed):
             resolved = await self.for_run(attributed)
         kept = self._keep_authority(resolved)
@@ -1550,6 +1553,16 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`PreparedToolset`][pydantic_ai.toolsets.PreparedToolset],
         [`FilteredToolset`][pydantic_ai.toolsets.FilteredToolset],
         or custom [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] subclasses.
+
+        During a run, the returned toolset's `for_run`, `for_run_step`, `get_tools` and instructions get a context
+        attributed to this capability, as its hooks do:
+        [`ctx.attributed_capability_id`][pydantic_ai.tools.RunContext.attributed_capability_id] names it there, and
+        what that code records, emits or enqueues is the capability's. The toolset it wraps gets the context the run
+        would have given it, so the tools beneath aren't taken for this capability's.
+
+        Its `call_tool` isn't attributed to this capability: it gets the context of the tool being called, which is
+        attributed to the capability that tool belongs to, if any, through the tool's `capability_id`. So in a wrapper
+        that logs tool calls, `get_tools` runs as this capability and `call_tool` as the called tool.
 
         Under [Temporal](../harness/temporal.md) or [Prefect](../harness/prefect.md), the durability
         capability also calls this once when the agent is constructed, around an empty placeholder toolset, to register

@@ -148,10 +148,13 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
 
     async def _call_factory(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
         """Call the factory, without binding what it returns to the agent."""
-        # The factory is this capability's code, so what it enqueues is held to this capability's authority.
-        attributed = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
-        with running_capability_code(attributed):
-            capability = self.capability_func(attributed)
+        # The factory is this capability's code, so what it enqueues is held to this capability's authority. A context
+        # already attributed stays as it is: under a `WrapperCapability` the run registers instead of this one, it's
+        # the wrapper's, as in the rest of this capability's code.
+        if ctx._own_capability() is None:  # pyright: ignore[reportPrivateUsage]
+            ctx = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
+        with running_capability_code(ctx):
+            capability = self.capability_func(ctx)
             if inspect.isawaitable(capability):
                 capability = await capability
         return capability

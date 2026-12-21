@@ -41,6 +41,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
+from pydantic_ai.toolsets.abstract import ToolsetTool
 
 from ._inline_snapshot import snapshot
 from .gated_calls import gated_call
@@ -381,3 +383,37 @@ def test_sanitizing_never_raises_a_stored_system_prompts_source() -> None:
     [kept] = sanitize_messages(history, max_authority='operator')
     assert isinstance(kept, ModelRequest)
     assert kept.parts == [prompt, lowered]
+
+
+@dataclass
+class _RecordingToolset(WrapperToolset[Any]):
+    """Builds a system prompt each time it lists its tools."""
+
+    built: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart])
+
+    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
+        self.built.append(SystemPromptPart('Listed.'))
+        return await super().get_tools(ctx)
+
+
+@dataclass
+class _WrappingCapability(AbstractCapability[Any]):
+    wrapper_built: list[SystemPromptPart] = field(default_factory=list[SystemPromptPart])
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:
+        return _RecordingToolset(toolset, built=self.wrapper_built)
+
+
+def test_a_lowered_capabilitys_wrapper_toolset_is_its_code_and_the_toolset_it_wraps_is_not() -> None:
+    inner_built: list[SystemPromptPart] = []
+    capability = _WrappingCapability(id='wrapper').with_authority('none')
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]), profile=INLINE),
+        toolsets=[_RecordingToolset(FunctionToolset(), built=inner_built)],
+        capabilities=[capability],
+    )
+    agent.run_sync('Run the tests.')
+    assert capability.wrapper_built
+    assert {part.source for part in capability.wrapper_built} == {CapabilitySource('wrapper', authority='none')}
+    assert inner_built
+    assert {part.source for part in inner_built} == {OperatorSource()}
