@@ -1974,10 +1974,10 @@ class _RecordingKill(LocalWorkspaceBackend):
 
 
 class _NeverReady(LocalWorkspaceBackend):
-    """A local backend whose launcher never tells the wrapper to start the command.
+    """A local backend whose wrapper waits for a `release` file the launcher never creates, instead of `handle`.
 
     With `launcher_alive`, the wrapper is handed a PID that outlives the launcher (this process),
-    so it keeps waiting; otherwise the launcher exits like one cancelled before `launch.ready`.
+    so it keeps waiting; otherwise the launcher exits before the wrapper starts the command, as a cancelled one does.
     """
 
     def __init__(self, working_dir: str | Path, *, launcher_alive: bool = True) -> None:
@@ -1993,7 +1993,7 @@ class _NeverReady(LocalWorkspaceBackend):
         timeout: float | None = None,
     ) -> CommandResult:
         assert not isinstance(command, str)  # the launch and the signals, each `sh -c <script> ...`
-        script = command[2].replace(': > "$dir/launch.ready"\n', '')
+        script = command[2].replace('"$dir/handle" ]', '"$dir/release" ]')
         if self.launcher_alive:
             script = script.replace('"$limit" $$ <', f'"$limit" {os.getpid()} <')
         command = [*command[:2], script, *command[3:]]
@@ -2021,7 +2021,7 @@ class TestSignalling:
         await _wait_for_exit(job.pid)
 
     async def test_stop_before_the_command_starts_never_starts_it(self, shell_dir: Path) -> None:
-        # Without `launch.ready` the wrapper waits forever, so the stop always lands before the command.
+        # Without `release` the wrapper waits forever, so the stop always lands before the command.
         backend = _NeverReady(shell_dir)
         ts = _shell_toolset(shell_dir)
         ctx = _run_context(Workspace(backend))
@@ -2038,7 +2038,7 @@ class TestSignalling:
         command_id = _parse_command_id(await ts.start_command(ctx, 'echo started'))
         job = await _job(ts, ctx, command_id)
         (Path(job.directory) / 'stop').touch()
-        (Path(job.directory) / 'launch.ready').touch()
+        (Path(job.directory) / 'release').touch()
         with anyio.fail_after(30):
             while (status := await job.status())[0]:
                 await anyio.sleep(0.05)  # pragma: lax no cover
@@ -2047,7 +2047,7 @@ class TestSignalling:
         await job.cleanup()
 
     async def test_a_launcher_gone_before_start_never_starts_the_command(self, shell_dir: Path) -> None:
-        # A launch cancelled before `launch.ready` must not leave its detached wrapper waiting forever.
+        # A launch cancelled before it publishes `handle` must not leave its detached wrapper waiting forever.
         ts = _shell_toolset(shell_dir)
         ctx = _run_context(Workspace(_NeverReady(shell_dir, launcher_alive=False)))
         command_id = _parse_command_id(await ts.start_command(ctx, 'echo started'))

@@ -145,8 +145,8 @@ stop_watcher() {{
 unset __harness_stopped
 trap __harness_stopped=1 TERM
 publish null
-while [ -z "$__harness_stopped" ] && [ ! -e "$dir/launch.ready" ]; do
-  kill -0 "$5" 2> /dev/null || [ -e "$dir/launch.ready" ] || __harness_stopped=1
+while [ -z "$__harness_stopped" ] && [ ! -e "$dir/handle" ]; do
+  kill -0 "$5" 2> /dev/null || [ -e "$dir/handle" ] || __harness_stopped=1
   sleep 0.1 2> /dev/null || [ -n "$__harness_stopped" ] || sleep 1
 done
 if [ "$2" = combined ]; then out="$dir/output.log"; err="$dir/output.log"; else out="$dir/stdout.log"; err="$dir/stderr.log"; fi
@@ -195,9 +195,11 @@ a trap with an action is reset in a child. Stopping the group therefore still re
 command ended (`143` for `SIGTERM`); only a `SIGKILL` escalation, or a job directory the wrapper cannot write to
 (below), leaves `exit_code` null.
 The trap also records the signal, so a job stopped before its command starts (the wrapper waits
-for `launch.ready` first) never starts it and publishes `143` instead. A launcher that dies
-before `launch.ready` (a cancelled or timed-out launch) counts as a stop too, so the wrapper
-never waits for it forever.
+for the launcher to publish `handle` first) never starts it and publishes `143` instead. A launcher that dies
+before publishing `handle` (a cancelled or timed-out launch) counts as a stop too, so the wrapper
+never waits for it forever. The handle is the start signal so that a command never runs without one: a retry of
+the call finds the job by it, and a launch killed between a separate start signal and the handle would leave a running
+command that no retry can attach to.
 
 A command can take write permission away from its job directory, as `chmod -R a-w .` in the workspace does. Stopping the
 watcher and publishing both create files there, so once the command exits, the wrapper gives the directory's owner write
@@ -293,8 +295,7 @@ else
   if [ "$(ps -o pgid= -p $$ 2> /dev/null | tr -d ' ')" = "$$" ]; then group=$$; fi
 fi
 while [ ! -e "$dir/status.json" ]; do sleep 0.1 2> /dev/null || sleep 1; done
-: > "$dir/launch.ready"
-echo "$pid $group" > "$dir/handle"
+echo "$pid $group" > "$dir/handle.tmp" && mv "$dir/handle.tmp" "$dir/handle" || exit 125
 echo "$pid $group"
 [ -n "$wait" ] || exit 0
 sleep 0.01 2> /dev/null && span=$wait || span=$wait_whole
