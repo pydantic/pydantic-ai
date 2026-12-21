@@ -1290,6 +1290,44 @@ A later <context> element with the same id replaces the earlier one and stays in
             result = await toolset.call_tool('add', {'a': 2, 'b': 3}, run_context, tools['add'])
         assert result == {'sum': 5}
 
+    async def test_return_schema_unwraps_wrapped_primitive(self, run_context: RunContext):
+        """A wrapped `{result: X}` output schema is unwrapped, matching what a call returns.
+
+        MCP servers (FastMCP in particular) wrap a primitive or list return as
+        `{"result": X}` and the call path picks out `X`; the schema must describe `X`
+        too, otherwise the model sees a type the tool never returns.
+        """
+        server: FastMCP[None] = FastMCP('wrapped_server')
+
+        @server.tool
+        def wrapped() -> str:
+            return 'hello'
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+            result = await toolset.call_tool('wrapped', {}, run_context, tools['wrapped'])
+
+        assert result == 'hello'
+        assert tools['wrapped'].tool_def.return_schema == {'type': 'string'}
+
+    async def test_return_schema_keeps_object_shape(self, run_context: RunContext):
+        """A tool that returns a genuine object keeps its object schema."""
+        server: FastMCP[None] = FastMCP('object_server')
+
+        @server.tool
+        def plain() -> dict[str, str]:
+            return {'a': 'b'}
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        assert tools['plain'].tool_def.return_schema == {
+            'additionalProperties': {'type': 'string'},
+            'type': 'object',
+        }
+
     async def test_call_tool_returns_text(self, fastmcp_server: FastMCP[None], run_context: RunContext):
         toolset = MCPToolset(fastmcp_server)
         async with toolset:
