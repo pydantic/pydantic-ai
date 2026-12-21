@@ -470,7 +470,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
                 continue
             else:
                 try:
-                    transcript = _build_compact_transcript(ctx.messages, dynamic.max_context_messages)
+                    transcript = _build_compact_transcript(ctx.messages, dynamic.max_context_messages, ctx.run_id)
                     result, error_type = await self._generate_reminder(ctx, index, transcript)
                 except Exception as exc:
                     dynamic._log_failure(  # pyright: ignore[reportPrivateUsage]
@@ -522,7 +522,7 @@ class GoalReanchor(Generic[AgentDepsT]):
         # The model works from the latest compaction summary on, so that is the history the note points into;
         # it points at the request rather than repeating the user's text.
         window = post_compaction_window(ctx.messages)
-        if (goal := _original_goal(window)) is not None:
+        if (goal := _original_goal(window, ctx.run_id)) is not None:
             return _DELEGATED_GOAL_NOTE if goal.delegated else _GOAL_NOTE
         if _opening_compaction(window) is not None:
             return _COMPACTED_GOAL_NOTE
@@ -731,7 +731,7 @@ class LLMReminder(Generic[AgentDepsT]):
 
     async def _generate(self, ctx: RunContext[AgentDepsT]) -> str | None:
         """Generate without fallback so a durability engine can retry transient failures."""
-        transcript = _build_compact_transcript(ctx.messages, self.max_context_messages)
+        transcript = _build_compact_transcript(ctx.messages, self.max_context_messages, ctx.run_id)
         return await self._generate_from_transcript(ctx, transcript)
 
     async def _generate_from_transcript(self, ctx: RunContext[AgentDepsT], transcript: str) -> str | None:
@@ -927,19 +927,19 @@ def _first_user_text(messages: Sequence[ModelMessage]) -> str | None:
     return None
 
 
-def _build_compact_transcript(messages: Sequence[ModelMessage], max_messages: int) -> str:
+def _build_compact_transcript(messages: Sequence[ModelMessage], max_messages: int, run_id: str | None = None) -> str:
     """The reminder model's view of the run: what the agent model itself still works from.
 
     After native compaction, the messages before the latest `CompactionPart` are replaced by its
     summary for the agent model, so the transcript is built from `post_compaction_window` and leads
-    with that summary when it's readable. The original goal is the first user prompt still in that
-    window; when compaction took it, the summary is the only record of it.
+    with that summary when it's readable. The original goal is the current run's opening prompt in
+    that window; when compaction took it, the summary is the only record of it.
     """
     window = post_compaction_window(messages)
     compaction = _opening_compaction(window)
     # Some providers keep the summary encrypted, with no readable `content`.
     summary = (compaction.content or None) if compaction is not None else None
-    goal = _original_goal(window)
+    goal = _original_goal(window, run_id)
     recent = _recent_texts(window, max_messages)
     sections: list[str] = []
     if summary is not None:
@@ -958,8 +958,25 @@ class _Goal:
     """Whether it's a sub-agent's task in the delegating agent's words, rather than a user prompt."""
 
 
-def _original_goal(window: Sequence[ModelMessage]) -> _Goal | None:
+def _original_goal(window: Sequence[ModelMessage], run_id: str | None = None) -> _Goal | None:
     """The run's original goal, or `None` when the window has none.
+
+    With a `run_id`, the goal is resolved in the slice starting at the run's first message, so a window
+    carrying earlier runs names this run's opening prompt rather than theirs. When no message carries
+    that `run_id`, or the slice holds no goal (a continuation run that opened with no prompt of its
+    own), the whole window is used as before.
+    """
+    if isinstance(run_id, str):
+        for index, message in enumerate(window):
+            if message.run_id == run_id:
+                if (goal := _goal_from(window[index:])) is not None:
+                    return goal
+                break
+    return _goal_from(window)
+
+
+def _goal_from(window: Sequence[ModelMessage]) -> _Goal | None:
+    """The first goal in `window`.
 
     That's the first user prompt before the first response, else a sub-agent's task sent before it in the
     delegating agent's words, else the first user prompt anywhere in the window.

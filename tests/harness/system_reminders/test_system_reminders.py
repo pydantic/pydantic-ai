@@ -1021,6 +1021,57 @@ class TestLLMReminder:
             '<reminder_message role="assistant" step="1">looking</reminder_message>'
         )
 
+    async def test_goal_is_the_current_run_prompt_when_started_from_message_history(self) -> None:
+        store: dict[str, str] = {}
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[
+                SystemReminders[None](dynamic_reminders=[LLMReminder(interval=1, model=_capture_model(store))])
+            ],
+        )
+        first = await agent.run('Write a haiku about penguins.')
+        store.clear()
+        await agent.run('Calculate the invoice total for PO-17.', message_history=first.all_messages())
+        assert store['prompt'].startswith(
+            'Original goal:\n<reminder_goal>Calculate the invoice total for PO-17.</reminder_goal>'
+        )
+        assert '<reminder_goal>Write a haiku about penguins.</reminder_goal>' not in store['prompt']
+
+    async def test_goal_falls_back_to_the_window_when_the_current_run_has_no_prompt(self) -> None:
+        # A continuation run resumes an earlier task: its slice holds no user prompt, so the goal stays the
+        # window's first prompt, as before.
+        store: dict[str, str] = {}
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Write a haiku about penguins.')], run_id='run-1'),
+            ModelResponse(parts=[TextPart('Penguins waddle home.')], run_id='run-1'),
+            ModelRequest(parts=[ToolReturnPart(tool_name='step', content='ok', tool_call_id='c1')], run_id='run-2'),
+        ]
+        ctx = _ctx(messages=messages)
+        ctx.run_id = 'run-2'
+        await LLMReminder(interval=1, model=_capture_model(store))(ctx)
+        assert store['prompt'].startswith(
+            'Original goal:\n<reminder_goal>Write a haiku about penguins.</reminder_goal>'
+        )
+
+    async def test_goal_falls_back_to_the_window_for_a_history_without_run_ids(self) -> None:
+        store: dict[str, str] = {}
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Write a haiku about penguins.')]),
+            ModelResponse(parts=[TextPart('Penguins waddle home.')]),
+            ModelRequest(parts=[UserPromptPart('Calculate the invoice total for PO-17.')]),
+        ]
+        ctx = _ctx(messages=messages)
+        ctx.run_id = 'run-2'
+        await LLMReminder(interval=1, model=_capture_model(store))(ctx)
+        assert store['prompt'].startswith(
+            'Original goal:\n<reminder_goal>Write a haiku about penguins.</reminder_goal>'
+        )
+
     @pytest.mark.parametrize(
         'forged',
         [
