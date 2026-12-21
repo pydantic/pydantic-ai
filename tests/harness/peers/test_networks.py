@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import stat
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
@@ -156,8 +157,14 @@ class TestPeerNetworkConformance:
         assert [m.text for m in (await ep.take('R1', key='1:before', limit=2)).messages] == ['M1', 'M2']
         await ep.release('R1', claim_token=b1.claim_token)
 
-    async def test_epoch_fencing_and_lease_ttl_reaping(self, kind: str, tmp_path: Path) -> None:
-        net = _make_network(kind, tmp_path, lease_ttl=0.05)
+    async def test_epoch_fencing_and_lease_ttl_reaping(
+        self, kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = {'t': 1_000.0}
+        monkeypatch.setattr('pydantic_ai_harness.peers._network._monotonic', lambda: clock['t'])
+        monkeypatch.setattr('pydantic_ai_harness.peers._sqlite._wall_time', lambda: clock['t'])
+
+        net = _make_network(kind, tmp_path, lease_ttl=10.0)
         await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='bob', text='msg', key='k1')
         ep = net.endpoint('bob')
 
@@ -170,8 +177,8 @@ class TestPeerNetworkConformance:
         await ep.release('R1', claim_token=None)
         assert [m.text for m in await net.pending('bob')] == ['msg']
 
-        # Wait past lease_ttl: Worker 2 reaps the stale claim with a higher epoch
-        await asyncio.sleep(0.08)
+        # Advance clock past lease_ttl: Worker 2 reaps the stale claim with a higher epoch
+        clock['t'] += 15.0
         b2 = await ep.take('R2', key='1')
         assert b2.claim_token is not None and b2.claim_token != b1.claim_token
         assert [m.text for m in b2.messages] == ['msg']
@@ -492,15 +499,16 @@ class TestPeerNetworkConformance:
 
         # Cancellation mid-request shields release and preserves message
         started = asyncio.Event()
+        never = asyncio.Event()
 
         async def slow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             started.set()
-            await asyncio.sleep(10)
+            await never.wait()
             return ModelResponse(parts=[TextPart('never')])  # pragma: no cover
 
         async def slow_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
             started.set()
-            await asyncio.sleep(10)
+            await never.wait()
             yield 'never'  # pragma: no cover
 
         slow_agent = Agent(
@@ -602,11 +610,16 @@ class TestPeerNetworkConformance:
             name='bob',
             capabilities=[Peers(net, tools=False)],
         )
+        # Abandoning an unconsumed stream releases the claim without acknowledging the message.
+        async with agent.run_stream('abandoned'):
+            pass
+        assert [m.text for m in await net.pending('bob')] == ['stream-msg']
+
+        # Consuming the stream runs `SetFinalResult` and acknowledges delivered messages.
         async with agent.run_stream('go') as streamed:
             output = await streamed.get_output()
         assert output == 'streamed-ok'
         assert _peer_texts(streamed.all_messages()) == ['a:stream-msg']
-        # Streamed final turn MUST acknowledge delivered messages so the next run does not repeat them.
         assert await net.pending('bob') == []
 
 
@@ -622,7 +635,7 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     with pytest.raises(UserError, match='`lease_ttl` must be positive'):
         InMemoryPeerNetwork(lease_ttl=-1)
 
-    # Refuse symlink database path
+    # Refuse symlink database path or symlink parent directory
     target = tmp_path / 'real.sqlite'
     target.write_text('')
     link = tmp_path / 'link.sqlite'
@@ -631,12 +644,54 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     with pytest.raises(UserError, match='Refusing symlink'):
         await sym_net.register('alice')
 
+    parent_target = tmp_path / 'real_dir'
+    parent_target.mkdir(mode=0o700)
+    parent_link = tmp_path / 'link_dir'
+    parent_link.symlink_to(parent_target)
+    with pytest.raises(UserError, match='Refusing symlink'):
+        await SQLitePeerNetwork(parent_link / 'peers.sqlite').register('alice')
+
+    # Refuse an existing group/world-writable non-sticky parent directory
+    writable_dir = tmp_path / 'shared_dir'
+    writable_dir.mkdir()
+    writable_dir.chmod(0o777)
+    try:
+        with pytest.raises(UserError, match='group- or world-writable'):
+            await SQLitePeerNetwork(writable_dir / 'peers.sqlite').register('alice')
+    finally:
+        writable_dir.chmod(0o700)
+
     db_path = tmp_path / 'priv' / 'peers.sqlite'
     net = SQLitePeerNetwork(db_path)
     assert net.path == db_path
     await net.register('alice')
     assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+    # Reopening refuses a database whose permissions were loosened or whose owner changed
+    db_path.chmod(0o644)
+    try:
+        with pytest.raises(UserError, match='accessible to other users'):
+            await net.pending('alice')
+    finally:
+        db_path.chmod(0o600)
+
+    orig_geteuid = os.geteuid
+    monkeypatch.setattr(os, 'geteuid', lambda: orig_geteuid() + 1)
+    with pytest.raises(UserError, match='not owned by current user'):
+        await net.pending('alice')
+    with pytest.raises(UserError, match='not owned by current user'):
+        await SQLitePeerNetwork(tmp_path / 'priv' / 'foreign.sqlite').register('bob')
+    monkeypatch.setattr(os, 'geteuid', orig_geteuid)
+
+    # Reopening also refuses if the database path was replaced with a symlink after init
+    replaced_path = tmp_path / 'priv' / 'replaced.sqlite'
+    replaced_net = SQLitePeerNetwork(replaced_path)
+    await replaced_net.register('alice')
+    replaced_path.unlink()
+    replaced_path.symlink_to(target)
+    with pytest.raises(UserError, match='Refusing symlink'):
+        await replaced_net.pending('alice')
 
     # Verify acknowledged message bodies are scrubbed across BOTH peer_messages AND peer_take_batches BEFORE release
     await net.deliver(sender=PeerSender(id='s', handle='s'), recipient='alice', text='TOP_SECRET_BODY', key='k1')

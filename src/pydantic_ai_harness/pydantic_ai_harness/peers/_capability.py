@@ -14,11 +14,12 @@ from weakref import ReferenceType, WeakKeyDictionary, ref
 from anyio import CancelScope
 from typing_extensions import deprecated
 
-from pydantic_ai._agent_graph import AgentNode, CallToolsNode, ModelRequestNode
+from pydantic_ai._agent_graph import AgentNode, CallToolsNode, ModelRequestNode, SetFinalResult
 from pydantic_ai._enqueue import resumes_suspended_response
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapRunHandler, durable_operation, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelResponse
+from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset, ToolsetTool
 from pydantic_ai_harness._combine import one_per_id
@@ -492,11 +493,7 @@ class Peers(AbstractCapability[AgentDepsT]):
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
         run_exc: BaseException | None = None
         try:
-            result = await handler()
-            # Flush any remaining pending acknowledgements on clean completion (covers `agent.run_stream()`,
-            # whose final streamed `ModelRequestNode` finishes via `SetFinalResult` rather than `after_node_run`).
-            await self._flush_pending_ack(ctx)
-            return result
+            return await handler()
         except BaseException as exc:
             run_exc = exc
             raise
@@ -540,17 +537,21 @@ class Peers(AbstractCapability[AgentDepsT]):
         node: AgentNode[AgentDepsT],
         result: AgentNode[AgentDepsT] | End[Any],
     ) -> AgentNode[AgentDepsT] | End[Any]:
-        if isinstance(node, ModelRequestNode):
-            # Every capability's `after_model_request` has accepted this response, so ack messages it saw.
+        if isinstance(node, (ModelRequestNode, SetFinalResult)):
+            # `ModelRequestNode` completes after every capability's `after_model_request` accepts the response.
+            # `SetFinalResult` covers `agent.run_stream()`, which skips `after_node_run(ModelRequestNode)` and
+            # runs `SetFinalResult` only once the stream actually finishes (`on_complete()`). We intentionally do
+            # not call `_take` on `SetFinalResult`: `run_stream()` has already exited its node loop and discards
+            # `SetFinalResult`'s return value, so mid-stream arrivals must stay pending for the next run.
             await self._flush_pending_ack(ctx)
         elif (
             isinstance(node, CallToolsNode)
             and isinstance(result, End)
-            and not isinstance(result.data.output, DeferredToolRequests)
+            and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse))
             and self._read_state(ctx).reading
         ):
             # Only take mid-request arrivals when this response would end the run; if tool calls ran,
-            # the next `before_model_request` will take them, and `DeferredToolRequests` pauses leave them pending.
+            # the next `before_model_request` will take them, and pause outputs leave them pending.
             await self._take(ctx, phase='after', attempt=0)
         return result
 

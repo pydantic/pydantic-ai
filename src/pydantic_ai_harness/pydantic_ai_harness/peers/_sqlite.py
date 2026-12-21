@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -35,6 +36,7 @@ class _UnsetType:
 
 
 _UNSET = _UnsetType()
+_wall_time = time.time
 
 
 def _pick(current: str, incoming: str | _UnsetType) -> str:
@@ -94,13 +96,26 @@ def _message_id(sender_id: str, key: str) -> str:
     return uuid5(NAMESPACE_URL, json.dumps([sender_id, key], separators=(',', ':'))).hex
 
 
+def _check_parent_dir(parent: Path) -> None:
+    if parent.is_symlink():
+        raise UserError(f'Refusing symlink path for SQLitePeerNetwork: {parent}')
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(parent, 0o700)
+        return
+    geteuid = getattr(os, 'geteuid', None)
+    if geteuid is None:  # pragma: no cover
+        return
+    st = parent.lstat()
+    if (stat.S_IMODE(st.st_mode) & 0o022) and not (st.st_mode & stat.S_ISVTX):
+        raise UserError(f'Refusing group- or world-writable directory for SQLitePeerNetwork: {parent}')
+
+
 def _ensure_private_file(path: Path) -> None:
-    """Create parent directory (`0o700`) and file (`0o600`, refusing symlinks) without a world-readable window."""
-    if path.is_symlink() or path.parent.is_symlink():
+    """Create parent directory (`0o700`) and file (`0o600`, refusing symlinks and foreign owners)."""
+    if path.is_symlink():
         raise UserError(f'Refusing symlink path for SQLitePeerNetwork: {path}')
-    if not path.parent.exists():
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(path.parent, 0o700)
+    _check_parent_dir(path.parent)
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, 'O_NOFOLLOW'):  # pragma: no branch
         flags |= os.O_NOFOLLOW
@@ -108,8 +123,30 @@ def _ensure_private_file(path: Path) -> None:
         fd = os.open(path, flags, 0o600)
     except OSError as exc:  # pragma: no cover
         raise UserError(f'Could not open SQLitePeerNetwork database at {path}: {exc}') from exc
-    os.close(fd)
-    os.chmod(path, 0o600)
+    try:
+        geteuid = getattr(os, 'geteuid', None)
+        if geteuid is not None and os.fstat(fd).st_uid != geteuid():
+            raise UserError(f'Refusing SQLitePeerNetwork database not owned by current user: {path}')
+        if hasattr(os, 'fchmod'):  # pragma: no branch
+            os.fchmod(fd, 0o600)
+        else:  # pragma: no cover
+            os.chmod(path, 0o600)
+    finally:
+        os.close(fd)
+
+
+def _verify_private_file(path: Path) -> None:
+    """Re-verify symlink, ownership, and `0o600` permissions before reopening the database."""
+    if path.is_symlink() or path.parent.is_symlink():
+        raise UserError(f'Refusing symlink path for SQLitePeerNetwork: {path}')
+    geteuid = getattr(os, 'geteuid', None)
+    if geteuid is None:  # pragma: no cover
+        return
+    st = path.lstat()
+    if st.st_uid != geteuid():
+        raise UserError(f'Refusing SQLitePeerNetwork database not owned by current user: {path}')
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise UserError(f'Refusing SQLitePeerNetwork database accessible to other users: {path}')
 
 
 def _chmod_sidecars(path: Path) -> None:
@@ -225,6 +262,7 @@ class SQLitePeerNetwork:
     @contextmanager
     def _open_conn(self) -> Generator[sqlite3.Connection]:
         self._ensure_initialized()
+        _verify_private_file(self._path)
         conn = _connect(self._path, init_wal=False)
         try:
             yield conn
@@ -717,10 +755,11 @@ class SQLitePeerNetwork:
         return f'{run_id}:{epoch}'
 
     def _take_sync(self, address: str, run_id: str, read_key: str, limit: int | None) -> PeerTakeResult:
-        now = time.time()
         with self._open_conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
+                # Sample the lease timestamp AFTER acquiring the write lock so lock contention never pre-ages the TTL.
+                now = _wall_time()
                 token = self._acquire_claim_locked(conn, address, run_id, now)
                 if token is None:
                     conn.execute('COMMIT')

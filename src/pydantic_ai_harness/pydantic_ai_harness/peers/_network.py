@@ -34,6 +34,7 @@ class _UnsetType:
 
 
 _UNSET = _UnsetType()
+_monotonic = time.monotonic
 
 
 def _message_id(sender_id: str, key: str) -> str:
@@ -425,11 +426,10 @@ class InMemoryPeerNetwork:
 
     async def _take(self, address: str, run_id: str, *, key: str, limit: int | None = None) -> PeerTakeResult:
         member = self._ensure_mailbox(address)
-        now = time.monotonic()
         async with member.lock:
             expired = False
             if member.owner_run_id is not None and member.owner_run_id != run_id:
-                expired = self._is_lease_expired(member, now)
+                expired = self._is_lease_expired(member, _monotonic())
                 if not expired:
                     return PeerTakeResult(messages=(), claim_token=None)
 
@@ -446,7 +446,8 @@ class InMemoryPeerNetwork:
             if member.owner_run_id is None:
                 member.owner_run_id = run_id
                 member.owner_epoch += 1
-            member.claimed_at = now
+            # Refresh `claimed_at` after the awaited read so lock/IO wait never pre-ages the lease.
+            member.claimed_at = _monotonic()
 
             token = member.expected_token()
             batch = self._select_batch(member, run_id, key, limit, pending_list)
