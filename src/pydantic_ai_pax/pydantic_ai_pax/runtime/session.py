@@ -3450,8 +3450,20 @@ class Session(Generic[DepsT, OutputT]):
         Core then raises the guard's refusal, since the run's stream handler may have acted on that response, and
         doesn't keep the response. The turn still fails, but its history ends with the refusal, as it does when
         the block comes first, rather than with the prompt left unanswered for the next request to answer.
+
+        Core stamps a kept response with its model and workspace, but not one it raises. The refusal names the
+        workspace the history's latest response did, so the next turn continues where the history left off, in a
+        sandbox it worked in for example, as it did when the history still ended on the prompt.
         """
-        return [*messages, replace(skip.response, run_id=run_id, conversation_id=self.summary.id)]
+        context = self._last_context
+        refusal = replace(
+            skip.response,
+            run_id=run_id,
+            conversation_id=self.summary.id,
+            model_id=skip.response.model_id or (requested_model(context) if context is not None else None),
+            workspace_ref=skip.response.workspace_ref or latest_workspace_ref(messages),
+        )
+        return [*messages, refusal]
 
     async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
         """Record prompts popped for a turn cancelled before `prompt()` ran its own save, with the interrupt note."""

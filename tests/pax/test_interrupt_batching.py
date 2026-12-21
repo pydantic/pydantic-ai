@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     PartStartEvent,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -45,7 +46,12 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE, InterruptNotePart, with_interrupt_note
 from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
-from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, Session
+from pydantic_ai_pax.runtime.session import (
+    UNKNOWN_OUTCOME_TOOL_RETURN,
+    Session,
+    latest_workspace_ref,
+    local_workspace_provider,
+)
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
@@ -1248,13 +1254,25 @@ def _blocks_after_the_stream() -> Agent[None, str]:
 async def test_a_parallel_input_guardrail_block_after_the_response_streamed_keeps_its_refusal(
     tmp_path: Path, pending: bool
 ) -> None:
-    """The turn fails with the refusal, and its history ends with it, as when the block comes first."""
+    """The turn fails with the refusal, and its history ends with it, as when the block comes first.
+
+    The refusal names the workspace the history last worked in, so the next turn continues there.
+    """
     agent = _blocks_after_the_stream()
+    workspace: WorkspaceRef | None = None
     if pending:
         session = await _session_with_pending_deferred(tmp_path, agent)
     else:
         store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+        workspace = WorkspaceRef(provider=local_workspace_provider(), id=str(tmp_path))
+        earlier: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('earlier')]),
+            ModelResponse(parts=[TextPart('ready')], workspace_ref=workspace),
+        ]
+        summary = ConversationSummary(workspace=str(tmp_path), title='earlier', outcome='completed', run_id='run-0')
+        await store.save(summary=summary, messages=earlier)
         session = Session(agent, deps=None, conversations=store, workspace=tmp_path)
+        await session.resume(summary.id, unattended=True)
 
     with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(SkipModelRequest):
         await session.prompt('FORBIDDEN')
@@ -1264,6 +1282,9 @@ async def test_a_parallel_input_guardrail_block_after_the_response_streamed_keep
     assert 'FORBIDDEN' in repr(request.parts)
     assert isinstance(last, ModelResponse)
     assert last.text == 'blocked after the stream'
+    assert last.workspace_ref == workspace
+    assert latest_workspace_ref(session.messages) == workspace
+    assert last.model_id is not None
     assert 'should not answer' not in repr(session.messages)
     assert session.summary.outcome == 'failed'
     assert session.conversations is not None
