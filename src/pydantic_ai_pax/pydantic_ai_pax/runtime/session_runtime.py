@@ -3354,7 +3354,9 @@ async def _run_prompt(
             # above is not kept, and the history ends with the refusal (`Session._with_skip_response`).
             await renderer.finish()
             console.print(
-                f'Refused: {skip.response.text or "no reason given"}', style=theme.color(theme.ERROR), markup=False
+                f'Refused: {terminal_text(skip.response.text or "no reason given")}',
+                style=theme.color(theme.ERROR),
+                markup=False,
             )
             console.print(
                 'The streamed response above was discarded; the conversation keeps this refusal instead.',
