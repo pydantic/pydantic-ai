@@ -21,8 +21,8 @@ from pydantic_ai_pax.models.profiles import (
     DEFAULT,
     base_model,
     connection_candidates,
+    is_pooled,
     parse_model,
-    pooled,
     with_profile,
 )
 
@@ -422,14 +422,8 @@ class SettingsStore:
 
     def chains(self) -> dict[str, list[str]]:
         """Saved fallback chains by name, each its models in order; an unreadable row is skipped, not changed."""
-        chains: dict[str, list[str]] = {}
         with self._connect() as connection:
-            for name, models in connection.execute('SELECT name, models_json FROM model_chains ORDER BY name'):
-                try:
-                    chains[name] = _CHAIN.validate_json(models)
-                except ValidationError:
-                    continue
-        return chains
+            return _saved_chains(connection)
 
     def save_chain(self, *, name: str, models: list[str]) -> None:
         """Save a chain and offer it as `chain:NAME` in the model list."""
@@ -834,6 +828,17 @@ def _model_connection_settings(
     return settings
 
 
+def _saved_chains(connection: sqlite3.Connection) -> dict[str, list[str]]:
+    """Saved chains by name on `connection`; an unreadable row is skipped, not changed."""
+    chains: dict[str, list[str]] = {}
+    for name, raw in connection.execute('SELECT name, models_json FROM model_chains ORDER BY name'):
+        try:
+            chains[name] = _CHAIN.validate_json(raw)
+        except ValidationError:
+            continue
+    return chains
+
+
 def _model_connections(
     connection: sqlite3.Connection, *, source: str, name: str, live_models: Iterable[str]
 ) -> dict[str, dict[str, str]]:
@@ -858,12 +863,9 @@ def _model_connections(
             ),
         )
     )
-    for (raw,) in connection.execute('SELECT models_json FROM model_chains'):
-        try:
-            models.update(_CHAIN.validate_json(raw))
-        except ValidationError:
-            continue
-    models.update(with_profile(base_model(model), DEFAULT) for model in models - {source, name} if pooled(model))
+    for chain in _saved_chains(connection).values():
+        models.update(chain)
+    models.update(with_profile(base_model(model), DEFAULT) for model in models - {source, name} if is_pooled(model))
     connections: dict[str, dict[str, str]] = {}
     for model in models - {source, name}:
         if base_model(model) not in (base_model(source), base_model(name)):

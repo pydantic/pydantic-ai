@@ -97,7 +97,7 @@ def with_profile(model: str, profile: str | None) -> str:
     return f'{prefix}@{profile}:{name}'
 
 
-def pooled(model: str) -> bool:
+def is_pooled(model: str) -> bool:
     """Whether `model` names every profile of its provider (`@*`); a malformed profile is not pooled."""
     try:
         return split_profile(model.partition(':')[0])[1] == ALL

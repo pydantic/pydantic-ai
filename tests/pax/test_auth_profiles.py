@@ -47,8 +47,8 @@ from pydantic_ai_pax.models.profiles import (
     ModelRef,
     base_model,
     has_profile,
+    is_pooled,
     parse_model,
-    pooled,
     provider_of,
     with_profile,
 )
@@ -80,8 +80,8 @@ def test_model_names_split_into_provider_profile_and_name() -> None:
         provider='google-vertex', profile=None, name='claude@20240620'
     )
     assert parse_model('test') == ModelRef(provider='', profile=None, name='test')
-    assert pooled('openai@*:gpt-5') and pooled('openai@*')
-    assert not pooled('openai@work:gpt-5') and not pooled('openai:gpt@5') and not pooled('openai@:gpt-5')
+    assert is_pooled('openai@*:gpt-5') and is_pooled('openai@*')
+    assert not is_pooled('openai@work:gpt-5') and not is_pooled('openai:gpt@5') and not is_pooled('openai@:gpt-5')
     assert has_profile('openai@work:gpt-5') and has_profile('openai@Bogus:gpt-5')
     assert not has_profile('openai:gpt-5') and not has_profile('google-vertex:claude@20240620')
     assert provider_of('openai-codex@work:gpt-6') == 'openai-codex'
