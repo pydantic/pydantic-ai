@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any, Literal
 from unittest.mock import Mock
@@ -3264,15 +3265,22 @@ async def test_paused_conversation_full_and_paused_response_windows_still_reject
     assert isinstance(paused.output, DeferredToolRequests)
     await store.save(paused)
 
-    for load_limit in (None, 2, 1, 0):
+    shared_error = 'Cannot provide a new user prompt when the message history contains unprocessed tool calls.'
+    for load_limit in (None, 2, 1):
         window = (
             await store.load(paused.conversation_id)
             if load_limit is None
             else await store.load(paused.conversation_id, limit=load_limit)
         )
         assert window is not None and window.deferred_tool_requests == paused.output
-        with pytest.raises(UserError, match='Cannot provide a new user prompt'):
+        with pytest.raises(UserError, match=re.escape(shared_error)):
             await agent.run('Do something else', conversation=window, output_type=[str, DeferredToolRequests])
+
+    # A limit=0 window ends on no response at all, so it gets the windowed error instead.
+    window = await store.load(paused.conversation_id, limit=0)
+    assert window is not None and window.deferred_tool_requests == paused.output and window.messages == []
+    with pytest.raises(UserError, match='Load the full conversation'):
+        await agent.run('Do something else', conversation=window, output_type=[str, DeferredToolRequests])
 
 
 async def test_windowed_load_of_unpaused_conversation_continues() -> None:

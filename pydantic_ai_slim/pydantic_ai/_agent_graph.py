@@ -2293,9 +2293,13 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         if self.deferred_tool_results is not None:
             return messages, None
         answered = _answered_at_pause(messages)
-        if self.user_prompt is not None and answered is not None:
+        if answered is not None and self.user_prompt is not None:
             raise _new_prompt_on_unprocessed_calls_error()
-        if self.user_prompt is not None and answered is None and conversation_deferred_tool_requests is not None:
+        if (
+            self.user_prompt is not None
+            and conversation_deferred_tool_requests is not None
+            and (not messages or isinstance(messages[-1], _messages.ModelRequest))
+        ):
             raise exceptions.UserError(
                 'Cannot provide a new user prompt when the conversation still has pending deferred tool calls. '
                 'Load the full conversation and pass `deferred_tool_results` to resume it, so the pending calls '
