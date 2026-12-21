@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "Pax 0.x (#18238): `pydantic_ai_pax.runtime.session.folder_authority` had no callers and is removed; `workspace_authority` gives a run's authority for the session folder and `run_folder_authority` the folder's own trust.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18286"
+}

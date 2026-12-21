@@ -200,13 +200,13 @@ class _JobObjects:
             return None
         process = self._open_process(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
         try:
-            if process and self._assign(job, process):  # pragma: no branch - refused only out of resources
+            if process and self._assign(job, process):
                 return job
         finally:
             if process:
                 self._close(process)
-        self._close(job)  # pragma: no cover - the command exited before it could be assigned
-        return None  # pragma: no cover
+        self._close(job)
+        return None
 
     def terminate(self, job: int) -> None:
         self._terminate(job, 1)

@@ -89,13 +89,13 @@ from ..messages import (
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
 from ..models import (
-    _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
     _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
 )
 from ..models._speech import assistant_speech_text
 from ..models._tool_choice import ResolvedToolChoice
 from ..profiles import DEFAULT_THINKING_TAGS
 from ..tools import ToolDefinition
+from . import _websocket
 from ._utils import (
     read_rejected_upgrade,
     reject_forced_tool_choice,
@@ -133,6 +133,7 @@ CONVERSATION_ITEM_ADDED_EVENTS = frozenset({'conversation.item.added', 'conversa
 """The frames that say an item joined the conversation: GA's `.added`, and the beta protocol's `.created`."""
 INPUT_AUDIO_BUFFER_APPEND_EVENT = 'input_audio_buffer.append'
 INPUT_AUDIO_BUFFER_COMMIT_EVENT = 'input_audio_buffer.commit'
+INPUT_AUDIO_BUFFER_COMMITTED_EVENT = 'input_audio_buffer.committed'
 INPUT_AUDIO_BUFFER_CLEAR_EVENT = 'input_audio_buffer.clear'
 INPUT_AUDIO_BUFFER_TIMEOUT_TRIGGERED_EVENT = 'input_audio_buffer.timeout_triggered'
 RESPONSE_CREATE_EVENT = 'response.create'
@@ -603,6 +604,7 @@ async def _seed_request_items(
                 | ModelSettingsDeltaPart()
                 # Rendered into the parts below by `wrap_seeded_system_prompts` before seeding.
                 | CapabilityPart()
+                | CompactionPart()
             ):
                 # System prompts are seeded through session instructions, and tool-availability news
                 # from a prior standard run is stale here: the session advertises its own tools.
@@ -613,11 +615,6 @@ async def _seed_request_items(
                 items.extend(
                     await _seed_user_prompt_items(part, provider_name=provider_name, supports_images=supports_images)
                 )
-            case CompactionPart():
-                if part.content:
-                    items.append(
-                        _message_item('user', [_text_content('input_text', _conversation_summary_text(part.content))])
-                    )
             case SpeechPart():
                 items.extend(
                     _seed_speech_items(
@@ -1217,7 +1214,7 @@ async def connect_openai_protocol(
         if cm is not None:
             previous, cm = cm, None
             await previous.__aexit__(None, None, None)
-        opening = websockets.connect(dial_url(), additional_headers=await dial_headers())
+        opening = _websocket.RealtimeConnect(dial_url(), additional_headers=await dial_headers())
         ws = await opening.__aenter__()
         cm = opening
         created = await expect_event(ws, SESSION_CREATED_EVENT, timeout=handshake_timeout)

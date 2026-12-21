@@ -12,11 +12,18 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import from_json
 
 from .. import ModelHTTPError, _model_errors, _utils, usage
+from .._file_input import file_input_feature
 from .._gateway_cost import gateway_reported_cost
 from .._run_context import RunContext
 from .._thinking_part import split_content_into_text_and_thinking
 from .._utils import generate_tool_call_id, guard_tool_call_id as _guard_tool_call_id, number_to_datetime
-from ..exceptions import ModelAPIError, ModelEmptyResponseError, ModelUnavailableError, UserError
+from ..exceptions import (
+    ModelAPIError,
+    ModelEmptyResponseError,
+    ModelUnavailableError,
+    UserError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
+)
 from ..messages import (
     AudioUrl,
     BinaryContent,
@@ -230,7 +237,7 @@ class GroqModel(Model[AsyncGroq]):
     _relocates_tool_files = True
     _names_every_tool_file = True
 
-    unsupported_settings = frozenset({'top_k'})
+    unsupported_settings = frozenset({'citations', 'top_k'})
 
     _model_name: GroqModelName = field(repr=False)
     _provider: Provider[AsyncGroq] = field(repr=False)
@@ -843,13 +850,21 @@ class GroqModel(Model[AsyncGroq]):
                     case BinaryContent():
                         content.append(self._map_binary_content(item))
                     case DocumentUrl():
-                        raise NotImplementedError('DocumentUrl is not supported in Groq user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'document_input', 'DocumentUrl is not supported in Groq user prompts'
+                        )
                     case AudioUrl():
-                        raise NotImplementedError('AudioUrl is not supported in Groq user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'audio_input', 'AudioUrl is not supported in Groq user prompts'
+                        )
                     case VideoUrl():
-                        raise NotImplementedError('VideoUrl is not supported in Groq user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'video_input', 'VideoUrl is not supported in Groq user prompts'
+                        )
                     case UploadedFile():
-                        raise NotImplementedError('UploadedFile is not supported in Groq user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'uploaded_file_input', 'UploadedFile is not supported in Groq user prompts'
+                        )
                     case CachePoint():
                         pass
                     case _:
@@ -873,10 +888,13 @@ class GroqModel(Model[AsyncGroq]):
             image_url['detail'] = metadata.get('detail', 'auto')
         return chat.ChatCompletionContentPartImageParam(image_url=image_url, type='image_url')
 
-    @staticmethod
-    def _map_binary_content(item: BinaryContent) -> chat.ChatCompletionContentPartImageParam:
+    def _map_binary_content(self, item: BinaryContent) -> chat.ChatCompletionContentPartImageParam:
         if not item.is_image:
-            raise NotImplementedError('Only images are supported for BinaryContent in Groq user prompts')
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                file_input_feature(item),
+                'Only images are supported for BinaryContent in Groq user prompts',
+            )
         image_url: ImageURL = {'url': item.data_uri}
         if metadata := item.vendor_metadata:
             image_url['detail'] = metadata.get('detail', 'auto')
@@ -982,11 +1000,13 @@ class GroqStreamedResponse(StreamedResponse):
                 tool, self.provider_name, streaming=True, tool_call_id=self._executed_tool_call_id
             )
             if call_part:
+                yield from self._parts_manager.release_held_text()
                 self._executed_tool_call_id = call_part.tool_call_id
                 yield self._parts_manager.handle_part(
                     vendor_part_id=f'executed_tools-{tool.index}-call', part=call_part
                 )
             if return_part:
+                yield from self._parts_manager.release_held_text()
                 self._executed_tool_call_id = None
                 yield self._parts_manager.handle_part(
                     vendor_part_id=f'executed_tools-{tool.index}-return', part=return_part
@@ -996,6 +1016,7 @@ class GroqStreamedResponse(StreamedResponse):
         self, failed_generation: _GroqToolUseFailedGeneration | str
     ) -> Iterator[ModelResponseStreamEvent]:
         if isinstance(failed_generation, _GroqToolUseFailedGeneration):
+            yield from self._parts_manager.release_held_text()
             yield self._parts_manager.handle_tool_call_part(
                 vendor_part_id='tool_use_failed',
                 tool_name=failed_generation.name,

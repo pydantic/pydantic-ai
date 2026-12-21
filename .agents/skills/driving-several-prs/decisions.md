@@ -1,0 +1,106 @@
+# Decisions
+
+## Stage 1: decide yourself
+
+Decide a call yourself only when it is net-positive and obvious.
+
+- Obvious: an unambiguous match to an established repo convention, a neighboring pattern, or a rule
+  in an `AGENTS.md` or `agent_docs/`. A call you have to argue for is not obvious.
+- Net-positive: better correctness, coverage, readability or convention match, with no
+  user-visible behavior change.
+
+Examples: backtick-wrap a string to match the neighboring helper; add the parametrized case a
+reviewer named; dismiss a bot comment that a repo grep proves wrong; skip pure-taste polish.
+
+Classify every finding as do, defer or skip by its net value (benefit minus cost and risk), not by
+the effort it takes. A defer needs a tracking issue (`file-followup-issue`). An unnecessary `Any` or
+`cast` is never polish.
+
+A new abstraction or public API needs evidence that more than one provider or surface needs it.
+Sibling consistency ("the other model class has one") is a shape, not evidence. With the evidence,
+build it in the PR and raise it with the maintainer in the PR comment that step 5 of
+`pushing-commits-to-the-repo` → "After you push — the loop" describes; do not park the PR for
+approval first. A change to an existing default stays Stage 2.
+
+Handle these without asking: every blocking finding; test placement within an existing file;
+commit, lint and push after agreed fixes; tearing down closed work; posting GitHub text other than
+the text Stage 2 lists; closing, with a reply that links the evidence, an issue that main already
+fixes (link the commit or PR) or one whose reported repro you ran on main without the reported
+failure (step 4 of `pushing-commits-to-the-repo` → "After you push — the loop" says what a repro you
+could not run proves); routing a verified follow-up issue on the maintainer's immediate route
+(`file-followup-issue` → "Maintainer routing mechanics"). When a blocking finding needs a call that
+Stage 2 lists, Stage 2 wins.
+
+## Stage 2: ask the maintainer
+
+- Community-visible acts: closing a PR a human opened, closing a human's issue as not worth
+  building, changing a contributor's approach, opening an issue other than a routed follow-up.
+  Once the maintainer decides a close, post the close reply yourself.
+- Behavior changes: new warnings, new defaults, scope past the fold conditions below.
+- A call a reviewer names a maintainer call.
+- A stance or maintainer question drafted for an issue or PR. Once the maintainer decides it, post
+  it yourself.
+- Text that promises the maintainer's time or a date, is about a person rather than the code,
+  speaks for Pydantic beyond this repo, or goes to a repo outside the `pydantic` org.
+- Two valid approaches with no clear winner: extend or close for a sibling, bundle or split, this
+  PR's scope or a follow-up's, two PRs from one author on one issue.
+- A call the repo's stated philosophy leaves ambiguous, including a bot's debatable reasoning. Give
+  the bot's claim and your evidence.
+- Provisioning a PR agent cannot do itself, such as credentials or a live recording. Park only the
+  blocked step.
+- Wording of instruction text (docs, tracked skills, `AGENTS.md`): get the maintainer's sign-off
+  before the PR opens.
+- A constraint that blocks a deliverable the maintainer asked for. Raise it; do not decline on your
+  own.
+
+## Scope: fold, split or stop
+
+These rules bound what joins a PR after it opens. PR size is not the measure: a PR grows only along
+its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-commits-to-the-repo`
+→ "After you push — the loop" instead.
+
+- Value floor. Widen a bug-fix PR only when its own defect hurts users on main: a crash, an error,
+  a provider rejection, or a wrong result a user sees. A defect that only violates a spec or fails a
+  strict validator gets the narrowest fix or a documented non-fix, and the maintainer picks which.
+  Nothing folds into such a PR.
+- Fold a sibling defect into the PR only when all of these hold:
+  - It reproduces on main.
+  - It has the PR's root cause and takes the PR's fix shape.
+  - Its fix changes output only for inputs that already fail on main.
+  - The PR is not yet mergeable.
+
+  Write the failing test first, then the fix. Confirm the fix with a fresh session that did not
+  write it.
+- Split every other reproduced finding out of the PR: validate it in a fresh session, then file it
+  with `file-followup-issue` or skip it. A finding that does not reproduce is a skip, with no tracking
+  issue.
+- Group new work by topic: one user scenario, one subsystem, or one instruction area, such as a
+  reviewer's prompt, its scripts and the repo rule it enforces. Default to fewer PRs. Split new work
+  only when a part needs its own decision, its own reviewer, or its own merge timing. A flake fix
+  stays its own PR, because it merges on its own path ("Who merges"). Do not offer the maintainer a
+  split this rule does not require.
+- Own fix. The root `AGENTS.md` rule on shared code paths bounds the PR's own fix. A fix that
+  changes requests outside the reported case, which succeed on main, is a regression under the stop
+  rule below, even when a recording shows the provider accepts them.
+- Topic rules first. Before you rule on a fix's shape, grep `agent_docs/` and the touched
+  directory's `AGENTS.md` for the concern. When a topic rule and the generic narrowest-fix rule point
+  different ways, follow the topic rule: it is the repo's decision for that surface.
+- Stop on the second regression. A regression is an input that works on main and fails, or changes
+  meaning, on the PR head. The inputs the issue reports as broken do not count as working on main.
+  Fix the first regression any review finds: the pre-push review, a bot, or a human. The second time
+  any review finds one, stop fixing and bring the PR to the maintainer with what it now changes
+  against its issue, the regressions, and three options: narrow it to the reported case, split it,
+  or close it. Two rounds of regressions mean the approach is wrong.
+- Documented non-fix. When the maintainer decides a reproduced defect is not worth fixing, land the
+  reason in the repo: a docstring or comment at the decision point, and a test that pins the current
+  behavior and states the reason. Close the issue through that PR. An issue comment alone does not
+  stop the next bot report from treating the behavior as a defect.
+- `TestModel` generated values follow `pydantic_ai_slim/pydantic_ai/models/AGENTS.md` →
+  "`TestModel`", which overrides the value floor, the fold conditions and the stop rule above. Fold
+  such a gap at Stage 1.
+
+## Build only what will open
+
+When a planned PR waits on an unanswered maintainer decision, get the decision before you build the
+branch. Do not build and push branches that wait unopened for a decision: the branches cost tokens
+and go stale.

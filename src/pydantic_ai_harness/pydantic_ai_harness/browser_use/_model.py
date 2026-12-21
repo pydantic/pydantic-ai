@@ -153,7 +153,7 @@ class _HostBudget:
             raise
 
 
-_host_budget: ContextVar[_HostBudget | None] = ContextVar('browser_use_host_budget', default=None)
+_host_budget: ContextVar[_HostBudget | None] = ContextVar('pydantic_ai_harness.browser_use.host_budget', default=None)
 
 
 @contextmanager
@@ -287,8 +287,8 @@ def resolve_chat_model(llm: BaseChatModel | Model | KnownModelName | str | None)
     """A browser-use chat model from whatever the user configured.
 
     A browser-use `BaseChatModel` passes through; a Pydantic AI `Model` or a
-    model name string is wrapped in `PydanticAIChatModel`; `None` stays `None`
-    (browser-use's own default model selection).
+    model name string is wrapped in `PydanticAIChatModel`; `None` stays `None`, so the
+    caller picks the default.
     """
     if llm is None or isinstance(llm, BaseChatModel):
         return llm

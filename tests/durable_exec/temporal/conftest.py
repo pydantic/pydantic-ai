@@ -35,7 +35,7 @@ from pydantic_ai import (
     Agent,
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from tests.temporal_utils import temporal_dev_server_cache_dir
+from tests.temporal_utils import release_workflow_references, temporal_dev_server_cache_dir
 
 if TYPE_CHECKING:
     from logfire.testing import CaptureLogfire
@@ -83,6 +83,9 @@ def uninstrument_pydantic_ai() -> Iterator[None]:
         yield
     finally:
         Agent.instrument_all(False)
+
+
+release_temporal_test_state = pytest.fixture(autouse=True)(release_workflow_references)
 
 
 @pytest.fixture

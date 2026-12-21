@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import Literal, overload
 
 from pydantic import SecretStr
@@ -50,6 +49,8 @@ class DeepSeekModelProfile(OpenAIModelProfile, total=False):
 
 class DeepSeekProvider(_OpenAISDKProvider):
     """Provider for DeepSeek API."""
+
+    credential_env_vars = ('DEEPSEEK_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -143,7 +144,7 @@ class DeepSeekProvider(_OpenAISDKProvider):
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('DEEPSEEK_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `DEEPSEEK_API_KEY` environment variable or pass it via `DeepSeekProvider(api_key=...)`'

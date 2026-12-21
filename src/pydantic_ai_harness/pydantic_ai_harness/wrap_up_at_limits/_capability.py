@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Literal, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias, TypeVar
 
 from pydantic_ai._capability_parts import check_operator_text
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -23,7 +23,15 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
-from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._usage import limits_before_parent_request
+from pydantic_ai_harness.compaction import (
+    CompactOnRequest,
+    FallbackCompaction,
+    RelevanceCompaction,
+    ResetCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
@@ -61,6 +69,20 @@ class WrapUpPart(InstructionCapabilityPart, namespace='wrap_up_at_limits', name=
 
 
 @dataclass
+class _Timing:
+    """How long a run's steps and responses took, to project its final response by."""
+
+    last_remaining: float | None = None
+    """The seconds left before the deadline at this run's previous request."""
+
+    longest_step: float = 0.0
+    """The seconds the run's longest step took, from one request to the next."""
+
+    longest_response: float = 0.0
+    """The seconds the run's slowest model response took, counted from its request."""
+
+
+@dataclass
 class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     """End the run with a final answer instead of raising when a usage limit or the run's timeout would stop it.
 
@@ -80,6 +102,8 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'wrap_up_at_limits'
+
     prompt: str = DEFAULT_WRAP_UP_PROMPT
     """What the model is told on the final request."""
 
@@ -95,14 +119,9 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     Pass a distinct `id` to keep them apart.
     """
 
-    _last_remaining: float | None = field(default=None, init=False, repr=False, compare=False)
-    """The seconds left before the deadline at this run's previous request."""
-
-    _longest_step: float = field(default=0.0, init=False, repr=False, compare=False)
-    """The seconds the run's longest step took, from one request to the next."""
-
-    _longest_response: float = field(default=0.0, init=False, repr=False, compare=False)
-    """The seconds the run's slowest model response took, counted from its request."""
+    # Only the model request hooks read and change it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _timing: ClassVar[CapabilityState[_Timing]] = CapabilityState(_Timing)
 
     def __post_init__(self) -> None:
         check_operator_text(self.prompt, what='`WrapUpAtLimits.prompt`')
@@ -136,8 +155,26 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             timeout_margin=max(margins) if margins else None,
         )
 
+    def get_ordering(self) -> CapabilityOrdering:
+        # Inside the compactions that can make model requests, so a summary charged to the run's usage
+        # is counted before this decides whether the request is the last.
+        return CapabilityOrdering(
+            wrapped_by=[
+                SummarizingCompaction,
+                RelevanceCompaction,
+                TieredCompaction,
+                FallbackCompaction,
+                ResetCompaction,
+                CompactOnRequest,
+            ]
+        )
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> WrapUpAtLimits[AgentDepsT]:
-        """Return a fresh capability, so each run measures its own steps."""
+        """Return a fresh capability, so each registration of one instance measures on its own.
+
+        The measurements are per-run capability state, which is kept per instance: without a copy for each
+        registration, two registrations of one instance would share their measurements.
+        """
         return replace(self)
 
     async def after_model_request(
@@ -145,8 +182,9 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     ) -> ModelResponse:
         """Measure how long the model took to respond, to project the final response by."""
         remaining = ctx.remaining_time()
-        if remaining is not None and self._last_remaining is not None:
-            self._longest_response = max(self._longest_response, self._last_remaining - remaining)
+        timing = self._timing(ctx)
+        if remaining is not None and timing.last_remaining is not None:
+            timing.longest_response = max(timing.longest_response, timing.last_remaining - remaining)
         return response
 
     async def before_model_request(
@@ -162,7 +200,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         limit = self._wrap_up_reason(ctx, messages)
         if limit is None:
             return request_context
-        ctx.tracer.start_span('run wrapped up', attributes={'wrap_up_at_limits.limit': limit}).end()
+        ctx.instrumentation.record_decision('run wrapped up', attributes={'pydantic_ai.wrap_up_at_limits.limit': limit})
         ctx.enqueue(
             WrapUpPart(content=OperatorText(self.prompt), source=OperatorSource(), scope='request', limit=limit)
         )
@@ -194,10 +232,11 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         remaining = ctx.remaining_time()
         if self.timeout_margin is None or remaining is None:
             return False
-        if self._last_remaining is not None:
-            self._longest_step = max(self._longest_step, self._last_remaining - remaining)
-        self._last_remaining = remaining
-        return remaining < self._longest_step + self._longest_response + self.timeout_margin
+        timing = self._timing(ctx)
+        if timing.last_remaining is not None:
+            timing.longest_step = max(timing.longest_step, timing.last_remaining - remaining)
+        timing.last_remaining = remaining
+        return remaining < timing.longest_step + timing.longest_response + self.timeout_margin
 
 
 def wrapped_up_by(messages: Sequence[ModelMessage]) -> LimitName | None:
@@ -223,7 +262,7 @@ def _limit_reached(
     of both requests are projected from `responses`, the run's responses so far, plus the final
     request's `prompt_tokens`. Input grows with the history; each response's output is its own.
     """
-    reserved = reserved_usage_limits(limits)
+    reserved = limits_before_parent_request(limits)
     if reserved is not None and reserved.request_limit is not None and usage.requests >= reserved.request_limit:
         return 'request_limit'
     largest_batch = max((len(r.tool_calls) for r in responses), default=0)
