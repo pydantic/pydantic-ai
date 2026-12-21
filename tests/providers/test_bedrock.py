@@ -1,4 +1,5 @@
 from copy import deepcopy
+from datetime import timedelta
 from typing import Annotated, Literal, cast, get_args
 
 import pytest
@@ -1223,6 +1224,7 @@ def test_ergo_profile_caching_flags(model_name: str) -> None:
     assert profile.get('bedrock_supports_instruction_caching') is True
     assert not profile.get('bedrock_supports_prompt_caching')
     assert not profile.get('bedrock_supports_tool_caching')
+    assert profile.get('default_cache_retention') == timedelta(minutes=30)
 
 
 @pytest.mark.parametrize(

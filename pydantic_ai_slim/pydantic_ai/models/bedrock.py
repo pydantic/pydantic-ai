@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, 
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import chain, count
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, assert_never, cast, overload
@@ -1086,14 +1086,20 @@ class BedrockConverseModel(Model[BaseClient]):
             settings = cast(BedrockModelSettings, merged_settings)
             supports_prompt_caching = self.profile.get('bedrock_supports_prompt_caching', False)
             supports_instruction_caching = self._supports_instruction_caching
-            return (
+            effective: tuple[CacheSetting | None, ...] = (
                 settings.get('bedrock_cache_instructions') if supports_instruction_caching else None,
                 settings.get('bedrock_cache_messages') if supports_prompt_caching else None,
                 settings.get('bedrock_cache_tool_definitions')
                 if self.profile.get('bedrock_supports_tool_caching', False)
                 else None,
             )
-        return super()._effective_cache_settings(merged_settings)
+        else:
+            effective = super()._effective_cache_settings(merged_settings)
+        if self.profile.get('default_cache_retention') == timedelta(minutes=30):
+            # Models whose provider default is 30 minutes (Ergo) send no `ttl` for a `True` setting, so report
+            # the provider default rather than the generic 5 minutes `_max_cache_retention` assumes for `True`.
+            effective = tuple('30m' if setting is True else setting for setting in effective)
+        return effective
 
     @property
     def _supports_instruction_caching(self) -> bool:

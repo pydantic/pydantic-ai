@@ -447,14 +447,21 @@ def bedrock_amazon_model_profile(model_name: str) -> ModelProfile | None:
     if model_name == 'ergo-1.0':
         # Ergo accepts numeric and array bounds in native output schemas on Converse, and prompt caching of
         # system prompts (instructions): a live Converse probe with a system `cachePoint` succeeded. AWS documents
-        # tool-definition checkpoints too (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html,
+        # tool-definition checkpoints and a 30-minute cache TTL too
+        # (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html,
         # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html), but a live probe
         # combining system and tool cache points was rejected, so tool caching stays off until a tools-only probe
-        # confirms it. Message checkpoints, user-placed `CachePoint` markers, and explicit TTLs also stay disabled
-        # pending live AWS probes.
+        # confirms it. Message checkpoints and user-placed `CachePoint` markers also stay disabled pending live
+        # probes. The unified `cache` setting emits no `ttl` for Ergo (retentions snap to the 30-minute default);
+        # an explicit `'5m'`/`'1h'` on `bedrock_cache_instructions` is still forwarded, unverified against Ergo —
+        # see https://github.com/pydantic/pydantic-ai/issues/19018.
         return merge_profile(
             profile,
-            ModelProfile(supports_json_schema_output=True, supports_cache=True),
+            ModelProfile(
+                supports_json_schema_output=True,
+                supports_cache=True,
+                default_cache_retention=timedelta(minutes=30),
+            ),
             BedrockModelProfile(bedrock_supports_instruction_caching=True),
         )
 

@@ -229,6 +229,18 @@ def test_bedrock_resolve_cache_retention_biases_high(bedrock_provider: BedrockPr
     assert model.resolve_cache_retention(settings) == timedelta(hours=1)
 
 
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_bedrock_ergo_resolve_cache_retention_uses_30_minute_default(
+    bedrock_provider: BedrockProvider, model_name: str
+) -> None:
+    """Ergo's real profile resolves `True` cache settings to AWS's documented 30-minute TTL, not 5 minutes."""
+    model = BedrockConverseModel(model_name, provider=bedrock_provider)
+
+    assert model.resolve_cache_retention({'cache': True}) == timedelta(minutes=30)
+    assert model.resolve_cache_retention({'cache': '1h'}) == timedelta(minutes=30)
+    assert model.resolve_cache_retention(BedrockModelSettings(bedrock_cache_instructions=True)) == timedelta(minutes=30)
+
+
 def test_openrouter_resolve_cache_retention() -> None:
     model = OpenRouterModel(
         'anthropic/claude-sonnet-4.6',
