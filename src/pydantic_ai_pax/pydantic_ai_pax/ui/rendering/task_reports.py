@@ -72,7 +72,7 @@ def _dot_role(outcome: str) -> str:
 def _needs_expansion(state: _ReportState, *, width: int, base_len: int) -> bool:
     if not state.body:
         return False
-    return '\n' in state.body or base_len > width
+    return '\n' in state.body or len(state.preview) < len(state.body) or base_len > width
 
 
 def _header_line(state: _ReportState, *, width: int, interactive: bool, expanded: bool) -> Text:
@@ -131,6 +131,14 @@ def print_task_report(console: Console, part: TaskOutputPart, *, render_markdown
     surface = console.file
     if console.is_terminal and isinstance(surface, PromptSurface):
         colors = color_system(console)
+        collapsed = partial(
+            _render_report,
+            state=state,
+            colors=colors,
+            interactive=True,
+            expanded=False,
+            render_markdown=render_markdown,
+        )
         expanded = (
             partial(
                 _render_report,
@@ -143,20 +151,13 @@ def print_task_report(console: Console, part: TaskOutputPart, *, render_markdown
             if body
             else None
         )
-        block = surface.markdown(
-            render=partial(
-                _render_report,
-                state=state,
-                colors=colors,
-                interactive=True,
-                expanded=False,
-                render_markdown=render_markdown,
-            ),
-            width=console.width,
-            expanded=expanded,
-        )
-        block.extend('\n')
-        block.invalidate(extra_chars=len(body))
+        block = surface.markdown(render=collapsed, width=console.width, expanded=expanded)
+        if expanded is None:
+            block.write(collapsed(source='\n', width=console.width))
+            block.extend('\n')
+        else:
+            block.extend('\n')
+            block.invalidate(extra_chars=len(body))
     else:
         console.print(_header_line(state, width=console.width, interactive=False, expanded=False))
         console.print()

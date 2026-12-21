@@ -74,6 +74,7 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.status import Status
+from pydantic_ai_pax.ui.rendering.task_reports import task_report_agent
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from pydantic_graph import End
 
@@ -168,7 +169,7 @@ def task_row(
 ) -> Text | None:
     """Compact lifecycle rows, with child output reserved for the inspector."""
     if isinstance(event, DelegationStartedEvent):
-        name = _display_name(event.agent_name)
+        name = task_report_agent(event.agent_name)
         prompt = ' '.join(terminal_text(event.task).split())
         # Styled like a tool-call header: muted marker, accent name, then dim details on one line.
         row = Text('● ', style=theme.color(theme.MUTED), no_wrap=True, overflow='ellipsis')
@@ -190,7 +191,7 @@ def question_row(event: AgentStreamEvent) -> Text | None:
     """A task's question to its parent, which a run shows even without the task panel."""
     if not isinstance(event, TaskQuestionAskedEvent):
         return None
-    name = _display_name(event.agent_name)
+    name = task_report_agent(event.agent_name)
     question = ' '.join(terminal_text(event.question).split())
     row = Text('? ', style=theme.color(theme.WARNING), no_wrap=True, overflow='ellipsis')
     row.append(name, style=theme.color(theme.ACCENT))
@@ -283,7 +284,7 @@ class TaskRouter:
         record, event = update.task, update.event
         progress = self.progress.setdefault(
             record.id,
-            Status(agent=f'{_display_name(record.agent_name)} [{record.id[:8]}]', model='', activity='starting'),
+            Status(agent=f'{task_report_agent(record.agent_name)} [{record.id[:8]}]', model='', activity='starting'),
         )
         if update.model_name is not None:
             progress.model, progress.context_window = update.model_name, update.context_window
@@ -748,10 +749,7 @@ class Tasks:
 
     def wake_if_waiting(self) -> None:
         """Wake the active conversation when finished task reports, questions, or detached tool results await delivery."""
-        self._tool_queue.wake_if_waiting()
-        if self.owner.reports(conversation_id=self.conversation_id()) or self.owner.questions(
-            conversation_id=self.conversation_id()
-        ):
+        if self.waiting(self.conversation_id()):
             self._wake_parent()
 
     def tools_busy(self, conversation_id: str) -> bool:
@@ -946,7 +944,7 @@ class Tasks:
         for record in self._foreground_tasks():
             if not record.backgroundable:
                 continue
-            name = _display_name(record.agent_name)
+            name = task_report_agent(record.agent_name)
             activity = self.progress.get(record.id, Status(activity='starting')).activity
             prompt_preview = ' '.join(terminal_text(record.prompt).split())[:120]
             detail_lines = [f'Delegated task: {name} [{record.id[:8]}]', f'Activity: {terminal_text(activity)}']
@@ -1089,7 +1087,7 @@ class Tasks:
         state = state if record.status == 'running' else record.outcome
         end = now if record.finished_at is None else record.finished_at
         elapsed = format_duration(end - record.started_at, started_at=record.started_at)
-        name = _display_name(record.agent_name)
+        name = task_report_agent(record.agent_name)
         mode = 'background' if record.background else 'foreground'
         suffix = f' · {descendants} descendants' if descendants else ''
         state_color = theme.ACCENT if record.status == 'running' else theme.ERROR
@@ -1155,7 +1153,7 @@ class Tasks:
         return TaskInfo(
             id=record.id,
             parent_id=record.parent_id,
-            agent=_display_name(record.agent_name),
+            agent=task_report_agent(record.agent_name),
             model=progress.model if progress is not None and progress.model else record.model,
             prompt=record.prompt,
             status=record.status,
@@ -1373,10 +1371,6 @@ def _first_rendered(renderers: Sequence[TaskRenderer], progress: TaskProgress) -
         if (rendered := renderer(progress)) is not None:
             return rendered
     return None
-
-
-def _display_name(agent_name: str) -> str:
-    return 'general-purpose' if agent_name == 'self' else agent_name
 
 
 class TaskPresentation(AbstractCapability[object]):

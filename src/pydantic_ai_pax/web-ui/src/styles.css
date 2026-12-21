@@ -1226,7 +1226,11 @@ pre {
 }
 
 .task-report.error .task-report-label {
-  color: var(--error);
+  color: var(--red);
+}
+
+.task-report.interrupted .task-report-label {
+  color: var(--amber);
 }
 
 .task-report-preview {
