@@ -41,9 +41,13 @@ class _CreateBuiltin:
 
 @pytest.fixture
 def unowned(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No records directory set or owned, as at the start of an outer run."""
+    """No records directory set or owned and no wrapper installed, as at the start of an outer run.
+
+    Restored afterwards, so a test's `pytest_unconfigure` can't uninstall the probe this suite runs with.
+    """
     monkeypatch.delenv(io_reinit_probe.RECORDS_ENV, raising=False)
     monkeypatch.setattr(io_reinit_probe, '_owner', None)
+    monkeypatch.setattr(io_reinit_probe, '_installed', None)
 
 
 def test_the_suite_runs_with_the_plugin(request: pytest.FixtureRequest) -> None:
@@ -51,13 +55,10 @@ def test_the_suite_runs_with_the_plugin(request: pytest.FixtureRequest) -> None:
 
 
 @pytest.mark.usefixtures('unowned')
-def test_installs_the_wrapper_once_and_the_owner_restores_it(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_installs_the_wrapper_once_and_the_owner_restores_it(pytester: pytest.Pytester) -> None:
     config = pytester.parseconfig()
     create_builtin = _CreateBuiltin()
     imp = _Imp(create_builtin)
-    monkeypatch.setattr(io_reinit_probe, '_installed', None)
 
     io_reinit_probe.install(config, imp)
     io_reinit_probe.install(config, imp)
