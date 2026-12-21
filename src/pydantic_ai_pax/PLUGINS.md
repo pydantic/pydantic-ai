@@ -1640,7 +1640,9 @@ saved session, whatever its repository, through harness `SqliteIndexedHistorySou
 `sessions.db` (`PaxProcess.search_index`). The index is built in the background from session start,
 by one Pax process at a time (`sessions.db.search-index.lock`), committing as it goes, so a build cut
 short resumes; until this process's build finishes, search scans this conversation and the sessions in
-the same repository and its verified worktrees (or the exact directory outside Git) as before.
+the same repository and its verified worktrees (or the exact directory outside Git) as before,
+loading runs newest first for at most 30 seconds and ranking what it loaded, with the result
+saying older messages were not searched (`HistoryMatches(total_messages=None)`).
 Sessions with no step records (imports that were never continued) are only reached by that scan.
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
