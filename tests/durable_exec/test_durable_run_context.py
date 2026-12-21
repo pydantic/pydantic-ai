@@ -2717,8 +2717,15 @@ async def test_dump_json_function_args_gate_off_keeps_only_the_labelled_paramete
     )
 
     gated_off = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_labelled_dumps=False)
-    assert gated_off['labelled'] == validated['labelled']
-    assert gated_off['plain'] == 'text'
+    # Identity, not equality: the JSON dump of this choice equals the validated value, so only `is` distinguishes
+    # the gated-off return from a dump. The plain secret dumps to a `str`, where the validated value is a
+    # `SecretStr` that also compares equal to `'text'`.
+    assert gated_off['labelled'] is validated['labelled']
+    assert type(gated_off['plain']) is str and gated_off['plain'] == 'text'
+
+    gated_on = dump_json_function_args(toolset, tool, validated, by_alias=True, gate_labelled_dumps=True)
+    assert gated_on['labelled'] is not validated['labelled']
+    assert gated_on['labelled']['key'] == b'text'
 
 
 async def test_dump_json_function_args_encodes_a_secret_of_a_labelled_union_of_bytes():

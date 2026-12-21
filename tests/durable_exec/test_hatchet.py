@@ -1525,6 +1525,12 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dum
             outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
         assert outputs['pydantic_ai_test_labelled_secret_replay'] == first
         assert scenario.calls == ['tool:**********']
+        # The journal already holds the mask, so the calls above cannot tell a honoured gate from an ignored
+        # one; the entry set can: replay records no marker for the patch it declined.
+        after = await durable_event_log(app.hatchet, task_run.external_id)
+        assert sorted((entry.node_id, entry.kind.value) for entry in after) == [
+            (entry.node_id, entry.kind.value) for entry in log
+        ]
 
         upgraded.warned_of_masked_secret = False
         fresh = await start(scenario.run, 'labelled secret fresh')
@@ -1532,6 +1538,11 @@ async def test_labelled_union_secret_replay_of_run_recorded_before_the_gated_dum
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             assert await fresh.aio_result() == {'output': 'done'}
         assert scenario.calls == ['tool:**********', 'tool:dummy-replay-secret']
+        fresh_details = await app.hatchet.runs.aio_get_details(fresh.workflow_run_id)
+        (fresh_task_run,) = fresh_details.task_runs.values()
+        fresh_log = await durable_event_log(app.hatchet, fresh_task_run.external_id)
+        # A fresh run asks for the patch and records its marker: one entry more than the recorded run.
+        assert len(fresh_log) == len(log) + 1
     finally:
         tool.function_schema = schema
 
