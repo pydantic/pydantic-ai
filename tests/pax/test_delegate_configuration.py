@@ -1008,6 +1008,12 @@ async def test_delegation_hides_accounts_with_deleted_key_reference(
     assert reads.count('openrouter') == 1
     assert reads.count('openai-compatible') == 1
 
+    # A pooled model stays usable when each member's pinned model overrides the deleted account key with a live key.
+    store.save_model_settings('openai@work:gpt-5-override', {'api_key': 'LIVE_KEY'})
+    assert model_has_credentials(store, 'openai@*:gpt-5-override')
+    store.save_model_settings('openai-compatible:pool-overridden', {'api_key': 'LIVE_KEY'})
+    assert model_has_credentials(store, 'openai-compatible@*:pool-overridden')
+
     # Inline (non-`KeyReference`) connections stay usable, hosted default accounts fail closed when their
     # referenced key is deleted, env-backed pooled default accounts stay usable, and unreadable credentials fail closed.
     save_token_connection(compatible.Connection(url='https://llm.test/v1'), account='anthropic-compatible')
@@ -1022,8 +1028,16 @@ async def test_delegation_hides_accounts_with_deleted_key_reference(
     monkeypatch.setenv('OPENAI_API_KEY', 'env-secret')
     assert model_has_credentials(store, 'openai@*:gpt-5', listed_accounts=[AccountSettings(account='openai')])
 
+    # Unreadable or corrupt credential files fail closed without blocking unrelated models.
+    credential_store.credentials_path(account='openai@corrupt').write_bytes(b'\xff\xfe')
+    store.add_model(name='openai@corrupt:gpt-5')
+    assert await offered_enum() == [
+        'fixture:active',
+        'openai-compatible:overridden',
+    ]
+
     def unreadable(*, account: str = 'openai-codex', fallback: Path | None = None) -> str | None:
-        raise UserError('Cannot decrypt credentials.')
+        raise OSError('Permission denied')
 
     monkeypatch.setattr(credential_store, 'load_credentials', unreadable)
     assert not model_has_credentials(store, 'anthropic-compatible:claude')
