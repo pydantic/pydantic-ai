@@ -5565,6 +5565,10 @@ class OperatorText(str):
         source were [`WorkspaceSource.from_workspace(workspace, path)`][pydantic_ai.messages.WorkspaceSource.from_workspace],
         to the user's turn for the user's files and to data for files nobody on the application's side wrote, such as a
         cloned third-party repository.
+
+        It takes no `configured_roots`, so a file in a directory the operator named outside the working directory
+        stays at `'none'`. Read such a file with [`Workspace.load_text`][pydantic_ai.workspaces.Workspace.load_text]
+        and its `configured_roots` instead.
         """
         text = cls(await workspace.read_text(path))
         text._source = await WorkspaceSource.from_workspace(workspace, path)
