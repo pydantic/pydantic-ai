@@ -4475,6 +4475,40 @@ async def test_dynamic_capability_factory_called_once_per_run_not_per_step() -> 
     assert calls == 1
 
 
+@pytest.mark.parametrize('wrapper_id', [None, 'outer'])
+async def test_dynamic_capability_factory_called_once_per_run_under_wrapper(wrapper_id: str | None) -> None:
+    """Under a `WrapperCapability`, the dynamic toolset reuses the run's resolved capability (#16988)."""
+    calls = 0
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def echo(text: str) -> str:
+        return text
+
+    @dataclass
+    class WithTools(AbstractCapability[Any]):
+        def get_toolset(self) -> FunctionToolset[Any]:
+            return toolset
+
+    def factory(ctx: RunContext) -> AbstractCapability[Any]:
+        nonlocal calls
+        calls += 1
+        return WithTools()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('echo', {'text': 'hi'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[WrapperCapability(id=wrapper_id, wrapped=DynamicCapability(factory))],
+    )
+    result = await agent.run('hi')
+    assert result.output == 'done'
+    assert calls == 1
+
+
 async def test_dynamic_capability_returning_combined() -> None:
     """A factory may return a CombinedCapability; all child contributions flow through."""
     fired: list[str] = []

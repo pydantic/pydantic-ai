@@ -763,6 +763,24 @@ def _build_rebuilt_dynamic_tool(hatchet: Hatchet, rebuilt: str) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+def _build_dynamic_toolset_replay(hatchet: Hatchet) -> Scenario:
+    """A `DynamicToolset` tool whose schema and call arguments have keys out of the order Hatchet stores them in."""
+    calls: list[str] = []
+
+    async def book(quantity: int, sku: str) -> str:
+        calls.append('book')
+        return f'booked {quantity} of {sku}'
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        _call_then_answer({'book': {'quantity': 2, 'sku': 'a'}}),
+        name='dynamic_toolset_replay',
+        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([book]), id='dynamic')],
+        capabilities=[durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_mcp_app(hatchet: Hatchet) -> Scenario:
     """An MCP Apps tool, whose `tool_input` is built in its task."""
     durability = HatchetDurability[Any](hatchet)
@@ -1264,6 +1282,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
             f'rebuilt_dynamic_tool_{rebuilt}': _build_rebuilt_dynamic_tool(hatchet, rebuilt)
             for rebuilt in ('requires_approval', 'other_arguments')
         },
+        'dynamic_toolset_replay': _build_dynamic_toolset_replay(hatchet),
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
@@ -2318,6 +2337,30 @@ async def test_tools_of_capability_without_id_replay(app: App):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_anonymous_capability'] == first == {'output': '{"note":"noted"}'}
     assert scenario.calls == ['note']
+
+
+async def test_dynamic_toolset_tools_replay(app: App):
+    """A durable task whose agent uses a `DynamicToolset` replays its child tasks' results after a reset.
+
+    The dynamic tool's schema reaches the model request's input from the discovery task's result, and the call's
+    arguments from the model request's result, so they only match the recorded inputs if both come out the same
+    whether read live or back from Hatchet's storage.
+    """
+    scenario = app.scenarios['dynamic_toolset_replay']
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await durable_event_log(app.hatchet, task_run.external_id)
+    await app.hatchet.runs.aio_reset_durable_task(
+        task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+    assert outputs['pydantic_ai_test_dynamic_toolset_replay'] == first == {'output': 'book=booked 2 of a'}
+    assert scenario.calls == ['book']
 
 
 async def _child_task_count(app: App, scenario: Scenario) -> int:
