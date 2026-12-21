@@ -702,53 +702,64 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert summarize.calls == 0
 
     @pytest.mark.parametrize(
-        'limits',
+        ('limits', 'usage'),
         [
             pytest.param(
-                UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True), id='per-request'
+                UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True),
+                None,
+                id='per-request',
             ),
-            pytest.param(UsageLimits(input_tokens_limit=300, count_tokens_before_request=True), id='run-total'),
+            pytest.param(
+                UsageLimits(input_tokens_limit=600, count_tokens_before_request=True),
+                RunUsage(input_tokens=200),
+                id='run-total',
+            ),
         ],
     )
     async def test_automatic_leaves_a_record_request_over_a_counted_token_limit_to_the_next_handler(
-        self, limits: UsageLimits
+        self, limits: UsageLimits, usage: RunUsage | None
     ):
         """With `count_tokens_before_request`, the record request is counted first and isn't sent over a limit.
 
-        A limit on the request and one on the run's total both count its tokens.
+        A limit on the request counts its own tokens, and one on the run's total adds them to what the run has used:
+        the 500 counted are under the 600 limit alone, but not on top of the 200 used before.
         """
         recorder = Recorder()
         summarize = Summarize()
         agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction(), summarize])
 
         result = await agent.run(
-            'next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=limits
+            'next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=limits, usage=usage
         )
 
         assert recorder.compactions == []
         assert [record.handler for record in result.compactions] == ['summarize']
 
     @pytest.mark.parametrize(
-        ('limits', 'match'),
+        ('limits', 'usage', 'match'),
         [
             pytest.param(
                 UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True),
+                None,
                 'per_request_input_tokens_limit of 300',
                 id='per-request',
             ),
             pytest.param(
-                UsageLimits(input_tokens_limit=300, count_tokens_before_request=True),
-                r'Exceeded the input_tokens_limit of 300',
+                UsageLimits(input_tokens_limit=600, count_tokens_before_request=True),
+                RunUsage(input_tokens=200),
+                r'Exceeded the input_tokens_limit of 600 \(input_tokens=700\)',
                 id='run-total',
             ),
         ],
     )
-    async def test_manual_is_stopped_by_a_counted_token_limit(self, limits: UsageLimits, match: str):
+    async def test_manual_is_stopped_by_a_counted_token_limit(
+        self, limits: UsageLimits, usage: RunUsage | None, match: str
+    ):
         recorder = Recorder()
         agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction()])
 
         with pytest.raises(UsageLimitExceeded, match=match):
-            await agent.run('next', message_history=history(), compact=True, usage_limits=limits)
+            await agent.run('next', message_history=history(), compact=True, usage_limits=limits, usage=usage)
         assert recorder.compactions == []
 
     async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
