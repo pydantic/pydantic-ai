@@ -13,6 +13,7 @@ from pydantic_ai.messages import (
     StatePart,
     StructuredContent,
     _check_state_key,  # pyright: ignore[reportPrivateUsage]
+    _held_text_origin,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -145,10 +146,14 @@ class ContextState(AbstractCapability[AgentDepsT]):
             return value
         content = statement_content(value)
         assert content is not None  # `None` withdraws the key, and is stated before this
-        # A `str` (an `OperatorText` read from a workspace included) is kept as it is, so it keeps its source.
-        return StatePart(
+        statement = StatePart(
             content=content, description=self.description, on_change=self.on_change, placement=self.placement
         )
+        # Serializing a container drops where an `OperatorText` in it was read from, so the part takes the workspace's
+        # source from the value itself: text read from a workspace never has more authority than the workspace.
+        if (origin := _held_text_origin(value)) is not None and statement.source != origin:
+            statement = replace(statement, source=origin)
+        return statement
 
     @property
     def _state_on_change(self) -> Literal['append', 'rewrite']:

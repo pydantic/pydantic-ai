@@ -6596,6 +6596,42 @@ def _is_unsourced(part: StatePart) -> bool:
     return part.source == _UNSOURCED
 
 
+def _held_text_origin(value: object) -> WorkspaceSource | None:
+    """The workspace with the least authority that an `OperatorText` in `value` was read from, or `None`.
+
+    `value` is the text itself, or holds it at any depth of a `StructuredContent`, dict, list, tuple, set, model or
+    dataclass: serializing a container keeps the text and drops where it was read from, so this is asked first.
+    """
+    return _lowest_text_origin(value, set())
+
+
+def _lowest_text_origin(value: object, seen: set[int]) -> WorkspaceSource | None:
+    if isinstance(value, OperatorText):
+        return value._source  # pyright: ignore[reportPrivateUsage]
+    if isinstance(value, StructuredContent):
+        items: Iterable[object] = (value.value,)
+    elif isinstance(value, dict):
+        mapping = cast('dict[object, object]', value)
+        items = (*mapping.keys(), *mapping.values())
+    elif isinstance(value, list | tuple | set | frozenset):
+        items = cast('Collection[object]', value)
+    elif isinstance(value, pydantic.BaseModel):
+        items = value.__dict__.values()
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        items = (getattr(value, f.name) for f in dataclasses.fields(value))
+    else:
+        return None
+    if id(value) in seen:
+        return None
+    seen.add(id(value))
+    lowest: WorkspaceSource | None = None
+    for item in items:
+        origin = _lowest_text_origin(item, seen)
+        if origin is not None and (lowest is None or _AUTHORITY_RANK[origin.authority] < _AUTHORITY_RANK[lowest.authority]):
+            lowest = origin
+    return lowest
+
+
 _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
 """What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
 
@@ -6628,8 +6664,10 @@ class _StateContentPart(CapabilityPart, _register=False):
     def _check_voice(self, owner: str) -> None:
         super()._check_voice(owner)
         # State reaches the model at up to `'operator'` authority, as an instruction does, so text read from a
-        # workspace caps it the same way.
-        self._lower_to_text_origin(self.content)
+        # workspace caps it the same way, also when it's held in structured content.
+        origin = _held_text_origin(self.content)
+        if origin is not None and _lower_authority(origin.authority, self.source.authority) != self.source.authority:
+            self.source = origin
 
 
 PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
@@ -6816,10 +6854,9 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         if self.description is None:
             # Stored on the statement, so a process that hasn't imported the kind still tells the model what it is.
             self.description = self._kind_description
-        content = self.content
-        if _is_unsourced(self) and isinstance(content, OperatorText) and content._source is not None:  # pyright: ignore[reportPrivateUsage]
+        if _is_unsourced(self) and (origin := _held_text_origin(self.content)) is not None:
             # Text read from a workspace never has more authority than the workspace, whoever states it.
-            self.source = content._source  # pyright: ignore[reportPrivateUsage]
+            self.source = origin
         super().__post_init__()
         # Empty until it's recorded, on a part a `get_state()` mapping gives its key; `ctx.enqueue` refuses it.
         if self.key:
