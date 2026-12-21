@@ -215,6 +215,9 @@ When a background tool is called, the model immediately receives a started messa
 When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
 `pydantic_ai_harness.background_tools`), a `CapabilityPart`, for the next `ModelRequest`.
 
+Results of background calls the model made in the same response arrive in the order it made them: a call that
+finishes first waits for the ones made before it, so the history is the same however the calls' timing goes.
+
 - **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
   message conversions omit capability parts, so follow-ups stay in server-side history.

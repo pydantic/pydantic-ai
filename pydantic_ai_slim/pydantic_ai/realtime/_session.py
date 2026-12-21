@@ -727,6 +727,11 @@ class _RealtimePendingMessages(PendingMessageQueue):
         with self._lock:
             return any(pending.priority == priority for pending in self)
 
+    def enqueue_ids(self, priority: PendingMessagePriority) -> list[str]:
+        """The `enqueue_id`s of the queued messages with `priority`, in queue order."""
+        with self._lock:
+            return [pending.enqueue_id for pending in self if pending.priority == priority]
+
 
 @dataclass
 class _ToolCallSlot:
@@ -3250,12 +3255,15 @@ class RealtimeSession:
                 # `when_idle` follows every queued `asap` item: the `asap` drain delivers those and
                 # starts a reply, and this priority is retried once that reply completes.
                 return
-            selected = self._pending_messages.pop_priority(priority)
-            for pending in selected:
-                request = await self._send_text(
-                    _pending_message_text(pending), respond=True, parts=_pending_message_record(pending)
-                )
-                self._queue_put(EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(request,)))
+            # Each message leaves the queue only as its own send is attempted, so a failed send leaves the ones after it
+            # queued, where the application can still dequeue them or a later drain delivers them.
+            # One dequeued, or given another priority, while an earlier one was sent is no longer taken.
+            for enqueue_id in self._pending_messages.enqueue_ids(priority):
+                for pending in self._pending_messages.pop_priority(priority, (enqueue_id,)):
+                    request = await self._send_text(
+                        _pending_message_text(pending), respond=True, parts=_pending_message_record(pending)
+                    )
+                    self._queue_put(EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(request,)))
             if priority == 'asap':
                 self._asap_drain_deferred = False
 
