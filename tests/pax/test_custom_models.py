@@ -69,6 +69,26 @@ async def test_custom_model_wizard_cancel_is_atomic(tmp_path: Path, step: int) -
     assert context.store.model_settings('openai:my-deployment') == {}
 
 
+async def test_custom_model_wizard_reasks_the_id_when_the_name_is_taken_at_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    real_add_model = context.store.add_model
+    attempts = iter([True, False])
+
+    def taken_once(*, name: str, settings: dict[str, JsonValue] | None = None) -> None:
+        if next(attempts):
+            raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
+        real_add_model(name=name, settings=settings)
+
+    monkeypatch.setattr(context.store, 'add_model', taken_once)
+    dialogs = ScriptedDialogs([Type(text='taken'), Type(text='Work'), Type(text='free'), Type(text='Work')])
+    assert await create_custom_model(context, dialogs, provider='openai') == 'openai:free'
+    assert not dialogs.unused
+    assert context.store.model_settings('openai:free') == {'display_name': 'Work'}
+    assert context.store.model_settings('openai:taken') == {}
+
+
 @pytest.mark.parametrize('label', ['', '  '])
 async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path, label: str) -> None:
     context, _ = make_context(tmp_path)
