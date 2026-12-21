@@ -1884,6 +1884,26 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         tool_manager.toolset.apply(visit)
         return owner
 
+    def _connected_in(self, run_context: RunContext[object]) -> bool:
+        """Whether `run_context`'s run holds this toolset in its toolset tree, under any capability or none.
+
+        A run that doesn't, such as another agent's run whose tool calls this toolset directly, has no capability to
+        hold the server's system prompt to, as no run has.
+        """
+        if (tool_manager := run_context.tool_manager) is None:
+            return False
+        found = False
+
+        def visit(toolset: AbstractToolset[Any]) -> None:
+            nonlocal found
+            inner = toolset.live if isinstance(toolset, CapabilityOwnedToolset) else toolset
+            leaves: list[AbstractToolset[Any]] = []
+            inner.apply(leaves.append)
+            found = found or any(leaf is self for leaf in leaves)
+
+        tool_manager.toolset.apply(visit)
+        return found
+
     def _tool_error_in_group(
         self, eg: _utils.BaseExceptionGroup[BaseException]
     ) -> tuple[BaseException, Literal['retry', 'error', 'failed']] | None:
@@ -2415,23 +2435,29 @@ def _sampling_request(
     run_context = get_current_run_context()
     if run_context is None and toolset is not None:
         run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-    # Outside any run, or in a durable execution activity, whose run context has no `tool_manager`, there's no
-    # capability to hold the server's system prompt to, so a request with one from a server that a capability below
-    # `'operator'` connects to isn't served at all. One without a system prompt has nothing to hold: its messages go
-    # out as the server wrote them, as they do in a run. FastMCP sends the error to the server.
+    # Outside any run, in a durable execution activity, whose run context has no `tool_manager`, or in a run that
+    # doesn't connect this toolset, there's no capability to hold the server's system prompt to, so a request with one
+    # from a server that a capability below `'operator'` connects to isn't served at all. One without a system prompt
+    # has nothing to hold: its messages go out as the server wrote them, as they do in a run. FastMCP sends the error to
+    # the server.
     if (
         toolset is not None
         and mcp_optional_field(params, 'system_prompt', str)
-        and (run_context is None or run_context.tool_manager is None)
         and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
+        and (run_context is None or not toolset._connected_in(run_context))  # pyright: ignore[reportPrivateUsage]
     ):
+        where = (
+            "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
+            'attached to'
+            if run_context is None or run_context.tool_manager is None
+            else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
+        )
         raise exceptions.UserError(
-            f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, or in a '
-            "durable execution activity, which the run's toolsets aren't attached to, and a capability with "
+            f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
             f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
-            "Call the server's tools from an agent run, without durable execution or under DBOS or Prefect, and don't "
-            "open its connection outside one, as `async with agent:` does, or keep the capability at `'operator'` if "
-            'you trust the server.'
+            "Call the server's tools from an agent run that connects to it, without durable execution or under DBOS or "
+            "Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the capability at "
+            "`'operator'` if you trust the server."
         )
     pai_messages = _mcp.map_from_mcp_params(params)
     if (
