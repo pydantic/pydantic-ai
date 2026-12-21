@@ -475,6 +475,68 @@ async def test_prune_runs_deletes_deep_chains_children_first(tmp_path: Path) -> 
     assert await store.prune_runs(finished_before=datetime.now(UTC)) == depth
 
 
+async def test_prune_runs_keeps_reused_active_and_recent_runs(tmp_path: Path) -> None:
+    """Pruning checks each run's latest event by `seq`, not any stale pre-cutoff terminal event.
+
+    Not a VCR test: local SQLite state, with no model request.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = SqliteStepStore(database=store.database)
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(days=30)
+    old = now - timedelta(days=40)
+
+    # Completed before cutoff, then reused and still active (even if the new start is old or recent).
+    for run_id, restarted_at in (('reused-active-now', now), ('reused-active-old', old)):
+        await steps.register_run(RunRecord(run_id=run_id))
+        await steps.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0, timestamp=old))
+        await steps.append_event(StepEvent(run_id=run_id, kind='run_completed', step_index=1, timestamp=old))
+        await steps.append_event(StepEvent(run_id=run_id, kind='run_started', step_index=0, timestamp=restarted_at))
+        await steps.save_snapshot(
+            ContinuableSnapshot(
+                run_id=run_id,
+                step_index=0,
+                messages=[ModelRequest(parts=[UserPromptPart('in-progress')])],
+                timestamp=restarted_at,
+                idempotency_key='active-step-0',
+            )
+        )
+        await steps.record_tool_effect(
+            ToolEffectRecord(tool_call_id='call-1', tool_name='shell', run_id=run_id, status='started')
+        )
+
+    # Failed before cutoff, then reused and completed after cutoff.
+    await steps.register_run(RunRecord(run_id='reused-recent'))
+    await steps.append_event(StepEvent(run_id='reused-recent', kind='run_started', step_index=0, timestamp=old))
+    await steps.append_event(StepEvent(run_id='reused-recent', kind='run_failed', step_index=1, timestamp=old))
+    await steps.append_event(StepEvent(run_id='reused-recent', kind='run_started', step_index=0, timestamp=now))
+    await steps.append_event(StepEvent(run_id='reused-recent', kind='run_completed', step_index=1, timestamp=now))
+
+    # Reused and finished again before cutoff: latest event is still pre-cutoff terminal, so prune it.
+    await steps.register_run(RunRecord(run_id='reused-old-finished'))
+    await steps.append_event(StepEvent(run_id='reused-old-finished', kind='run_started', step_index=0, timestamp=old))
+    await steps.append_event(StepEvent(run_id='reused-old-finished', kind='run_failed', step_index=1, timestamp=old))
+    await steps.append_event(StepEvent(run_id='reused-old-finished', kind='run_started', step_index=0, timestamp=old))
+    await steps.append_event(StepEvent(run_id='reused-old-finished', kind='run_completed', step_index=1, timestamp=old))
+
+    # Control: genuinely old finished run.
+    await steps.register_run(RunRecord(run_id='genuinely-old'))
+    await steps.append_event(StepEvent(run_id='genuinely-old', kind='run_started', step_index=0, timestamp=old))
+    await steps.append_event(StepEvent(run_id='genuinely-old', kind='run_completed', step_index=1, timestamp=old))
+
+    assert await store.prune_runs(finished_before=cutoff) == 2
+    assert sorted(run.run_id for run in await steps.list_runs()) == [
+        'reused-active-now',
+        'reused-active-old',
+        'reused-recent',
+    ]
+    assert await steps.latest_snapshot(run_id='reused-active-now') is not None
+    assert await steps.latest_snapshot(run_id='reused-active-old') is not None
+    assert await steps.get_tool_effect(run_id='reused-active-now', tool_call_id='call-1') is not None
+    assert await steps.list_events(run_id='genuinely-old') == []
+    assert await steps.list_events(run_id='reused-old-finished') == []
+
+
 async def test_stale_naming_usage_is_still_accounted(tmp_path: Path) -> None:
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     first = await store.save(summary=ConversationSummary(workspace='/a'), messages=[])

@@ -665,7 +665,11 @@ class SqliteSessionStore:
             finished = {
                 run_id
                 for run_id, timestamp in conn.execute(
-                    "SELECT run_id, timestamp FROM events WHERE kind IN ('run_completed', 'run_failed')"
+                    'SELECT e.run_id, e.timestamp '
+                    'FROM events e '
+                    'JOIN (SELECT run_id, MAX(seq) AS max_seq FROM events GROUP BY run_id) latest '
+                    'ON e.run_id = latest.run_id AND e.seq = latest.max_seq '
+                    "WHERE e.kind IN ('run_completed', 'run_failed')"
                 )
                 if _aware(datetime.fromisoformat(timestamp)) < cutoff
             }
