@@ -22,7 +22,7 @@ from dbos._error import (
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
-from pydantic_ai._enqueue import unit_bodies_run_here
+from pydantic_ai._enqueue import unit_bodies_run_here, unit_usage_objects, unit_usage_scope_active
 from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import now_utc, replace_no_init
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
@@ -32,6 +32,7 @@ from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
+    UNIT_USAGE_PATCH,
     BaseDurabilityCapability,
     UnitRunner,
     capability_selects_child_workflow,
@@ -49,6 +50,7 @@ from pydantic_ai.durable_exec._toolset import (
     is_tool_return,
     record_child_workflow_usage,
     record_tool_call_result,
+    tool_call_side_effects,
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
@@ -326,6 +328,16 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
+
+    def _child_workflow_key(self) -> str | None:
+        return 'dbos'
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # A run that dispatches tool calls as units of its own records their usage here too, which
+        # `isolates_tool_calls` cannot yet see at run start: the workspace attaches later.
+        return super()._needs_replay_patch(ctx, patch_id) or (
+            patch_id == UNIT_USAGE_PATCH and self._concurrent_unit_workflow is not None
+        )
 
     async def _patched(self, patch_id: str) -> bool:
         # `RunDurability._patched` only asks from workflow code. `DBOS.patch_async` looks at the step position the
@@ -670,17 +682,31 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             ran.append(True)
             # `ctx` is the call's own, which the tool receives, so guarding it records what the tool enqueues.
             with guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'):
-                return await record_tool_call_result(body())
+                # The unit shares the run's live usage, so it records only what its own context recorded;
+                # a delegate's tool calls inside it stay in that record.
+                result = await record_tool_call_result(
+                    body(),
+                    ctx.__dict__.get('usage'),
+                    include_unrecorded=not unit_usage_scope_active(),
+                )
+            effects = tool_call_side_effects(result)
+            if is_tool_return(result) and effects is not None and effects.usage is not None:
+                # The body counts this call itself as it returns, and a replay counts it again below;
+                # leave that one increment out of the record it carries.
+                effects.usage.tool_calls -= 1
+            return result
 
         # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the
         # unit re-applies them as a step's would.
-        with unit_bodies_run_here() as run_here:
+        with unit_bodies_run_here() as run_here, unit_usage_objects() as usage_objects:
             payload = await run(record)
         if not ran and is_tool_return(payload):
             # The body counts a successful call as it returns; a replay skipped it.
             record_tool_call(ctx.usage)
         # Queued and emitted as the tool's own call would have, not as this capability.
-        return await self._recorded_tool_result(payload, replace(ctx, _capability=None), run_here=run_here)
+        return await self._recorded_tool_result(
+            payload, replace(ctx, _capability=None), run_here=run_here, usage_objects=usage_objects
+        )
 
     async def wrap_run(
         self,

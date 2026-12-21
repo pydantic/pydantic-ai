@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from render import Options, Retry, TaskContext, Workflows
 from render.workflows import TaskDefinition
@@ -146,6 +146,15 @@ class RenderBoundOperation(
             )
 
 
+def _result_carries_usage(value: Any) -> bool:
+    """Whether an operation result value itself carries the usage it accrued."""
+    result_effects = getattr(value, 'side_effects', None)
+    if result_effects is not None and getattr(result_effects, 'usage', None) is not None:
+        return True
+    result_delta = getattr(value, 'usage_delta', None)
+    return result_delta is not None and (result_delta.has_values() or result_delta.unmeasured_requests)
+
+
 class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic[RuntimeDepsT]):
     """Register each supported Pydantic AI operation on a Workflows app."""
 
@@ -243,6 +252,10 @@ class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic
 
             try:
                 payload = operation.result_codec.dump(value)
+                if _result_carries_usage(value):
+                    # The container applies the usage the result carries; reporting the watched
+                    # delta too would count it twice.
+                    recorder.suppress_usage()
                 effects = recorder.effects() if _completed_tool_result(operation.operation_id, payload) else None
                 return success(payload, effects=effects)
             except Exception as exc:

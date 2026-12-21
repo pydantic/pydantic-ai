@@ -14,6 +14,7 @@ from typing import Annotated, TypeVar
 from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, Choices, ModelRetry, RunContext
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai.capabilities import AgentCapability, Toolset
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -26,6 +27,7 @@ from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._judge import claim_request, claimed_request_limits
 from pydantic_ai_harness._usage import has_request_room
 from pydantic_ai_harness.smart_search import SmartSearch
@@ -56,7 +58,7 @@ async def _ask(
             with second_model_prompt():
                 return await agent.run(text, usage=ctx.usage, usage_limits=claimed_request_limits(ctx.usage_limits))
         finally:
-            ctx.usage.requests -= 1  # The nested run counted its own request.
+            adjust_usage(ctx.usage, RunUsage(requests=-1))  # The nested run counted its own request.
     except UserError as exc:  # Such as more options than the model takes.
         raise ModelRetry(str(exc)) from exc
     except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded) as exc:  # Such as a server that isn't running.

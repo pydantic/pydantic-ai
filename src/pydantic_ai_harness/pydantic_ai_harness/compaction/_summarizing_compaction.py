@@ -17,6 +17,7 @@ from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[r
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -797,7 +798,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             return None
         if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, self.tokenizer)):
             # Unused, so no `CompactionResult` carries what writing it cost.
-            ctx.usage.incr(result.usage)
+            adjust_usage(ctx.usage, result.usage)
             return None
         for receipt in receipts:
             record_receipt(receipt)

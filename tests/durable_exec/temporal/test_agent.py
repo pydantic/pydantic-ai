@@ -6072,15 +6072,13 @@ class UsageDelegationWorkflow:
         return result.usage
 
 
-async def test_delegate_agent_usage_is_not_merged_back_from_activity(client: Client):
-    """Pins the documented Temporal limitation: `ctx.usage` mutations inside an activity are lost.
+async def test_delegate_agent_usage_is_merged_back_from_activity(client: Client):
+    """The usage a delegate accrues inside an activity reaches the workflow-side run (#16262).
 
-    A tool running inside an activity gets a deserialized copy of the run's `RunUsage`, so the
-    usage a delegate agent accrues through `usage=ctx.usage` never reaches the workflow-side run:
-    the delegate's 100 input tokens, 10 output tokens, and its request are missing from the
-    workflow result, while the same agent run in-process (below) counts them.
-
-    See https://github.com/pydantic/pydantic-ai/issues/16262.
+    A tool running inside an activity gets a deserialized copy of the run's `RunUsage`; the activity
+    records what its own context added to that copy and carries it in its result, so the workflow run
+    counts the delegate's 100 input tokens, 10 output tokens and request exactly as an in-process run
+    does (below).
     """
     async with Worker(
         client,
@@ -6093,10 +6091,93 @@ async def test_delegate_agent_usage_is_not_merged_back_from_activity(client: Cli
             id=UsageDelegationWorkflow.__name__,
             task_queue=TASK_QUEUE,
         )
-    assert workflow_usage == snapshot(RunUsage(input_tokens=10, output_tokens=2, requests=2, tool_calls=1))
+    assert workflow_usage == snapshot(RunUsage(input_tokens=110, output_tokens=12, requests=3, tool_calls=1))
 
     in_process_result = await usage_delegation_agent.run('delegate please')
     assert in_process_result.usage == snapshot(RunUsage(requests=3, input_tokens=110, output_tokens=12, tool_calls=1))
+
+
+@workflow.defn
+class HandWriteDelegationWorkflow:
+    @workflow.run
+    async def run(self) -> RunUsage:
+        result = await hand_write_delegation_agent.run('write please')
+        return result.usage
+
+
+hand_write_delegation_agent = Agent(
+    FunctionModel(_usage_delegation_model_fn),
+    name='hand_write_delegation_agent',
+    deps_type=type(None),
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@hand_write_delegation_agent.tool(name='delegate')
+async def hand_write(ctx: RunContext[None]) -> str:
+    """Write usage by hand inside the activity, then delegate with `usage=ctx.usage`."""
+    ctx.usage.incr(RunUsage(input_tokens=500, requests=1))
+    result = await _usage_delegate_agent.run('delegate this', usage=ctx.usage)
+    return result.output
+
+
+async def test_hand_written_usage_inside_an_activity_is_merged_back(client: Client):
+    """A hand write to `ctx.usage` inside an activity reaches the workflow-side run (#16262).
+
+    The activity's usage is its own copy, so the unattributed part of its change is recorded with what
+    its context recorded and applied by the container, exactly as a delegate's recorded usage is.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[HandWriteDelegationWorkflow],
+        plugins=[AgentPlugin(hand_write_delegation_agent)],
+    ):
+        workflow_usage = await client.execute_workflow(
+            HandWriteDelegationWorkflow.run,
+            id=HandWriteDelegationWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+    assert workflow_usage == snapshot(RunUsage(input_tokens=610, output_tokens=12, requests=4, tool_calls=1))
+
+
+async def test_delegate_agent_usage_history_recorded_before_the_unit_patch_replays(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+):
+    """A history recorded before the unit-usage patch replays without merging the delegate's usage (#16262).
+
+    `workflow.patched` faked for that patch alone stands in for code that never asked it: the recording
+    run counts only the lead's own requests, and replaying its history under patched code finds no marker
+    where the patch is probed, so it takes the same path and replays cleanly.
+    """
+    workflow_id = 'test_delegate_usage_history_before_unit_patch'
+    patched = workflow.patched
+
+    def before_the_unit_patch(patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:unit_usage' and patched(patch_id)
+
+    with monkeypatch.context() as before:
+        before.setattr(workflow, 'patched', before_the_unit_patch)
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[UsageDelegationWorkflow],
+            plugins=[AgentPlugin(usage_delegation_agent)],
+            workflow_runner=UnsandboxedWorkflowRunner(),
+        ):
+            recorded_usage = await client.execute_workflow(
+                UsageDelegationWorkflow.run, id=workflow_id, task_queue=TASK_QUEUE
+            )
+
+    assert recorded_usage == snapshot(RunUsage(input_tokens=10, output_tokens=2, requests=2, tool_calls=1))
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[UsageDelegationWorkflow],
+        plugins=[AgentPlugin(usage_delegation_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
 
 
 _instruction_values: list[str | None] = []

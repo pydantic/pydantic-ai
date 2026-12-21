@@ -15,6 +15,7 @@ from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.advisor import Advisor
 
 pytest.importorskip('temporalio')
@@ -133,3 +134,67 @@ async def test_max_uses_is_counted_in_workflow_code() -> None:
         workflows=[ExecutorWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=runner
     ).replay_workflow(history)
     assert replay.replay_failure is None
+
+
+def _advisor_with_usage(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('advice')], usage=RequestUsage(input_tokens=70, output_tokens=30))
+
+
+def _executor_with_usage(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=10, output_tokens=5))
+    return ModelResponse(
+        parts=[ToolCallPart('advisor', {'prompt': 'Question'}, tool_call_id='question-1')],
+        usage=RequestUsage(input_tokens=10, output_tokens=5),
+    )
+
+
+usage_executor = Agent(
+    FunctionModel(_executor_with_usage),
+    name='advisor_usage_temporal',
+    deps_type=type(None),
+    capabilities=[
+        Advisor[None](FunctionModel(_advisor_with_usage), native=False),
+        TemporalDurability[None](),
+    ],
+)
+
+
+@workflow.defn
+class UsageWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [usage_executor]
+
+    @workflow.run
+    async def run(self) -> dict[str, int]:
+        """The run's token totals, as plain ints for the workflow's return value."""
+        usage = (await usage_executor.run('Go.')).usage
+        return {'input_tokens': usage.input_tokens, 'output_tokens': usage.output_tokens, 'requests': usage.requests}
+
+
+async def test_a_local_consultations_usage_reaches_the_runs_usage() -> None:
+    """A local consultation's advisor tokens count toward the outer run's usage under Temporal.
+
+    The consultation runs in an activity on its own copy of the run's `RunUsage`; its recorded usage is carried
+    back in the operation result and merged into the workflow-side run, so the totals are the executor's two
+    requests (10/5 each) plus the advisor's (70/30).
+    """
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules('annotated_types', 'coverage')
+    )
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(
+            client,
+            task_queue='advisor-usage',
+            workflows=[UsageWorkflow],
+            workflow_runner=runner,
+            max_cached_workflows=0,
+        ):
+            totals = await client.execute_workflow(
+                UsageWorkflow.run,
+                id='advisor-usage-1',
+                task_queue='advisor-usage',
+                execution_timeout=timedelta(seconds=60),
+            )
+    assert totals == {'input_tokens': 90, 'output_tokens': 40, 'requests': 3}

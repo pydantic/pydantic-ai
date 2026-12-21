@@ -7,8 +7,10 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
 from weakref import WeakKeyDictionary
+
+from pydantic import Field
 
 from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
@@ -115,6 +117,10 @@ class CapabilityOperationResult(Generic[ResultT]):
     _: KW_ONLY
     usage_delta: RunUsage
     side_effects: RecordedSideEffects = field(default=None, compare=False)
+    usage_flow_run_id: Annotated[str | None, Field(exclude_if=lambda flow_run_id: flow_run_id is None)] = field(
+        default=None, compare=False
+    )
+    """The flow run that spent `usage_delta`, stamped by an engine whose cached result can reach another flow run."""
 
 
 def capability_operation_result_type(result_type: object) -> type[CapabilityOperationResult[Any]]:

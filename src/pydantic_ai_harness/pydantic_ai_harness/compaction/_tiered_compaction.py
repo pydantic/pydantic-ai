@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
@@ -239,5 +240,5 @@ async def _run_tier(
         try:
             return await tier.compact_history(ctx, request)
         except Exception:
-            ctx.usage.incr(sum_usage(spent))
+            adjust_usage(ctx.usage, sum_usage(spent))
             raise

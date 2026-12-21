@@ -6553,6 +6553,9 @@ async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: 
 
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
     """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
+    from ..durable_exec._patches import clear_replay_patch_answers
+
+    clear_replay_patch_answers(ctx)
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
     patch_ids = [
         patch_id

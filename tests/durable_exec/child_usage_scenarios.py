@@ -19,18 +19,18 @@ from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 ROLL_UP_CASES: list[tuple[int | None, Decimal | None, str]] = [
     (None, None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
-    # Raised as soon as the child's usage is added, before the parent's next request.
+    # Raised at the parent's next request, which checks the child's merged usage first (before the patch, at the merge).
     (
         50,
         None,
-        'Exceeded the total_tokens_limit of 50 (total_tokens=116). Consider raising the limit, or see the docs on '
-        'usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
+        'The next request would exceed the total_tokens_limit of 50 (total_tokens=116). Consider raising the limit, '
+        'or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
     ),
     (
         None,
         Decimal('0.25'),
-        "Exceeded the `cost_limit` of 0.25 (`usage.cost`=Decimal('0.51')). Consider raising the limit, or see the docs "
-        'on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
+        "The next request would exceed the `cost_limit` of 0.25 (`cost`=Decimal('0.51')). Consider raising the limit, or "
+        'see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
     ),
 ]
 """`(total_tokens_limit, cost_limit, outcome)` of the `'delegate once'` prompt."""

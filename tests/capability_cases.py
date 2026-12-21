@@ -788,7 +788,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['MCP'],
         # The server's instructions are left out, as `include_instructions` is off by default.
         durable_steps=DurableSteps(
-            dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            dbos=('DBOS.patch-pydantic_ai:unit_usage', 'mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
             prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
             aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),

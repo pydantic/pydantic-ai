@@ -10,6 +10,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import ToolDefinition
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai.capabilities import ToolSearchFunc, keywords_search
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -25,6 +26,7 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets import WrapperToolset
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._code_tools import is_code_execution_tool, reserve_nested_call, strictest_ui_visibility
 
 SEARCH_TOOL_NAME = 'tool_search'
@@ -246,7 +248,7 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         # The `tool_call` running this counts only once it returns, so it is pending too: concurrent
         # `tool_call`s would otherwise all pass the check before any of them is counted.
         # usage-attribution: a temporary pending-call reservation, released below
-        ctx.usage.tool_calls += reserved
+        adjust_usage(ctx.usage, RunUsage(tool_calls=reserved))
         reserved *= 2
         try:
             return await manager.handle_call(call)
@@ -265,4 +267,4 @@ class ToolBridgeToolset(WrapperToolset[AgentDepsT]):
         except ToolFailedError as exc:
             raise ToolFailed(exc.tool_failed.model_response_str(wrap_if_error=False)) from exc
         finally:
-            ctx.usage.tool_calls -= reserved
+            adjust_usage(ctx.usage, RunUsage(tool_calls=-reserved))

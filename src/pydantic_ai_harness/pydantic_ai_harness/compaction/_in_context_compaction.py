@@ -11,6 +11,7 @@ from typing import Literal
 
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai._usage_reservations import RequestReservation
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
@@ -31,7 +32,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._handler import (
     current_standing,
@@ -402,7 +403,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         finally:
             # With no `await` before the count below, so no other run sees the request both reserved and counted.
             reservation.release()
-        ctx.usage.requests += 1
+        adjust_usage(ctx.usage, RunUsage(requests=1))
         _count_attempts(ctx, response.failed_attempts)
         if response.state == 'suspended':
             # A background job this handler won't wait for.
@@ -461,7 +462,7 @@ def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
     if usage.cost is None:
         with suppress(LookupError):
             usage.cost = response.cost().total_price
-    ctx.usage.incr(usage)
+    adjust_usage(ctx.usage, usage)
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)
@@ -478,7 +479,7 @@ def _count_attempts(ctx: RunContext[AgentDepsT], attempts: Sequence[ModelRequest
     if not billed:
         return
     for usage in billed:
-        ctx.usage.incr(usage)
+        adjust_usage(ctx.usage, usage)
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)

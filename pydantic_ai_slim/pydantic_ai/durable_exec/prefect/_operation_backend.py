@@ -23,6 +23,24 @@ from ._types import TaskConfig
 PrefectOperationConfig = RoleBasedOperationConfig[TaskConfig]
 
 
+def _stamp_usage_flow_run(result: object) -> None:
+    """Stamp the flow run that spent a result's recorded usage, so a cache hit from another flow run cannot charge this one.
+
+    The default cache policy keys on the flow run id already; a custom policy that leaves it out shares
+    results across flow runs by design, and the stamp is what keeps their usage with the run that spent it.
+    """
+    effects = getattr(result, 'side_effects', None)
+    if effects is not None and getattr(effects, 'usage', None) is not None:
+        task_context = TaskRunContext.get()
+        if task_context is not None and task_context.task_run.flow_run_id is not None:
+            effects.usage_flow_run_id = str(task_context.task_run.flow_run_id)
+    usage_delta = getattr(result, 'usage_delta', None)
+    if usage_delta is not None and (usage_delta.has_values() or usage_delta.unmeasured_requests):
+        task_context = TaskRunContext.get()
+        if task_context is not None and task_context.task_run.flow_run_id is not None:
+            object.__setattr__(result, 'usage_flow_run_id', str(task_context.task_run.flow_run_id))
+
+
 class PrefectOperationBackend(CallableOperationBackend[TaskConfig]):
     def __init__(self, *, config: PrefectOperationConfig, event_sequence_key: str) -> None:
         super().__init__(namer=PrefectOperationNamer(), config=config)
@@ -83,7 +101,9 @@ class PrefectOperationBackend(CallableOperationBackend[TaskConfig]):
 
         @task
         async def operation(operation_name: str, *logical_inputs: object) -> object:
-            return await body()
+            result = await body()
+            _stamp_usage_flow_run(result)
+            return result
 
         options: TaskConfig = config or {}
         if isinstance(operation_id, ModelRequestId):

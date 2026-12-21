@@ -20,10 +20,11 @@ from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import AgentRunResult
 from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import CapabilityPart, CompactionPart, ModelMessage, ToolCallPart
 from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message
 from pydantic_ai_harness._usage import claimed_request
 from pydantic_ai_harness.compaction._shared import describe_harness_data
@@ -121,7 +122,7 @@ def claim_request(ctx: RunContext[Any]) -> None:
     """
     if ctx.usage_limits is not None:
         ctx.usage_limits.check_before_request(ctx.usage)
-    ctx.usage.requests += 1
+    adjust_usage(ctx.usage, RunUsage(requests=1))
 
 
 def claim_offset_limits(limits: UsageLimits | None) -> UsageLimits | None:
@@ -195,7 +196,7 @@ async def ask_claimed(
             with claimed_request(ctx.usage):
                 answer, confidence = await ask()
         finally:
-            ctx.usage.requests -= 1
+            adjust_usage(ctx.usage, RunUsage(requests=-1))
     except Exception as error:
         if span.is_recording():
             span.set_attribute(f'{prefix}.model_result', 'error')

@@ -20,6 +20,7 @@ import anyio
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
 from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
+from pydantic_ai._usage_attribution import adjust_usage
 
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
@@ -1732,7 +1733,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         except (ApprovalRequired, CallDeferred):
             raise ModelRetry(f'Resuming task {record.id} needs approval. Call `{names[0]}` {resume}') from None
         finally:
-            ctx.usage.tool_calls -= reserved
+            adjust_usage(ctx.usage, RunUsage(tool_calls=-reserved))
         if isinstance(result, ToolDenied):
             return f'Task {record.id} was not resumed: {result.message}'
         return result
@@ -1984,7 +1985,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         finally:
             _depth.reset(token)
             if child_usage is not None and self._forward_usage:
-                ctx.usage.incr(child_usage)
+                adjust_usage(ctx.usage, child_usage)
         model = _answered_by(serving_model, run_model, sub_agent.agent.model)
         _record_ended(
             telemetry, agent_name=agent_name, record=record, outcome=ended.outcome, model=model, annotate_only=in_unit

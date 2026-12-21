@@ -173,6 +173,11 @@ class EffectRecorder:
             effects['events'] = _dump_events(self._events)
         return effects or None
 
+    def suppress_usage(self) -> None:
+        """Stop reporting this task's usage delta: the result itself carries the usage to apply."""
+        self._usage = None
+        self._usage_before = None
+
     def _usage_delta(self) -> RunUsage | None:
         usage, before = self._usage, self._usage_before
         if usage is None or before is None:

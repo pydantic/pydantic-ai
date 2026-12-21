@@ -16,7 +16,7 @@ import pydantic_core
 from pydantic import ValidationError
 
 from pydantic_ai._instrumentation import exception_type_name, record_exception, set_error_status
-from pydantic_ai._usage_attribution import record_tool_call
+from pydantic_ai._usage_attribution import adjust_usage, record_tool_call
 from pydantic_ai._utils import ScopedTask, cancel_and_drain, in_cancelled_anyio_scope
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -50,6 +50,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 from pydantic_ai.toolsets import AbstractToolset, PreparedToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
 from pydantic_ai_harness._report_delivery import position_in_response
 
@@ -1097,7 +1098,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._work_ids.add(work_id)
         if adopted is not None:
             self._adopted[work_id] = adopted
-        ctx.usage.tool_calls += 1
+        adjust_usage(ctx.usage, RunUsage(tool_calls=1))
         self._works[work_id] = work
         self._dispatched[work_id] = dispatched
         self._receipts.add(tool_name)
@@ -1154,7 +1155,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._work_ids.discard(work_id)
         # Only an eager task factory runs the work's `finally` after `_release_settled` has released it.
         if self._works.pop(work_id, None) is not None:  # pragma: no branch
-            ctx.usage.tool_calls -= 1
+            adjust_usage(ctx.usage, RunUsage(tool_calls=-1))
             del self._dispatched[work_id]
         if (adopted := self._adopted.pop(work_id, None)) is not None and not adopted.scoped.task.done():
             if self.calls is not None:  # pragma: no branch

@@ -12,6 +12,7 @@ import pydantic_core
 from pydantic import Field, TypeAdapter
 
 from pydantic_ai import Agent
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
@@ -43,7 +44,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness._judge import claim_offset_limits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 from pydantic_ai_harness._usage import claimed_request
@@ -410,7 +411,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
             or (limits.output_tokens_limit is not None and ctx.usage.output_tokens > limits.output_tokens_limit)
         ):
             return False
-        ctx.usage.requests += 1
+        adjust_usage(ctx.usage, RunUsage(requests=1))
         return True
 
     async def _evaluate(self, ctx: RunContext[AgentDepsT], prompt: str) -> None:
@@ -433,7 +434,7 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
             with claimed_request(ctx.usage):
                 verdict, ref = await self._judge_verdict(ctx, prompt)
         finally:
-            ctx.usage.requests -= 1
+            adjust_usage(ctx.usage, RunUsage(requests=-1))
         if isinstance(verdict, Steer):
             # Decided by the authority `enqueue` holds the parts to, which a wrapper such as
             # `prefix_tools(...).with_authority(...)` sets, not by this instance's own.

@@ -686,6 +686,13 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     async def _patched(self, patch_id: str) -> bool:
         return workflow.patched(patch_id)
 
+    def _child_workflow_key(self) -> str | None:
+        return 'temporal'
+
+    def _may_reask_unit_usage_patch(self) -> bool:
+        # `workflow.patched()` reads the history without recording a step, so it is safe to ask again mid-run.
+        return True
+
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
 

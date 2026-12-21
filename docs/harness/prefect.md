@@ -480,6 +480,8 @@ prompt to different models.
 
 Prefect 3.0 provides built-in caching and transactional semantics. A task whose result is already recorded under the same cache key loads that result instead of re-executing, so a retried flow run replays the model requests and tool calls that completed. A task interrupted before its result was recorded runs again, even if its external side effect already happened, so side-effecting tools should be idempotent (for example, by passing an idempotency key to the external service).
 
+Usage a tool or capability operation adds to `ctx.usage` inside its task is recorded in the task's result and added to the run when the result arrives, on a flow retry too, so a delegate given `usage=ctx.usage` counts exactly once per flow run. With a custom `cache_policy` that shares results across flow runs, recorded usage is stamped with the flow run that spent it and applies only there: another flow run taking the cached result does not pay for it. Hand writes to `ctx.usage` made while another unit runs can be inexact on replay; see [Temporal's notes](temporal.md#agent-run-context-and-dependencies).
+
 !!! warning "Dynamic-tool cache keys changed"
     Dynamic-tool task keys now include the prepared tool definition. Existing cached results for dynamic tools will miss once after upgrading and recompute. The discovery, argument-validation and tool-call tasks of a dynamic toolset listed under a prefix or rename also key on those prefixes and renames, and miss once after upgrading in the same way. No manual cache deletion is required; subsequent calls reuse the new value-addressed keys.
 

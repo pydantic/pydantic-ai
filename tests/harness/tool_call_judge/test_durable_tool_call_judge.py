@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
@@ -221,6 +222,172 @@ async def test_dbos_replays_the_recorded_timeout(dbos: DBOS) -> None:
 
     assert _hung_refunds == [], 'the replay asked the judging model again'
     assert [v.verdict for v in _hung_verdicts] == ['block', 'block']
+
+
+def _usage_show(usage: Any) -> str:
+    return f'req={usage.requests} in={usage.input_tokens} tools={usage.tool_calls}'
+
+
+_judge_entered = 0
+_judge_release: Any = None
+
+
+async def _overlapping_judge_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    global _judge_entered
+    from pydantic_ai.usage import RequestUsage
+
+    _judge_entered += 1
+    if _judge_entered == 3:
+        _judge_release.set()
+    await _judge_release.wait()
+    out = info.output_tools[0]
+    key = next(iter(out.parameters_json_schema['properties']))
+    return ModelResponse(
+        parts=[ToolCallPart(out.name, {key: 'no'})], usage=RequestUsage(input_tokens=100, output_tokens=1)
+    )
+
+
+def _parallel_judge_lead(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    from pydantic_ai.usage import RequestUsage
+
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=1))
+    return ModelResponse(
+        parts=[ToolCallPart('act', {'n': i}, tool_call_id=f'c{i}') for i in range(3)],
+        usage=RequestUsage(input_tokens=1),
+    )
+
+
+def _build_parallel_judge_agent(durable: bool) -> Agent[None, str]:
+    capabilities: list[Any] = [
+        ToolCallJudge(FunctionModel(_overlapping_judge_model), question='Bad?', id='parallel-judge')
+    ]
+    if durable:
+        capabilities.append(DBOSDurability[None]())
+    agent: Agent[None, str] = Agent(
+        FunctionModel(_parallel_judge_lead),
+        name='parallel_judge_lead',
+        deps_type=type(None),
+        capabilities=capabilities,
+    )
+
+    @agent.tool_plain
+    async def act(n: int) -> str:
+        return 'ok'
+
+    return agent
+
+
+_parallel_judge_agent = _build_parallel_judge_agent(durable=True)
+
+
+@DBOS.workflow(name='parallel_judge_lead')
+async def _parallel_judge_workflow() -> str:
+    return _usage_show((await _parallel_judge_agent.run('go')).usage)
+
+
+async def test_dbos_tool_call_judge_on_parallel_calls_replays_the_plain_total(dbos: DBOS) -> None:
+    """`ToolCallJudge` on three parallel calls replays the plain run's usage, claims included (#16262).
+
+    The judge model holds every judgment inside its run until all three are in, so the claims overlap on
+    the shared usage. Before the fix a fork replaying the tool calls lost the judgments' requests.
+    """
+    global _judge_entered, _judge_release
+    import asyncio
+
+    _judge_entered = 0
+    _judge_release = asyncio.Event()
+    plain_shown = _usage_show((await _build_parallel_judge_agent(durable=False).run('go')).usage)
+
+    _judge_entered = 0
+    _judge_release.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        handle = await DBOS.start_workflow_async(_parallel_judge_workflow)
+        first = await handle.get_result()
+    assert first == plain_shown
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    for _ in range(4):
+        fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
+        assert await fork.get_result() == first
+
+
+_decide_entered = 0
+
+
+async def _decide_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    global _decide_entered
+    from pydantic_ai.usage import RequestUsage
+
+    _decide_entered += 1
+    if _decide_entered == 3:
+        _judge_release.set()
+    out = info.output_tools[0]
+    key = next(iter(out.parameters_json_schema['properties']))
+    return ModelResponse(parts=[ToolCallPart(out.name, {key: 0.5})], usage=RequestUsage(input_tokens=1000))
+
+
+def _pax_lead(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    from pydantic_ai.usage import RequestUsage
+
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=1))
+    return ModelResponse(
+        parts=[ToolCallPart('system_one', {'text': 't', 'question': 'q?'}, tool_call_id=f'c{i}') for i in range(3)],
+        usage=RequestUsage(input_tokens=1),
+    )
+
+
+def _build_pax_judge_agent(durable: bool) -> Agent[None, str]:
+    from pydantic_ai_pax.builtin_plugins.system_one import system_one_toolset
+
+    capabilities: list[Any] = [ToolCallJudge(FunctionModel(_overlapping_judge_model), question='Bad?', id='pax-judge')]
+    if durable:
+        capabilities.append(DBOSDurability[None]())
+    return Agent(
+        FunctionModel(_pax_lead),
+        name='pax_judge_lead',
+        deps_type=type(None),
+        toolsets=[system_one_toolset(FunctionModel(_decide_model))],
+        capabilities=capabilities,
+    )
+
+
+_pax_judge_agent = _build_pax_judge_agent(durable=True)
+
+
+@DBOS.workflow(name='pax_judge_lead')
+async def _pax_judge_workflow() -> str:
+    return _usage_show((await _pax_judge_agent.run('go')).usage)
+
+
+async def test_dbos_system_one_beside_tool_call_judge_replays_the_plain_total(dbos: DBOS) -> None:
+    """Pax `system_one` beside `ToolCallJudge` on DBOS replays the plain run's usage (#16262).
+
+    The judgments hold inside their runs until all three `system_one` decides are in, so the claim
+    `system_one` releases overlaps them on the shared usage. Before the fix a fork replaying the calls
+    counted a different total than the first run.
+    """
+    global _judge_entered, _decide_entered, _judge_release
+    import asyncio
+
+    _judge_entered = 0
+    _decide_entered = 0
+    _judge_release = asyncio.Event()
+    plain_shown = _usage_show((await _build_pax_judge_agent(durable=False).run('go')).usage)
+
+    _judge_entered = 0
+    _decide_entered = 0
+    _judge_release.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        handle = await DBOS.start_workflow_async(_pax_judge_workflow)
+        first = await handle.get_result()
+    assert first == plain_shown
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    for _ in range(4):
+        fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
+        assert await fork.get_result() == first
 
 
 async def test_dbos_warns_about_a_tool_the_run_never_had(dbos: DBOS) -> None:

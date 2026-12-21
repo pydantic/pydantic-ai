@@ -22,6 +22,7 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
@@ -372,7 +373,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             return None
         if not (is_manual(request.reason) or is_smaller(ctx, self.strategy_id, messages, result, self.tokenizer)):
             # Unused, so no `CompactionResult` carries what writing it cost.
-            ctx.usage.incr(result.usage)
+            adjust_usage(ctx.usage, result.usage)
             return None
         for receipt in receipts:
             record_receipt(receipt)
@@ -407,7 +408,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         if len(kept) == len(steps):
             if judged.usage is not None:
                 # Nothing to compact, so no `CompactionResult` carries what judging cost.
-                ctx.usage.incr(judged.usage)
+                adjust_usage(ctx.usage, judged.usage)
             return None
         return await self._rebuild(request, ctx, steps, kept, reduced, head_end, tail_start, judged.usage)
 
@@ -664,7 +665,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         except BaseException:
             if judge_usage is not None:
                 # A failed summary leaves no `CompactionResult` to carry what judging cost.
-                ctx.usage.incr(judge_usage)
+                adjust_usage(ctx.usage, judge_usage)
             raise
         record_summary_calls(written)
         # A result recorded before the write time was kept is a bare `str`, and its summary goes without one.

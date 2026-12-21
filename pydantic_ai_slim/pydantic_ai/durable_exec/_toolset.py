@@ -36,10 +36,12 @@ from pydantic_ai._enqueue import (
     EnqueueGuard,
     RecordedSideEffects,
     UnitSideEffects,
+    note_unit_usage,
     recording_unit_side_effects,
     unit_state_copies,
 )
 from pydantic_ai._run_context import ToolNamePath, guarding_tool_call, with_tool_name_path, without_tool_name_path
+from pydantic_ai._usage_attribution import recording_unit_usage
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -714,13 +716,23 @@ async def wrap_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
         )
 
 
-async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
+async def record_tool_call_result(
+    coro: Awaitable[Any], usage: RunUsage | None = None, *, include_unrecorded: bool = True
+) -> CallToolResult:
     """Run a tool call's durable unit body like `wrap_tool_call_result`, carrying what it enqueues and emits.
 
-    The container applies them with `apply_unit_side_effects` before it unwraps the result.
+    When `usage` is given, also carry what the body added to it in the side effects, for the container to
+    apply. The container applies them with `apply_unit_side_effects` before it unwraps the result.
     """
     with recording_unit_side_effects() as effects:
-        result = await wrap_tool_call_result(coro)
+        if usage is None:
+            result = await wrap_tool_call_result(coro)
+        else:
+            note_unit_usage(usage)
+            with recording_unit_usage(usage, include_unrecorded=include_unrecorded) as recorded:
+                result = await wrap_tool_call_result(coro)
+            if recorded.has_values() or recorded.unmeasured_requests:
+                effects.usage = recorded
     return replace(result, side_effects=effects) if effects else result
 
 
@@ -734,6 +746,11 @@ async def record_child_workflow_usage(ctx: RunContext[Any], coro: Awaitable[Call
     result = await coro
     usage_delta = usage - usage_before
     if usage_delta.has_values() or usage_delta.unmeasured_requests:
+        # The delta below carries this usage to older parents; the side effects must not carry it again,
+        # or a parent applying both counts it twice.
+        if (effects := tool_call_side_effects(result)) is not None and effects.usage is not None:
+            effects = replace(effects, usage=None)
+            result = replace(result, side_effects=effects if effects else None)
         return replace(result, usage_delta=usage_delta)
     return result
 

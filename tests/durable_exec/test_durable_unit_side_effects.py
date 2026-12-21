@@ -1055,3 +1055,130 @@ async def test_unit_results_decode_with_an_unbuildable_event_class_registered():
     assert replayed.output == first.output
     # The replay decoded the recorded tool result rather than running the tool again.
     assert tool_runs == ['charge']
+
+
+class _YieldingJournalBackend(_JournalBackend):
+    """A journal backend whose replay hits yield twice, so parallel units snapshot before any applies.
+
+    That interleaving is the one the usage skip-check on the old code lost siblings under: every unit
+    snapshots the shared usage, yields, and only then applies its recorded delta.
+    """
+
+    async def execute(
+        self,
+        *,
+        operation_id: DurableOperationId,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+        cache_key: tuple[object, ...],
+        config: object,
+    ) -> object:
+        journal = self._durability.journal
+        position = self._durability.positions.get(name, 0)
+        self._durability.positions[name] = position + 1
+        if (name, position) not in journal:
+            journal[(name, position)] = copy.deepcopy(await body())
+        else:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        return copy.deepcopy(journal[(name, position)])
+
+
+class _YieldingJournalDurability(JournalDurability):
+    def get_durable_operation_backend(self) -> CallableOperationBackend[ToolConfig]:
+        return _YieldingJournalBackend(self)
+
+
+async def test_parallel_operations_replay_the_first_run_usage_under_forced_interleaving():
+    """Parallel `@durable_operation` calls replay the first run's total, never a sibling's skip (#19219).
+
+    The delegate model holds all three operations inside their runs until every one is in, so on the
+    first run their usage lands on the shared `RunUsage` together. On replay the backend above yields
+    after each unit snapshots its starting usage and before any applies its recorded delta, which is
+    the interleaving under which the old skip-check dropped every sibling applied after the first.
+    """
+    from pydantic_ai.usage import RequestUsage
+
+    entered = 0
+    release = asyncio.Event()
+
+    async def delegate_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal entered
+        entered += 1
+        if entered == 3:
+            release.set()
+        await release.wait()
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100))
+
+    delegate = Agent(FunctionModel(delegate_model), name='journal_delegate')
+
+    def build(journal: dict[tuple[str, int], object]) -> Agent[None, str]:
+        class AskThree(AbstractCapability[None]):
+            id = 'ask_three_journal'
+
+            async def before_run(self, ctx: RunContext[None]) -> None:
+                await asyncio.gather(self.ask(ctx), self.ask(ctx), self.ask(ctx))
+
+            @durable_operation('ask')
+            async def ask(self, ctx: RunContext[None]) -> None:
+                await delegate.run('go', usage=ctx.usage)
+
+        def lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=1))
+
+        return Agent(
+            FunctionModel(lead_model),
+            name='parallel_ops',
+            deps_type=type(None),
+            capabilities=[AskThree(), _YieldingJournalDurability(journal)],
+        )
+
+    journal: dict[tuple[str, int], object] = {}
+    first = await build(journal).run('go')
+    assert first.usage.input_tokens == snapshot(301)
+    replayed = await build(journal).run('go')
+    assert replayed.usage.input_tokens == first.usage.input_tokens
+    assert replayed.usage.requests == first.usage.requests
+
+
+async def test_tool_delegate_usage_replays_from_the_recorded_result():
+    """A tool that delegates with `usage=ctx.usage` keeps the delegate's usage on replay (#16262).
+
+    The journal engine stands in for a step engine: the tool body runs in the run's process on the first
+    run and is replayed from its recorded result on the second, without running again.
+    """
+    from pydantic_ai.usage import RequestUsage
+
+    tool_runs: list[str] = []
+
+    def delegate_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100, output_tokens=10))
+
+    delegate = Agent(FunctionModel(delegate_model), name='journal_tool_delegate')
+
+    def lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=1))
+        return ModelResponse(parts=[ToolCallPart('ask', {}, tool_call_id='ask-1')], usage=RequestUsage(input_tokens=1))
+
+    def build(journal: dict[tuple[str, int], object]) -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(lead_model),
+            name='delegate_tool',
+            deps_type=type(None),
+            capabilities=[JournalDurability(journal)],
+        )
+
+        @agent.tool
+        async def ask(ctx: RunContext[None]) -> str:
+            tool_runs.append('ask')
+            return (await delegate.run('go', usage=ctx.usage)).output
+
+        return agent
+
+    journal: dict[tuple[str, int], object] = {}
+    first = await build(journal).run('go')
+    replayed = await build(journal).run('go')
+    assert tool_runs == ['ask']
+    assert replayed.usage == first.usage
+    assert first.usage.input_tokens >= 100

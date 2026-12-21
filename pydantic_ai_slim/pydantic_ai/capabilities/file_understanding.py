@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, TypeGuard, TypeVar
 
 from pydantic_ai._file_descriptions import FRAMEWORK_METADATA_KEY, NAMESPACE_KEY, file_identity, own_namespace, str_dict
 from pydantic_ai._file_input import SendableFile, inferred_media_type, unsupported_file_input
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai._utils import format_inlined_text_file, gather, is_str_dict, is_text_like_media_type
 from pydantic_ai.messages import (
     BinaryContent,
@@ -201,8 +202,7 @@ class FileUnderstanding(AbstractCapability[AgentDepsT]):
         with _open_request_download_budget(shared=True):
             results = await gather(*(self._describe(ctx, item) for item in pending.values()))
         for identity, (description, usage) in zip(pending, results):
-            # usage-attribution: ok, the run's total only; the describing run's own span reports these requests
-            ctx.usage.incr(usage)
+            adjust_usage(ctx.usage, usage)
             descriptions[identity] = description
 
     @durable_operation(name='describe')

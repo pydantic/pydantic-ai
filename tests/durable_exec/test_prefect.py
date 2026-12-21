@@ -1014,6 +1014,101 @@ async def test_prefect_durability_copy_capability_state_survives_cached_tool_tas
     assert tool_runs == [1, 2]
 
 
+def _unit_usage_agent(tool_runs: list[str], *, custom_cache_policy: bool, name: str) -> Agent[None, str]:
+    def delegate_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100, output_tokens=10))
+
+    delegate = Agent(FunctionModel(delegate_model), name=f'{name}_delegate')
+
+    def lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=1))
+        return ModelResponse(parts=[ToolCallPart('ask', {}, tool_call_id='ask-1')], usage=RequestUsage(input_tokens=1))
+
+    async def ask(ctx: RunContext[None]) -> str:
+        tool_runs.append('ask')
+        return (await delegate.run('go', usage=ctx.usage)).output
+
+    return Agent(
+        FunctionModel(lead_model),
+        name=name,
+        deps_type=type(None),
+        tools=[ask],
+        capabilities=[
+            PrefectDurability(
+                tool_task_config=TaskConfig(cache_policy=PrefectAgentInputs()) if custom_cache_policy else TaskConfig()
+            )
+        ],
+    )
+
+
+def _prefect_usage_show(result: Any) -> str:
+    usage = result.usage
+    return f'req={usage.requests} in={usage.input_tokens} out={usage.output_tokens} tools={usage.tool_calls}'
+
+
+async def test_prefect_unit_usage_survives_a_same_flow_retry() -> None:
+    """A retried flow takes its tool task from the cache and still counts the delegate's usage (#16262).
+
+    The first attempt runs the tool task and fails after the run; the retry replays the cached tool
+    result, whose recorded usage was spent by this same flow run, so it applies. Before the fix the
+    retry counted only the lead's own request.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    tool_runs: list[str] = []
+    agent = _unit_usage_agent(tool_runs, custom_cache_policy=True, name='prefect_unit_usage_retry')
+    attempts = 0
+    prompt = f'Ask {uuid.uuid4()}'
+
+    @flow(name='test_prefect_unit_usage_retry', retries=1)
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        shown = _prefect_usage_show(await agent.run(prompt))
+        if attempts == 1:
+            raise RuntimeError('flow crashed after the run')
+        return shown
+
+    assert await run_flow() == snapshot('req=3 in=102 out=10 tools=1')
+    assert tool_runs == ['ask']
+
+
+async def test_prefect_unit_usage_is_not_charged_to_another_flow_run() -> None:
+    """A cache hit from another flow run does not charge this run for usage it did not spend.
+
+    With a custom cache policy that leaves the flow run id out, a second flow run takes the first run's
+    cached tool result without running the tool; the recorded usage is stamped with the first flow run
+    and applies only there. With the default policy the cache key includes the flow run id, so the
+    second flow run runs the tool itself and counts its own delegate.
+
+    Not a VCR test: it pins the tasks Prefect caches and replays; the model is a `FunctionModel`.
+    """
+    shared_runs: list[str] = []
+    shared_agent = _unit_usage_agent(shared_runs, custom_cache_policy=True, name='prefect_unit_usage_shared')
+    shared_prompt = f'Ask {uuid.uuid4()}'
+
+    @flow(name='test_prefect_unit_usage_shared')
+    async def run_shared() -> str:
+        return _prefect_usage_show(await shared_agent.run(shared_prompt))
+
+    assert await run_shared() == snapshot('req=3 in=102 out=10 tools=1')
+    assert await run_shared() == snapshot('req=2 in=2 out=0 tools=1')
+    assert shared_runs == ['ask']
+
+    default_runs: list[str] = []
+    default_agent = _unit_usage_agent(default_runs, custom_cache_policy=False, name='prefect_unit_usage_default')
+    default_prompt = f'Ask {uuid.uuid4()}'
+
+    @flow(name='test_prefect_unit_usage_default')
+    async def run_default() -> str:
+        return _prefect_usage_show(await default_agent.run(default_prompt))
+
+    assert await run_default() == snapshot('req=3 in=102 out=10 tools=1')
+    assert await run_default() == snapshot('req=3 in=102 out=10 tools=1')
+    assert default_runs == ['ask', 'ask']
+
+
 async def test_prefect_durability_a_tool_call_made_inside_a_task_records_its_state_change_in_that_task() -> None:
     """A tool task's call through the run's tool manager records its change in that task's result.
 

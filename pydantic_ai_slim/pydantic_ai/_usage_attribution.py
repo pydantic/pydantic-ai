@@ -31,9 +31,84 @@ from contextvars import ContextVar
 
 from .usage import RequestUsage, RunUsage
 
-__all__ = ('accumulate', 'record_request', 'record_tool_call', 'record_usage')
+__all__ = (
+    'accumulate',
+    'adjust_usage',
+    'record_request',
+    'record_tool_call',
+    'record_usage',
+    'recording_unit_usage',
+)
 
 _active: ContextVar[RunUsage | None] = ContextVar['RunUsage | None']('pydantic_ai.usage_attribution', default=None)
+_unit: ContextVar[tuple[RunUsage, RunUsage] | None] = ContextVar['tuple[RunUsage, RunUsage] | None'](
+    'pydantic_ai.unit_usage', default=None
+)
+
+
+class _Attributed:
+    """The usage changes attributed to contexts that recorded them, for one live `RunUsage`.
+
+    Kept only while a durable unit on that object runs: a unit snapshots the total at its start, so a change
+    nobody recorded during it is the object's change minus the total's change.
+    """
+
+    __slots__ = ('total', 'units', 'usage')
+
+    def __init__(self, usage: RunUsage) -> None:
+        self.usage = usage
+        self.total = RunUsage()
+        self.units = 0
+
+
+_attributed: dict[int, _Attributed] = {}
+
+
+def _attributed_total(usage: RunUsage) -> RunUsage | None:
+    entry = _attributed.get(id(usage))
+    return entry.total if entry is not None and entry.usage is usage else None
+
+
+def _unit_recorded(usage: RunUsage) -> RunUsage | None:
+    unit = _unit.get()
+    return unit[1] if unit is not None and unit[0] is usage else None
+
+
+@contextmanager
+def recording_unit_usage(usage: RunUsage, *, include_unrecorded: bool = True) -> Generator[RunUsage]:
+    """Collect what this context records into `usage`, for a durable unit's recorded result.
+
+    The yielded `RunUsage` is what the unit's own context recorded into `usage`. When `include_unrecorded`,
+    it also carries the change to `usage` that nobody recorded — a direct mutation — claimed by this unit so
+    a unit still running leaves it out of its own record. Nested units on the same object each collect what
+    their own context records; the innermost record wins while it runs.
+    """
+    recorded = RunUsage()
+    before = RunUsage() + usage
+    entry = _attributed.get(id(usage))
+    if entry is None or entry.usage is not usage:
+        entry = _Attributed(usage)
+        _attributed[id(usage)] = entry
+    entry.units += 1
+    attributed_before = RunUsage() + entry.total
+    previous = _unit.get()
+    _unit.set((usage, recorded))
+    try:
+        yield recorded
+    finally:
+        # Restored with `set` rather than `reset`, as in `recording_unit_side_effects`: a unit body closed in
+        # a different `Context` raises `ValueError` on `reset`.
+        _unit.set(previous)
+        if include_unrecorded:
+            unrecorded = (usage - before) - (entry.total - attributed_before)
+            recorded.incr(unrecorded)
+            entry.total.incr(unrecorded)
+        if previous is not None and previous[0] is usage:
+            # A unit inside this one recorded on the same object: its record is part of this unit's.
+            previous[1].incr(recorded)
+        entry.units -= 1
+        if not entry.units:
+            del _attributed[id(usage)]
 
 
 @contextmanager
@@ -55,6 +130,10 @@ def accumulate(run_usage: RunUsage | None) -> Generator[None]:
 def record_request(usage: RunUsage) -> None:
     """Count one model request against this run's usage and against the run that made it."""
     usage.requests += 1
+    if (total := _attributed_total(usage)) is not None:
+        total.requests += 1
+    if (recorded := _unit_recorded(usage)) is not None:
+        recorded.requests += 1
     if (run_usage := _active.get()) is not None:
         run_usage.requests += 1
 
@@ -62,6 +141,10 @@ def record_request(usage: RunUsage) -> None:
 def record_tool_call(usage: RunUsage) -> None:
     """Count one successful tool call against this run's usage and against the run that made it."""
     usage.tool_calls += 1
+    if (total := _attributed_total(usage)) is not None:
+        total.tool_calls += 1
+    if (recorded := _unit_recorded(usage)) is not None:
+        recorded.tool_calls += 1
     if (run_usage := _active.get()) is not None:
         run_usage.tool_calls += 1
 
@@ -73,5 +156,23 @@ def record_usage(usage: RunUsage, recorded: RunUsage | RequestUsage) -> None:
     accumulated across the boundary — which carries its own requests and tool calls.
     """
     usage.incr(recorded)
+    if (total := _attributed_total(usage)) is not None:
+        total.incr(recorded)
+    if (unit := _unit_recorded(usage)) is not None:
+        unit.incr(recorded)
     if (run_usage := _active.get()) is not None:
         run_usage.incr(recorded)
+
+
+def adjust_usage(usage: RunUsage, delta: RunUsage | RequestUsage) -> None:
+    """Change a run's usage without crediting a span: the durable unit doing it, if any, records the change.
+
+    For the library's own direct writes to `ctx.usage`, and for a container applying a unit's recorded
+    usage while another unit on the same object still runs, so the running unit's record leaves the
+    applied change out of its unattributed part.
+    """
+    usage.incr(delta)
+    if (total := _attributed_total(usage)) is not None:
+        total.incr(delta)
+    if (recorded := _unit_recorded(usage)) is not None:
+        recorded.incr(delta)

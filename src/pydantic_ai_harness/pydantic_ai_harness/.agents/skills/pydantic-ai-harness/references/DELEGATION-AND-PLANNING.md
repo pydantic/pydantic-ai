@@ -571,8 +571,9 @@ Gotchas:
   list `output_type`s combining, and any other option the later one's. With different `id`s, their
   built `advisor` tools conflict.
 - Durable runs: DBOS records each local consultation under the default `id` (`advisor`; keep it stable once
-  deployed). Under Temporal and Prefect use `local=False`: their activity- or task-local usage doesn't merge
-  back into the run, so local execution is unsupported there.
+  deployed). Under Temporal and Prefect a local consultation's usage merges back into the run like any
+  capability operation's, so `local=False` is only needed when the consultation must stay inside the
+  executor provider.
 
 ## AdaptiveReasoning
 

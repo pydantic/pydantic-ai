@@ -64,6 +64,7 @@ from .messages import (
     _retry_feedback_text,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
+from .usage import RunUsage
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
@@ -803,6 +804,21 @@ class UnitSideEffects:
     """What the unit changed of `tool_access='copy'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], by
     state key. The container writes each change back unless the run's value changed since the unit started."""
 
+    usage: Annotated[
+        RunUsage | None,
+        Field(exclude_if=lambda usage: usage is None or not (usage.has_values() or usage.unmeasured_requests)),
+    ] = None
+    """The usage the unit's own context added to its `ctx.usage`, carried for the container to add to the run.
+
+    Left out of the payload when empty, so results recorded before it existed journal as they did.
+    """
+
+    usage_flow_run_id: Annotated[str | None, Field(exclude_if=lambda flow_run_id: flow_run_id is None)] = None
+    """The flow run that spent `usage`, stamped by an engine whose cached result can reach another flow run.
+
+    The container applies `usage` only when the stamp matches its own flow run, or carries none.
+    """
+
     events_attributed: Annotated[bool, Field(exclude_if=lambda attributed: attributed)] = True
     """Whether `emit` checked each event against its emitter and stamped its capability inside the unit.
 
@@ -818,7 +834,7 @@ class UnitSideEffects:
     """
 
     def __bool__(self) -> bool:
-        return bool(self.enqueued or self.emitted or self.capability_state)
+        return bool(self.enqueued or self.emitted or self.capability_state or self.usage is not None)
 
 
 RecordedSideEffects: TypeAlias = Annotated[UnitSideEffects | None, Field(exclude_if=lambda effects: effects is None)]
@@ -902,6 +918,40 @@ def unit_bodies_run_here() -> Generator[set[str]]:
         yield run_here
     finally:
         _UNIT_BODIES_RUN_HERE.reset(token)
+
+
+_UNIT_USAGE_OBJECTS: ContextVar[dict[str, RunUsage] | None] = ContextVar('pydantic_ai.unit_usage_objects', default=None)
+
+
+@contextmanager
+def unit_usage_objects() -> Generator[dict[str, RunUsage]]:
+    """Collect, around a call to a durable unit, the `RunUsage` object each unit body ran on, by execution.
+
+    A unit handler notes the object its context carries (see `note_unit_usage`); the container then tests
+    that object by identity against the run's own `ctx.usage`: a body that wrote to the run's live object
+    already counted there, and a body that ran on a copy of it did not. A body on another worker, or a
+    replayed result, notes nothing here.
+    """
+    objects: dict[str, RunUsage] = {}
+    previous = _UNIT_USAGE_OBJECTS.get()
+    _UNIT_USAGE_OBJECTS.set(objects)
+    try:
+        yield objects
+    finally:
+        _UNIT_USAGE_OBJECTS.set(previous)
+
+
+def note_unit_usage(usage: RunUsage) -> None:
+    """Note the `RunUsage` object the durable unit body running now works on, for its container."""
+    objects = _UNIT_USAGE_OBJECTS.get()
+    effects = recorded_unit_side_effects()
+    if objects is not None and effects is not None:
+        objects[effects.execution_id] = usage
+
+
+def unit_usage_scope_active() -> bool:
+    """Whether a container is collecting the `RunUsage` objects unit bodies here run on."""
+    return _UNIT_USAGE_OBJECTS.get() is not None
 
 
 def delivers_unit_events_live() -> bool:

@@ -13,6 +13,7 @@ from typing import Any, TypeAlias
 
 from pydantic_ai import ToolDefinition
 from pydantic_ai._tool_execution import NestedCallSegment
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
@@ -28,6 +29,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied, ToolUIVisibility
 from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -240,7 +242,7 @@ def reserve_nested_call(ctx: RunContext[AgentDepsT]) -> int:
     # `asyncio.gather` would otherwise all pass the check before any of them is counted. Core
     # counts the call itself once it succeeds, so the caller releases the reservation however it ends.
     # usage-attribution: a temporary pending-call reservation, released by the caller
-    ctx.usage.tool_calls += 1
+    adjust_usage(ctx.usage, RunUsage(tool_calls=1))
     return 1
 
 
@@ -268,7 +270,7 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
     except Exception as exc:
         return _failed_call_outcome(exc, call_part, tool_kind)
     finally:
-        ctx.usage.tool_calls -= reserved
+        adjust_usage(ctx.usage, RunUsage(tool_calls=-reserved))
 
     if isinstance(result, ToolDenied):
         # Surfacing `ToolDenied` to the user's script would let it masquerade as a string tool

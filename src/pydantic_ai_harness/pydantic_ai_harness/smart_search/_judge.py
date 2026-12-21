@@ -18,10 +18,12 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.framing import neutralize_tags, second_model_prompt, wrap
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import RunContext
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._judge import claim_request, claimed_request_limits
 from pydantic_ai_harness._usage import has_request_room
 from pydantic_ai_harness.smart_search._chunks import Chunk
@@ -143,7 +145,7 @@ async def judge(
                             _state(chunk), usage=ctx.usage, usage_limits=limits, capabilities=instrumentation
                         )
                 finally:
-                    ctx.usage.requests -= 1  # the nested run counted its own request
+                    adjust_usage(ctx.usage, RunUsage(requests=-1))  # the nested run counted its own request
                 scores[index] = result.output.score
             except Exception as error:
                 # Raised below, outside the task group, so callers see the judge's own error rather

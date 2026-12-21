@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from pathlib import Path
 
 import pytest
@@ -27,10 +28,11 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import DynamicToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness import DenyUnanswered
 from pydantic_ai_harness.ask_user import AskUser
@@ -142,13 +144,14 @@ async def test_durable_delegate_runs_as_a_child_workflow(dbos: DBOS) -> None:
     child_name = 'dbos_delegator__function_toolset__sub_agents.call_tool__child_workflow'
     assert [step['function_name'] for step in steps] == [
         'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+        'DBOS.patch-pydantic_ai:unit_usage',
         'DBOS.patch-pydantic_ai:child_workflow_usage',
         'dbos_delegator__model.request',
         child_name,
         'DBOS.getResult',
         'dbos_delegator__model.request',
     ]
-    child_id = steps[3]['child_workflow_id']
+    child_id = next(step['child_workflow_id'] for step in steps if step['function_name'] == child_name)
     assert child_id is not None
     child_steps = await dbos.list_workflow_steps_async(child_id)
     assert [step['function_name'] for step in child_steps] == ['dbos_worker__model.request']
@@ -305,6 +308,7 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
     assert calls == ['lead', 'worker', 'lead', 'child', 'lead']
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai:unit_usage',
         'subagents_mixed__model.request',
         'subagents_mixed__capability__sub_agents.delegate',
         'subagents_mixed__model.request',
@@ -321,8 +325,8 @@ async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos:
 async def test_user_disk_agent_is_refused_before_the_workflow_records_anything(dbos: DBOS, tmp_path: Path) -> None:
     """`agent_folders` adds the delegate toolset at run time, which DBOS refuses as the run is prepared.
 
-    So a definition file at `'user'` authority is never read in a workflow and no step is recorded: a workflow can't
-    be recorded with or without such a read, and has nothing to replay.
+    So a definition file at `'user'` authority is never read in a workflow and nothing but the run's patch
+    probe is recorded: a workflow can't be recorded with or without such a read, and has nothing to replay.
     """
     folder = tmp_path / '.agents' / 'agents'
     folder.mkdir(parents=True)
@@ -357,7 +361,9 @@ async def test_user_disk_agent_is_refused_before_the_workflow_records_anything(d
         pytest.raises(UserError, match='DynamicToolset cannot be added at runtime with DBOS'),
     ):
         await workflow()
-    assert await dbos.list_workflow_steps_async(workflow_id) == []
+    assert [s['function_name'] for s in await dbos.list_workflow_steps_async(workflow_id)] == [
+        'DBOS.patch-pydantic_ai:unit_usage'
+    ]
     assert calls == []
 
 
@@ -420,6 +426,7 @@ async def test_disk_refusal_keeps_only_the_skills_discovery_prefix(
     setup = control[: control.index('DBOS.patch-pydantic_ai:concurrent_units')]
     assert setup == [
         'DBOS.patch-pydantic_ai_harness.skills.operator_wins_name_clash',
+        'DBOS.patch-pydantic_ai:unit_usage',
         'capability__workspace.call',
         'capability__workspace.call',
     ]
@@ -456,6 +463,7 @@ async def test_plain_delegation_survives_recovery(dbos: DBOS) -> None:
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
         'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+        'DBOS.patch-pydantic_ai:unit_usage',
         'subagents_plain__model.request',
         'subagents_plain__capability__sub_agents.delegate',
         'subagents_plain__model.request',
@@ -494,6 +502,7 @@ async def test_a_plain_delegation_to_a_durable_delegate_records_its_steps_in_the
     steps = await dbos.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
         'DBOS.patch-pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
+        'DBOS.patch-pydantic_ai:unit_usage',
         'subagents_durable_delegate__model.request',
         'durable_worker__model.request',
         'subagents_durable_delegate__model.request',
@@ -856,3 +865,170 @@ async def test_a_durable_delegate_to_self_runs_under_its_own_managed_layer(
         return (await agent.run('Delegate it')).output
 
     assert await workflow() == 'A managed permission rule denied this command, so it did not run. Do not retry it.'
+
+
+def _sub_usage_show(usage: RunUsage) -> str:
+    return f'req={usage.requests} in={usage.input_tokens} tools={usage.tool_calls}'
+
+
+_own_limits_entered = 0
+_own_limits_release: asyncio.Event | None = None
+
+
+async def _own_limits_worker_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    global _own_limits_entered
+    from pydantic_ai.usage import RequestUsage
+
+    assert _own_limits_release is not None
+    _own_limits_entered += 1
+    if _own_limits_entered == 3:
+        _own_limits_release.set()
+    await _own_limits_release.wait()
+    return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=100, output_tokens=1))
+
+
+def _own_limits_lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    from pydantic_ai.usage import RequestUsage
+
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=1))
+    return ModelResponse(
+        parts=[
+            ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'go'}, tool_call_id=f'c{i}')
+            for i in range(3)
+        ],
+        usage=RequestUsage(input_tokens=1),
+    )
+
+
+def _build_own_limits_agent(durable: bool) -> Agent[None, str]:
+    from pydantic_ai.usage import UsageLimits
+
+    worker = Agent(FunctionModel(_own_limits_worker_model), name='worker', description='works')
+    capabilities: list[AbstractCapability[None]] = [
+        SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=5))])
+    ]
+    if durable:
+        capabilities.append(DBOSDurability[object]())
+    return Agent(
+        FunctionModel(_own_limits_lead_model),
+        name='own_limits_lead',
+        deps_type=type(None),
+        capabilities=capabilities,
+    )
+
+
+_own_limits_agent = _build_own_limits_agent(durable=True)
+
+
+@DBOS.workflow(name='own_limits_lead')
+async def _own_limits_workflow() -> str:
+    return _sub_usage_show((await _own_limits_agent.run('go')).usage)
+
+
+async def test_dbos_parallel_subagents_children_with_own_limits_replay_the_plain_total(dbos: DBOS) -> None:
+    """Parallel `SubAgents` children with their own `usage_limits` replay the plain run's usage (#16262).
+
+    The worker model holds all three children in their runs until every one is in, so the delegation
+    bookkeeping overlaps on the shared usage. Before the fix a fork replaying the delegate calls
+    counted a different total than the first run.
+    """
+    global _own_limits_entered, _own_limits_release
+    import asyncio
+
+    _own_limits_entered = 0
+    _own_limits_release = asyncio.Event()
+    plain_shown = _sub_usage_show((await _build_own_limits_agent(durable=False).run('go')).usage)
+
+    _own_limits_entered = 0
+    _own_limits_release.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        handle = await DBOS.start_workflow_async(_own_limits_workflow)
+        first = await handle.get_result()
+    assert first == plain_shown
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    for _ in range(4):
+        fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
+        assert await fork.get_result() == first
+
+
+_shared_limit_works: list[int] = []
+
+
+async def _shared_limit_worker_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart('work', {})])
+
+
+async def _shared_limit_worker_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+    from pydantic_ai.models.function import DeltaToolCall
+
+    yield {0: DeltaToolCall(name='work', json_args='{}')}
+
+
+def _shared_limit_lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')])
+    return ModelResponse(
+        parts=[
+            ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'go'}, tool_call_id=f'c{i}')
+            for i in range(2)
+        ]
+    )
+
+
+def _build_shared_limit_agent(durable: bool) -> Agent[None, str]:
+    worker = Agent(
+        FunctionModel(_shared_limit_worker_model, stream_function=_shared_limit_worker_stream),
+        name='worker',
+        description='works',
+    )
+
+    @worker.tool_plain
+    async def work() -> str:
+        _shared_limit_works.append(1)
+        return 'worked'
+
+    capabilities: list[AbstractCapability[None]] = [SubAgents(agents=[SubAgent(worker)], task_control=TaskControl())]
+    if durable:
+        capabilities.append(DBOSDurability[object]())
+    return Agent(
+        FunctionModel(_shared_limit_lead_model),
+        name='shared_limit_lead',
+        deps_type=type(None),
+        capabilities=capabilities,
+    )
+
+
+_shared_limit_agent = _build_shared_limit_agent(durable=True)
+
+
+async def _run_shared_limit(agent: Agent[None, str]) -> str:
+    from pydantic_ai.exceptions import UsageLimitExceeded
+    from pydantic_ai.usage import UsageLimits
+
+    _shared_limit_works.clear()
+    try:
+        result = await agent.run('go', usage_limits=UsageLimits(tool_calls_limit=6, request_limit=60))
+        end = f'ok usage.tool_calls={result.usage.tool_calls}'
+    except UsageLimitExceeded as exc:
+        end = f'UsageLimitExceeded: {exc}'
+    return f'child tool calls run={len(_shared_limit_works)}; {end}'
+
+
+@DBOS.workflow(name='shared_limit_lead')
+async def _shared_limit_workflow() -> str:
+    return await _run_shared_limit(_shared_limit_agent)
+
+
+async def test_dbos_managed_subagents_children_stay_within_the_parents_tool_calls_limit(dbos: DBOS) -> None:
+    """Guard: managed children on DBOS stay within the parent's `tool_calls_limit`, as a plain run does.
+
+    The children share the parent's live usage, including calls in flight, so the tree stops at the
+    shared limit instead of each child spending past it. This passes on the code before the fix and
+    must keep passing: recording a unit's usage must not loosen the limit on the first run.
+    """
+    plain_shown = await _run_shared_limit(_build_shared_limit_agent(durable=False))
+    assert plain_shown == 'child tool calls run=4; ok usage.tool_calls=6'
+    with SetWorkflowID(str(uuid.uuid4())):
+        assert await _shared_limit_workflow() == plain_shown

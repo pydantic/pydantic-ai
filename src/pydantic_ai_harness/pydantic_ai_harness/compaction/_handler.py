@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
+from pydantic_ai._usage_attribution import adjust_usage
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -485,7 +486,7 @@ def check_uncounted_usage(ctx: RunContext[Any], uncounted: RequestUsage) -> None
         limits.check_tokens(projected)
         limits.check_cost(projected, warn_if_cost_unavailable=False)
     except UsageLimitExceeded:
-        ctx.usage.incr(uncounted)
+        adjust_usage(ctx.usage, uncounted)
         raise
 
 
@@ -496,7 +497,7 @@ def settle_nested_usage(ctx: RunContext[Any], nested: NestedUsage) -> RequestUsa
     `CompactionResult.usage`: core adds those to the run's usage.
     """
     spent = nested.spent
-    ctx.usage.requests += spent.requests
+    adjust_usage(ctx.usage, RunUsage(requests=spent.requests))
     return RequestUsage(
         input_tokens=spent.input_tokens,
         cache_write_tokens=spent.cache_write_tokens,
@@ -519,7 +520,7 @@ def count_failed_nested_usage(ctx: RunContext[Any], nested: NestedUsage) -> None
 
     A failed nested run leaves no `CompactionResult` to carry its tokens, so they're counted here.
     """
-    ctx.usage.incr(nested.spent)
+    adjust_usage(ctx.usage, nested.spent)
 
 
 def is_smaller(

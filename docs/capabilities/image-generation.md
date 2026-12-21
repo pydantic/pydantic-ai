@@ -219,8 +219,8 @@ alternatives: stating more than one raises [`UserError`][pydantic_ai.exceptions.
 !!! note "The subagent under Temporal"
     The subagent tool call runs inside a Temporal activity, so its `native=` factory receives the limited
     [`TemporalRunContext`][pydantic_ai.durable_exec.temporal.TemporalRunContext]. `ctx.deps` crosses that boundary;
-    fields such as `ctx.messages` do not. The activity's `ctx.usage` is a copy, so the subagent's usage stays in the
-    activity: it is missing from the run's usage, and the run's later limit checks do not count it. See
+    fields such as `ctx.messages` do not. The activity's `ctx.usage` is a copy, but the usage its context added is
+    recorded in the activity's result and added to the run's usage, where its later limit checks count it. See
     [Agent Run Context and Dependencies](../harness/temporal.md#agent-run-context-and-dependencies).
 
 The subagent speaks the native tool's geometry vocabulary. Direct-only values such as `dimensions`, arbitrary GPT

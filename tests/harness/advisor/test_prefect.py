@@ -11,6 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.advisor import Advisor
 from tests.conftest import try_import
 
@@ -77,3 +78,41 @@ async def test_a_flow_retry_counts_max_uses_as_the_original_run_did(prefect_test
     assert outputs == [f'skipped | advice | {limit}'] * 2
     # The retry reused the consultation's cached result.
     assert len(consultations) == 1
+
+
+async def test_a_local_consultations_usage_reaches_the_runs_usage(prefect_test_server: None) -> None:
+    """A local consultation's advisor tokens count toward the outer run's usage under Prefect.
+
+    The consultation runs in a task on its own copy of the run's `RunUsage`; its recorded usage is carried
+    back in the operation result and merged into the flow-side run, so the totals are the executor's two
+    requests (10/5 each) plus the advisor's (70/30).
+    """
+
+    def advisor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('advice')], usage=RequestUsage(input_tokens=70, output_tokens=30))
+
+    def executor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if returns:
+            return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=10, output_tokens=5))
+        return ModelResponse(
+            parts=[ToolCallPart('advisor', {'prompt': 'Question'}, tool_call_id='question-1')],
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+    agent = Agent(
+        FunctionModel(executor),
+        name='advisor_prefect_usage',
+        deps_type=type(None),
+        capabilities=[
+            Advisor[None](FunctionModel(advisor), native=False),
+            PrefectDurability[None](),
+        ],
+    )
+
+    @flow
+    async def run() -> dict[str, int]:
+        usage = (await agent.run('Go.')).usage
+        return {'input_tokens': usage.input_tokens, 'output_tokens': usage.output_tokens, 'requests': usage.requests}
+
+    assert await run() == {'input_tokens': 90, 'output_tokens': 40, 'requests': 3}
