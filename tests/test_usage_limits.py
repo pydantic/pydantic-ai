@@ -854,10 +854,9 @@ def test_usage_legacy_token_aliases_deserialization(
     assert 'response_tokens' not in serialized
 
     if usage_type is RunUsage:
+        assert isinstance(legacy, RunUsage)
         with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 20'):
-            UsageLimits(total_tokens_limit=20).check_before_request(
-                RunUsage(requests=1, input_tokens=15, output_tokens=6)
-            )
+            UsageLimits(total_tokens_limit=20).check_before_request(legacy)
 
 
 def test_usage_arbitrary_fields_pydantic_serialization_filters():
