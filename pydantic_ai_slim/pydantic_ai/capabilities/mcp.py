@@ -41,12 +41,12 @@ class MCPSkillsOptions(TypedDict, total=False):
     `include_skills=True` is shorthand for `{}`: every option at its default.
 
     Keys:
-        dynamic: Whether to also offer the skills whose files the server lists as `"dynamic"`. Default: `False`.
+        allow_dynamic: Whether to also offer the skills whose files the server lists as `"dynamic"`. Default: `False`.
             The server lists no sizes or digests for such a skill, so its files can't be checked before the model
             sees them: only its `SKILL.md` frontmatter is. See [Dynamic skills](../capabilities/mcp.md#dynamic-skills).
     """
 
-    dynamic: bool
+    allow_dynamic: bool
 
 
 @dataclass(init=False)
@@ -439,7 +439,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             server_id=self.id,
             tool_prefix=prefix,
             authority=self._effective_authority,
-            include_dynamic=options.get('dynamic', False),
+            allow_dynamic=options.get('allow_dynamic', False),
         )
         return CombinedCapability([tools, *skills])
 

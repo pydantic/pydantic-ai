@@ -2154,7 +2154,7 @@ def test_model_json_schema_with_capabilities():
                 },
                 'MCPSkillsOptions': {
                     'additionalProperties': False,
-                    'properties': {'dynamic': {'title': 'Dynamic', 'type': 'boolean'}},
+                    'properties': {'allow_dynamic': {'title': 'Allow Dynamic', 'type': 'boolean'}},
                     'title': 'MCPSkillsOptions',
                     'type': 'object',
                 },

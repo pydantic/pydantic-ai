@@ -157,7 +157,7 @@ from pydantic_ai.capabilities import MCP
 
 agent = Agent(
     '{{ openai:medium }}',
-    capabilities=[MCP(url='http://localhost:8000/mcp', id='docs', include_skills={'dynamic': True})],
+    capabilities=[MCP(url='http://localhost:8000/mcp', id='docs', include_skills={'allow_dynamic': True})],
 )
 ```
 

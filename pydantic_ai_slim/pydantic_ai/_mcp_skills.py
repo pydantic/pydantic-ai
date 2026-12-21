@@ -100,7 +100,7 @@ async def skill_capabilities(
     server_id: str,
     tool_prefix: str | None,
     authority: Authority,
-    include_dynamic: bool,
+    allow_dynamic: bool,
 ) -> list[AbstractCapability[Any]]:
     """The skills one MCP server lists for a run, each a deferred capability, and the tool that reads their files.
 
@@ -112,7 +112,7 @@ async def skill_capabilities(
     # A skill whose files are "dynamic" can't be checked against digests, so it's offered only when the caller asks.
     # Sorted, so the catalog doesn't change when the server lists the same skills in another order.
     skills = sorted(
-        (s for s in listed if include_dynamic or isinstance(s.resources, list)), key=lambda s: skill_key(s.uri)
+        (s for s in listed if allow_dynamic or isinstance(s.resources, list)), key=lambda s: skill_key(s.uri)
     )
     if not skills:
         return []
