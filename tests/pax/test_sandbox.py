@@ -3750,8 +3750,9 @@ async def test_cancelling_the_first_turn_after_lowering_trust_keeps_it_on_restar
         tasks.cancel_scope.cancel()
 
     assert seen == ['none']
-    partial = session.messages[-1]
-    assert isinstance(partial, ModelResponse)
+    partial = next(
+        message for message in reversed(session.messages) if isinstance(message, ModelResponse)
+    )  # Pax's interrupt note follows it.
     assert (partial.text, partial.workspace_ref) == ('partial reply', ref)
     # The partial reply records no trust, so only the level saved before the run keeps it at none.
     assert SANDBOX_AUTHORITY not in (partial.metadata or {})
@@ -4071,3 +4072,62 @@ async def test_a_restart_saves_a_deleted_sandbox_s_recorded_trust_again(
     resumed, restarted, _ = trust_session(checkout, database, trusted=False, messages=session.messages)
     await restarted.on_session_start(SessionStart(agent=resumed.agent))
     assert await store.lower(ref, 'operator') == saved
+
+
+def _key_reads(monkeypatch: pytest.MonkeyPatch, module: object) -> list[bool]:
+    """Whether each `saved_key` read in provider `module` ran on the event loop."""
+    reads: list[bool] = []
+    real = saved_key
+
+    def recording(name: str) -> str | None:
+        reads.append(_on_event_loop())
+        return real(name)
+
+    monkeypatch.setattr(module, 'saved_key', recording)
+    return reads
+
+
+@pytest.mark.skipif(find_spec('e2b') is None, reason='e2b not installed')
+async def test_e2b_create_and_delete_read_keys_off_the_event_loop(
+    fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2B, through the harness's SDK fake."""
+    save_key(name='E2B_API_KEY', value='from-keys')
+    reads = _key_reads(monkeypatch, e2b_provider)
+    e2b = E2BProvider()
+    ref, _ = await e2b.create(github=None)
+    assert reads == [False]
+    await e2b.delete(ref)
+    assert reads == [False, False]
+
+
+@pytest.mark.skipif(find_spec('opensandbox') is None, reason='opensandbox not installed')
+async def test_opensandbox_create_and_delete_read_keys_off_the_event_loop(
+    fake_opensandbox: 'FakeOpenSandbox', monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """OpenSandbox, through the harness's fake server."""
+    reads = _key_reads(monkeypatch, opensandbox_provider)
+    provider = opensandbox_provider.OpenSandboxProvider(working_dir=str(tmp_path.resolve()))
+    ref, backend = await provider.create(github=None)
+    await provider.close(backend)
+    assert reads == [False, False]
+    await provider.delete(ref)
+    assert reads == [False] * 4
+
+
+@pytest.mark.skipif(
+    find_spec('k8s_agent_sandbox') is None or find_spec('grpc') is None, reason='k8s-agent-sandbox not installed'
+)
+async def test_kubernetes_create_reads_keys_off_the_event_loop(
+    fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kubernetes, through the harness's fake cluster."""
+    fake_cluster.pools.add('pax-pool')
+    save_key(name='PAX_KUBERNETES_WARM_POOL', value='pax-pool')
+    save_key(name='PAX_KUBERNETES_NAMESPACE', value='pax-sandboxes')
+    reads = _key_reads(monkeypatch, kubernetes_provider)
+    provider = kubernetes_provider.KubernetesProvider(working_dir=str(fake_cluster.base / 'checkout'))
+    ref, backend = await provider.create(github=None)
+    assert reads == [False, False]
+    await provider.close(backend)
+    await provider.delete(ref)
