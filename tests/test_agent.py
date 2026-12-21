@@ -697,10 +697,13 @@ def test_output_validator_retry_counter_across_mixed_paths(end_strategy: EndStra
     def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal model_request_count
         model_request_count += 1
+        assert info.output_tools is not None
+        output_tool = info.output_tools[0].name
         if model_request_count == 1:
             return ModelResponse(parts=[TextPart('not JSON')])
-        assert info.output_tools is not None
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, '{"a": 1, "b": "foo"}')])
+        if model_request_count == 2:
+            return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": "not an int", "b": "foo"}')])
+        return ModelResponse(parts=[ToolCallPart(output_tool, '{"a": 1, "b": "foo"}')])
 
     agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': 2}, end_strategy=end_strategy)
 
@@ -711,7 +714,8 @@ def test_output_validator_retry_counter_across_mixed_paths(end_strategy: EndStra
 
     result = agent.run_sync('Hello')
     assert result.output == Foo(a=1, b='foo')
-    assert retries_log == [1]
+    # One text failure and one output-tool failure both count before the validator runs.
+    assert retries_log == [2]
 
 
 def test_early_strategy_submit_output_counts_against_shared_budget():
