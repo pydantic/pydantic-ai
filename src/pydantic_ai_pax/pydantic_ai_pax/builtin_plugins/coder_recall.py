@@ -352,7 +352,9 @@ def search_index(store: object) -> SearchIndex | None:
 
 
 class IndexedHistorySource:
-    """A `SearchableHistorySource` over a `SearchIndex`, scanning `fallback` until the index is built.
+    """A `SearchableHistorySource` over a `SearchIndex`.
+
+    A search of every conversation scans `fallback` until the index is built; a search of one asks the index.
 
     `allowed` returns the conversations a match may come from, or `None` for any. The index searches only those,
     leaving the others out before it ranks and dedups history inherited across runs, so an allowed fork of a
@@ -516,7 +518,10 @@ def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -
 
 
 def conversation_source(store: SnapshotStore) -> HistorySource | IndexedHistorySource:
-    """The source of a `scope='conversation'` search over `store`: its search index once built, if it has one."""
+    """The source of a `scope='conversation'` search over `store`.
+
+    Its search index, if it has one, which indexes the conversation's changed runs on each search.
+    """
     fallback = SnapshotHistorySource(store)
     index = search_index(store)
     return fallback if index is None else IndexedHistorySource(index, fallback)
