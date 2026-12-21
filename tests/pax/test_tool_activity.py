@@ -10,6 +10,7 @@ from pathlib import Path
 
 from rich.console import Console
 from rich.text import Text
+from termflow.tui.layout import truncate
 
 from pydantic_ai import (
     Agent,
@@ -153,6 +154,15 @@ def test_shell_activity_strips_sgr_prefers_live_cr_tail_tracks_quiet_and_renamed
         Text.from_ansi(tracker.format_foreground_row('c1', 'run_bash', glyph='⠦', elapsed=135.0, now=now[0])).plain
         == '⠦ run_bash · 2m 15s'
     )
+
+
+def test_the_inline_hint_survives_a_long_tail_on_a_narrow_row() -> None:
+    tracker = ToolActivityTracker(clock=lambda: 0.0)
+    tracker.observe(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'make test'}, tool_call_id='c1')))
+    tracker.observe(CommandStartedEvent(tool_call_id='c1', command='make test', pid=10))
+    tracker.observe(CommandOutputEvent(tool_call_id='c1', text='x' * 300 + '\n'))
+    row = tracker.format_foreground_row('c1', 'shell', glyph='⠦', elapsed=3.0, now=0.0, inline_hint=True)
+    assert Text.from_ansi(truncate(row, 60)).plain.startswith('⠦ shell make test · 3s · Ctrl+B background · xxx')
 
 
 def test_progress_past_the_output_budget_keeps_a_busy_command_from_reading_quiet() -> None:
@@ -368,7 +378,7 @@ async def test_session_runtime_renders_unified_foreground_row_and_transitions_on
         assert runtime.tasks.rows('⠦') == ()
         now[0] = TOOL_HINT_DELAY + 2.0
         rows = _plain(runtime.tasks.rows('⠦'))
-        assert rows == ['⠦ shell make check · 3s · running suite · 1 line · Ctrl+B background']
+        assert rows == ['⠦ shell make check · 3s · Ctrl+B background · running suite · 1 line']
 
         # Ctrl+B moves the call to the background: the foreground row disappears and becomes a single background row.
         assert runtime.tasks.promote() == 'Moved `shell` to background.'

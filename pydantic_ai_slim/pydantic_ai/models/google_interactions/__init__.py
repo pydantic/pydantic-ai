@@ -153,13 +153,14 @@ class GoogleInteractionsModelSettings(ModelSettings, total=False):
 
     These native Interactions settings are ignored by `GoogleModel`, except for the shared
     `google_labels` and `google_video_resolution`.
-    Use the shared `thinking` and `service_tier` settings when switching between the two APIs.
+    Use the shared `thinking`, `thinking_summary`, and `service_tier` settings when switching
+    between the two APIs.
     """
 
     google_interactions_thinking_level: gi.ThinkingLevel
     """Native thinking level; overrides the shared `thinking` setting."""
     google_interactions_thinking_summaries: gi.ThinkingSummaries
-    """Whether the API includes thought summaries."""
+    """Whether the API includes thought summaries; overrides the shared `thinking_summary` setting."""
     google_interactions_safety_settings: list[gi.SafetySettingParam]
     """Safety settings in the Interactions API format. Support depends on the model and API."""
     google_interactions_response_format: gi.CreateModelInteractionResponseFormatParam
@@ -350,6 +351,16 @@ class GoogleInteractionsModel(Model[Client]):
         if 'google_interactions_generation_config' in model_settings:
             config = _GENERATION_CONFIG.validate_python(model_settings['google_interactions_generation_config'])
             if 'thinking_level' in config:
+                overrides.append('google_interactions_generation_config')
+        return tuple(overrides)
+
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        overrides: list[str] = []
+        if 'google_interactions_thinking_summaries' in model_settings:
+            overrides.append('google_interactions_thinking_summaries')
+        if 'google_interactions_generation_config' in model_settings:
+            config = _GENERATION_CONFIG.validate_python(model_settings['google_interactions_generation_config'])
+            if 'thinking_summaries' in config:
                 overrides.append('google_interactions_generation_config')
         return tuple(overrides)
 
@@ -595,7 +606,7 @@ class GoogleInteractionsModel(Model[Client]):
             if key in settings:
                 native_key = 'max_output_tokens' if key == 'max_tokens' else key
                 config.update(_GENERATION_CONFIG.validate_python({native_key: settings.get(key)}))
-        config.update(self._thinking_config(params.thinking))
+        config.update(self._thinking_config(params.thinking, settings.get('thinking_summary')))
         if 'google_interactions_thinking_level' in settings:
             config['thinking_level'] = _THINKING_LEVEL.validate_python(settings['google_interactions_thinking_level'])
         if 'google_interactions_thinking_summaries' in settings:
@@ -625,11 +636,15 @@ class GoogleInteractionsModel(Model[Client]):
         else:
             return modes[choice]
 
-    def _thinking_config(self, thinking: ThinkingEffort | bool | None) -> gi.GenerationConfigParam:
+    def _thinking_config(
+        self, thinking: ThinkingEffort | bool | None, thinking_summary: bool | None = None
+    ) -> gi.GenerationConfigParam:
         config: gi.GenerationConfigParam = {}
         if thinking is None:
             return config
-        config['thinking_summaries'] = 'none' if thinking is False else 'auto'
+        if thinking_summary is None:
+            thinking_summary = thinking is not False
+        config['thinking_summaries'] = 'auto' if thinking_summary else 'none'
         if thinking is not True and self.profile.get('google_supports_thinking_level', True):
             effort = 'minimal' if thinking is False else thinking
             level = _google_common.resolve_google_thinking_level(effort, self.profile)

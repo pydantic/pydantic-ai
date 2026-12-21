@@ -165,6 +165,9 @@ class ToolActivityTracker:
         if activity is not None and activity.argument and active_nested is None:
             head += f' {muted}{activity.argument}'
         details = [format_duration(max(0.0, elapsed))]
+        # Before the variable-length parts, so truncating a narrow row only cuts the tail.
+        if inline_hint:
+            details.append(f'{accent}Ctrl+B{muted} background')
         if active_nested is not None:
             details.append(f'{active_nested.name} {active_nested.argument}'.rstrip())
             if active_nested.has_command and (
@@ -174,10 +177,7 @@ class ToolActivityTracker:
         elif activity is not None and activity.has_command:
             if status := _shell_status(activity, now=now, quiet_after=self.quiet_after):
                 details.append(status)
-        row = f'{head} {muted}· {" · ".join(details)}'
-        if inline_hint:
-            row += f' · {accent}Ctrl+B{muted} background'
-        return row + '\x1b[0m'
+        return f'{head} {muted}· {" · ".join(details)}\x1b[0m'
 
     def _start_call(self, event: FunctionToolCallEvent) -> None:
         entry = self._calls.setdefault(event.part.tool_call_id, ToolCallActivity())

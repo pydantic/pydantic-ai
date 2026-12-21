@@ -276,7 +276,7 @@ class TestShellTool:
         await shell(tmp_path, {'command': "head -c 20000 /dev/zero | tr '\\0' x"}, capabilities=[recorder])
         assert len(recorder.output) == 16_000
         progress = [event.log_bytes for event in recorder.events if isinstance(event, CommandProgressEvent)]
-        assert progress[-1] == 20_000
+        assert progress and all(16_000 < size <= 20_000 for size in progress)
         assert len(set(progress)) == len(progress)
         assert isinstance(recorder.events[-1], CommandFinishedEvent)
 

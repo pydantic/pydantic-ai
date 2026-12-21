@@ -12,6 +12,7 @@ a session when a command exits, while the agent inspects the status and output f
 from __future__ import annotations
 
 import codecs
+import math
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import partial
@@ -63,6 +64,8 @@ _UNIT_RESERVE_POLLS = 4
 and at least `_UNIT_RESERVE_MIN` seconds."""
 
 _EVENT_CHUNK_BYTES = 4096
+_PROGRESS_INTERVAL = 5.0
+"""Seconds between a call's log-size checks for `CommandProgressEvent` once its output events are spent."""
 _LINE_COUNT_LIMIT = 1_048_576
 
 CommandMode = Literal['foreground', 'background']
@@ -135,6 +138,8 @@ class _CommandOutput(Generic[AgentDepsT]):
         """Decoded text not yet emitted: its end may be the start of a secret the next chunk completes."""
         self.reported = (0, 0)
         """The `(clears, size)` of the log the last `CommandProgressEvent` reported."""
+        self.checked = -math.inf
+        """When the log's size was last checked for progress."""
 
     def _masked(self, text: str, *, final: bool) -> str:
         """The part of `held + text` safe to emit, masked; the rest is held for the next chunk."""
@@ -161,6 +166,9 @@ class _CommandOutput(Generic[AgentDepsT]):
         if self.ctx is None:
             return False
         if self.emitted >= _OUTPUT_TAIL_BYTES:
+            if (now := anyio.current_time()) - self.checked < _PROGRESS_INTERVAL:
+                return False
+            self.checked = now
             # Only output the events did not cover counts, and a clear that leaves the same size still counts.
             log = (await self._clears(), await self.job.size(self.job.output_path))
             if log not in (self.reported, (self.clears, self.offset)):
