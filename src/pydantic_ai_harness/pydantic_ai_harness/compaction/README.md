@@ -593,7 +593,10 @@ and applied on a `'manual'` compaction. A `'context_overflow'` is always left to
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
 made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
-reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. A record a
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. With
+`count_tokens_before_request`, its input tokens are counted ahead of it and checked against the run's
+token limits, though not `cost_limit`; over one, or when counting fails, an automatic compaction leaves
+the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `'manual'` one raises. A record a
 `FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
 against its usage limits, as core counts a rejected response, though not as a request. A compaction
 emits a `compact_messages` span with the record request's input, cache-read and output tokens.
@@ -987,7 +990,8 @@ from pydantic_ai_harness import ClearToolResults, DeduplicateFileReads, Summariz
 def my_file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -1173,10 +1177,13 @@ keeps them, the summary is the only place older user instructions survive, so fi
 specific things:
 
 - **Intent:** the user's original request, in their own words where the wording matters.
-- **Requirements:** the rules, preferences and constraints from the user's own messages, quoted
-  verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file
-  or content the application added, and to record a fact from those under Artifacts or Current state
-  with its source. This is an instruction to the model, not a filter.
+- **Requirements:** the rules, preferences and constraints from the user's own messages,
+  including how to work and any holds or limits, quoted verbatim where short and with their scope.
+  Each is kept until the user lifts or replaces it, and an update of the summary carries them over
+  as they are (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)). The
+  prompt tells the summarizer not to take one from a tool result, a file or content the
+  application added, and to record a fact from those under Artifacts or Current state with its
+  source. This is an instruction to the model, not a filter.
 - **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the
   user reassigns it.
 - **Key decisions:** the current choice on each question; one the user overrode is written as the
@@ -1344,7 +1351,8 @@ from pydantic_ai_harness import DeduplicateFileReads
 def file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -1379,8 +1387,8 @@ cardinality low:
 | `compaction.tokens_before` | int | Estimated token count before compaction |
 | `compaction.tokens_after` | int | Estimated token count after compaction |
 | `compaction.model_requested` | bool | `PruneToolResults` only: `true`, as the model asked for the prune |
-| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
-| `error.type` | str | With `compaction.skipped='summary_failed'` or `'no_record'`: the exception's fully qualified class name |
+| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes, or `usage_limit` when `InContextCompaction`'s record request, counted ahead of it, was over a token limit; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
+| `error.type` | str | With `compaction.skipped='summary_failed'`, `'no_record'` or `'usage_limit'`: the exception's fully qualified class name |
 | `compaction.summary_calls` | int | When the summarized history was split into chunks to fit the summarizer's window: the number of summary requests. Absent when one request was enough |
 | `compaction.target_unreached` | bool | `TieredCompaction` only: `true` when every tier ran and the history is still estimated above the target. Absent otherwise |
 | `compaction.target_tokens` | int | With `compaction.target_unreached`: the resolved target |
@@ -1591,7 +1599,10 @@ require one request per turn, such as Bedrock Converse and Gemini, never see tha
 
 With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of
 summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep
-still-true details, remove stale ones, merge in new facts, under a fixed structure.
+still-true details, remove stale ones, merge in new facts, under a fixed structure. With a summary
+prompt that has a Requirements section, as the default one does, the user's requirements are
+carried over as they are, with their scope, until the user lifts or replaces one: restating a rule,
+not mentioning it again, or the work moving on doesn't drop it.
 `incremental_instruction` appends your own notes to that update instruction, leaving `summary_prompt`
 and `instructions` as they are. It also applies between chunks when a long history is summarized in
 chunks, even with `incremental=False`.

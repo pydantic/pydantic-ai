@@ -811,14 +811,18 @@ through. The check runs just before the start, so a change landing between the
 two is not caught, unless a list command sets `"pin": true`. Its program, or
 else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
 PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
-private copy of the bytes checked, made with the rest of its folder and its
+copy of the bytes checked, made with the rest of its folder and its
 subfolders (keep a pinned script in a small folder of its own) unless that is
 the project's top folder. Pinning holds or refuses: a pinned command does not
 run, refused like a changed file, when it has no such program or script, as with
 an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e` inside
 instead), or when its program or script is a symlink. The copies are in Pax's
 state folder under `hooks/`, removed once the command ends; one left by a Pax
-that was killed mid-run can be deleted. A pinned script's `$0` or `__file__` is
+that was killed mid-run can be deleted. The agent's shell runs as you, so it
+could rewrite a copy before it runs: outside `/permissions full`, a file write
+to that folder, or a shell command that names it other than to read it, asks you
+first, as for Pax's settings, but one reaching it another way, such as a path a
+script builds, is not caught. A pinned script's `$0` or `__file__` is
 its copy's path, so a script that finds the project or a top-level sibling from
 its own path, or a program that finds files beside it, such as
 `.venv/bin/python`, breaks when pinned. Nor does the approval cover a program
@@ -1462,6 +1466,7 @@ settings using the former import paths are redirected to the new modules.
 
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
+| `freehand` (off until enabled) | `pydantic_ai_pax.builtin_plugins.freehand` | `{}` | minimal coding harness (`Freehand`): one `shell` tool, short descriptive prompt, self-managed `transcript.json` (in git-ignored `.pydantic-ai-harness/` with full prompts and tool output), and per-turn status meter; enabling it replaces `coder` and `compaction` (no file tools, skills, sub-agents, Review, conversation search, or automatic compaction) |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{"questions": true, "question_timeout_seconds": null}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |

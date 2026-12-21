@@ -921,7 +921,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         """Raise if running `calls` would exceed `tool_calls_limit`, before any of them runs, else reserve them.
 
         The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
-        this one) have reserved but not finished.
+        this one) have reserved but not finished. A gate call counts as two, as it does once it has run.
         """
         if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
             return
@@ -931,9 +931,15 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.tool_call_reservation.release_calls(calls)
         projected_usage = deepcopy(usage)
         # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
-        projected_usage.tool_calls += reserved_tool_calls(usage) + len(calls)
+        projected_usage.tool_calls += reserved_tool_calls(usage) + sum(self._limit_weight(call) for call in calls)
         self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        # Only the calls themselves are held: a gate call's gated call is reserved once it starts.
         self.tool_call_reservation.hold(calls)
+
+    def _limit_weight(self, call: _messages.ToolCallPart) -> int:
+        """How many calls `call` counts as against `tool_calls_limit`: a gate call also runs the call it names."""
+        tool = (self.tool_manager.tools or {}).get(call.tool_name)
+        return 2 if tool is not None and gate_group_of(tool) is not None else 1
 
     async def run(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Run the configured strategy, then apply retry-wins and resolve deferred calls."""

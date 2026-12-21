@@ -40,6 +40,9 @@ SUPPORT: Mapping[str, Support] = {
     'BackgroundTools.survives_approval_wait': Support(
         'limited', f'{_FOREGROUND}, so no call is in flight across the wait', check=ran_in_foreground, issue=13206
     ),
+    'BackgroundTools.reports_in_call_order': Support(
+        'limited', f'{_FOREGROUND}, so the results arrive in call order', check=ran_in_foreground, issue=13206
+    ),
     'Timers': Support(
         'refused',
         'in-process timers cannot survive replay or worker restart',

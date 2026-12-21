@@ -727,6 +727,11 @@ class _RealtimePendingMessages(PendingMessageQueue):
         with self._lock:
             return any(pending.priority == priority for pending in self)
 
+    def enqueue_ids(self, priority: PendingMessagePriority) -> list[str]:
+        """The `enqueue_id`s of the queued messages with `priority`, in queue order."""
+        with self._lock:
+            return [pending.enqueue_id for pending in self if pending.priority == priority]
+
 
 @dataclass
 class _ToolCallSlot:
@@ -1062,6 +1067,8 @@ class RealtimeSession:
         # In-flight tool tasks keyed by tool call id, so a `ToolCallCancelled` can cancel the specific
         # calls the model abandoned (e.g. on barge-in) without touching the others.
         self._pending_tool_calls: dict[str, tuple[asyncio.Task[None], ToolCallPart]] = {}
+        # Who answered each running call's deferral, by call ID, until the call settles.
+        self._calls_answered_by: dict[str, str] = {}
         # Tool execution is gated inside each task so the receive pump remains free to deliver audio,
         # transcripts, and cancellations. A barrier snapshots every unfinished predecessor; an ordinary
         # call only waits for the latest barrier. Completion events are released from `_run_tool`'s
@@ -2970,7 +2977,8 @@ class RealtimeSession:
                 await prerequisite.wait()
             await slot.take(tool_manager)
 
-        answered_by: dict[str, str] = {}
+        # Kept on the session, so the return `_run_tool` records for a call that raises names who answered it too.
+        answered_by = self._calls_answered_by
 
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
             answered_by.update(results.answered_by)
@@ -3250,12 +3258,15 @@ class RealtimeSession:
                 # `when_idle` follows every queued `asap` item: the `asap` drain delivers those and
                 # starts a reply, and this priority is retried once that reply completes.
                 return
-            selected = self._pending_messages.pop_priority(priority)
-            for pending in selected:
-                request = await self._send_text(
-                    _pending_message_text(pending), respond=True, parts=_pending_message_record(pending)
-                )
-                self._queue_put(EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(request,)))
+            # Each message leaves the queue only as its own send is attempted, so a failed send leaves the ones after it
+            # queued, where the application can still dequeue them or a later drain delivers them.
+            # One dequeued, or given another priority, while an earlier one was sent is no longer taken.
+            for enqueue_id in self._pending_messages.enqueue_ids(priority):
+                for pending in self._pending_messages.pop_priority(priority, (enqueue_id,)):
+                    request = await self._send_text(
+                        _pending_message_text(pending), respond=True, parts=_pending_message_record(pending)
+                    )
+                    self._queue_put(EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(request,)))
             if priority == 'asap':
                 self._asap_drain_deferred = False
 
@@ -3348,7 +3359,9 @@ class RealtimeSession:
             # Whatever cancelled it settled the call (see `_stop_tool_calls`).
             raise
         except BaseException as e:
-            result_part = _unsettled_call_return(call_part, e)
+            result_part = replace(
+                _unsettled_call_return(call_part, e), answered_by=self._calls_answered_by.get(call_part.tool_call_id)
+            )
             # Sent before the call is recorded as settled, so the core takes it as a result that went out.
             sent = await self._send_failed_result(call_part, result_part, e)
             self._complete_tool_call(call_part, result_part)
@@ -3365,6 +3378,7 @@ class RealtimeSession:
             self._tool_completion_events.discard(completion)
             # Settled (completed, failed, or cancelled): no longer cancellable by `ToolCallCancelled`.
             self._pending_tool_calls.pop(call_part.tool_call_id, None)
+            self._calls_answered_by.pop(call_part.tool_call_id, None)
         if self._closed:
             # The session closed while this tool ran, so its call already has an interrupted return
             # in history. Reached by a tool that hung up with `close()` and then swallowed the

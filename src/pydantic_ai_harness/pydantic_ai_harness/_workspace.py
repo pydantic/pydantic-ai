@@ -39,7 +39,9 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai.workspaces._authority_paths import authority_layer, is_within
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
+from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._private_dir import restrict_private_dir
+from pydantic_ai_harness.bubblewrap_sandbox._workspace import BubblewrapWorkspace
 
 READ_ONLY_FAILURE = 'The workspace is read-only; the change was refused.'
 """What the model sees when a tool's mutation reaches a read-only workspace."""
@@ -100,6 +102,15 @@ def innermost_backend(workspace: Workspace) -> WorkspaceBackend:
     while isinstance(current, Workspace):
         current = current.wrapped if isinstance(current, WrapperWorkspace) else current.backend
     return current
+
+
+def confines_commands(workspace: Workspace) -> bool:
+    """Whether a layer of `workspace` runs its commands in a sandbox on the backend's host, like `BubblewrapWorkspace`.
+
+    Such a workspace reports its backend's ref, `local` over this machine, but code the agent process imports
+    runs outside the sandbox.
+    """
+    return any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace))
 
 
 def is_unattached(workspace: Workspace) -> bool:
