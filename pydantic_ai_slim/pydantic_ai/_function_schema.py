@@ -974,10 +974,28 @@ def _accepted_validation_keys(field_name: str, field_info: Any, populate_by_name
     if field_info is None:
         return {field_name}
     validation_alias = getattr(field_info, 'validation_alias', None)
-    accepted = _alias_names(validation_alias)
-    if validation_alias is None or populate_by_name:
+    if validation_alias is None:
+        return {field_name}
+    accepted = _alias_choice_names(validation_alias)
+    if populate_by_name:
         accepted.add(field_name)
     return accepted
+
+
+def _alias_choice_names(alias: Any) -> set[str]:
+    """The top-level input keys an `AliasChoices` or `AliasPath` field alias reads."""
+    if isinstance(alias, str):
+        return {alias}
+    choices = getattr(alias, 'choices', None)
+    if isinstance(choices, list):
+        names: set[str] = set()
+        for choice in cast(list[Any], choices):
+            names |= _alias_choice_names(choice)
+        return names
+    path = getattr(alias, 'path', None)
+    if isinstance(path, list) and path:
+        return {str(cast(list[Any], path)[0])}
+    return _alias_names(alias)
 
 
 def _field_dump_children(value: Any, dumped: Any, by_alias: bool | None) -> list[tuple[Any, Any]] | None:
@@ -991,21 +1009,31 @@ def _field_dump_children(value: Any, dumped: Any, by_alias: bool | None) -> list
     )
     use_alias: bool | None = by_alias if by_alias is not None else cast('bool | None', config.get('serialize_by_alias'))
     populate_by_name = bool(config.get('populate_by_name'))
+    accepted_keys = {name: _accepted_validation_keys(name, fields.get(name), populate_by_name) for name in field_values}
     children: list[tuple[Any, Any]] = []
     for field_name, field_value in field_values.items():
         if field_name in fields and _field_is_dump_excluded(fields[field_name]):
             # The dump may leave this field out, so a mask at its alias key is some other field's place.
             children.append((None, field_value))
             continue
-        dump_key = (
-            (fields[field_name].serialization_alias or field_name) if use_alias and field_name in fields else field_name
-        )
-        # Only a key the validator reads back into this field may take its secret: its name where the name is
-        # accepted, its alias, or a string validation alias, never another field's accepted key.
-        accepted = _accepted_validation_keys(field_name, fields.get(field_name), populate_by_name)
-        children.append((dump_key if dump_key in accepted else None, field_value))
+        children.append((_revealed_dump_key(field_name, fields, use_alias, accepted_keys), field_value))
     children += list(cast('dict[Any, Any]', getattr(value, '__pydantic_extra__', None) or {}).items())
     return children
+
+
+def _revealed_dump_key(
+    field_name: str, fields: dict[str, Any], use_alias: bool | None, accepted_keys: dict[str, set[str]]
+) -> str | None:
+    """The key a field's secret may be revealed at, or `None` where its mask place is not its alone.
+
+    Only a key the validator reads back into this field alone may take its secret: its name where the name is
+    accepted, its alias, or a string validation alias, and no other field reads that key back either.
+    """
+    dump_key = (
+        (fields[field_name].serialization_alias or field_name) if use_alias and field_name in fields else field_name
+    )
+    read_by_other = any(dump_key in keys for name, keys in accepted_keys.items() if name != field_name)
+    return dump_key if dump_key in accepted_keys[field_name] and not read_by_other else None
 
 
 def _serialization_key(field_name: str, alias: Any, by_alias: bool | None) -> str:

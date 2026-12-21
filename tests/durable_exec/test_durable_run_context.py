@@ -2273,6 +2273,40 @@ async def test_dump_json_function_args_reveals_crossed_secret_fields_only_where_
     assert shipped == {'choice': expected}
 
 
+class _OtherFieldReadsKeyChoice(BaseModel):
+    kind: Literal['otherread'] = 'otherread'
+    token: SecretStr = Field(SecretStr('server-secret'))
+    note: str = Field(default='x', validation_alias=AliasChoices('public_note', 'token'))
+
+
+def other_field_reads_key(
+    choice: Annotated[_OtherFieldReadsKeyChoice, Tag('otherread')] | Annotated[LabelledSecretB, Tag('b')],
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize(('by_alias', 'round_trip'), [(True, True), (None, False)])
+async def test_dump_json_function_args_keeps_a_secret_masked_where_another_field_reads_its_key(
+    by_alias: bool | None, round_trip: bool
+):
+    """A secret whose key another field reads back through a validation alias stays masked, with the warning.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([other_field_reads_key])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['other_field_reads_key']
+    validated = tool.args_validator.validate_python({'choice': {'kind': 'otherread', 'public_note': 'hello'}})
+
+    with pytest.warns(UserWarning, match=r'`choice`'):
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=by_alias, round_trip=round_trip)
+
+    sent = JSON_CODEC.dump(dict[str, Any], dumped)
+    assert b'server-secret' not in sent
+    shipped = JSON_CODEC.load(dict[str, Any], sent)
+    assert shipped == {'choice': {'kind': 'otherread', 'token': '**********', 'note': 'hello'}}
+
+
 @pytest.mark.parametrize('round_trip', [False, True])
 async def test_dump_json_function_args_is_unchanged_where_a_secret_sits_outside_the_labelled_union_too(
     round_trip: bool,
