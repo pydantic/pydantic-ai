@@ -36,6 +36,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     AgentStreamEvent,
     BinaryContent,
+    CachePoint,
     CancellationToken,
     CapabilityEvent,
     CapabilityInstructionSource,
@@ -64,6 +65,8 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
     RunTimedOut,
+    StructuredContent,
+    TextContent,
     TextPart,
     TextPartDelta,
     Tool,
@@ -3420,7 +3423,7 @@ def test_cache_policy_keys_for_an_empty_unloaded_are_pinned():
 
 
 def test_cache_policy_keys_keep_a_set_tools_removed():
-    """An empty `ToolAvailabilityDeltaPart.tools_removed` stays out of the key, as the fields before it were hashed; a removal stays in.
+    """An empty `tools_removed` or `_private_tools` on a `ToolAvailabilityDeltaPart` stays out of the key; a set one stays in.
 
     The digest was computed before the field existed. A unit test, as a recorded run can't show a key matching one
     computed before a field existed.
@@ -3434,6 +3437,7 @@ def test_cache_policy_keys_keep_a_set_tools_removed():
 
     assert key_for(reveal) == snapshot('0335a3c81148f9cf0142f39b6c2b8b01')
     assert key_for(replace(reveal, tools_removed=['look'])) != key_for(reveal)
+    assert key_for(replace(reveal, _private_tools=['look'])) != key_for(reveal)
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
@@ -3823,13 +3827,16 @@ def test_cache_policy_escapes_reserved_keys_once():
         ImageUrl('https://example.com/a.png'),
         BinaryContent(data=b'\xff\xfe', media_type='image/png'),
         UploadedFile(file_id='file-abc123', provider_name='openai'),
+        TextContent('hello'),
+        StructuredContent({'count': 1}),
+        CachePoint(),
     ],
-    ids=['image_url', 'binary_content', 'uploaded_file'],
+    ids=['image_url', 'binary_content', 'uploaded_file', 'text_content', 'structured_content', 'cache_point'],
 )
-def test_cache_policy_keys_a_file_item_apart_from_a_dict_with_its_fields(
-    item: ImageUrl | BinaryContent | UploadedFile,
+def test_cache_policy_keys_a_content_item_apart_from_a_dict_with_its_fields(
+    item: ImageUrl | BinaryContent | UploadedFile | TextContent | CachePoint,
 ):
-    """A file item's key includes its type, so a dict with the same fields can't replay its task's result.
+    """A content item's key includes its type, so a dict with the same fields can't replay its task's result.
 
     That holds for a dict copied from the item's projection too. A unit test, since a recorded run can't show which
     inputs share a key.

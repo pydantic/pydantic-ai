@@ -360,9 +360,19 @@ _ModelRequestHook: TypeAlias = Literal[
     # Not a model request hook, but it shapes the request's tool definitions.
     'prepare_tools',
 ]
+_RunHook: TypeAlias = Literal[
+    'before_run',
+    'wrap_run',
+    'before_node_run',
+    'after_node_run',
+    'wrap_node_run',
+    'on_node_run_error',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook
+"""A hook in which what a capability below `'operator'` adds to the run's history is held to its authority."""
 
 
-def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _ModelRequestHook) -> tuple[str, Authority] | None:
+def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
     """The capability running `hook` with `cap_ctx` and its authority, when that's below `'operator'`.
 
     `None` for a capability at `'operator'`, and for an app-facing callback capability such as `Hooks`, whose
@@ -530,8 +540,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
-    def _runs_app_callbacks(self, hook: _ModelRequestHook) -> bool:
-        """Whether this capability's model request `hook` runs only the application's own functions, as `Hooks` does.
+    def _runs_app_callbacks(self, hook: _HeldHook) -> bool:
+        """Whether this capability's `hook` runs only the application's own functions, as `Hooks` does.
 
         Those aren't held to the capability's authority. A wrapper's own override of `hook` is the wrapper's code.
         """

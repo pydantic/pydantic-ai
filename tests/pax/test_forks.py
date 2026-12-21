@@ -679,7 +679,7 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
         return '!make test'
 
     async def run_shell_command(
-        command: str, *, console: Console, interrupts: object, cwd: Path
+        command: str, *, console: Console, interrupts: object, cwd: Path, **kwargs: object
     ) -> list[UserPromptPart]:
         # The fork finishes while the command owns the terminal; its output must wait.
         model.release.set()
