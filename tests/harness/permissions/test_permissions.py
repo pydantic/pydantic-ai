@@ -2043,7 +2043,9 @@ class TestProtectedPaths:
         person = await _protected_run(
             tmp_path, *(('run_command', {'command': c}) for c in commands), protected_commands=['settings set']
         )
-        assert [(asked.subject, asked.person_only) for asked in person.asked] == [(commands[0], True)]
+        assert [(asked.subject, asked.person_only, asked.protected_command) for asked in person.asked] == [
+            (commands[0], True, 'settings set')
+        ]
 
     async def test_a_protected_command_asks_in_any_case(self, tmp_path: Path) -> None:
         commands = ['SETTINGS Set model x', 'settings.exe set model x', 'settings get model']

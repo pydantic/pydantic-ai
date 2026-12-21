@@ -3,6 +3,7 @@
 import io
 import sqlite3
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -15,9 +16,18 @@ from rich.console import Console
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    CompactionPart,
+    CompactionSurvival,
+    DataCapabilityPart,
+    InstructionDeltaPart,
+    InstructionId,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
+    OperatorText,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -25,13 +35,14 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai_harness.shell import ShellJobFinishedPart
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import Session, chat
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import AuxiliaryUsage, Transcript
 from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore, usage_from_messages
 from pydantic_ai_pax.ui.rendering.status import Status
-from pydantic_ai_pax.ui.rendering.usage_report import cost_line, format_cost, session_usage, usage_command
+from pydantic_ai_pax.ui.rendering.usage_report import cost_line, format_cost, session_usage, starts_turn, usage_command
 
 PromptT = TypeVar('PromptT')
 
@@ -529,3 +540,76 @@ async def test_refresh_auxiliary_usage_ignores_stale_read_after_conversation_swi
         await session.clear()
         release.set()
     assert session.auxiliary_usage == ()
+
+
+@dataclass(kw_only=True)
+class _SurvivingNotePart(
+    DataCapabilityPart[str],
+    namespace='test_usage_report',
+    name='surviving_note',
+    tag='surviving_note',
+    compaction_survival=CompactionSurvival(keep_latest_by=()),
+):
+    """Test capability part carrying a `compaction_survival` policy."""
+
+
+@dataclass(kw_only=True)
+class _PlainNotePart(
+    DataCapabilityPart[str],
+    namespace='test_usage_report',
+    name='plain_note',
+    tag='plain_note',
+):
+    """Test capability part without a `compaction_survival` policy."""
+
+
+def test_starts_turn_excludes_core_bookkeeping_but_keeps_woken_turns() -> None:
+    """Core bookkeeping requests do not split a turn, while prompts and woken instruction turns start one.
+
+    Not a VCR test: `starts_turn` and `session_usage` inspect retained `ModelRequest` objects without model calls.
+    """
+    compaction_only = ModelRequest(parts=[SystemPromptPart('sys'), CompactionPart(content='summary')])
+    delta_only = ModelRequest(
+        parts=[InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('cap')), content='restated')]
+    )
+    surviving_only = ModelRequest(parts=[_SurvivingNotePart(content='restated note', source=OperatorSource())])
+    plain_note = _PlainNotePart(content='note', source=OperatorSource())
+    compaction_with_prompt = ModelRequest(parts=[CompactionPart(content='summary'), UserPromptPart('continue')])
+    system_only = ModelRequest(parts=[SystemPromptPart('sys')])
+    woken_shell = ModelRequest(
+        parts=[
+            ShellJobFinishedPart(
+                content=OperatorText('Job exited 0.'),
+                source=OperatorSource(),
+                job_id='j1',
+                launch_tool='shell',
+                output_path='/tmp/out.log',
+                exit_code=0,
+            )
+        ]
+    )
+
+    assert starts_turn(compaction_only) is False
+    assert starts_turn(delta_only) is False
+    assert starts_turn(surviving_only) is False
+    assert starts_turn(compaction_with_prompt) is True
+    assert starts_turn(ModelRequest(parts=[plain_note])) is True
+    assert starts_turn(ModelRequest(parts=[SystemPromptPart('sys'), plain_note])) is True
+    assert starts_turn(system_only) is True
+    assert starts_turn(woken_shell) is True
+
+    # End-to-end `session_usage` counts the woken shell job turn as its own turn.
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start')]),
+        ModelResponse(parts=[TextPart('ok')], model_name='m', usage=RequestUsage(input_tokens=10, output_tokens=5)),
+        delta_only,
+        ModelResponse(
+            parts=[TextPart('continued')], model_name='m', usage=RequestUsage(input_tokens=20, output_tokens=3)
+        ),
+        woken_shell,
+        ModelResponse(
+            parts=[TextPart('saw job')], model_name='m', usage=RequestUsage(input_tokens=15, output_tokens=4)
+        ),
+    ]
+    usage = session_usage(messages)
+    assert [turn.requests for turn in usage.turns] == [2, 1]

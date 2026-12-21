@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import site
 import subprocess
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -116,7 +117,8 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
     Commands are executed as an argument vector (no shell), so shell operators
     and redirection in the command string have no effect. Each command runs with
     stdin closed and with its own empty AWS config and credentials files in place
-    of `~/.aws/config` and `~/.aws/credentials`.
+    of `~/.aws/config` and `~/.aws/credentials`, and with that directory as its
+    home, so the CLI doesn't load the user's `~/.aws/cli/alias`.
 
     `LocalStack` passes `operations` so that each command and health check runs
     as one of its durable operations, whose result durable execution records
@@ -367,8 +369,23 @@ class LocalStackToolset(FunctionToolset[AgentDepsT]):
         The config and credentials files point into `config_dir`, so the CLI never
         falls back to `~/.aws/config` and `~/.aws/credentials`, where `aws configure`
         would read or overwrite the real AWS settings of the user running the agent.
+        The home directory points there too, so the CLI doesn't read the user's `~/.aws/cli/alias`,
+        whose `!` aliases run a shell command. A `pip --user` install, or an asdf or mise shim, keeps
+        finding its files in the real home directory through variables the CLI never reads the alias
+        file from. A shim still misses a version set only in `~/.tool-versions` unless the working
+        directory is under the home directory.
         """
         env = {key: value for key, value in os.environ.items() if not key.startswith('AWS_')}
+        home = os.path.expanduser('~')
+        env.setdefault('PYTHONUSERBASE', site.getuserbase())
+        env.setdefault('ASDF_DATA_DIR', os.path.join(home, '.asdf'))
+        data_home = env.get('XDG_DATA_HOME') or os.path.join(home, '.local', 'share')
+        config_home = env.get('XDG_CONFIG_HOME') or os.path.join(home, '.config')
+        env.setdefault('MISE_DATA_DIR', os.path.join(data_home, 'mise'))
+        env.setdefault('MISE_CONFIG_DIR', os.path.join(config_home, 'mise'))
+        env['HOME'] = config_dir
+        # Where Windows looks for the home directory.
+        env['USERPROFILE'] = config_dir
         env['AWS_CONFIG_FILE'] = os.path.join(config_dir, 'config')
         env['AWS_SHARED_CREDENTIALS_FILE'] = os.path.join(config_dir, 'credentials')
         env['AWS_ACCESS_KEY_ID'] = self._access_key_id

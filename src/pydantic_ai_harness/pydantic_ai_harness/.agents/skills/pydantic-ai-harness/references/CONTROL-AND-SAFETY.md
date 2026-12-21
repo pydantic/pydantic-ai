@@ -493,6 +493,8 @@ such as the agent's own settings: outside `'full'`, a file write to a matching p
 and the request is `person_only`: `ApprovalReviewer` never reviews it and `remember=True` doesn't cover later calls.
 `PermissionRequest.protected_matches` names each glob matched and where, as `ProtectedMatch(glob, location)`;
 for a command, the location may be the folder holding a protected path or where a copied file would land.
+For a call held by one of `protected_commands`, `PermissionRequest.protected_command` is that entry, as given
+(one of them when several match; `None` for a command too long to check, which is still held).
 A deny rule still refuses it. It is checked best effort, by the command's
 text. Writes through a `CodeMode` mount aren't checked against `protected_paths` in `'full'` or `'auto'`.
 

@@ -9821,6 +9821,37 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
     assert 'denied' in str(result.part.content).lower()
 
 
+async def test_agent_realtime_session_approved_tool_that_raises_records_who_approved_it() -> None:
+    """The failed return of an approved call that raised names its approver, as a successful one does.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain(requires_approval=True)
+    def pay() -> str:
+        raise ValueError('boom')
+
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        ids = [call.tool_call_id for call in requests.approvals]
+        return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='pay', args='{}'), ResponseDone()])
+    history: list[ModelMessage] = []
+    with pytest.raises(ValueError, match='boom'):
+        async with agent.realtime(
+            FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=approve)]
+        ).session() as session:
+            try:
+                _ = [e async for e in session]
+            finally:
+                history = session.all_messages()
+
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.outcome, part.answered_by) for part in returns] == [('failed', 'alice')]
+
+
 async def test_agent_realtime_session_shows_a_token_handler_wait() -> None:
     """A session waiting on a token handler's answer yields the wait's start and end, as a streamed run does."""
     agent = Agent()
@@ -13252,17 +13283,14 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
     async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
         return 'done'
 
-    session = RealtimeSession(
-        BlockingRealtimeConnection(
-            [
-                ToolCall(tool_call_id='c1', tool_name='noop', args='{}', response_usage_follows=True),
-                SessionUsage(usage=RequestUsage(input_tokens=1), finish_reason='tool_call'),
-            ],
-            after_input=True,
-        ),
-        runner,
-        usage_limits=UsageLimits(request_limit=1),
+    conn = BlockingRealtimeConnection(
+        [
+            ToolCall(tool_call_id='c1', tool_name='noop', args='{}', response_usage_follows=True),
+            SessionUsage(usage=RequestUsage(input_tokens=1), finish_reason='tool_call'),
+        ],
+        after_input=True,
     )
+    session = RealtimeSession(conn, runner, usage_limits=UsageLimits(request_limit=1))
     with pytest.raises(UsageLimitExceeded):
         async with session:
             await session.send('Go.')
@@ -13270,8 +13298,55 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
             with anyio.fail_after(_LIVENESS_TIMEOUT):
                 await session.wait_for_reply()
             await events
+    # The tool returned, so history records what it returned, as a standard run does, and no failure is sent for it.
     returns = [part for message in session.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
-    assert [part.outcome for part in returns] == ['failed']
+    assert [(part.content, part.outcome) for part in returns] == [('done', 'success')]
+    assert not any(isinstance(item, ToolResult) for item in conn.sent)
+
+
+async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() -> None:
+    """A tool that returned isn't recorded as failed because the link dropped as its result went out."""
+
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def charge_card() -> str:
+        return 'charged, receipt 123'
+
+    class _DropsOnResult(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+
+        def __init__(self, events: list[RealtimeCodecEvent]) -> None:
+            super().__init__(events)
+            self.unanswered: list[str] = []
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            # The tool's result is the only input this session sends.
+            await super().send_input(content)
+            raise ConnectionResetError('link dropped')
+
+        def _tool_call_unanswered(self, tool_call_id: str) -> None:
+            self.unanswered.append(tool_call_id)
+
+    conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
+    history: list[ModelMessage] = []
+    events: list[RealtimeEvent] = []
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            try:
+                async for event in session:
+                    events.append(event)
+            finally:
+                history = session.all_messages()
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.content, part.outcome) for part in returns] == [('charged, receipt 123', 'success')]
+    # The application gets the result event, as for any return, before the error.
+    assert [event.part for event in events if isinstance(event, FunctionToolResultEvent)] == returns
+    # Only the tool's own result was tried: no failure was sent after it.
+    assert [item for item in conn.sent if isinstance(item, ToolResult)] == [
+        ToolResult(tool_call_id='c1', output='charged, receipt 123')
+    ]
+    assert conn.unanswered == ['c1']
 
 
 # --- context window ----------------------------------------------------------------------------

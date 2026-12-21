@@ -636,10 +636,10 @@ def decide(
     return _strictest(found)
 
 
-def command_matches(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> bool:
-    """Whether one of the ask `rules` matches `command`, not counting the ask for a command too complex to split."""
+def matching_rule(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> PermissionRule[Any] | None:
+    """The one of the ask `rules` that matches `command`, not counting the ask for a command too complex to split."""
     found = _command_rule(rules, command, posix=posix, assigned=True) if rules else None
-    return found is not None and found is not _UNSPLITTABLE_RULE
+    return None if found is _UNSPLITTABLE_RULE else found
 
 
 def command_segments(command: str) -> list[tuple[list[str], bool]] | None:
