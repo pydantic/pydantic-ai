@@ -3012,6 +3012,8 @@ class TestShellOnWindowsWorkspace:
         assert launch_body.index("'status.json'") < publish
         assert launch_body.rindex('[IO.File]::WriteAllText((Join-Path $dir') < publish
         assert launch_body.index('[IO.File]::WriteAllText("$handle.tmp"') < publish
+        # Printed before the command can start, so nothing it writes into the launcher's output comes first.
+        assert launch_body.index('[Console]::Out.Write("$($wrapper.Id) -")') < publish
 
     async def test_tools_name_powershell_and_leave_out_run_command(self) -> None:
         """`run_command` wraps commands in `sh`, and the `shell` description would otherwise teach `tail` and `kill`."""

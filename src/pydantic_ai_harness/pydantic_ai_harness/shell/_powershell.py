@@ -177,13 +177,14 @@ while (-not (Test-Path -LiteralPath (Join-Path $dir 'status.json'))) { Start-Sle
 [IO.File]::WriteAllText((Join-Path $dir 'stop.ps1'), $stop, [Text.UTF8Encoding]::new($true))
 # Last, and renamed into place: the handle is the wrapper's signal to start the command, so a command never runs
 # without the complete handle a retry attaches to. A scanner holding the new file open can refuse the rename a moment.
+# Printed first, so nothing the started command writes into this launcher's output can come before it.
+[Console]::Out.Write("$($wrapper.Id) -")
 $handle = Join-Path $dir 'handle'
 [IO.File]::WriteAllText("$handle.tmp", "$($wrapper.Id) -")
 for ($try = 0; -not (Test-Path -LiteralPath $handle); $try++) {
   if ($try -eq 100) { exit 125 }
   try { Move-Item -LiteralPath "$handle.tmp" -Destination $handle -ErrorAction Stop } catch { Start-Sleep -Milliseconds 20 }
 }
-[Console]::Out.Write("$($wrapper.Id) -")
 if ($wait) {
   # The wrapper's own exit code, which `Job.launch` reads from this script's exit status like the `sh` launcher's.
   if ($wrapper.WaitForExit([int]($wait * 1000))) {
