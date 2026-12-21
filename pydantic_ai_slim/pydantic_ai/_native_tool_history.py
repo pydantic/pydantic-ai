@@ -25,6 +25,8 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Final, TypeAlias
 
+from typing_extensions import TypeIs
+
 from ._framing import neutralize_lookalike_frames
 from ._utils import is_list, is_str_dict
 from .exceptions import UserError
@@ -232,11 +234,14 @@ class HistoryToolCallPart(ToolCallPart):
     """
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, ToolCallPart):
+        if not _is_tool_call(other):
             return NotImplemented
-        # Read as a plain object: only the fields' values are compared, whatever its arguments' type parameter.
-        peer: object = other
-        return all(getattr(self, f.name) == getattr(peer, f.name) for f in fields(self) if f.compare)
+        return all(getattr(self, f.name) == getattr(other, f.name) for f in fields(self) if f.compare)
+
+
+def _is_tool_call(value: object) -> TypeIs[ToolCallPart[Any]]:
+    """Whether `value` is a `ToolCallPart`, narrowed with its arguments' default type: only field values are compared."""
+    return isinstance(value, ToolCallPart)
 
 
 Converts: TypeAlias = Callable[[ModelResponse, NativeToolPart], bool]
