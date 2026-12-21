@@ -53,7 +53,7 @@ from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config import INSTRUCTION_FILENAMES
+from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, AccountSettings
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
@@ -71,6 +71,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
+    InheritedSelectionFallback,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -627,22 +628,69 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             return self._skills
         return self._model_skills(await self._skill_libraries(directories))
 
+    def _host_setting(self, key: str) -> JsonValue:
+        try:
+            return self.host.setting(key)
+        except KeyError:
+            return None
+
+    def _model_filter_options(self) -> tuple[bool, list[AccountSettings], dict[str, list[str]]]:
+        pool_raw = self._host_setting('accounts.pool')
+        pool_accounts = pool_raw if isinstance(pool_raw, bool) else False
+        accounts_raw = self._host_setting('accounts.list')
+        listed_accounts = (
+            [AccountSettings.model_validate(item) for item in accounts_raw] if isinstance(accounts_raw, list) else []
+        )
+        chains_raw = self._host_setting('models.chains')
+        configured_chains = (
+            {
+                k: [m for m in v if isinstance(m, str)]
+                for k, v in chains_raw.items()
+                if isinstance(k, str) and isinstance(v, list)
+            }
+            if isinstance(chains_raw, dict)
+            else {}
+        )
+        return pool_accounts, listed_accounts, configured_chains
+
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
         Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Excludes saved models whose signed-in account or profile credentials are missing.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
-        names = await anyio.to_thread.run_sync(SettingsStore(database).models)
-        names = [name for name in names if _is_clean_name(name)]
-        try:
-            configured = self.host.setting('model')
-        except KeyError:
-            configured = None
+        pool_accounts, listed_accounts, configured_chains = self._model_filter_options()
+
+        def load_usable() -> list[str]:
+            store = SettingsStore(database)
+            saved = store.models()
+            if not saved:
+                return []
+            from pydantic_ai_pax.models.resolver import model_has_credentials, saved_key_names
+
+            all_chains = {**store.chains(), **configured_chains}
+            keys = saved_key_names()
+            return [
+                name
+                for name in saved
+                if _is_clean_name(name)
+                and model_has_credentials(
+                    store,
+                    name,
+                    pool_accounts=pool_accounts,
+                    listed_accounts=listed_accounts,
+                    chains=all_chains,
+                    keys=keys,
+                )
+            ]
+
+        names = await anyio.to_thread.run_sync(load_usable)
+        configured = self._host_setting('model')
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
         return tuple(names) if any(name != active for name in names) else ()
 
@@ -689,6 +737,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             if has_options
             else []
         )
+        shared.append(InheritedSelectionFallback(None if has_options else self.host.resolve_model))
         shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
