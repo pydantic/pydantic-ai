@@ -413,7 +413,7 @@ def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
     assert not obs.complete
     client = FakeClient()
     assert run(client, root, reports, 1) == ['#100: filed `dependency resolution fails`']
-    assert '(resolve).' in str(client.created[0]['body'])
+    assert '(the resolve job).' in str(client.created[0]['body'])
     assert 'raise the floor' in str(client.created[0]['body'])
 
     cancelled = tmp_path / 'resolve-cancelled'
@@ -778,6 +778,9 @@ def test_new_signature_files_one_labeled_issue_with_fenced_evidence(tmp_path: Pa
     write_python_legs(reports, '3.11', cases=[case('tests/models/test_anthropic.py', 'test_request', text)])
     write_python_legs(reports, '3.15', cases=[case('tests/models/test_anthropic.py', 'test_request', union_315(root))])
     (reports / 'latest-versions-canary-3.11-all-extras-1' / 'moved.txt').write_text('anthropic  0.60.0 -> 0.70.0\n')
+    (reports / 'latest-versions-canary-3.11-durable-exec' / 'moved.txt').write_text(
+        'sentence-transformers  5.2.0 -> (not installed)\n'
+    )
     client = FakeClient()
 
     log = run(client, root, reports, 1)
@@ -795,6 +798,7 @@ def test_new_signature_files_one_labeled_issue_with_fenced_evidence(tmp_path: Pa
     assert '`````text\ntests/models/test_anthropic.py::test_request\n    TypeError: ```` @maintainer' in body
     assert '\u202e' not in body
     assert '```text\nanthropic  0.60.0 -> 0.70.0\n```' in body
+    assert '(not installed)' not in body
     assert body.count('pydantic-ai-latest-versions-canary:v1') == 2
 
 

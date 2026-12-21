@@ -469,9 +469,10 @@ def _fenced(lines: list[str]) -> str:
 
 
 def read_moved(reports: Path) -> dict[str, list[str]]:
-    """Each Python version's report of the dependencies that moved past `uv.lock`."""
+    """Each Python version's report of the dependencies that moved past `uv.lock`, an `all-extras` leg's first."""
     moved: dict[str, list[str]] = {}
-    for leg in _children(reports):
+    # The other legs skip `sentence-transformers`, so their reports list it as not installed.
+    for leg in sorted(_children(reports), key=lambda leg: 'all-extras' not in leg.name):
         if (parsed := match_leg(leg.name)) is None:
             continue
         python = parsed[0]
@@ -510,7 +511,7 @@ def _counts(failure: Failure) -> str:
     if failure.note:
         return failure.note
     if not failure.pythons:
-        return 'resolve'
+        return 'the resolve job'
     pythons = ', '.join(sorted(failure.pythons))
     count = len(failure.tests)
     tests = f'; {count} failing test{"" if count == 1 else "s"}' if count else ''

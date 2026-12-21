@@ -42,7 +42,8 @@ name: Latest Versions Canary
 # workflow resolves once in `resolve` and then fans out to 12 test legs (2 Python endpoints ×
 # 6 suite/shard legs: `durable-exec`, `harness-temporal`, and `all-extras` across 4 shards).
 # Every leg runs a cache-less `uv sync --frozen --all-extras --all-packages` from the shared
-# lock, trading roughly 6x the install cost per tag and nightly run for bounded test runtime
+# lock (the `durable-exec` and `harness-temporal` legs without `sentence-transformers`, as in
+# `ci.yml`), trading up to 6x the install cost per tag and nightly run for bounded test runtime
 # and identical dependency versions across every shard.
 #
 # Each leg uploads a report: its step outcomes, its JUnit results and the dependencies that
