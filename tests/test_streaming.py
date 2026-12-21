@@ -6498,6 +6498,28 @@ async def test_run_stream_captured_and_after_run_histories_include_function_tool
     assert continued.output == 'second answer'
 
 
+async def test_run_stream_captured_history_includes_output_tool_return_when_consumer_raises():
+    """A consumer raising after `get_output()` still leaves the processed tool return in the captured history."""
+
+    class Out(BaseModel):
+        x: int
+
+    agent = Agent(TestModel(), output_type=Out)
+    streamed_messages: list[ModelMessage] = []
+
+    with capture_run_messages() as captured, pytest.raises(RuntimeError, match='consumer boom'):
+        async with agent.run_stream('hi') as result:
+            await result.get_output()
+            streamed_messages = result.all_messages()
+            raise RuntimeError('consumer boom')
+
+    assert len(captured) == len(streamed_messages)
+    assert captured[-1] == streamed_messages[-1]
+    last_part = captured[-1].parts[0]
+    assert isinstance(last_part, ToolReturnPart)
+    assert last_part.content == 'Final result processed.'
+
+
 async def test_event_stream_handler_propagates_tool_error():
     """When a tool raises during streaming with event_stream_handler and the error
     is suppressed by the handler, the _stream_error re-raise path in run() should
