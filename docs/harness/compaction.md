@@ -251,7 +251,8 @@ from pydantic_ai_harness import ClearToolResults, DeduplicateFileReads, Summariz
 def my_file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -467,7 +468,8 @@ from pydantic_ai_harness import DeduplicateFileReads
 def file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -560,7 +562,7 @@ The strategy marks its own summaries, and their write time, in the part's model-
 The default `summary_prompt` asks for fixed section headings. Unless [`keep_user_messages`](#keeping-user-messages-keep_user_messages) or pinning keeps them, the summary is the only place older user instructions survive, so five sections ask for specific things:
 
 - **Intent:** the user's original request, in their own words where the wording matters.
-- **Requirements:** the rules, preferences and constraints from the user's own messages, quoted verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state with its source. This is an instruction to the model, not a filter.
+- **Requirements:** the rules, preferences and constraints from the user's own messages, including how to work and any holds or limits, quoted verbatim where short and with their scope. Each is kept until the user lifts or replaces it, and an update of the summary carries them over as they are (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)). The prompt tells the summarizer not to take one from a tool result, a file or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state with its source. This is an instruction to the model, not a filter.
 - **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the user reassigns it.
 - **Key decisions:** the current choice on each question; one the user overrode is written as the new choice with "(replaces: ...)", so the old option isn't carried forward as live. Assignments stay out of it, so a reassignment isn't treated as a superseded choice.
 - **Plan and next steps:** the agreed plan's remaining steps, including ones not started yet.
@@ -639,9 +641,9 @@ The model has to be able to answer in text, so the request differs from the conv
 
 When the record request fails with `ModelAPIError` or `FallbackExceptionGroup`, or the reply has no `<summary>`, a `'manual'` compaction raises the error ([`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] for a reply without one), and any other reason leaves the request to the next capability with a `compact_history` hook, such as a [`SummarizingCompaction`](#summarizingcompaction-compress-do-not-discard) or a [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction] listed after it; with none, the history is left as it was. A compacted history that isn't estimated smaller is left to it the same way, as [a summary's](#a-summary-that-isnt-smaller) is, and applied on a `'manual'` compaction. It never handles a `'context_overflow'`, since its request carries the whole history, nor a turn being answered that holds a provider's compaction, since every model is sent the history from that one on.
 
-The record request is a request of the run, counted in `usage.requests` and against `request_limit` like a [summary's](#usage-accounting). Its tokens are the compaction's `usage`, or counted in the run directly when its record isn't used, and checked against the run's usage limits either way. A record a `FallbackModel` rejected was billed too, so its tokens and cost count in the run, as core counts a rejected response, though not as a request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't made when it would leave no request after the one it precedes under `request_limit`: running out of room means wrapping up, not compacting. While the record request is in flight it is reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows.
+The record request is a request of the run, counted in `usage.requests` and against `request_limit` like a [summary's](#usage-accounting). Its tokens are the compaction's `usage`, or counted in the run directly when its record isn't used, and checked against the run's usage limits either way. A record a `FallbackModel` rejected was billed too, so its tokens and cost count in the run, as core counts a rejected response, though not as a request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't made when it would leave no request after the one it precedes under `request_limit`: running out of room means wrapping up, not compacting. While the record request is in flight it is reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. With [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request], the record request's input tokens are counted ahead of it and checked against `per_request_input_tokens_limit` and the run's token limits. Unlike core's count ahead of the run's own requests, it doesn't check `cost_limit`. The record request carries the whole history, so it's the request most likely to be over them. Over a limit, an automatic compaction leaves the request to the next handler and records `compaction.skipped='usage_limit'`, and a `'manual'` one raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded]. When counting fails, an automatic compaction leaves the request to the next handler with `compaction.skipped='summary_failed'`, and a `'manual'` one raises the error.
 
-When it compacts, it emits a `compact_messages` span with `compaction.strategy='in_context'`, the reason, the message and estimated token counts and the record request's `compaction.input_tokens`, `compaction.cache_read_tokens` and `compaction.output_tokens`, next to core's [`CompactionStartEvent`][pydantic_ai.messages.CompactionStartEvent] and [`CompactionEndEvent`][pydantic_ai.messages.CompactionEndEvent]; its `handler` is `'in_context'`. The span marks the record this handler produced; core's events and the run's `compactions` say whether it was committed. An attempt it left to the next handler is recorded on a `compact_messages` span with `compaction.skipped`: `'no_record'` or `'summary_failed'` with `error.type`, `'not_smaller'`, or `'request_limit'`.
+When it compacts, it emits a `compact_messages` span with `compaction.strategy='in_context'`, the reason, the message and estimated token counts and the record request's `compaction.input_tokens`, `compaction.cache_read_tokens` and `compaction.output_tokens`, next to core's [`CompactionStartEvent`][pydantic_ai.messages.CompactionStartEvent] and [`CompactionEndEvent`][pydantic_ai.messages.CompactionEndEvent]; its `handler` is `'in_context'`. The span marks the record this handler produced; core's events and the run's `compactions` say whether it was committed. An attempt it left to the next handler is recorded on a `compact_messages` span with `compaction.skipped`: `'no_record'` or `'summary_failed'` with `error.type`, `'not_smaller'`, `'request_limit'`, or `'usage_limit'` with `error.type`.
 
 ## `RelevanceCompaction`: keep what the task still needs
 
@@ -821,8 +823,8 @@ The span name is always `compact_messages`, with the strategy as an attribute, t
 | `compaction.tokens_before` | int | Estimated token count before compaction |
 | `compaction.tokens_after` | int | Estimated token count after compaction |
 | `compaction.model_requested` | bool | `PruneToolResults` only: `true`, as the model asked for the prune |
-| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
-| `error.type` | str | With `compaction.skipped='summary_failed'` or `'no_record'`: the exception's fully qualified class name |
+| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes, or `usage_limit` when `InContextCompaction`'s record request, counted ahead of it, was over a token limit; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
+| `error.type` | str | With `compaction.skipped='summary_failed'`, `'no_record'` or `'usage_limit'`: the exception's fully qualified class name |
 | `compaction.summary_calls` | int | When the summarized history was [split into chunks](#a-history-larger-than-the-summarizers-window) to fit the summarizer's window: the number of summary requests. Absent when one request was enough |
 | `compaction.target_unreached` | bool | `TieredCompaction` only: `true` when every tier ran and the history is still estimated above the target. Absent otherwise |
 | `compaction.target_tokens` | int | With `compaction.target_unreached`: the resolved target |
@@ -948,7 +950,7 @@ Kept user turns and any receipt become adjacent `ModelRequest`s after the summar
 
 ## Anchored incremental summarization and the cross-model bridge
 
-With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep still-true details, remove stale ones, merge in new facts, under a fixed structure. `incremental_instruction` appends your own notes to that update instruction, leaving `summary_prompt` and `instructions` as they are. It also applies between chunks when a long history is summarized in chunks, even with `incremental=False`.
+With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep still-true details, remove stale ones, merge in new facts, under a fixed structure. With a summary prompt that has a Requirements section, as the default one does, the user's requirements are carried over as they are, with their scope, until the user lifts or replaces one: restating a rule, not mentioning it again, or the work moving on doesn't drop it. `incremental_instruction` appends your own notes to that update instruction, leaving `summary_prompt` and `instructions` as they are. It also applies between chunks when a long history is summarized in chunks, even with `incremental=False`.
 
 !!! note "Behavior change: `incremental=True` is the default"
     Every existing `SummarizingCompaction` user gets a different summary-call prompt from this release on: once a prior summary exists, the summarizer is asked to *update* it under `<previous-summary>` rather than regenerate one, so summaries read differently. Set `incremental=False` to keep regenerating from scratch.
