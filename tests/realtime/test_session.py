@@ -13213,14 +13213,18 @@ async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() ->
 
     conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
     history: list[ModelMessage] = []
+    events: list[RealtimeEvent] = []
     with pytest.raises(RealtimeError, match='failed while sending'):
         async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
             try:
-                await drain_events(session)
+                async for event in session:
+                    events.append(event)
             finally:
                 history = session.all_messages()
     returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
     assert [(part.content, part.outcome) for part in returns] == [('charged, receipt 123', 'success')]
+    # The application gets the result event, as for any return, before the error.
+    assert [event.part for event in events if isinstance(event, FunctionToolResultEvent)] == returns
     # Only the tool's own result was tried: no failure was sent after it.
     assert [item for item in conn.sent if isinstance(item, ToolResult)] == [
         ToolResult(tool_call_id='c1', output='charged, receipt 123')

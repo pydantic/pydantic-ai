@@ -583,21 +583,23 @@ def _chain_context(error: BaseException, context: BaseException) -> None:
         tail.__context__ = context
 
 
-class _ResultNotSent(Exception):
-    """A settled tool result that couldn't be delivered, raised from the error that stopped it."""
+class _DeliveryFailed(Exception):
+    """Delivering a settled tool result failed with `error`, after its reveal recorded `tools_added`."""
 
-    def __init__(
-        self,
-        result_part: ToolReturnPart,
-        user_content: str | Sequence[UserContent] | None,
-        user_parts: list[ModelRequestPart],
-    ) -> None:
+    def __init__(self, error: Exception, tools_added: list[str]) -> None:
+        super().__init__('The tool result could not be delivered.')
+        self.error = error
+        self.tools_added = tools_added
+
+
+class _ResultNotSent(Exception):
+    """A settled tool result that couldn't be delivered, with the `error` that stopped it."""
+
+    def __init__(self, settled: _SettledToolResult, error: Exception) -> None:
         super().__init__('The tool result could not be sent.')
-        self.result_part = result_part
-        self.user_content = user_content
-        self.user_parts = user_parts
-        # The tool names its reveal recorded before the send failed, as `_reveal_tools` marked them revealed.
-        self.tools_added: list[str] = []
+        # Its tool names are the ones its reveal recorded before the send failed, which `_reveal_tools` marked revealed.
+        self.settled = settled
+        self.error = error
 
 
 def _unsettled_call_return(call: ToolCallPart, error: BaseException) -> ToolReturnPart:
@@ -3071,17 +3073,20 @@ class RealtimeSession:
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
             return result_part, user_content, user_parts, []
-        recorded = await self._deliver_tool_result(
-            call_part,
-            result_part,
-            output,
-            wire_content,
-            tool_manager,
-            tools_added=tools_added,
-            response_usage_follows=response_usage_follows,
-            response_continues=response_continues,
-            unsent=_ResultNotSent(result_part, user_content, user_parts),
-        )
+        try:
+            recorded = await self._deliver_tool_result(
+                call_part,
+                result_part,
+                output,
+                wire_content,
+                tool_manager,
+                tools_added=tools_added,
+                response_usage_follows=response_usage_follows,
+                response_continues=response_continues,
+            )
+        except _DeliveryFailed as e:
+            # The tool settled; only its delivery failed. History records what it returned, not a failure.
+            raise _ResultNotSent((result_part, user_content, user_parts, e.tools_added), e.error) from e.error
         return result_part, user_content, user_parts, recorded
 
     async def _deliver_tool_result(
@@ -3095,13 +3100,12 @@ class RealtimeSession:
         tools_added: list[str],
         response_usage_follows: bool,
         response_continues: bool,
-        unsent: _ResultNotSent,
     ) -> list[str]:
         """Send a settled call's result, with what goes out ahead of it; the tool names its reveal records.
 
-        The tool has returned by now, so a failure to deliver its result raises `unsent`, from which history still
-        records what it returned. A reveal the session refuses, such as a load that would give tools a gate tool, isn't
-        a delivery failure: it's raised as it is, and fails the call.
+        The tool has returned by now, so a failure to deliver its result raises `_DeliveryFailed`, after which history
+        still records what it returned. A reveal the session refuses, such as a load that would give tools a gate tool,
+        isn't a delivery failure: it's raised as it is, and fails the call.
         """
         failed = result_part.outcome in ERROR_OUTCOMES
         try:
@@ -3117,7 +3121,7 @@ class RealtimeSession:
                 await self._send_tool_result(call_part, output, wire_content, failed=failed)
                 return []
         except Exception as e:
-            raise unsent from e
+            raise _DeliveryFailed(e, []) from e
         # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
         # yet. A reveal the session refuses is raised as it is, outside the delivery.
         async with self._reveal_lock:
@@ -3127,8 +3131,7 @@ class RealtimeSession:
             except Exception as e:
                 # The session already counts these as revealed, so history records them, as a standard run continuing
                 # it needs them.
-                unsent.tools_added = recorded
-                raise unsent from e
+                raise _DeliveryFailed(e, recorded) from e
         return recorded
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
@@ -3411,10 +3414,12 @@ class RealtimeSession:
             # The tool returned, but its result didn't go out: history records what it returned, as a standard run
             # does, and the connection is told the call is unanswered. No failure is sent in its place: the tool
             # didn't fail.
-            self._complete_tool_call(call_part, e.result_part, e.user_content, e.user_parts, e.tools_added)
+            # The application gets the result event as for any return, then the error.
+            self._emit_tool_events(
+                self._complete_tool_call(call_part, *e.settled), order_index=order_index, ordered_events=ordered_events
+            )
             self._connection._tool_call_unanswered(call_part.tool_call_id)  # pyright: ignore[reportPrivateUsage]
-            assert e.__cause__ is not None
-            self._park_error(e.__cause__)
+            self._park_error(e.error)
             return
         except BaseException as e:
             result_part = _unsettled_call_return(call_part, e)
@@ -3439,7 +3444,16 @@ class RealtimeSession:
             # in history. Reached by a tool that hung up with `close()` and then swallowed the
             # `CancelledError`: recording its result too would leave two returns for one call.
             return
-        events = self._complete_tool_call(call_part, result_part, content, user_parts, tools_added)
+        self._emit_tool_events(
+            self._complete_tool_call(call_part, result_part, content, user_parts, tools_added),
+            order_index=order_index,
+            ordered_events=ordered_events,
+        )
+        if self._asap_drain_deferred:
+            await self._drain_pending_messages('asap')
+
+    def _emit_tool_events(self, events: list[RealtimeEvent], *, order_index: int, ordered_events: bool) -> None:
+        """Put a settled call's events on the queue, or hold them for `parallel_ordered_events`."""
         if ordered_events:
             # Held until nothing is still running, then released in call order — the graph waits for a
             # whole segment (`ALL_COMPLETED`) and replays it by index for the same reason. The release
@@ -3449,8 +3463,6 @@ class RealtimeSession:
         else:
             for event in events:
                 self._queue_put(event)
-        if self._asap_drain_deferred:
-            await self._drain_pending_messages('asap')
 
     def _tool_task_done(self, task: asyncio.Task[None]) -> None:
         self._background_tasks.discard(task)
