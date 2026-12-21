@@ -73,10 +73,17 @@ ROLE_SITES: dict[Site, str] = {
         "checked in this function); below it the content is framed user text, and the note is the framework's fixed "
         'wording about the frame (`_note`), naming the author by an id the operator configured'
     ),
-    (CORE + '_capability_parts.py', 'render_capability_part#2', SYSTEM_PART): (
-        "the note (`_note`) before a capability part rendered below 'operator': fixed framework sentences, the "
-        "part class's own `note`, and the author named from its source; it qualifies the content and never vouches "
-        'for it, and the content itself stays in the framed user body'
+    (CORE + '_capability_parts.py', '_framed', SYSTEM_PART): (
+        "the note before a capability part rendered below 'operator', written by `_note` or, for a `StatePart`, "
+        "`_state_note`: fixed framework sentences, the part class's own `note`, the state key and the author named "
+        'from its source; it qualifies the content and never vouches for it, and the content itself stays in the '
+        'framed user body'
+    ),
+    (CORE + '_capability_parts.py', '_render_state_part', SYSTEM_PART): (
+        "a `StatePart` with `effective_authority(part) == 'operator'` (checked in this function), as a system "
+        'message like an instruction change: the operator-authored value or change inside a `<pyai:context>` or '
+        "`<pyai:context_diff>` element, and the framework's fixed supersession and withdrawal sentences; below it the "
+        'statement is framed user text via `_framed`'
     ),
     (CORE + '_capability_parts.py', 'lowered_instruction_statement', SYSTEM_PART): (
         "the framework's fixed 'no longer applies' note naming the capability by its configured id; the lowered "
@@ -95,9 +102,19 @@ ROLE_SITES: dict[Site, str] = {
         '`model_request_parameters.instruction_parts`, the same prefix the request already sends, which holds only '
         "'operator' instructions, since a capability's instructions below 'operator' go into history as framed data"
     ),
-    (CORE + 'models/__init__.py', '_announce_tool_availability_delta_messages', SYSTEM_PART): (
-        'KNOWN: #15747: the announcement names newly available tools in system voice and only framing tags are '
-        'kept out of a name, so a tool name that reads as an instruction is restated there verbatim'
+    (CORE + 'models/__init__.py', '_tool_change_announcement', SYSTEM_PART): (
+        "the framework's fixed announcement of removed tools: only names matching `[A-Za-z0-9_-]{1,64}` (#15747) are "
+        'stated, so no toolset- or server-chosen text beyond an identifier reaches system voice'
+    ),
+    (CORE + 'models/__init__.py', '_tool_availability_announcement', SYSTEM_PART): (
+        "the framework's fixed announcement for one tool-availability delta: only names matching "
+        '`[A-Za-z0-9_-]{1,64}` (#15747) are stated, and any other revealed tool is counted, so no '
+        'toolset- or server-chosen text beyond an identifier reaches system voice'
+    ),
+    (CORE + 'models/__init__.py', '_request_parts_without_load_deltas', SYSTEM_PART): (
+        "the framework's fixed note for an unload from application code (`capability_unload_notes`): fixed wording "
+        'and an id that must look like a capability id and be unchanged by `neutralize_tags`, never free text; '
+        "`sanitize_messages` resets `unloaded` on client load-delta parts, so client history can't trigger it"
     ),
     (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_PART): (
         "system voice only when `_retry_feedback_speaks_for_the_harness`: `'no_output'` feedback whose content is one "
@@ -106,6 +123,18 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/__init__.py', '_translate_retry_parts.translate', SYSTEM_FRAME): (
         'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
         '(`_retry_feedback_speaks_for_the_harness`)'
+    ),
+    (CORE + 'models/__init__.py', 'Model._insert_inline_announcement#2', SYSTEM_PART): (
+        "the framework's own announcement (`lookalike_note_announcement`) next to the first statement of state, where "
+        'the system prompt would otherwise have it; a fixed line that quotes no one'
+    ),
+    (CORE + 'models/__init__.py', '_state_statements', SYSTEM_PART): (
+        "marks the system parts an 'operator' statement of state rendered (`_render_state_part`) as state's, with the "
+        'same text; never raised'
+    ),
+    (CORE + 'models/__init__.py', '_with_plain_state_statements', SYSTEM_PART): (
+        "the same text an 'operator' statement of state rendered in system voice (`_render_state_part`), returned "
+        'as the public part type once `prepare_messages` no longer needs its private mark; never raised'
     ),
     (CORE + 'models/__init__.py', '_wrapped_system_prompt', SYSTEM_FRAME): (
         'degrades a mid-conversation `SystemPromptPart` to `<system>`-tagged user text on a model without inline '
@@ -127,6 +156,13 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + '_framing.py', '_system_lookalike_note', SYSTEM_FRAME): (
         "the framework's fixed note about a lookalike block; it names the sealed tag and the author it derived, "
         'never the lookalike text'
+    ),
+    # Handing a conversation to another model as data.
+    (CORE + '_history_data.py', '_finished', ROLE_LITERAL): (
+        'the `role` attribute of an escaped data element in a history handed to another model, not a role on the '
+        "wire; it is `'system'` only for a system prompt, or an instruction or capability part at 'operator', and only "
+        "when the caller passes `include_system`, and a `describe` relabeling can't give it (`_relabeled` refuses any "
+        'role outside `PartRole`)'
     ),
     # Sampling for an MCP server.
     (CORE + '_mcp.py', 'map_from_mcp_params', SYSTEM_PART): (
@@ -150,6 +186,11 @@ ROLE_SITES: dict[Site, str] = {
         'tags a `SystemPromptPart` the operator sent or enqueued; a capability part was rendered by authority first '
         '(`render_capability_parts_for_live_channel`), so a part below operator is user text'
     ),
+    (CORE + 'realtime/_session.py', '_wire_user_content', SYSTEM_FRAME): (
+        'tags the note `render_capability_parts_for_live_channel` puts before a capability part below operator, '
+        "fixed framework wording naming the author by an id the operator configured; the part's content stays in the "
+        'framed user body'
+    ),
     (CORE + 'realtime/_utils.py', 'SystemPromptText.__new__', SYSTEM_FRAME): (
         'tags the system-prompt text `_pending_message_text` and `_refresh_instructions` produce'
     ),
@@ -172,6 +213,10 @@ ROLE_SITES: dict[Site, str] = {
     ),
     (CORE + 'realtime/_openai_protocol.py', '_message_item', ROLE_LITERAL): (
         "`role` is typed `Literal['user', 'assistant']`: never a system or developer message"
+    ),
+    (CORE + 'providers/_claude_agent_sessions.py', '_frame', ROLE_LITERAL): (
+        "`role` is typed `Literal['user', 'assistant']`: it relays the user and assistant messages of the request "
+        '`AnthropicModel` built, never a system or developer message'
     ),
     (CORE + 'realtime/google.py', '_seed_turns', ROLE_LITERAL): (
         "`'user'` for a request and `'model'` for a response: seeded system prompts are wrapped as framed user text "
@@ -253,7 +298,7 @@ ROLE_SITES: dict[Site, str] = {
         "the framework's note about a lookalike (`lookalike_frame_note`): it names the source, tool or capability, and "
         "doesn't carry the lookalike's text"
     ),
-    (CORE + 'models/__init__.py', 'Model._note_lookalike_frames', SYSTEM_PART): (
+    (CORE + 'models/__init__.py', 'Model._insert_inline_announcement', SYSTEM_PART): (
         "the framework's own announcement (`lookalike_note_announcement`), a fixed line that quotes no one"
     ),
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._responses_text_config', ROLE_LITERAL): (
@@ -320,6 +365,13 @@ ROLE_SITES: dict[Site, str] = {
     (HARNESS + 'compaction/_summarizing_compaction.py', '_capability_part_element', ROLE_LITERAL): (
         'labels only a capability part with `effective_authority(part) == \'operator\'` as `role="system"` in the '
         'summarizer transcript; below it the transcript uses a `<harness_data>` element'
+    ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint', SYSTEM_PART): (
+        "builds a fixed `'probe'` message only to fingerprint how the search index derives its keys; it is never sent"
+    ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#2', SYSTEM_PART): (
+        'builds a fixed probe of a compaction summary only to fingerprint how the search index derives its keys; it '
+        'is never sent'
     ),
     (HARNESS + 'tool_output_limits/_payload.py', 'measure', SYSTEM_PART): (
         'builds a throwaway request only to estimate tokens of `text`; it is never sent'

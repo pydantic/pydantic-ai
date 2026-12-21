@@ -1,0 +1,5 @@
+{
+  "against": "v2.81.0",
+  "reason": "Pax 0.x: the legacy terminal-only key picker is removed in favour of the `Dialogs` picker behind `choose_key` (#18229). `build_key_menu` built its termflow menu for `prompt_api_key` alone; `prompt_api_key` stays as a deprecated shim over `choose_key`'s picker, so plugins that called it keep working.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/18297"
+}

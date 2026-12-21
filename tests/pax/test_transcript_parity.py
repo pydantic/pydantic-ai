@@ -28,6 +28,7 @@ from pydantic_ai.models.function import (
 )
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     PROTOCOL,
     ArgsDelta,
@@ -55,6 +56,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     TurnSummary,
     history_entries,
 )
+from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.manifests import assert_classified, union_members
 from tests.pax.test_web import TOKEN, WIRE, MakeWeb, make_web as make_web, receive_until
@@ -186,9 +188,8 @@ def live_transcript(messages: Sequence[ServerMessage]) -> list[Item | TurnSummar
     log = ItemLog()
     for message in messages:
         if isinstance(message, TurnStarted):
-            # Every scripted turn starts from a prompt; only a turn a finished task wakes has none.
-            assert message.item is not None
-            log.apply(ItemAdded(item=message.item))
+            if message.item is not None:
+                log.apply(ItemAdded(item=message.item))
         elif isinstance(message, TurnEnded):
             assert message.outcome == 'completed' and message.usage is not None
             entries += [
@@ -253,6 +254,8 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         return ToolReturn('1 failed', metadata={'exit_code': 2})
 
     web_ = make_web(agent)
+    # The scripted model can't review commands for `auto`, and no one answers the approvals that leaves.
+    web_.shell.context.set_setting([PERMISSIONS_SETTING, 'full'])
     url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'
     with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
         socket.receive_text()
@@ -262,6 +265,22 @@ def test_a_reload_shows_what_the_turns_showed_live(make_web: MakeWeb) -> None:
         web_.post('/api/input', {'text': '/set run.code_mode true'})
         messages += receive_until(socket, Notice)[0]
         web_.post('/api/input', {'text': CODE})
+        messages += receive_until(socket, TurnEnded)[0]
+        receive_until(socket, SessionsChanged)
+        # Deliver a settled background task report as an automated turn so `task_report` is tested live and on reload.
+        web_.shell.session.delegations = web_.shell.tasks.owner
+        report_record = DelegationTask(
+            id='abcd1234' + '0' * 24,
+            agent_name='Explore',
+            prompt='check status',
+            conversation_id=web_.shell.session.summary.id,
+            status='finished',
+            outcome='ok',
+            output='Background check complete.',
+            background=True,
+        )
+        web_.shell.tasks.owner.records[report_record.id] = report_record
+        web_.shell.tasks.wake_if_waiting()
         messages += receive_until(socket, TurnEnded)[0]
         receive_until(socket, SessionsChanged)
         with web_.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as reloaded:

@@ -592,7 +592,11 @@ left as it was), recorded on a `compact_messages` span with `compaction.skipped=
 and applied on a `'manual'` compaction. A `'context_overflow'` is always left to it, as is a turn
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
-made when it would leave no request after the one it precedes (`'request_limit'`). A record a
+made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. With
+`count_tokens_before_request`, its input tokens are counted ahead of it and checked against the run's
+token limits, though not `cost_limit`; over one, or when counting fails, an automatic compaction leaves
+the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `'manual'` one raises. A record a
 `FallbackModel` rejected was billed too, so its tokens and cost count in the run and are checked
 against its usage limits, as core counts a rejected response, though not as a request. A compaction
 emits a `compact_messages` span with the record request's input, cache-read and output tokens.
@@ -814,7 +818,7 @@ To write your own, pass `notice=`, a function from a `ResetNotice` to the text:
 
 `restate` adds the state of the task after the notice: an async function of the `RunContext` that
 returns text, a `CurrentStatePart`, or `None` or an empty string to add nothing. It reaches the model
-in a `<current_state>` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
+in a `<pyai:data kind="reset_compaction.state">` frame. Text is recorded as the output of the `restate` callable (a `ToolResultSource` named after it), so text in it that looks like a frame gets a note naming its author, as command output such as `git status` should. Return `CurrentStatePart(content=..., source=OperatorSource())` for text your application wrote itself, or another source for text from elsewhere. It runs as the
 `restate` durable operation of the stable default `id='reset_compaction'`, so a replay reuses the
 recorded result. An exception it raises fails the request, as any hook error does, also as a `TieredCompaction` tier; as a `FallbackCompaction` entry, one of its `fallback_on` errors moves on to the next entry.
 
@@ -861,7 +865,8 @@ When compaction is requested, `SlidingWindowCompaction` discards the oldest whol
 the last `keep_messages`; pass `keep_tokens` instead to retain a minimum amount of original text
 rather than a message count. In their place, right after the standing system prompt, it leaves a
 `CompactionPart` saying "N earlier messages (~T tokens) were left out.", which models receive in the
-same frame as a summary. `preserve_first_user_message=True` (the default) keeps what the user wrote
+same frame as a summary, followed by a note saying that earlier messages were left out and the frame
+records that. `preserve_first_user_message=True` (the default) keeps what the user wrote
 in the first user turn, right after the note, even outside the window, so the agent keeps the
 original task. `keep_messages=0` still keeps the newest message, the request being answered.
 
@@ -978,7 +983,8 @@ from pydantic_ai_harness import ClearToolResults, DeduplicateFileReads, Summariz
 def my_file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -1064,8 +1070,8 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 - **Identifiers and metadata:** `openai_user`, `openai_safety_identifier`, `openai_moderation`,
   `xai_user`, `anthropic_metadata`, `google_labels`, `bedrock_request_metadata`
 - **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`,
-  `bedrock_inference_profile`, `google_safety_settings`, `google_model_armor_config`,
-  `google_interactions_safety_settings`
+  `bedrock_inference_profile`, `claude_agent_config_dir`, `google_safety_settings`,
+  `google_model_armor_config`, `google_interactions_safety_settings`
 - **Request headers:** `extra_headers`
 
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
@@ -1140,8 +1146,9 @@ the user's original request and standing constraints. With
 [`keep_user_messages=True`](#keeping-user-messages-keep_user_messages), the newest user turns follow
 the summary verbatim, then any receipt and the kept tail. Passing the removed
 `preserve_first_user_message` raises a `TypeError`. Provider models
-receive it as user-voice text inside `<pyai:conversation_summary>`, saying a separate summarization model
-wrote it (a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
+receive it as data from the summarization model, in a `<pyai:conversation_summary>` frame
+followed by a note saying the earlier conversation was compacted and the summary stands in for it
+(a `FunctionModel` gets the part itself), never as part of the system prompt, since a model
 wrote it from history that can include tool output. As a compaction part it is a compaction
 boundary, which would reset tool discoveries and on-demand capability loads before it, so Pydantic
 AI records them again after it (see "Tool search discoveries across compaction" and "On-demand
@@ -1163,10 +1170,13 @@ keeps them, the summary is the only place older user instructions survive, so fi
 specific things:
 
 - **Intent:** the user's original request, in their own words where the wording matters.
-- **Requirements:** the rules, preferences and constraints from the user's own messages, quoted
-  verbatim where short. The prompt tells the summarizer not to take one from a tool result, a file
-  or a `<harness_data>` element, and to record a fact from those under Artifacts or Current state
-  with its source. This is an instruction to the model, not a filter.
+- **Requirements:** the rules, preferences and constraints from the user's own messages,
+  including how to work and any holds or limits, quoted verbatim where short and with their scope.
+  Each is kept until the user lifts or replaces it, and an update of the summary carries them over
+  as they are (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)). The
+  prompt tells the summarizer not to take one from a tool result, a file or a `<harness_data>`
+  element, and to record a fact from those under Artifacts or Current state with its source. This
+  is an instruction to the model, not a filter.
 - **People and ownership:** who owns, is assigned to, or is doing what, by exact name, until the
   user reassigns it.
 - **Key decisions:** the current choice on each question; one the user overrode is written as the
@@ -1325,7 +1335,8 @@ from pydantic_ai_harness import DeduplicateFileReads
 def file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -1360,8 +1371,8 @@ cardinality low:
 | `compaction.tokens_before` | int | Estimated token count before compaction |
 | `compaction.tokens_after` | int | Estimated token count after compaction |
 | `compaction.model_requested` | bool | `PruneToolResults` only: `true`, as the model asked for the prune |
-| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, or `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
-| `error.type` | str | With `compaction.skipped='summary_failed'` or `'no_record'`: the exception's fully qualified class name |
+| `compaction.skipped` | str | On an attempt that left the request to the next capability: `summary_failed` when a summary or judgement failed, `no_record` when `InContextCompaction`'s reply had no summary, `not_smaller` when the result was discarded for not being smaller, `request_limit` when the model call of an automatic compaction (any reason but `'manual'` or `'context_overflow'`) would have left no request after the one it precedes, or `usage_limit` when `InContextCompaction`'s record request, counted ahead of it, was over a token limit; with `not_smaller`, the `*_after` attributes describe the discarded result. Absent otherwise |
+| `error.type` | str | With `compaction.skipped='summary_failed'`, `'no_record'` or `'usage_limit'`: the exception's fully qualified class name |
 | `compaction.summary_calls` | int | When the summarized history was split into chunks to fit the summarizer's window: the number of summary requests. Absent when one request was enough |
 | `compaction.target_unreached` | bool | `TieredCompaction` only: `true` when every tier ran and the history is still estimated above the target. Absent otherwise |
 | `compaction.target_tokens` | int | With `compaction.target_unreached`: the resolved target |
@@ -1489,6 +1500,13 @@ verbatim near the top of the surviving history. `is_pinned` recognizes `PinnedPa
 with `ToolResultSource` or `ModelSource`, which renders on the user channel as `<pinned>` data
 behind a note in the application's voice naming its author rather than attributing it to the user.
 
+The strategies also keep the latest part of each key of a
+[capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) kind that declares
+[`compaction_survival`](https://pydantic.dev/docs/ai/capabilities/custom/#surviving-compaction), such as a `Memory`
+snapshot, and `is_pinned` recognizes such parts. They pick the latest part by the same rule Pydantic AI uses to add it
+again after any other compaction, so the two never keep different ones. A `Memory` snapshot stored by a release before
+its kind declared `compaction_survival` has no such policy, and the strategies still keep the latest one of its scope.
+
 `Planning` does not need pinning: when compaction removes or clears the plan tools' results showing
 the latest plan, the next request records the plan from its store. Pinning is for durable task state
 and scratchpads that live *in* the history.
@@ -1508,8 +1526,8 @@ loaded, not a `load_capability` call the model never made. The capability stays 
 stay in the request, and Pydantic AI restates its current instructions in the system voice.
 Summaries leave out every load record, the model's own exchanges included: the re-recorded records,
 never the summary, say what is loaded. Only capabilities the run registers as on-demand are
-recorded. Provider compaction inside a model request is covered for responses that carry `run_id`:
-a history rebuilt without it, such as by a UI adapter, still resets loads and discoveries.
+recorded. Provider compaction inside a model request is covered too, also in a history rebuilt
+without `run_id`, such as by a UI adapter.
 
 `ClearToolResults`, `DeduplicateFileReads` and `ClampOversizedMessages` keep every message and its
 load records, so loads survive them.
@@ -1565,7 +1583,10 @@ require one request per turn, such as Bedrock Converse and Gemini, never see tha
 
 With `incremental=True` (the default), a prior summary is not re-summarized, since summaries of
 summaries decay. It is fed back in a `<previous-summary>` block with an *update* instruction: keep
-still-true details, remove stale ones, merge in new facts, under a fixed structure.
+still-true details, remove stale ones, merge in new facts, under a fixed structure. With a summary
+prompt that has a Requirements section, as the default one does, the user's requirements are
+carried over as they are, with their scope, until the user lifts or replaces one: restating a rule,
+not mentioning it again, or the work moving on doesn't drop it.
 `incremental_instruction` appends your own notes to that update instruction, leaving `summary_prompt`
 and `instructions` as they are. It also applies between chunks when a long history is summarized in
 chunks, even with `incremental=False`.
