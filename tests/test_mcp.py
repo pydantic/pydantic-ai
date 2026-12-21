@@ -2160,6 +2160,120 @@ class TestMCPToolsetIntegration:
                     await list_changed.wait()
                 assert {tool.name for tool in await toolset.list_tools()} == {'add_tool', 'ping', 'late_tool'}
 
+    async def test_exit_resets_state_when_listener_warning_raises(self, monkeypatch: pytest.MonkeyPatch):
+        """A tools= toolset reconnects after its exit warning is raised as an error."""
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
+        server: FastMCP[None] = FastMCP('listen_exit_kept')
+
+        @server.tool()
+        async def ping() -> str:
+            return 'pong'
+
+        kept_tools = [mcp_types.Tool(name='ping', input_schema={'type': 'object', 'properties': {}})]
+        toolset = MCPToolset(server, tools=kept_tools)
+        original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
+
+        def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.tools is None:
+                object.__setattr__(capabilities, 'tools', mcp_types.ToolsCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.tools, 'list_changed', True)
+            return info, capabilities, instructions
+
+        ending = anyio.Event()
+
+        class EndingSubscription:
+            honored = mcp_types.SubscriptionFilter(tools_list_changed=True)
+
+            def __aiter__(self) -> Self:
+                return self
+
+            async def __anext__(self) -> str:
+                ending.set()
+                raise StopAsyncIteration
+
+        @asynccontextmanager
+        async def ending_listen(*args: object, **kwargs: object):
+            yield EndingSubscription()
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', ending_listen)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            with pytest.raises(UserWarning, match=r'listener .* ended'):
+                async with toolset:
+                    assert await toolset.direct_call_tool('ping', {}) == 'pong'
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await ending.wait()
+        assert toolset._exit_stack is None  # pyright: ignore[reportPrivateUsage]
+        with warnings.catch_warnings():
+            warnings.simplefilter('always')
+            async with toolset:
+                assert await toolset.direct_call_tool('ping', {}) == 'pong'
+
+    async def test_exit_resets_state_when_resource_listener_warning_raises(self, monkeypatch: pytest.MonkeyPatch):
+        """A plain toolset drops its cached resources when the exit listener warning is raised as an error."""
+        if not MCP_SDK_V2:
+            pytest.skip('`subscriptions/listen` needs MCP SDK v2')
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
+        server: FastMCP[None] = FastMCP('listen_exit_plain')
+
+        @server.resource('file:///old')
+        def old_resource() -> str:
+            return 'old'
+
+        toolset = MCPToolset(server)
+        original_metadata = toolset._server_metadata  # pyright: ignore[reportPrivateUsage]
+
+        def advertise_list_changes(init_result: mcp_types.InitializeResult | None):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.resources is None:
+                object.__setattr__(capabilities, 'resources', mcp_types.ResourcesCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.resources, 'list_changed', True)
+            return info, capabilities, instructions
+
+        ending = anyio.Event()
+
+        class EndingSubscription:
+            honored = mcp_types.SubscriptionFilter(resources_list_changed=True)
+
+            def __aiter__(self) -> Self:
+                return self
+
+            async def __anext__(self) -> str:
+                ending.set()
+                raise StopAsyncIteration
+
+        @asynccontextmanager
+        async def ending_listen(*args: object, **kwargs: object):
+            yield EndingSubscription()
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', ending_listen)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            with pytest.raises(UserWarning, match=r'listener .* ended'):
+                async with toolset:
+                    assert len(await toolset.list_resources()) == 1
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        await ending.wait()
+        assert toolset._exit_stack is None  # pyright: ignore[reportPrivateUsage]
+        assert toolset._cached_resources is None  # pyright: ignore[reportPrivateUsage]
+        with warnings.catch_warnings():
+            warnings.simplefilter('always')
+            async with toolset:
+                assert len(await toolset.list_resources()) == 1
+
     async def test_tools_list_changed_during_list_tools_is_not_lost(self):
         """A tools `list_changed` notification that arrives while `tools/list` is in flight isn't lost.
 
