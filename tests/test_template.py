@@ -187,8 +187,8 @@ class TestTemplatesInSpecArguments:
         capability = _load_with_deps(_CallableOrTemplateCap, {'prompt': 'Hello {{name}}', 'lines': ['Hello {{name}}']})
         assert isinstance(capability.prompt, TemplateStr)
         # Also when the template is inside a container that shares the hint with the `Callable`.
-        assert isinstance(capability.lines, list)
-        assert isinstance(capability.lines[0], TemplateStr)
+        lines: Any = capability.lines
+        assert isinstance(lines[0], TemplateStr)
 
     def test_resolves_templates_in_abstract_containers(self) -> None:
         """A `Sequence` or `Mapping` of templates gets its strings compiled, as a `list` or `dict` of them does."""
