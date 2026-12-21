@@ -41,7 +41,7 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
-from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE, InterruptNotePart
+from pydantic_ai_pax.runtime.interrupt_note import INTERRUPT_NOTE, InterruptNotePart, with_interrupt_note
 from pydantic_ai_pax.runtime.pending_deferred import PendingDeferredStore
 from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -2413,3 +2413,22 @@ async def test_resuming_a_turn_cut_off_while_a_tool_call_streamed_reports_no_unk
     ]
     assert results and not any(UNKNOWN_OUTCOME_TOOL_RETURN in result for result in results)
     assert len(_notes(seen[0])) == 1
+
+
+def test_interrupt_note_leaves_the_history_before_a_cut_off_response_alone() -> None:
+    """Closing a cut-off response's calls touches only that response: earlier requests keep their run and metadata.
+
+    Not a VCR test: it builds the history directly and makes no model request.
+    """
+    earlier: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start')], run_id='run-1'),
+        ModelResponse(parts=[ToolCallPart('read_file', {'path': 'a'}, tool_call_id='c1')], run_id='run-1'),
+        ModelRequest(parts=[ToolReturnPart('read_file', 'a', tool_call_id='c1')], run_id='run-1'),
+        ModelRequest(parts=[UserPromptPart('steer')], run_id='run-1', metadata={'steering': True}),
+    ]
+    cut_off = ModelResponse(parts=[ToolCallPart('write_file', {'path': 'b'}, tool_call_id='c2')], run_id='run-1')
+    noted = with_interrupt_note([*earlier, cut_off], '')
+    assert noted[: len(earlier) + 1] == [*earlier, cut_off]
+    closing = noted[-1]
+    assert isinstance(closing, ModelRequest)
+    assert [type(part) for part in closing.parts] == [ToolReturnPart, InterruptNotePart]

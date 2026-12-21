@@ -37,7 +37,8 @@ def with_interrupt_note(messages: Sequence[ModelMessage], note: str) -> list[Mod
         content=OperatorText(note or INTERRUPT_NOTE), source=OperatorSource(), timestamp=datetime.now(UTC)
     )
     if messages and isinstance(last := messages[-1], ModelResponse) and last.tool_calls:
-        messages = repair_messages(messages)
+        # Only the cut-off response: repairing the whole history would merge the requests Pax keeps apart.
+        messages = [*messages[:-1], *repair_messages([last])]
     if messages and isinstance(last := messages[-1], ModelRequest):
         return [*messages[:-1], replace(last, parts=[*last.parts, part])]
     return [*messages, ModelRequest(parts=[part], state='interrupted')]
