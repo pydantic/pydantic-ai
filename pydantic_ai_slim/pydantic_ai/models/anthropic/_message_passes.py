@@ -50,7 +50,8 @@ def end_tool_results_before_system_messages(anthropic_messages: list[BetaMessage
     Runs on final positions, after the slide and the anchors, since only then is it known which turn a `system`
     entry follows. Each placement is fixed once an assistant turn follows it, so the block renders the same on
     every later request and the cached prefix holds. A native call left unpaired ahead of the turn is already
-    gone: the `system` entry after it was enough for `drop_unpaired_native_tool_calls` to drop it.
+    gone when the following section carries text — that entry ended the trailing run for
+    `drop_unpaired_native_tool_calls`. Behind a text-less entry the call was kept, and this pass adds nothing.
     """
     for index in range(len(anthropic_messages) - 1, 0, -1):
         message = anthropic_messages[index]
@@ -76,7 +77,8 @@ def drop_unpaired_native_tool_calls(anthropic_messages: list[BetaMessageParam]) 
     A result can arrive in a later response, or exist as a `NativeToolReturnPart` but fail to render.
     Anthropic accepts an unpaired native call only while every later user turn contains only concurrent
     client-tool results, with at most text-less `system` entries (such as a `tool_addition`) behind them.
-    That shape is `is_tool_result_only`, shared with the `container_upload` injection so the two cannot drift.
+    The user-turn shape is `is_tool_result_only`, shared with the `container_upload` injection, which
+    touches only user turns and so cannot invalidate a call kept behind a text-less entry.
     """
     returned_native_tool_call_ids = returned_tool_call_ids(anthropic_messages)
     leave_out_thinking_joined_by_drops(anthropic_messages, returned_native_tool_call_ids)
@@ -160,10 +162,12 @@ def last_index_before_tool_results(anthropic_messages: list[BetaMessageParam]) -
 
     The run is the tool-result-only user turns at the end, plus any text-less `system` entries among
     or behind them: Anthropic still delivers the waiting native result behind an entry such as a
-    `tool_addition`, so those entries don't end the run. Verified live with the
+    `tool_addition`, so those entries don't end the run. Verified live for `tool_addition` with the
     `mid-conversation-tool-changes-2026-07-01` beta on `claude-fable-5-2`, `claude-opus-4-8`,
-    `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5` — see
-    https://github.com/pydantic/pydantic-ai/issues/18815. A `system` entry with text does end it:
+    `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5`, and for effort-only
+    entries on `claude-sonnet-5-5`, `claude-haiku-5-5` and `claude-opus-5-5` — see
+    https://github.com/pydantic/pydantic-ai/issues/18815. Other text-less entries are kept by the same
+    no-text rule. A `system` entry with text does end it:
     the API rejects a waiting call when the user turn after it holds a text block
     (`user[tool_result, text]`), which is the shape `end_tool_results_before_system_messages`
     creates ahead of such an entry on the models that need one. When the run holds no tool-result
