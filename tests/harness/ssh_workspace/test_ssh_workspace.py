@@ -20,10 +20,10 @@ from pydantic_ai.workspaces import (
     CommandResult,
     ReadOnlyWorkspace,
     Workspace,
+    WorkspaceCommand,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
-    WorkspaceCommand,
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace
