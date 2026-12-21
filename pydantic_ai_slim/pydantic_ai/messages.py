@@ -1371,76 +1371,6 @@ class _SerializesItself:
     __pydantic_serializer__: ClassVar[Any] = _OwnSerializer()
 
 
-def _forward_selection(selection: pydantic_core.core_schema.IncExCall) -> pydantic.main.IncEx | None:
-    """A `SerializationInfo` field selection in the shape `dump_python` takes.
-
-    pydantic-core types the selection as its own `IncExCall` and `dump_python` takes pydantic's
-    `IncEx`: the same shapes under different names, with the latter allowing a `bool` leaf where
-    the former allows `None`. A `None` leaf means the whole subtree, which is `True` in the
-    `IncEx` spelling.
-    """
-    if selection is None:
-        return None
-    if isinstance(selection, set):
-        return _forward_set_selection(selection)
-    return _forward_dict_selection(selection)
-
-
-def _forward_spec(spec: pydantic_core.core_schema.IncExCall | bool) -> pydantic.main.IncEx | bool:
-    if isinstance(spec, bool):
-        return spec
-    if spec is None:
-        return True
-    if isinstance(spec, set):
-        return _forward_set_selection(spec)
-    return _forward_dict_selection(spec)
-
-
-def _has_callable_selection(selection: pydantic_core.core_schema.IncExCall | bool) -> bool:
-    """Whether a field selection holds a callable at any level, which `dump_python` can't take."""
-    if callable(selection):
-        return True
-    if isinstance(selection, dict):
-        return any(_has_callable_selection(spec) for spec in selection.values())
-    return False
-
-
-def _forward_set_selection(selection: set[int | str]) -> pydantic.main.IncEx:
-    strs = {item for item in selection if isinstance(item, str)}
-    ints = {item for item in selection if isinstance(item, int) and not isinstance(item, bool)}
-    if strs and ints:
-        # `IncEx` can't spell a mixed int/str selection; a level is a model or a list in practice.
-        return {item: True for item in selection}  # pyright: ignore[reportReturnType]
-    return strs or ints
-
-
-def _forward_dict_selection(selection: dict[int | str, pydantic_core.core_schema.IncExCall]) -> pydantic.main.IncEx:
-    if all(isinstance(key, str) for key in selection):
-        return {
-            key: forwarded
-            for key, spec in selection.items()
-            if isinstance(key, str) and (forwarded := _forward_spec(spec)) is not False
-        }
-    if _all_int_keys(selection):
-        return {
-            key: forwarded
-            for key, spec in selection.items()
-            if _is_int_key(key) and (forwarded := _forward_spec(spec)) is not False
-        }
-    # Mixed int/str keys, as above.
-    return {  # pyright: ignore[reportReturnType]
-        key: forwarded for key, spec in selection.items() if (forwarded := _forward_spec(spec)) is not False
-    }
-
-
-def _is_int_key(key: int | str) -> TypeGuard[int]:
-    return isinstance(key, int) and not isinstance(key, bool)
-
-
-def _all_int_keys(selection: dict[int | str, pydantic_core.core_schema.IncExCall]) -> bool:
-    return all(_is_int_key(key) for key in selection)
-
-
 class _RecordsContentFiles:
     """Keep the file items in a tool result's content, and only those, file items across serialization.
 
@@ -1481,26 +1411,25 @@ class _RecordsContentFiles:
         outer_digests = _dumped_file_digests.get()
         token = _dumped_file_digests.set(record.digests)
         try:
-            if (
-                info.mode_is_json()
-                and not _has_callable_selection(info.include)
-                and not _has_callable_selection(info.exclude)
-            ):
+            if info.mode_is_json() and not callable(info.include) and not callable(info.exclude):
                 # The model-facing text of a tool return is always dumped with aliases (see
                 # `_tool_return_text`); dump the stored form the same way so a history round trip
-                # reloads content whose keys match the text resumed runs send. Every other dump
-                # setting the caller gave this field is forwarded, as a plain serializer's return
-                # isn't shaped by them: without `include`/`exclude` a filtered export would dump
-                # the keys it was asked to omit, and without `context` a context-aware serializer
-                # in the content couldn't redact itself. A callable selection at any level can't
-                # be forwarded (`dump_python` takes only a set or dict), so those dumps keep the
-                # handler's form.
+                # reloads content whose keys match the text resumed runs send. A plain
+                # serializer's return isn't shaped by the caller's dump settings, so every one of
+                # them is passed on: without `include`/`exclude` a filtered export would dump the
+                # keys it was asked to omit, and without `context` a context-aware serializer in
+                # the content couldn't redact itself. `info` carries this field's own share of a
+                # nested spec. A callable selection itself can't be forwarded (`dump_python`
+                # takes only a set or dict at the top level), so those dumps keep the handler's
+                # form, as `main` does.
                 return tool_return_ta.dump_python(
                     value,
                     mode='json',
                     by_alias=True,
-                    include=_forward_selection(info.include),
-                    exclude=_forward_selection(info.exclude),
+                    # `SerializationInfo` types these as `IncExCall`, the same shapes
+                    # `dump_python` takes as `IncEx`.
+                    include=cast(Any, info.include),
+                    exclude=cast(Any, info.exclude),
                     exclude_unset=info.exclude_unset,
                     exclude_defaults=info.exclude_defaults,
                     exclude_none=info.exclude_none,

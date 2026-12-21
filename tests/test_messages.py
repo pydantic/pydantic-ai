@@ -5111,13 +5111,18 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
     def pet_spec(spec: Any) -> dict[str, Any]:
         return {'__all__': {'parts': {'__all__': {'content': {'pet': spec}}}}}
 
+    # Selections forward untouched, so these outcomes are pydantic's own (the same shapes
+    # through `model_dump`): a `False` leaf on a scalar field keeps the field, a `False`
+    # subtree spec on a model field is rejected by pydantic itself.
     assert content_of(include=pet_spec({'name'}))['pet'] == {'name': 'Tom'}
-    assert 'pet' not in content_of(include=pet_spec(False))
-    assert content_of(exclude=pet_spec(False))['pet'] == {'name': 'Tom', 'lives': 9}
+    with pytest.raises(PydanticSerializationError, match=r'include.*must be a set or dict'):
+        content_of(include=pet_spec(False))
+    with pytest.raises(PydanticSerializationError, match=r'exclude.*must be a set or dict'):
+        content_of(exclude=pet_spec(False))
     assert content_of(include=pet_spec(set()))['pet'] == {}
     assert content_of(exclude=pet_spec(set()))['pet'] == {'name': 'Tom', 'lives': 9}
-    assert content_of(include=pet_spec({'name': False, 'lives': True}))['pet'] == {'lives': 9}
-    assert content_of(include=pet_spec({'name': False}))['pet'] == {}
+    assert content_of(include=pet_spec({'name': False, 'lives': True}))['pet'] == {'name': 'Tom', 'lives': 9}
+    assert content_of(include=pet_spec({'name': False}))['pet'] == {'name': 'Tom'}
     assert content_of(exclude=pet_spec({'name': True}))['pet'] == {'lives': 9}
 
     # A callable selection nested under the content can't be forwarded to the JSON dump, so the
@@ -5134,22 +5139,61 @@ def test_tool_return_json_dump_forwards_false_and_empty_leaves():
     assert dumped_callable[0]['parts'][0]['content'] == {'a': 1, 'b': 2}
 
 
-def test_forward_selection_converter_leaves():
-    """Unit test: the selection converter keeps `False` and empty leaves, and mixed int/str
-    keys survive a level.
+def test_tool_return_json_dump_selections_match_model_dump():
+    """The caller's `include`/`exclude` reach the stored content exactly as `model_dump` would
+    shape the same model: `False` and `...` leaves keep their meaning at the content level.
     """
-    from pydantic_core.core_schema import IncExCall
+    from pydantic import BaseModel, ConfigDict
+    from pydantic.alias_generators import to_camel
 
-    from pydantic_ai.messages import _forward_selection  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelRequest, ToolReturnPart
 
-    mixed: Any = {'a': False, 0: {'x'}}
-    # `dump_python` rejects a `False` leaf, so the converter drops it: same selection.
-    assert _forward_selection(mixed) == {0: {'x'}}
-    empty: dict[int | str, IncExCall] = {'a': set()}
-    assert _forward_selection(empty) == {'a': set()}
-    mixed_set: Any = {'a': {0, 'x'}}
-    assert _forward_selection(mixed_set) == {'a': {0: True, 'x': True}}
-    assert _forward_selection(None) is None
+    class Pet(BaseModel):
+        name: str
+        lives: int = 9
+
+    class Owner(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        customer_name: str
+        pet: Pet
+
+    owner = Owner(customer_name='Ann', pet=Pet(name='Tom'))
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[ToolReturnPart(tool_name='get_owner', content=owner, tool_call_id='c1')])
+    ]
+
+    def content_of(**kwargs: Any) -> Any:
+        dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json', **kwargs)
+        return dumped[0]['parts'][0]['content']
+
+    def spec(selection: Any) -> dict[str, Any]:
+        return {'__all__': {'parts': {'__all__': {'content': selection}}}}
+
+    assert content_of(include=spec({'customer_name': False})) == owner.model_dump(
+        mode='json', by_alias=True, include={'customer_name': False}
+    )
+    assert content_of(exclude=spec({'customer_name': False})) == owner.model_dump(
+        mode='json', by_alias=True, exclude={'customer_name': False}
+    )
+    # An `Ellipsis` leaf is core-typed (`IncExCall`), not part of model_dump's `IncEx` spelling.
+    ellipsis_selection: Any = {'pet': ...}
+    assert content_of(include=spec(ellipsis_selection)) == owner.model_dump(
+        mode='json', by_alias=True, include=ellipsis_selection
+    )
+    assert content_of(exclude=spec(ellipsis_selection)) == owner.model_dump(
+        mode='json', by_alias=True, exclude=ellipsis_selection
+    )
+
+    def select_customer(info: Any) -> set[str]:
+        return {'customer_name'}
+
+    # `model_dump`/`dump_python` reject a callable `include` outright (probed on pydantic
+    # 2.14.3), so a callable selection at the content field keeps the handler form, as `main`
+    # does: the whole content dumps in field-name form.
+    assert content_of(include={'__all__': {'parts': {'__all__': {'content': select_customer}}}}) == {
+        'customer_name': 'Ann',
+        'pet': {'name': 'Tom', 'lives': 9},
+    }
 
 
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
