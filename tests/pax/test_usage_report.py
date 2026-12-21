@@ -553,6 +553,16 @@ class _SurvivingNotePart(
     """Test capability part carrying a `compaction_survival` policy."""
 
 
+@dataclass(kw_only=True)
+class _PlainNotePart(
+    DataCapabilityPart[str],
+    namespace='test_usage_report',
+    name='plain_note',
+    tag='plain_note',
+):
+    """Test capability part without a `compaction_survival` policy."""
+
+
 def test_starts_turn_excludes_core_bookkeeping_but_keeps_woken_turns() -> None:
     """Core bookkeeping requests do not split a turn, while prompts and woken instruction turns start one.
 
@@ -563,6 +573,7 @@ def test_starts_turn_excludes_core_bookkeeping_but_keeps_woken_turns() -> None:
         parts=[InstructionDeltaPart(id=InstructionId(CapabilityInstructionSource('cap')), content='restated')]
     )
     surviving_only = ModelRequest(parts=[_SurvivingNotePart(content='restated note', source=OperatorSource())])
+    plain_note = _PlainNotePart(content='note', source=OperatorSource())
     compaction_with_prompt = ModelRequest(parts=[CompactionPart(content='summary'), UserPromptPart('continue')])
     system_only = ModelRequest(parts=[SystemPromptPart('sys')])
     woken_shell = ModelRequest(
@@ -582,6 +593,8 @@ def test_starts_turn_excludes_core_bookkeeping_but_keeps_woken_turns() -> None:
     assert starts_turn(delta_only) is False
     assert starts_turn(surviving_only) is False
     assert starts_turn(compaction_with_prompt) is True
+    assert starts_turn(ModelRequest(parts=[plain_note])) is True
+    assert starts_turn(ModelRequest(parts=[SystemPromptPart('sys'), plain_note])) is True
     assert starts_turn(system_only) is True
     assert starts_turn(woken_shell) is True
 
