@@ -97,7 +97,7 @@ Hatchet keeps task inputs and outputs, including prompts, model responses, tool 
 
 ### Secrets in Tool Arguments
 
-A function tool's arguments reach its durable task as JSON. A `SecretStr`, `SecretBytes` or `Secret[T]` argument is sent with its value, so the tool gets the secret and Hatchet keeps it in the task's input; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments). A durable task started before the upgrade that sends a secret in a labelled-union choice with its value keeps sending `'**********'` for it, without a warning, including in tool calls it makes for the first time after the upgrade; new tasks send the value.
+A function tool's arguments reach its durable task as JSON. A `SecretStr`, `SecretBytes` or `Secret[T]` argument is sent with its value, so the tool gets the secret and Hatchet keeps it in the task's input; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments). A durable task started before the upgrade keeps sending `'**********'` for a secret in a labelled-union choice, without a warning, even in tool calls it first makes after the upgrade. New tasks send the value.
 
 ### Model Selection at Runtime
 
