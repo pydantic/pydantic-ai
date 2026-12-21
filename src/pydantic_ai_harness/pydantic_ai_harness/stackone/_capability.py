@@ -10,7 +10,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
-from pydantic_ai_harness._mcp import per_run_connection
+from pydantic_ai_harness._mcp import own_session, per_run_connection
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_renamed
 from pydantic_ai_harness.stackone._toolset import (
     STACKONE_API_KEY_ENV,
@@ -132,7 +132,7 @@ class StackOne(AbstractCapability[AgentDepsT]):
             actions=self.actions,
             tool_mode=self.tool_mode,
             metadata=self.metadata,
-            client=self.client,
+            client=None if self.client is None else own_session(self.client),
             id=self._derived_id(),
         )
 

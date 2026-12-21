@@ -25,12 +25,18 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    capture_run_messages,
 )
 from pydantic_ai.capabilities import AgentNode, Hooks, NodeResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import AgentStreamEvent, ModelMessagesTypeAdapter, ModelSource
-from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import (
+    CompletedStreamedResponse,
+    ModelRequestContext,
+    ModelRequestParameters,
+    StreamedResponse,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
@@ -490,6 +496,45 @@ async def test_unacknowledged_wakeup_preserved_when_run_fails() -> None:
         assert len(wakeups) == 1
         assert wakeups[0].content == 'Important check'
         assert not registry.waiting(conversation_id='c1')
+
+
+async def test_wakeup_a_failed_run_saved_in_its_request_is_not_queued_again() -> None:
+    """A run that fails before acknowledging its wake-up keeps it in its request; retries don't add copies (#18843).
+
+    The run takes the queued wake-up into its first request, then a `before_model_request` hook fails, so the wake-up
+    goes back to the queue unacknowledged. A host that retries with the failed run's messages, as Pax does with what
+    it saved, would otherwise append the same wake-up to that request again on every retry, and wake again each time.
+    """
+    clock = FakeClock()
+    woken: list[str | None] = []
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
+
+    async def fail(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        raise RuntimeError('request preparation failed')
+
+    async def never_called(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError('the hook fails first')  # pragma: no cover
+
+    async with registry.opened():
+        registry.schedule(prompt='Morning check', delay_seconds=10, conversation_id='c1')
+        await clock.advance(10)
+        assert woken == ['c1']
+
+        agent = Agent(
+            _streaming_model(never_called),
+            capabilities=[Timers(registry=registry, conversation_id='c1'), Hooks(before_model_request=fail)],
+        )
+        history: list[ModelMessage] | None = None
+        for _ in range(3):
+            with capture_run_messages() as messages:
+                with pytest.raises(RuntimeError, match='request preparation failed'):
+                    await agent.run('hi' if history is None else None, message_history=history)
+            history = list(messages)
+            assert [part.content for part in _timer_wakeups(history)] == ['Morning check']
+
+        assert not registry.waiting(conversation_id='c1')
+        # Woken when it fired and when the first run handed it back, not on every retry.
+        assert woken == ['c1', 'c1']
 
 
 async def test_cancel_drops_in_flight_wakeup_before_failed_run_requeues() -> None:

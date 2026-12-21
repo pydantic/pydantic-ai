@@ -451,17 +451,68 @@ def _steps(a: Sequence[_Char], b: Sequence[_Char], i: int, j: int, leading: bool
     return steps
 
 
-async def write_locations(workspace: Workspace, path: str) -> list[str]:
-    """Where a file write to `path` lands: as written, resolved against the working directory, and where it leads."""
+_LOCAL_DRIVE = re.compile(r'([\\/]{2}[?.][\\/])?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
+"""A Windows drive on the machine itself: a letter or volume, maybe with the extended-length prefix, or none.
+
+The same allow-list as `_LOCAL_DRIVE` in `pydantic_ai.workspaces._host`, which `host_realpath` uses: any other drive,
+such as a network share or a device path that may reach one, is not looked up.
+"""
+
+
+async def write_locations(workspace: Workspace, path: str) -> list[str] | None:
+    """Where a file write to `path` lands: as written, resolved against the working directory, and where it leads.
+
+    `None` when that can't be known without looking up a Windows path that isn't on a local drive or on the drive the
+    working directory is on: looking up a network share, or a device path that may reach one, connects to it, which
+    can send the user's credentials to its host, before the write is refused or approved. Such a write counts as
+    protected.
+    """
     try:
         written = await workspace.resolve(path)
     except WorkspaceError:
         return [workspace.paths.normpath(path)]
+    if workspace.platform == 'windows' and await _elsewhere(workspace, written):
+        return None
     try:
         return [written, await workspace.realpath(written)]
     # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.
     except (WorkspaceError, OSError, ValueError):
         return [written]
+
+
+async def write_matches(
+    workspace: Workspace, path: str, globs: Sequence[str], *, posix: bool
+) -> list[ProtectedMatch] | None:
+    """Each of `globs` a file write to `path` matches; `None` when where it lands can't be known, as protected."""
+    locations = await write_locations(workspace, path)
+    return None if locations is None else protected_matches(locations, globs, posix=posix)
+
+
+async def _elsewhere(workspace: Workspace, path: str) -> bool:
+    """Whether the Windows `path` is on neither a local drive nor the drive of the working directory, already in use."""
+    paths = workspace.paths
+    share = paths.splitdrive(path)[0]
+    if _LOCAL_DRIVE.fullmatch(share):
+        return False
+    root = await working_dir(workspace)
+    if root is None:
+        return True
+    # Only a drive that names its host and share, as `\\host\share` does, is the working directory's own share: a
+    # device prefix such as `\\?\GLOBALROOT` is the drive of every path behind it, whatever host that names.
+    root_share = _share_name(paths, paths.splitdrive(root)[0])
+    return not _UNC_SHARE.fullmatch(root_share) or root_share != _share_name(paths, share)
+
+
+_EXTENDED_UNC = re.compile(r'^\\\\[?.]\\unc\\', re.IGNORECASE)
+r"""The extended-length or device prefix of a share's drive, `\\?\UNC\` or `\\.\UNC\`."""
+
+_UNC_SHARE = re.compile(r'\\\\(?![?.]\\)[^\\]+\\[^\\]+')
+r"""A share's drive in its plain spelling, `\\host\share`."""
+
+
+def _share_name(paths: WorkspacePaths, drive: str) -> str:
+    r"""A Windows share's drive in one spelling, so `\\?\UNC\host\share` is the same share as `\\host\share`."""
+    return _EXTENDED_UNC.sub(r'\\\\', paths.normcase(drive), count=1)
 
 
 async def working_dir(workspace: Workspace) -> str | None:
