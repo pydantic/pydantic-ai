@@ -3769,6 +3769,28 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert any('AUTHORIZED TARGET' in part for part in data_parts)
 
 
+async def test_autoload_works_with_an_authority_of_override_without_configured_roots(tmp_path: Path) -> None:
+    class OldStyle(WrapperWorkspace):
+        # An override written before `configured_roots` existed.
+        async def authority_of(self, path: str) -> Authority:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return 'user'
+
+    (tmp_path / 'AGENTS.md').write_text('rules')
+    captured: list[str | None] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        captured.append(request.instructions)
+        yield 'done'
+
+    await Agent(FunctionModel(stream_function=stream), capabilities=[RepoContext(nested_traversal=False)]).run(
+        'go', workspace=OldStyle(Workspace(LocalWorkspaceBackend(tmp_path)))
+    )
+    # The override's `'user'` keeps the working directory's file out of the instructions; a plain workspace has it in.
+    assert 'rules' not in (captured[0] or '')
+
+
 class _CallLog(WrapperWorkspace):
     """Records the workspace calls a durable engine would journal, with paths relative to `root`."""
 

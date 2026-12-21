@@ -14,7 +14,7 @@ from typing import Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from pydantic_ai.messages import WorkspaceSource
-from pydantic_ai.workspaces import AuthorityWorkspace, FileEntry, SupportsCommands, SupportsRealpath, Workspace
+from pydantic_ai.workspaces import FileEntry, SupportsCommands, SupportsRealpath, Workspace
 from pydantic_ai_harness._workspace import innermost_backend, stat_or_none, workspace_path
 from pydantic_ai_harness.artifact_scanning import ArtifactScanResult
 
@@ -789,15 +789,13 @@ def _validate_selection(
 async def skill_source(workspace: Workspace, skill_file: str) -> WorkspaceSource:
     """The source of the skill whose `SKILL.md` is `skill_file`, with its directory counted as part of `workspace`.
 
-    `authority_of` puts a path outside the working directory at `'none'` unless an `authority` mapping entry covers it,
-    but a library is configured by the operator, and a skill directory in it may link elsewhere, such as to skills
-    shared between projects. Naming the skill's directory at `'operator'` in a wrapper gives it the level of the entry
-    covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's location.
-    The wrapper never raises a level, so a plain workspace offers its skills as before and a lowered one lowers them.
+    A library is configured by the operator, and a skill directory in it may be outside the working directory or link
+    elsewhere, such as to skills shared between projects. As a configured root, the skill's directory gets the level
+    of the entry covering it, if any, and otherwise the workspace's own; its link target gets no more than the link's
+    location. A plain workspace keeps its skills at `'operator'`; a lowered one lowers them.
 
     The model is shown the file as `SKILL.md`: a note in the application's voice names the file, and the directory
     usually carries the skill's name, which the user wrote.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
-    view = AuthorityWorkspace(workspace, authority={directory: 'operator'})
-    return await WorkspaceSource.from_workspace(view, skill_file, label='SKILL.md')
+    return await WorkspaceSource.from_workspace(workspace, skill_file, label='SKILL.md', configured_roots=[directory])

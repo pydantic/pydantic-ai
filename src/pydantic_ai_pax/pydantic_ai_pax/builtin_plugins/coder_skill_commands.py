@@ -127,8 +127,7 @@ class SkillCommands(AbstractCapability[DepsT]):
         )
         # As `Skills`: a library is the operator's, so the skill's directory gets the level of what covers it.
         directory = workspace.paths.dirname(await workspace.resolve(path))
-        view = AuthorityWorkspace(workspace, authority={'.': 'operator', directory: 'operator'})
-        source = await WorkspaceSource.from_workspace(view, path)
+        source = await WorkspaceSource.from_workspace(workspace, path, configured_roots=[directory])
         return None if source.authority == 'operator' else source
 
     async def _judged(self, path: str) -> str | None:
