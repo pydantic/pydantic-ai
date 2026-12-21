@@ -36,6 +36,7 @@ from ..test_anthropic import MockAnthropic, completion_message
 with try_import() as imports_successful:
     from anthropic import (
         AsyncAnthropic,
+        AsyncAnthropicAWS,
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
@@ -352,6 +353,11 @@ def test_strict_schema_limits_per_client(client: Callable[[], Any], enforced: bo
             ),
             False,
             id='google-cloud',
+        ),
+        pytest.param(
+            lambda: AsyncAnthropicAWS(api_key='test', aws_region='us-east-1', workspace_id='ws-test'),
+            False,
+            id='claude-platform-aws',
         ),
     ],
 )

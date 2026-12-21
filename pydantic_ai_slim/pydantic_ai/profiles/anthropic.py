@@ -301,8 +301,8 @@ class AnthropicModelProfile(ModelProfile, total=False):
     On Claude Opus 5.6 and Sonnet 5.6, the Claude API allows up to 256 strict tools and doesn't apply the
     optional-parameter or union-parameter limits; recursive schemas are still rejected (verified live on the
     plain `AsyncAnthropic` client). `AnthropicProvider` sets it for the 5.6 models; `AnthropicModel` turns it
-    off for the Google Cloud, Bedrock, and Bedrock Mantle clients, whose 5.6 limits are unverified, and
-    Bedrock Converse keeps the standard limits.
+    off for the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients, whose 5.6 limits
+    are unverified, and Bedrock Converse keeps the standard limits.
     """
 
     anthropic_supports_strict_tool_definition: bool

@@ -7414,6 +7414,34 @@ async def test_claude_sonnet_5_6_raised_strict_tool_limit_live(allow_model_reque
     assert response.finish_reason != 'error'
 
 
+async def test_claude_sonnet_5_6_raised_optional_parameter_limit_live(
+    allow_model_requests: None, anthropic_api_key: str
+):
+    """30 optional parameters fit Claude Sonnet 5.6's raised limits, where Sonnet 5.5 rejects over 16.
+
+    Recorded against the live API; the raised limit is wired through the provider's profile.
+    """
+    from pydantic_ai.models import OutputObjectDefinition
+
+    m = AnthropicModel('claude-sonnet-5-6', provider=AnthropicProvider(api_key=anthropic_api_key))
+    optional_schema = {
+        'type': 'object',
+        'properties': {f'p{i}': {'type': 'string'} for i in range(30)},
+        'additionalProperties': False,
+    }
+    params = ModelRequestParameters(
+        output_mode='native', output_object=OutputObjectDefinition(json_schema=optional_schema, strict=True)
+    )
+
+    response = await m.request(
+        [ModelRequest(parts=[UserPromptPart(content='Return a JSON object with p0 set to the word hi.')])],
+        {'max_tokens': 512},
+        params,
+    )
+
+    assert response.finish_reason != 'error'
+
+
 @pytest.mark.parametrize(
     'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
 )
