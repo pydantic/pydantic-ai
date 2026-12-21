@@ -15673,7 +15673,7 @@ async def test_builtin_tool_search_return_from_previous_request() -> None:
 
     async def stream_function(
         messages: list[ModelMessage], agent_info: AgentInfo
-    ) -> AsyncIterator[BuiltinToolCallsReturns | str]:
+    ) -> AsyncIterator[BuiltinToolCallsReturns | DeltaToolCalls | str]:
         nonlocal response_count
         response_count += 1
         if response_count == 1:
