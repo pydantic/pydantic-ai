@@ -715,11 +715,20 @@ class Permissions(AbstractCapability[AgentDepsT]):
             or not isinstance(path, str)
             or not self._resolves_paths
             or not await replay_patched(ctx, _RESOLVED_PATHS_PATCH)
+            or not await self._globs_path(ctx, tool_def)
             or (root := await working_dir(workspace)) is None
         ):
             return {}
         locations = await _reached(workspace, path, root)
         return {'path': [(_from_root(workspace.paths, location, root), location) for location in locations]}
+
+    async def _globs_path(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+        """Whether an `'ask'` or `'deny'` rule that applies to `tool_def` globs `path`."""
+        for rule in (*self.managed_rules, *self.rules):
+            globs = rule.verdict != 'allow' and 'path' in rule.args
+            if globs and await matches_tool_selector(rule.tools, ctx, tool_def):
+                return True
+        return False
 
     def _held_by_mode(self, asked: _Asked, person: PermissionMode) -> _Decision:
         """What the person's mode asks; in `'auto'`, `review` decides a tool that is not read-only first."""

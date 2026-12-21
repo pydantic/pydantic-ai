@@ -5639,6 +5639,23 @@ class TestRulesMatchTheFileACallReaches:
         assert isinstance(result.output, str)
         assert result.output.startswith('A permission rule denied this')
 
+    async def test_a_path_rule_for_another_tool_looks_nothing_up(self, tmp_path: Path) -> None:
+        """Only a rule that applies to the called tool needs the file it reaches."""
+        backend = _RealpathRecorder(tmp_path)
+        rules = [PermissionRule[None]('deny', tools=['read_file'], args={'path': 'secrets/*'})]
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('write_file', {'path': 'notes.md', 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[FileSystem(), Permissions('read-only', rules=rules)],
+        )
+
+        result = await agent.run('go', workspace=Workspace(backend))
+
+        # Held by the mode, so `FileSystem` looks nothing up either.
+        assert isinstance(result.output, DeferredToolRequests)
+        assert str(tmp_path.resolve() / 'notes.md') not in backend.looked_up
+
     async def test_a_location_outside_the_workspace_is_not_looked_up(self, tmp_path: Path) -> None:
         """Looking up a path such as a Windows network share would reach it before `FileSystem` refuses the call."""
         project = tmp_path / 'project'
