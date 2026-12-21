@@ -76,7 +76,12 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.status import Status
-from pydantic_ai_pax.ui.rendering.tool_output import BackgroundCompletionInfo, one_line, terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import (
+    BackgroundCompletionInfo,
+    BackgroundOutcome,
+    one_line,
+    terminal_text,
+)
 from pydantic_graph import End
 
 PromptTask = Callable[[DelegationTask, str], Coroutine[object, object, object]]
@@ -362,10 +367,12 @@ class BackgroundToolRecord:
     conversation_id: str
     started_at: float
     call: RunningCall
+    started_monotonic: float = 0.0
     preview: str = ''
     status: Literal['running', 'finished'] = 'running'
-    outcome: Literal['ok', 'failed', 'cancelled', 'error'] | None = None
+    outcome: BackgroundOutcome | None = None
     finished_at: float | None = None
+    finished_monotonic: float | None = None
 
 
 def _first_preview(text: str) -> str:
@@ -707,10 +714,12 @@ class Tasks:
             if preview := _first_preview(event.command):
                 self._call_previews[event.tool_call_id] = preview
             return
-        if not isinstance(event, FunctionToolCallEvent) or event.part.tool_call_id in self._call_previews:
+        if not isinstance(event, FunctionToolCallEvent):
             return
         if preview := _tool_call_preview(event):
             self._call_previews[event.part.tool_call_id] = preview
+        else:
+            self._call_previews.pop(event.part.tool_call_id, None)
 
     def clear_turn_tracking(self) -> None:
         """Drop per-turn preview and handoff markers once a turn finishes so reused call IDs stay isolated."""
@@ -727,17 +736,22 @@ class Tasks:
             del self._pending_handoffs[call_id]
         return True
 
-    def consume_completion_info(
-        self, enqueue_id: str, part: BackgroundToolResultPart
-    ) -> BackgroundCompletionInfo | None:
+    def consume_completion_info(self, enqueue_id: str) -> BackgroundCompletionInfo | None:
         """Consume recorded preview, outcome, and elapsed duration for a delivered background tool result."""
-        del part
         completion = self._tool_queue.take_completion(enqueue_id)
         if completion is None:
             return None
         record_id = self._tool_keys.get(completion.invocation)
         record = self._tool_records.get(record_id) if record_id is not None else None
-        elapsed = max(0.0, (record.finished_at or time.time()) - record.started_at) if record is not None else None
+        elapsed = (
+            max(
+                0.0,
+                (record.finished_monotonic if record.finished_monotonic is not None else self.clock())
+                - record.started_monotonic,
+            )
+            if record is not None
+            else None
+        )
         return BackgroundCompletionInfo(
             tool_name=completion.tool_name,
             preview=record.preview if record is not None else '',
@@ -752,6 +766,7 @@ class Tasks:
             record.status = 'finished'
             record.outcome = completion.outcome
             record.finished_at = record.finished_at or time.time()
+            record.finished_monotonic = self.clock() if record.finished_monotonic is None else record.finished_monotonic
         self._tool_queue.record(completion)
 
     def _record_background_tool(self, call: RunningCall) -> BackgroundToolRecord:
@@ -762,12 +777,16 @@ class Tasks:
         while record_id in self._tool_records:
             n += 1
             record_id = f'{call.call_id}#{n}'
+        now_mono = self.clock()
+        started_mono = self._first_seen.get(key, now_mono)
+        started_at = time.time() - max(0.0, now_mono - started_mono)
         record = BackgroundToolRecord(
             id=record_id,
             call_id=call.call_id,
             tool_name=call.tool_name,
             conversation_id=self.conversation_id(),
-            started_at=time.time(),
+            started_at=started_at,
+            started_monotonic=started_mono,
             call=call,
             preview=self._call_previews.get(call.call_id, ''),
         )
@@ -811,10 +830,12 @@ class Tasks:
         if self.calls is None or not self.calls.cancel(record.call):
             record.status = 'finished'
             record.finished_at = record.finished_at or time.time()
+            record.finished_monotonic = self.clock() if record.finished_monotonic is None else record.finished_monotonic
             raise ValueError(f'Tool `{name}` already finished.')
         record.status = 'finished'
         record.outcome = 'cancelled'
         record.finished_at = time.time()
+        record.finished_monotonic = self.clock()
         return record
 
     def tool_reports(self) -> BackgroundToolReports:
@@ -1129,9 +1150,12 @@ class Tasks:
 
     def rows(self, glyph: str) -> tuple[str, ...]:
         now = time.time()
+        now_mono = self.clock()
         rows, has_tasks = self._task_rows(glyph, now=now)
         live_tools = self._live_tools()
-        rows.extend(self._tool_panel_row(call, glyph=glyph, now=now) for call in live_tools if call.backgrounded)
+        rows.extend(
+            self._tool_panel_row(call, glyph=glyph, now_mono=now_mono) for call in live_tools if call.backgrounded
+        )
         hint_tools = self._hint_tools()
         if has_tasks or hint_tools:
             rows.append(self._panel_hint(has_tasks=has_tasks, hint_tools=hint_tools))
@@ -1175,13 +1199,16 @@ class Tasks:
             f'{theme.sgr(state_color)}{terminal_text(state or "")}{muted}{suffix}\x1b[0m'
         )
 
-    def _tool_panel_row(self, call: RunningCall, *, glyph: str, now: float) -> str:
-        """One backgrounded tool call's status row in the live panel, with elapsed time."""
-        record = self._record_background_tool(call)
-        elapsed = format_duration(now - record.started_at, started_at=record.started_at)
+    def _tool_panel_row(self, call: RunningCall, *, glyph: str, now_mono: float) -> str:
+        """One backgrounded tool call's status row in the live panel, with elapsed time when tracked."""
+        record_id = self._tool_keys.get(call.invocation)
+        record = self._tool_records.get(record_id) if record_id is not None else None
         accent, info, muted = theme.sgr(theme.ACCENT), theme.sgr(theme.INFO), theme.sgr(theme.MUTED)
         clean_name = terminal_text(call.tool_name, keep='')
         clean_id = terminal_text(call.call_id[:8], keep='')
+        if record is None:
+            return f'{accent}{glyph} {info}{clean_name} {muted}[{clean_id}] background\x1b[0m'
+        elapsed = format_duration(now_mono - record.started_monotonic, started_at=record.started_at)
         return f'{accent}{glyph} {info}{clean_name} {muted}[{clean_id}] {elapsed} · background\x1b[0m'
 
     def _panel_hint(self, *, has_tasks: bool = True, hint_tools: Sequence[RunningCall] = ()) -> str:

@@ -60,7 +60,7 @@ from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
-    BackgroundCompletionInfo,
+    BackgroundCompletionLookup,
     ColorSystemName,
     ToolOutput,
     color_system,
@@ -493,7 +493,7 @@ class StreamRenderer:
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
         smooth: bool = True,
         is_background_handoff: Callable[[str], bool] | None = None,
-        background_completion: Callable[[str, BackgroundToolResultPart], BackgroundCompletionInfo | None] | None = None,
+        background_completion: BackgroundCompletionLookup | None = None,
     ) -> None:
         """`smooth=False` writes each part at once, for history that has already streamed."""
         self.console = console
@@ -509,7 +509,6 @@ class StreamRenderer:
             shell_lines=shell_lines,
             show_output=show_tool_output,
             tool_calls=tool_calls,
-            is_background_handoff=is_background_handoff,
         )
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
@@ -594,7 +593,7 @@ class StreamRenderer:
                 elif isinstance(part, BackgroundToolResultPart):
                     await self._prepare_standalone_output()
                     info = (
-                        self._background_completion(event.enqueue_id, part)
+                        self._background_completion(event.enqueue_id)
                         if self._background_completion is not None
                         else None
                     )
@@ -667,12 +666,17 @@ class StreamRenderer:
         """A grouped style counts calls only; otherwise a failure gets its row, after the explored group it ends."""
         delegated = event.part.tool_call_id in self._delegations
         self._delegations.discard(event.part.tool_call_id)
+        if self._is_background_handoff is not None and self._is_background_handoff(event.part.tool_call_id):
+            self._explored.close()
+            self._close_group()
+            self._grep_output.discard(event.part.tool_call_id)
+            self._tool_output.render_background_handoff(event.part.tool_call_id, name=event.part.tool_name)
+            self._tool_output.discard_call(event.part.tool_call_id)
+            return
         if event.part.outcome != 'success':
             self._explored.close()
         if self._group is None and not delegated and not self._grep_output.render(event):
             self._tool_output.render_result(event)
-        elif self._is_background_handoff is not None:
-            self._is_background_handoff(event.part.tool_call_id)
         self._tool_output.discard_call(event.part.tool_call_id)
 
     def _render_call(self, event: FunctionToolCallEvent) -> None:
@@ -695,8 +699,7 @@ class StreamRenderer:
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Finish open output and print a standalone renderable followed by a blank line."""
-        await self.finish()
-        self.stop_loading()
+        await self._prepare_standalone_output()
         self.console.print(renderable)
         self.console.print()
 

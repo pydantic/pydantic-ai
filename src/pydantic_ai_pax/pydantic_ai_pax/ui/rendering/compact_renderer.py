@@ -23,14 +23,13 @@ from pydantic_ai import (
     ThinkingPart,
     ThinkingPartDelta,
 )
-from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.rendering import MarkdownPipeline, StreamRenderer, render_markdown
-from pydantic_ai_pax.ui.rendering.tool_output import BackgroundCompletionInfo, color_system
+from pydantic_ai_pax.ui.rendering.tool_output import BackgroundCompletionLookup, color_system
 
 _MAX_PROVISIONAL_CHARS = 4_000_000
 """Per-segment cap on non-live buffered compact reply text, matching `TranscriptBuffer.max_chars`."""
@@ -74,7 +73,7 @@ class CompactStreamRenderer(StreamRenderer):
         smooth: bool = True,
         clock: Callable[[], float] = time.monotonic,
         is_background_handoff: Callable[[str], bool] | None = None,
-        background_completion: Callable[[str, BackgroundToolResultPart], BackgroundCompletionInfo | None] | None = None,
+        background_completion: BackgroundCompletionLookup | None = None,
     ) -> None:
         """Configure compact turn layout for `console`; `clock` times thinking steps when `smooth` is true."""
         super().__init__(

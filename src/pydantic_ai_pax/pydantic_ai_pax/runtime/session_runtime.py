@@ -53,7 +53,6 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
-from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
@@ -219,7 +218,7 @@ from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, linkify_text,
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, Spinners
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLine
 from pydantic_ai_pax.ui.rendering.tool_output import (
-    BackgroundCompletionInfo,
+    BackgroundCompletionLookup,
     one_line,
     terminal_plain_text,
     terminal_text,
@@ -2979,7 +2978,7 @@ def _stream_renderer(
     renderers: Sequence[Renderer],
     smooth: bool = True,
     is_background_handoff: Callable[[str], bool] | None = None,
-    background_completion: Callable[[str, BackgroundToolResultPart], BackgroundCompletionInfo | None] | None = None,
+    background_completion: BackgroundCompletionLookup | None = None,
 ) -> StreamRenderer:
     """The renderer for a turn's events, configured by the display settings."""
     renderer_cls = CompactStreamRenderer if settings.transcript == 'compact' else StreamRenderer
@@ -3108,17 +3107,16 @@ async def _run_prompt(
     images: Sequence[BinaryContent] = (),
     extra_prompts: Sequence[tuple[str, Sequence[BinaryContent]]] = (),
     tasks: Tasks | None = None,
-    tool_tasks: Tasks | None = None,
+    tool_tasks: Tasks,
     turn_text: str | None = None,
 ) -> TurnEnd:
-    tracker = tool_tasks or tasks
     # Without the tasks' feed, a task-control run of a custom agent still shows its tasks' questions.
     renderer = _stream_renderer(
         console,
         settings=settings,
         renderers=[*renderers, tasks.row if tasks is not None else question_row],
-        is_background_handoff=tracker.consume_background_handoff if tracker is not None else None,
-        background_completion=tracker.consume_completion_info if tracker is not None else None,
+        is_background_handoff=tool_tasks.consume_background_handoff,
+        background_completion=tool_tasks.consume_completion_info,
     )
     status.streamed_chars = 0
     status.output_tokens = None
@@ -3128,8 +3126,7 @@ async def _run_prompt(
 
     async def observe(event: AgentStreamEvent) -> None:
         async with render_lock:
-            if tracker is not None:
-                tracker.note_tool_call(event)
+            tool_tasks.note_tool_call(event)
             status.observe(event)
             await renderer.on_stream_event(event)
 
@@ -3202,7 +3199,6 @@ async def _run_prompt(
             if tasks is not None:
                 tasks.sink = None
                 tasks.render_sink = None
-            if tracker is not None:
-                tracker.clear_turn_tracking()
+            tool_tasks.clear_turn_tracking()
             status.activity = 'ready'
             await renderer.finish()

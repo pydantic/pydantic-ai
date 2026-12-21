@@ -707,6 +707,8 @@ class CompactTranscript:
         reason = tool_failure_reason(event, change=change)
         if tracked is None:
             if not reason:
+                if self._is_background_handoff is not None:
+                    self._is_background_handoff(call_id)
                 return
             entry = _ToolEntry(
                 tool_call_id=call_id,

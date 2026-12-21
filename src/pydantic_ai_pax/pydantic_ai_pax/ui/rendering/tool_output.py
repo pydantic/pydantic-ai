@@ -54,6 +54,10 @@ class BackgroundCompletionInfo:
     elapsed: float | None = None
 
 
+BackgroundCompletionLookup = Callable[[str], BackgroundCompletionInfo | None]
+"""Consumes display metadata for a delivered `BackgroundToolResultPart` by `EnqueuedMessagesEvent.enqueue_id`."""
+
+
 def _background_output_text(content: str | Sequence[UserContent]) -> str:
     if isinstance(content, str):
         return content
@@ -408,7 +412,6 @@ class ToolOutput:
         shell_lines: int = 20,
         show_output: bool = False,
         tool_calls: ToolCallDisplay = 'detailed',
-        is_background_handoff: Callable[[str], bool] | None = None,
     ) -> None:
         """Use the conversation's output stream, not global stdout.
 
@@ -418,7 +421,6 @@ class ToolOutput:
         self.shell_lines = shell_lines
         self.show_output = show_output and tool_calls == 'detailed'
         self.tool_calls = tool_calls
-        self._is_background_handoff = is_background_handoff
         self._shells: dict[str | None, ShellPreview] = {}
         self._headers: set[tuple[str | None, str]] = set()
         self._file_changes = FileChangeTracker()
@@ -516,14 +518,15 @@ class ToolOutput:
         """Name a call whose header was not printed, for a result row that lands under other output."""
         self._labels[tool_call_id] = label
 
+    def render_background_handoff(self, tool_call_id: str, *, name: str) -> None:
+        """Print the background-handoff result row for a call moved to the background with Ctrl+B."""
+        self._outputs.pop(tool_call_id, None)
+        self._shells.pop(tool_call_id, None)
+        self._row(tool_call_id, BACKGROUND_HANDOFF_TEXT, role=theme.MUTED, name=name)
+        self.console.print()
+
     def render_result(self, event: FunctionToolResultEvent) -> None:
-        """Mark a call that failed, was refused, was interrupted, moved to background, or has to be retried."""
-        if self._is_background_handoff is not None and self._is_background_handoff(event.part.tool_call_id):
-            self._outputs.pop(event.part.tool_call_id, None)
-            self._shells.pop(event.part.tool_call_id, None)
-            self._row(event.part.tool_call_id, BACKGROUND_HANDOFF_TEXT, role=theme.MUTED, name=event.part.tool_name)
-            self.console.print()
-            return
+        """Mark a call that failed, was refused, was interrupted, or has to be retried."""
         reason = tool_failure_reason(event, change=self._file_changes.change(event.part.tool_call_id))
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):

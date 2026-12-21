@@ -11,6 +11,7 @@ from typing import Literal
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.sub_agents import DelegationTaskEvent
@@ -253,3 +254,33 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
             # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
             assert ui.promote() == 'Moved `run_command` to background.'
             assert [c.call_id for c in calls.live() if c.backgrounded] == ['call_fast_1']
+
+
+async def test_background_tool_panel_row_counts_total_elapsed_without_mutating_state() -> None:
+    """Backgrounded tool rows count total run time (foreground + background) and never mutate tracking during paint."""
+    now = [100.0]
+    calls = RunningCalls()
+    ui, _ = tasks_with(calls, clock=lambda: now[0])
+    async with live_tools(('call1234abcd', 'shell'), calls=calls):
+        # First seen in the foreground at t=100, backgrounded after 2m (t=220), painted 1m later (t=280) -> 3m total.
+        ui.rows('*')
+        now[0] = 220.0
+        assert ui.promote() == 'Moved `shell` to background.'
+        now[0] = 280.0
+        rows = ui.rows('*')
+        assert len(rows) == 1
+        plain = Text.from_ansi(rows[0]).plain
+        assert 'shell [call1234]' in plain
+        assert '3m' in plain
+        assert 'background' in plain
+
+    # Painting a call that was backgrounded directly on `RunningCalls` omits elapsed time and creates no record.
+    calls2 = RunningCalls()
+    ui2, _ = tasks_with(calls2, clock=lambda: now[0])
+    async with live_tools(('call9999zzzz', 'grep'), calls=calls2):
+        [call] = calls2.live()
+        assert calls2.background(call)
+        rows2 = ui2.rows('*')
+        assert len(rows2) == 1
+        assert 'grep [call9999] background' in Text.from_ansi(rows2[0]).plain
+        assert ui2._tool_records == {}  # pyright: ignore[reportPrivateUsage]

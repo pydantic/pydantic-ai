@@ -28,19 +28,20 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness.background_tools import BackgroundCallCompletion, BackgroundToolResultPart, RunningCalls
+from pydantic_ai_harness.background_tools import BackgroundCallCompletion, BackgroundToolResultPart
 from pydantic_ai_harness.shell import CommandStartedEvent
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from pydantic_ai_pax.ui.rendering.tool_output import BackgroundCompletionInfo
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.pax.live_tools import live_tools, tasks_with
+from tests.pax.live_tools import live_tools
 
 
 def _plain_rows(surface: PromptSurface, *, width: int = 100) -> list[str]:
@@ -275,27 +276,11 @@ async def test_background_completion_reports_failed_and_cancelled_outcomes(
         assert expected in joined
 
 
-async def test_background_tool_panel_row_shows_elapsed_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = [1000.0]
-    monkeypatch.setattr('pydantic_ai_pax.runtime.tasks.time.time', lambda: now[0])
-    calls = RunningCalls()
-    ui, _ = tasks_with(calls)
-    async with live_tools(('call1234abcd', 'shell'), calls=calls):
-        assert ui.promote() == 'Moved `shell` to background.'
-        now[0] = 1065.0
-        rows = ui.rows('*')
-        assert len(rows) == 1
-        plain = Text.from_ansi(rows[0]).plain
-        assert 'shell [call1234]' in plain
-        assert '1m 5s' in plain
-        assert 'background' in plain
-
-
-async def test_compact_partial_background_group_non_shell_expand_and_grouped_handoff() -> None:
-    """Partial background groups show counts, non-shell Ctrl+O shows handoff, and grouped mode consumes handoffs."""
+async def test_compact_partial_background_group_non_shell_expand_and_detailed_grep_and_grouped_handoff() -> None:
+    """Partial background groups, evicted-call handoffs, detailed grep, and grouped mode all render handoffs cleanly."""
     surface = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     console = Console(file=surface, force_terminal=True, color_system='truecolor', width=100)
-    handoffs = {'c2', 'c3'}
+    handoffs = {'c2', 'c3', 'evicted'}
 
     def consume(call_id: str) -> bool:
         if call_id in handoffs:
@@ -310,6 +295,11 @@ async def test_compact_partial_background_group_non_shell_expand_and_grouped_han
     await renderer.on_stream_event(
         FunctionToolResultEvent(part=ToolReturnPart('fetch', 'running in background', tool_call_id='c2'))
     )
+    # A result for an evicted/untracked call still consumes its handoff marker so reusing the ID later works normally.
+    await renderer.on_stream_event(
+        FunctionToolResultEvent(part=ToolReturnPart('fetch', 'running in background', tool_call_id='evicted'))
+    )
+    assert 'evicted' not in handoffs
     # Break block while c3 is still in-flight, then hand off c3 across the block boundary.
     await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart('fetch', {'url': 'c'}, tool_call_id='c3')))
     await renderer.print_renderable(Text('divider'))
@@ -325,10 +315,36 @@ async def test_compact_partial_background_group_non_shell_expand_and_grouped_han
     expanded = '\n'.join(_plain_rows(surface))
     assert 'moved to background · /tasks to inspect' in expanded
 
-    # Grouped mode still consumes the handoff predicate so reused call IDs stay clean.
+    # Detailed mode shows the handoff row for `grep` whether `show_tool_output` is false or true, never `Results: grep`.
+    for show_output in (False, True):
+        out = io.StringIO()
+        detailed = StreamRenderer(
+            Console(file=out, force_terminal=False, width=100),
+            stop_loading=lambda: None,
+            show_tool_output=show_output,
+            tool_calls='detailed',
+            smooth=False,
+            is_background_handoff=lambda cid: cid == 'g-grep',
+        )
+        await detailed.on_stream_event(
+            FunctionToolCallEvent(
+                part=ToolCallPart('grep', {'pattern': 'needle', 'path': 'src'}, tool_call_id='g-grep')
+            )
+        )
+        await detailed.on_stream_event(
+            FunctionToolResultEvent(part=ToolReturnPart('grep', 'running in background receipt', tool_call_id='g-grep'))
+        )
+        await detailed.finish()
+        rendered = out.getvalue()
+        assert 'moved to background · /tasks to inspect' in rendered
+        assert 'Results: grep' not in rendered
+        assert 'running in background receipt' not in rendered
+
+    # Grouped mode closes the group and shows the handoff row instead of silently counting it as finished.
+    grouped_out = io.StringIO()
     grouped_consumed: list[str] = []
     grouped = StreamRenderer(
-        Console(file=io.StringIO(), force_terminal=False, width=100),
+        Console(file=grouped_out, force_terminal=False, width=100),
         stop_loading=lambda: None,
         tool_calls='grouped',
         smooth=False,
@@ -338,10 +354,11 @@ async def test_compact_partial_background_group_non_shell_expand_and_grouped_han
     await grouped.on_stream_event(FunctionToolResultEvent(part=ToolReturnPart('fetch', 'bg', tool_call_id='g1')))
     await grouped.finish()
     assert grouped_consumed == ['g1']
+    assert 'moved to background · /tasks to inspect' in grouped_out.getvalue()
 
 
 async def test_background_completion_handles_multimodal_content_and_fallback_metadata() -> None:
-    """Completion rows handle sequence content, empty content, error outcome, and untracked fallback parts."""
+    """Completion rows handle sequence content, empty content, error outcome, and untracked ok/failed fallback parts."""
     surface = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
     console = Console(file=surface, force_terminal=True, color_system='truecolor', width=100)
     infos = {
@@ -351,7 +368,7 @@ async def test_background_completion_handles_multimodal_content_and_fallback_met
         console,
         stop_loading=lambda: None,
         smooth=False,
-        background_completion=lambda enqueue_id, _part: infos.get(enqueue_id),
+        background_completion=infos.get,
     )
 
     err_part = BackgroundToolResultPart(
@@ -361,18 +378,28 @@ async def test_background_completion_handles_multimodal_content_and_fallback_met
         outcome='failed',
         source=ToolResultSource(tool_name='run_job', tool_call_id='c-err'),
     )
-    fallback_part = BackgroundToolResultPart(
+    fallback_ok = BackgroundToolResultPart(
         tool_name='plain_tool',
-        tool_call_id='c-fb',
+        tool_call_id='c-fb-ok',
         content='',
         outcome=None,
-        source=ToolResultSource(tool_name='plain_tool', tool_call_id='c-fb'),
+        source=ToolResultSource(tool_name='plain_tool', tool_call_id='c-fb-ok'),
+    )
+    fallback_failed = BackgroundToolResultPart(
+        tool_name='broken_tool',
+        tool_call_id='c-fb-fail',
+        content='boom',
+        outcome='failed',
+        source=ToolResultSource(tool_name='broken_tool', tool_call_id='c-fb-fail'),
     )
     await renderer.on_stream_event(
         EnqueuedMessagesEvent(enqueue_id='enq-err', messages=(ModelRequest(parts=[err_part]),))
     )
     await renderer.on_stream_event(
-        EnqueuedMessagesEvent(enqueue_id='enq-fb', messages=(ModelRequest(parts=[fallback_part]),))
+        EnqueuedMessagesEvent(enqueue_id='enq-fb-ok', messages=(ModelRequest(parts=[fallback_ok]),))
+    )
+    await renderer.on_stream_event(
+        EnqueuedMessagesEvent(enqueue_id='enq-fb-fail', messages=(ModelRequest(parts=[fallback_failed]),))
     )
     await renderer.finish()
 
@@ -381,51 +408,87 @@ async def test_background_completion_handles_multimodal_content_and_fallback_met
     assert 'error in background · 12s' in collapsed
     assert 'plain_tool' in collapsed
     assert 'finished in background' in collapsed
+    assert 'broken_tool' in collapsed
+    assert 'failed in background' in collapsed
 
     surface.toggle_details()
     expanded = '\n'.join(_plain_rows(surface))
     assert 'line one' in expanded and 'line two' in expanded
 
 
-async def test_tasks_preview_and_completion_queue_cleanup() -> None:
-    """`Tasks` tracks previews cleanly, resolves unacknowledged completions, and clears per conversation."""
-    calls = RunningCalls()
-    ui, _ = tasks_with(calls)
+async def test_tasks_preview_handoff_and_completion_queue_cleanup() -> None:
+    """`Tasks` refreshes reused-ID previews, queues multiple handoffs, requeues unacknowledged items, and clears per conversation."""
+    now = [50.0]
+    ui = Tasks(
+        console=Console(file=io.StringIO()),
+        conversation_id=lambda: 'root',
+        directory=None,
+        detach_tools=True,
+        clock=lambda: now[0],
+    )
+    assert ui.calls is not None
     ui.note_tool_call(CommandStartedEvent(tool_call_id='c-blank', command='   \n  ', pid=1))
-    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('other', {'count': 3}, tool_call_id='c-other')))
-    ui.note_tool_call(
-        FunctionToolCallEvent(part=ToolCallPart('read_file', {'path': 'src/a.py'}, tool_call_id='c-read'))
-    )
+    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('read_file', {'path': 'old.py'}, tool_call_id='c-reuse')))
+    # Reusing a `tool_call_id` refreshes the preview (and clears it when empty), while `CommandStartedEvent` overrides.
+    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('other', {'count': 3}, tool_call_id='c-reuse')))
+    ui.note_tool_call(FunctionToolCallEvent(part=ToolCallPart('grep', {'pattern': 'fresh'}, tool_call_id='c-reuse')))
+    ui.note_tool_call(CommandStartedEvent(tool_call_id='c-shell', command='echo hi', pid=2))
     assert ui.consume_background_handoff('missing') is False
-    assert (
-        ui.consume_completion_info(
-            'missing',
-            BackgroundToolResultPart(
-                tool_name='x', tool_call_id='c', content='', source=ToolResultSource(tool_name='x', tool_call_id='c')
-            ),
-        )
-        is None
-    )
+    assert ui.consume_completion_info('missing') is None
 
-    # Exercise `_DetachedToolQueue` take_completion before acknowledge and conversation-scoped clear of delivered entries.
-    part = BackgroundToolResultPart(
+    # Backgrounding captures the refreshed preview and total elapsed time; two handoffs for one ID drain in FIFO order.
+    async with live_tools(('c-reuse', 'grep'), calls=ui.calls) as (_, release):
+        ui.rows('*')
+        now[0] = 65.0
+        assert ui.promote() == 'Moved `grep` to background.'
+        # Simulate a second queued handoff for the same call_id to cover non-empty remaining queue branch.
+        ui._pending_handoffs['c-reuse'].append(object())  # pyright: ignore[reportPrivateUsage]
+        assert ui.consume_background_handoff('c-reuse') is True
+        assert ui.consume_background_handoff('c-reuse') is True
+        assert ui.consume_background_handoff('c-reuse') is False
+        now[0] = 95.0
+        release.set()
+
+    part2 = BackgroundToolResultPart(
         tool_name='read_file',
         tool_call_id='c-read',
         content='done',
         source=ToolResultSource(tool_name='read_file', tool_call_id='c-read'),
     )
-    comp = BackgroundCallCompletion(
-        call_id='c-read', tool_name='read_file', run_id='r1', conversation_id='root', outcome='ok', part=part
+    comp2 = BackgroundCallCompletion(
+        call_id='c-read', tool_name='read_file', run_id='r1', conversation_id='root', outcome='ok', part=part2
     )
-    ui._tool_queue.record(comp)  # pyright: ignore[reportPrivateUsage]
+    ui._tool_queue.record(comp2)  # pyright: ignore[reportPrivateUsage]
+
+    # Acknowledge comp1 (leaving comp2 unacknowledged so `receiving` exit requeues comp2).
+    delivered_ids = iter(['enq-1', 'enq-2'])
     with ui._tool_queue.receiving(  # pyright: ignore[reportPrivateUsage]
         conversation_id='root',
-        deliver=lambda _p, _prio: 'enq-1',
+        deliver=lambda _p, _prio: next(delivered_ids),
         dequeue=lambda _eid: True,
     ):
-        info = ui.consume_completion_info('enq-1', part)
-        assert info is not None and info.tool_name == 'read_file' and info.outcome == 'ok'
+        info1 = ui.consume_completion_info('enq-1')
+        assert info1 is not None
+        assert info1.tool_name == 'grep'
+        assert info1.preview == 'fresh'
+        assert info1.outcome == 'ok'
+        assert info1.elapsed == pytest.approx(45.0)
         ui._tool_queue.acknowledge('enq-1')  # pyright: ignore[reportPrivateUsage]
+
+    # Unacknowledged comp2 was requeued and is redelivered in the next `receiving` block.
+    assert ui.waiting('root') is True
+    redelivered: list[BackgroundToolResultPart] = []
+    with ui._tool_queue.receiving(  # pyright: ignore[reportPrivateUsage]
+        conversation_id='root',
+        deliver=lambda p, _prio: redelivered.append(p) is None and 'enq-3' or 'enq-3',
+        dequeue=lambda _eid: True,
+    ):
+        assert len(redelivered) == 1 and redelivered[0].tool_call_id == 'c-read'
+        ui._tool_queue.acknowledge('enq-3')  # pyright: ignore[reportPrivateUsage]
+
+    # Clearing another conversation leaves `'enq-3'` intact; clearing `'root'` drops it.
     await ui.clear_tools(conversation_id='other')
+    assert ui._tool_queue._delivered.get('enq-3') is not None  # pyright: ignore[reportPrivateUsage]
     await ui.clear_tools(conversation_id='root')
+    assert ui.consume_completion_info('enq-3') is None
     await ui.aclose_tools()
