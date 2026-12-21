@@ -529,7 +529,7 @@ class _ModelRequestCacheIdentity(CacheIdentity[ModelRequestParams]):
         )
         # A same-model retry changes none of the above: the rejected response never enters the history. Key a
         # later attempt on its attempt number too, so a hash-keyed engine doesn't replay the rejected response.
-        # Flows in flight that never retried keep their keys; a later attempt's task sends once more after upgrading.
+        # The first attempt keeps its key, so a recorded first attempt still replays.
         if params.attempt > 1:
             identity = (*identity, params.attempt)
         return identity
