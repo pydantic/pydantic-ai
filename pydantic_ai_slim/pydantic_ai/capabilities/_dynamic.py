@@ -114,14 +114,16 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
         # `TemporalRunContext` inside an activity) deliberately don't carry it and raise
         # on regular attribute access.
         registry: dict[str, AbstractCapability[AgentDepsT]] = ctx.__dict__.get('capabilities') or {}
-        for capability in registry.values():
-            if isinstance(capability, PerStepDynamicCapability) and capability.dynamic_toolset is self._toolset:
-                return await capability.step_toolset(ctx)
-            if isinstance(capability, ResolvedDynamicCapability) and capability.dynamic_toolset is self._toolset:
-                return await _evaluate_agent_toolset(capability.wrapped.get_toolset(), ctx)
-            if capability is self:
-                # `for_run` kept this capability as-is because the factory returned `None`.
-                return None
+        for registered in registry.values():
+            # A wrapper over a leaf is registered in its place, so the resolved instance can sit beneath wrappers.
+            for capability in _wrapper_chain(registered):
+                if isinstance(capability, PerStepDynamicCapability) and capability.dynamic_toolset is self._toolset:
+                    return await capability.step_toolset(ctx)
+                if isinstance(capability, ResolvedDynamicCapability) and capability.dynamic_toolset is self._toolset:
+                    return await _evaluate_agent_toolset(capability.wrapped.get_toolset(), ctx)
+                if capability is self:
+                    # `for_run` kept this capability as-is because the factory returned `None`.
+                    return None
         # No resolved instance to reuse: the toolset is being used standalone, or inside a
         # durable unit (activity) whose deserialized context carries no capability registry —
         # re-resolve the factory there, where its I/O is allowed.
@@ -495,6 +497,15 @@ async def refresh_per_step_capabilities(ctx: RunContext[AgentDepsT]) -> None:
 def has_per_step_capabilities(capabilities: Iterable[AbstractCapability[Any]]) -> bool:
     """Whether any of `capabilities` is a `DynamicCapability(per_run_step=True)` resolved for a run."""
     return any(isinstance(cap, PerStepDynamicCapability) for cap in capabilities)
+
+
+def _wrapper_chain(capability: AbstractCapability[AgentDepsT]) -> Generator[AbstractCapability[AgentDepsT]]:
+    """`capability`, then each capability held by the chain of wrappers it starts."""
+    while True:
+        yield capability
+        if not isinstance(capability, WrapperCapability):
+            return
+        capability = capability.wrapped
 
 
 def _bind_returned(
