@@ -919,6 +919,19 @@ def test_google_cloud_drops_office_documents_only_for_the_models_that_reject_the
         documents = model.profile.get('supported_document_media_types', ())
         assert OFFICE <= set(documents)
 
+    # The narrowing is a default set before the user's `profile=`, so a user can opt back in.
+    opted_in: frozenset[DocumentMediaType] = frozenset(
+        {
+            'application/pdf',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        }
+    )
+    reopened = GoogleModel(
+        'gemini-3-flash-preview', provider=vertex, profile=ModelProfile(supported_document_media_types=opted_in)
+    )
+    assert reopened.profile.get('supported_document_media_types') == opted_in
+
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')
 def test_google_cloud_interactions_drops_text_documents_and_office_only_where_rejected():
