@@ -138,10 +138,9 @@ _LISTEN_ACK_TIMEOUT_SECONDS = 5.0
 
 async def _await_watch_task(task: asyncio.Task[None]) -> None:
     """Join a cancelled subscription watcher, swallowing only its cancellation."""
-    done, _pending = await asyncio.wait({task})
-    if done:
-        with suppress(asyncio.CancelledError):
-            task.result()
+    await asyncio.wait({task})
+    with suppress(asyncio.CancelledError):
+        task.result()
 
 
 class _MCPSDKServer(Protocol):
