@@ -35,6 +35,7 @@ from pydantic_ai import (
     CompactionRunResult,
     ModelRequestNode,
     RunContext,
+    SkipModelRequest,
     capture_run_messages,
 )
 from pydantic_ai._context_size import context_tokens
@@ -3454,6 +3455,10 @@ class Session(Generic[DepsT, OutputT]):
                     captured = _cancelled_messages(messages, previous=previous, submitted=submitted, run_id=run_id)
                     await self._save_cancelled_turn(cancelled, captured, run_id=run_id)
                     raise
+                except SkipModelRequest as skip:
+                    refused = self._with_skip_response(skip, messages, run_id=run_id)
+                    await self._save_failed_turn(skip, refused, run_id=run_id)
+                    raise
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id)
                     raise
@@ -3464,6 +3469,42 @@ class Session(Generic[DepsT, OutputT]):
             self.steering_reported = bool(
                 self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
             )
+
+    def _with_skip_response(
+        self, skip: SkipModelRequest, messages: list[ModelMessage], *, run_id: str
+    ) -> list[ModelMessage]:
+        """`messages` ending with the response of a skip that the run raised instead of ending its request with it.
+
+        A parallel `InputGuardrail` can block the prompt only once a fast model's response has streamed in full.
+        Core then raises the guard's refusal, since the run's stream handler may have acted on that response, and
+        doesn't keep the response. The turn still fails, but its history ends with the refusal, as it does when
+        the block comes first, rather than with the prompt left unanswered for the next request to answer.
+
+        Core stamps a kept response with its model and workspace, but not one it raises. The refusal names the
+        workspace the history's latest response did, so the next turn continues where the history left off, in a
+        sandbox it worked in for example, as it did when the history still ended on the prompt.
+
+        Only a history that ends on the request holding the prompt, with no answer from this run's model yet, gets
+        the refusal. A skip raised anywhere else, such as by a tool that runs a sub-agent with its own guard, or by an
+        approved call a resumed turn runs before its first request, isn't a response to the prompt, so `messages`
+        are kept as they are and the turn fails as with any other error.
+        """
+        last = messages[-1] if messages else None
+        if (
+            not isinstance(last, ModelRequest)
+            or not any(isinstance(part, UserPromptPart) for part in last.parts)
+            or any(isinstance(message, ModelResponse) and message.run_id == run_id for message in messages)
+        ):
+            return messages
+        context = self._last_context
+        refusal = replace(
+            skip.response,
+            run_id=run_id,
+            conversation_id=self.summary.id,
+            model_id=skip.response.model_id or (requested_model(context) if context is not None else None),
+            workspace_ref=skip.response.workspace_ref or latest_workspace_ref(messages),
+        )
+        return [*messages, refusal]
 
     async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
         """Record prompts popped for a turn cancelled before `prompt()` ran its own save, with the interrupt note."""
