@@ -23,6 +23,7 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from pydantic import TypeAdapter
 from rich.console import Console
 from rich.text import Text
 from termflow.live import LiveApp
@@ -1455,3 +1456,146 @@ async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> No
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert ui_mixed.promote() == 'Moved 1 task(s) and 1 tool(s) to background. /tasks to inspect.'
             assert 'not a result' in await pending
+
+
+async def test_wake_if_waiting_wakes_for_exit_cancelled_reports_and_pending_questions(tmp_path: Path) -> None:
+    """Restart settles orphaned background tasks, and `wake_if_waiting` wakes for both pending reports and questions."""
+    owner_dir = tmp_path / 'tasks'
+    owner_dir.mkdir(parents=True)
+    dead_record = DelegationTask(
+        id='dead1234' + '0' * 24,
+        agent_name='self',
+        prompt='background work',
+        conversation_id='conv-restart',
+        status='running',
+        background=True,
+        owner_pid=999_999_999,
+    )
+    (owner_dir / f'{dead_record.id}.json').write_bytes(TypeAdapter(DelegationTask).dump_json(dead_record))
+
+    editor_wokes = 0
+    session_wokes = 0
+
+    def wake_editor() -> None:
+        nonlocal editor_wokes
+        editor_wokes += 1
+
+    def wake_session() -> None:
+        nonlocal session_wokes
+        session_wokes += 1
+
+    active_id = 'other-conv'
+    tasks = Tasks(
+        console=Console(file=io.StringIO()),
+        conversation_id=lambda: active_id,
+        directory=owner_dir,
+        can_wake=lambda: True,
+        wake_session=wake_session,
+    )
+    async with tasks.router.opened(view=tasks):
+        settled = tasks.owner.records[dead_record.id]
+        assert settled.status == 'finished' and settled.outcome == 'cancelled'
+        assert 'Execution interrupted by process exit' in settled.output
+        assert editor_wokes == 0 and session_wokes == 0
+
+        # Switching to the resumed conversation without an editor wakes via `wake_session` (served/web mode).
+        active_id = 'conv-restart'
+        tasks.wake_if_waiting()
+        assert session_wokes == 1 and editor_wokes == 0
+
+        # With an attached terminal editor, `wake_if_waiting` wakes the editor directly.
+        tasks.wake = wake_editor
+        tasks.wake_if_waiting()
+        assert editor_wokes == 1
+
+        # A pending unqueued task question in another conversation also triggers `wake_if_waiting` when switched to.
+        asking = task(task_id='a5123456' + '0' * 24, conversation_id='conv-question')
+        tasks.owner.records[asking.id] = asking
+        question_task = asyncio.create_task(tasks.owner.ask(task_id=asking.id, question_id='q1', question='Which env?'))
+        await anyio.lowlevel.checkpoint()
+        assert tasks.owner.questions(conversation_id='conv-question') == [asking]
+        tasks.wake = None
+        active_id = 'conv-question'
+        tasks.wake_if_waiting()
+        assert session_wokes == 2 and editor_wokes == 1
+        tasks.wake = wake_editor
+        tasks.wake_if_waiting()
+        assert editor_wokes == 2
+        tasks.owner.answer(asking.id, question_id='q1', answer='staging')
+        assert await question_task == 'staging'
+
+
+async def test_resume_switch_and_loop_startup_wake_for_pending_delegation_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both `/resume` (`on_conversation_switch`) and `SessionRuntime.loop()` wake served sessions for pending reports."""
+    woke_on_loop = asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Noted the report.'
+
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=[Coder(repo_context=False)],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=100, height=24),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    conv_id = shell.session.summary.id
+    owner_dir = shell.process.tasks.owner.directory
+    assert owner_dir is not None
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    dead_record = DelegationTask(
+        id='10091234' + '0' * 24,
+        agent_name='self',
+        prompt='interrupted task',
+        conversation_id=conv_id,
+        status='running',
+        background=True,
+        owner_pid=999_999_999,
+    )
+    (owner_dir / f'{dead_record.id}.json').write_bytes(TypeAdapter(DelegationTask).dump_json(dead_record))
+
+    # 1. `on_conversation_switch` (`/resume` hook) wakes even with no attached editor when `can_wake` allows it.
+    switch_wokes = 0
+    monkeypatch.setattr(shell.tasks, '_can_wake', lambda: True)
+    monkeypatch.setattr(shell.tasks, '_wake_session', lambda: woke_on_loop.set())
+
+    async def fake_read_loop() -> Literal['exit']:
+        assert shell.tasks.wake is None
+        assert woke_on_loop.is_set()
+        nonlocal switch_wokes
+
+        def count_wake() -> None:
+            nonlocal switch_wokes
+            switch_wokes += 1
+
+        monkeypatch.setattr(shell.tasks, '_wake_session', count_wake)
+        # Save a turn on `conv_id` (which delivers `dead_record`), switch away, then register a fresh undelivered
+        # report on `conv_id` and `/resume` back into it so `on_conversation_switch` wakes the served session.
+        await shell.session.prompt('seed')
+        assert switch_wokes == 0
+        await shell.session.clear()
+        assert switch_wokes == 0
+        resumed_report = DelegationTask(
+            id='20091234' + '0' * 24,
+            agent_name='self',
+            prompt='later task',
+            conversation_id=conv_id,
+            status='finished',
+            outcome='cancelled',
+            output='Execution interrupted by process exit.',
+            background=True,
+        )
+        shell.tasks.owner.records[resumed_report.id] = resumed_report
+        await shell.session.resume(conv_id)
+        assert switch_wokes == 1
+        return 'exit'
+
+    monkeypatch.setattr(shell, '_read_loop', fake_read_loop)
+    assert await shell.loop() == 'exit'

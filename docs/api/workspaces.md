@@ -9,6 +9,7 @@
             - AuthorityWorkspace
             - lowest_authority_under
             - file_links
+            - host_realpath
             - LocalWorkspaceBackend
             - WindowsWorkspaceBackend
             - UnavailableWorkspace

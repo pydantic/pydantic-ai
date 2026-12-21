@@ -258,6 +258,11 @@ Questions from Pydantic AI Harness's [`AskUser`](ask-user.md) wait the same way:
 step, and an answerer that takes a resume token can hand the question on and let the answer arrive
 through the callback.
 
+Treat the callback ID as a bearer credential: anyone allowed to call `SendDurableExecutionCallbackSuccess` with it
+can resolve the wait and decide the pending calls without going through your approval endpoint. Keep it out of client
+responses and logs, restrict IAM permission for `lambda:SendDurableExecutionCallbackSuccess`, and authorize the
+approver in your endpoint.
+
 Outside a durable handler, as in local development, the same agent waits in process instead, and
 `resolve_external_event` from `pydantic_ai.external_events` resolves its token: see
 [A round trip in one process](../capabilities/handle-deferred-tool-calls.md#a-round-trip-in-one-process). A handler without a token

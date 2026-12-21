@@ -1,6 +1,7 @@
 """Workspace API, backend protocols, and implementations."""
 
 from ._file_links import file_links
+from ._host import host_realpath
 from .authority import AuthorityWorkspace
 from .local import LocalWorkspaceBackend
 from .protocol import (
@@ -56,5 +57,6 @@ __all__ = (
     'SupportsRunInDirectory',
     'UnavailableWorkspace',
     'file_links',
+    'host_realpath',
     'lowest_authority_under',
 )
