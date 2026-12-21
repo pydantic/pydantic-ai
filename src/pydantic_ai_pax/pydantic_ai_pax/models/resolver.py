@@ -19,6 +19,7 @@ from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, 
 from pydantic_ai_pax.plugins import (
     ModelProvider,
     PluginLogin,
+    _runs_already,  # pyright: ignore[reportPrivateUsage] -- same package
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, SettingsMenu
 
@@ -55,21 +56,6 @@ def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> No
 
         if plugin or not takes_key(provider):
             raise no_api_key(provider)
-
-
-def _runs_without_plugin(provider: str) -> bool:
-    """Whether `provider:` models build without a plugin: a Pax connection or login, or a core provider."""
-    from pydantic_ai.providers import infer_provider_class
-
-    if provider in (*CONNECTIONS, *LOGINS, 'github-copilot', *hosted.ENDPOINTS):
-        return True
-    try:
-        infer_provider_class(provider)
-    except ValueError:
-        return False
-    except ImportError:  # A known provider whose extra is missing.
-        pass
-    return True
 
 
 def _check_saved(store: SettingsStore, name: str) -> None:
@@ -185,14 +171,11 @@ def model_has_credentials(
     listed_accounts: Sequence[AccountSettings] = (),
     chains: Mapping[str, Sequence[str]] | None = None,
     keys: Collection[str] | None = None,
-    plugin_providers: Collection[str] = (),
 ) -> bool:
     """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
 
     Shares `ModelResolver`'s account pooling, saved-setting lookups and refusals, without building a model.
     `keys` are the `/keys` entry names, as `saved_key_names` reads them once for a pass over many models.
-    `plugin_providers` are the prefixes `ModelResolver.plugins()` serves; a prefix core and Pax don't know counts as a
-    plugin's either way, so only a plugin shadowing a core prefix needs to be named.
     """
     from pydantic_ai_pax.models.chains import chain_name
 
@@ -213,7 +196,6 @@ def model_has_credentials(
                 listed_accounts=listed_accounts,
                 chains=all_chains,
                 keys=keys,
-                plugin_providers=plugin_providers,
             )
             for member in members
         )
@@ -228,9 +210,8 @@ def model_has_credentials(
         built['base_url'] = ''
     if built:
         try:
-            _check_built(
-                ref.provider, built, plugin=ref.provider in plugin_providers or not _runs_without_plugin(ref.provider)
-            )
+            # A plugin can't take a prefix Pax already runs, so any other prefix is a plugin's.
+            _check_built(ref.provider, built, plugin=not _runs_already(ref.provider))
         except UserError:
             return False
     if (

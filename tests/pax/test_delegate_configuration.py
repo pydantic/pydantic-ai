@@ -925,9 +925,7 @@ class _AcmeModelPlugin(Plugin[NoSettings, object]):
         ]
 
 
-async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(tmp_path: Path) -> None:
     """Plugin models with a saved `base_url` or `api_key` are omitted, even with `coder` loaded first.
 
     A stale `plugin_login` row for a core provider does not hide its models. Not a VCR test: local `FunctionModel`
@@ -997,17 +995,3 @@ async def test_delegation_hides_plugin_models_with_saved_base_url_or_api_key(
         ]
     finally:
         await loader.close('exit')
-
-    store.save_model_settings('openai:shadow-url', {'base_url': 'https://llm.test/v1'})
-    store.save_model_settings('openai:shadow-key', {'api_key': 'WORK_KEY'})
-    assert model_has_credentials(store, 'openai:shadow-url')
-    assert not model_has_credentials(store, 'openai:shadow-url', plugin_providers={'openai'})
-    assert model_has_credentials(store, 'openai:shadow-key')
-    assert not model_has_credentials(store, 'openai:shadow-key', plugin_providers={'openai'})
-
-    # A core provider whose extra is missing still builds without a plugin, so its saved `base_url` stands.
-    def missing_extra(provider: str) -> type:
-        raise ImportError(provider)
-
-    monkeypatch.setattr('pydantic_ai.providers.infer_provider_class', missing_extra)
-    assert model_has_credentials(store, 'openai:shadow-url')
