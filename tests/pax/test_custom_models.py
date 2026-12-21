@@ -1,6 +1,7 @@
 """Guided model creation and cosmetic labels, with request IDs kept separate."""
 
-import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -8,10 +9,7 @@ from pydantic import JsonValue
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
-from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.api_keys import save_key
-from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.model_references import model_references
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.resolver import ModelResolver
@@ -23,7 +21,7 @@ from pydantic_ai_pax.ui.menus.model_identity import (
     display_label_problem,
     model_label,
 )
-from pydantic_ai_pax.ui.menus.model_menu import add_model
+from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, add_model
 from pydantic_ai_pax.ui.menus.model_picker import (
     EditModel,
     build_model_picker,
@@ -33,21 +31,6 @@ from tests.pax.dialog_script import Answer, Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import QUIET, Script, make_context, pick, typed
 
 CLOSE = MenuResult(cancelled=True)
-
-
-@pytest.fixture
-def model_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv('DEEPSEEK_API_KEY', 'sk-env')
-    save_key(name='WORK_KEY', value='sk-work')
-    save_key(name='PROXY_KEY', value='sk-proxy')
-    save_key(name='OWN_KEY', value='sk-own')
-    save_credentials(account='deepseek@work', value=json.dumps({'token': 'sk-profile'}))
-
-
-async def resolved_model(resolver: ModelResolver, name: str) -> OpenAIChatModel:
-    model = await resolver.resolve(name)
-    assert isinstance(model, OpenAIChatModel)
-    return model
 
 
 async def test_create_custom_model_and_select_without_command_syntax(tmp_path: Path) -> None:
@@ -272,11 +255,42 @@ def test_model_reference_inventory_ignores_unknown_shapes_and_history() -> None:
         None,
         {},
         {
+            'model': 'five',
             'summarization_model': 'three',
             'delegate_models': {'work': {'model': 'four'}, 'future': False, 'unknown': {'model': 4}},
         },
     ]
-    assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four'}
+    assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four', 'five'}
+
+
+def test_add_model_with_settings_refuses_a_taken_name(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai:taken')
+    with pytest.raises(ValueError, match='already has a saved entry or settings'):
+        store.add_model(name='openai:taken', settings={'max_tokens': 5})
+    assert store.model_settings('openai:taken') == {}
+
+
+def test_duplicate_skips_unreadable_saved_chains_and_unparseable_live_models(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("INSERT INTO model_chains VALUES ('broken', 'not json')")
+    store.duplicate_model(source='openai:src', name='openai:copy', live_models=['not a model'])
+    assert 'openai:copy' in store.models()
+
+
+def test_settings_menu_label_problem_and_clear(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:old')
+    source = model_menu.ModelMenu(context).settings_menu('openai:old').source
+    assert isinstance(source, ModelSettingsSource)
+    rows = {row.key: row for row in source.rows()}
+    assert source.apply(rows['display_name'], 'bad\nlabel').startswith('Use a single line')
+    assert 'Saved display label' in source.apply(rows['display_name'], 'Work')
+    assert model_label(context.store, 'openai:old') == 'Work (openai:old)'
+    source.apply(rows['display_name'], '')
+    assert context.store.model_settings('openai:old') == {}
 
 
 @pytest.mark.parametrize(

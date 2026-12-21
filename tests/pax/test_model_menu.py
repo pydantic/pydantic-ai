@@ -46,6 +46,7 @@ from pydantic_ai_pax.ui.menus.model_menu import (
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     DuplicateModel,
+    EditModel,
     ModelPickerAction,
     build_model_picker,
     model_command,
@@ -616,6 +617,20 @@ async def test_duplicate_refuses_when_another_sessions_model_would_change_endpoi
     # entry so the reference exists only in the other session's live settings.
     assert context.store.remove_model(name='openai@work:dest')
     await _duplicate_proxy_to_dest(context)
+
+
+async def test_picker_settings_action_opens_the_editor(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:source')
+    context.store.save_model_settings('openai:source', {'max_tokens': 64})
+    script = Script(
+        lists=[pick(EditModel(name='openai:source', label_only=False)), pick('max_tokens'), CLOSE, CLOSE],
+        choices=[],
+        texts=[typed('128')],
+    )
+    result = await model_command(context, [], console=QUIET, runners=script.runners)
+    assert 'Saved max_tokens for openai:source.' in result
+    assert context.store.model_settings('openai:source') == {'max_tokens': 128}
 
 
 async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_path: Path) -> None:
