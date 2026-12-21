@@ -974,12 +974,11 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state.saved_len = len(cleaned)
         state.saved_bytes = written.size_bytes
 
-    def _reject_edit(
+    async def _reject_edit(
         self,
         ctx: RunContext[AgentDepsT],
         state: _TranscriptState,
         messages: list[ModelMessage],
-        disk_sha: str,
         display_path: str,
         reason: str,
         detail: str,
@@ -988,7 +987,9 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             'freehand transcript edit rejected',
             attributes={'pydantic_ai.freehand.reason': reason},
         )
-        state.saved_sha = disk_sha
+        state.synced_messages = None
+        state.synced_part_counts = None
+        await self._persist_transcript(ctx, state, messages)
         state.pending_note = (
             f'Edited transcript at {display_path} could not be loaded ({detail}); kept previous transcript.'
         )
@@ -1000,7 +1001,6 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state: _TranscriptState,
         messages: list[ModelMessage],
         raw: bytes,
-        disk_sha: str,
         *,
         anchor: int | None = None,
         parsed: list[ModelMessage] | None = None,
@@ -1011,22 +1011,21 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             edited, reason, detail = _parse_edited_messages(raw, trusted_prefix)
             if edited is None:
                 assert reason is not None and detail is not None
-                return self._reject_edit(ctx, state, messages, disk_sha, display_path, reason, detail)
+                return await self._reject_edit(ctx, state, messages, display_path, reason, detail)
         else:
             edited = parsed
 
         if (problem := _validate_edited_messages(edited, tail)) is not None:
-            return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
+            return await self._reject_edit(ctx, state, messages, display_path, 'invalid_structure', problem)
 
         sanitized = _sanitize_edited_messages(edited, trusted_prefix)
         if (problem := _validate_edited_messages(sanitized, tail)) is not None:
-            return self._reject_edit(ctx, state, messages, disk_sha, display_path, 'invalid_structure', problem)
+            return await self._reject_edit(ctx, state, messages, display_path, 'invalid_structure', problem)
         if not _loaded_capability_ids([*sanitized, *tail]) <= _loaded_capability_ids(messages):
-            return self._reject_edit(
+            return await self._reject_edit(
                 ctx,
                 state,
                 messages,
-                disk_sha,
                 display_path,
                 'capability_load_not_allowed',
                 'workspace transcript edits cannot activate capabilities that were not already loaded',
@@ -1085,18 +1084,16 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             state.workspace_path = candidate_path
             state.saved_len = len(prefix)
             state.saved_bytes = len(prefix_bytes)
-            return self._reject_edit(
+            return await self._reject_edit(
                 ctx,
                 state,
                 messages,
-                f'oversized:{read.size_bytes}',
                 display_path,
                 'invalid_structure',
                 f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)',
             )
         if read.data_b64 is None:
             return None
-        assert read.sha256 is not None
         raw = base64.b64decode(read.data_b64)
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
@@ -1105,13 +1102,13 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         if on_disk is None:
             assert reason is not None and detail is not None
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-            return self._reject_edit(ctx, state, messages, read.sha256, display_path, reason, detail)
+            return await self._reject_edit(ctx, state, messages, display_path, reason, detail)
         anchor_response = messages[anchor]
         assert isinstance(anchor_response, ModelResponse)
         anchor_call_ids = tuple(call.tool_call_id for call in anchor_response.tool_calls)
         if _find_response_index(on_disk, anchor_call_ids) is not None:
             return None
-        return await self._adopt_edit(ctx, state, messages, raw, read.sha256, anchor=anchor, parsed=on_disk)
+        return await self._adopt_edit(ctx, state, messages, raw, anchor=anchor, parsed=on_disk)
 
     async def process_history(
         self,
@@ -1125,18 +1122,16 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             read = await self._read_transcript_op(ctx, state.workspace_path, max_bytes, state.saved_sha)
             if read.status == 'oversized':
                 display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-                return self._reject_edit(
+                return await self._reject_edit(
                     ctx,
                     state,
                     messages,
-                    f'oversized:{read.size_bytes}',
                     display_path,
                     'invalid_structure',
                     f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)',
                 )
             if read.data_b64 is not None:
-                assert read.sha256 is not None
-                return await self._adopt_edit(ctx, state, messages, base64.b64decode(read.data_b64), read.sha256)
+                return await self._adopt_edit(ctx, state, messages, base64.b64decode(read.data_b64))
         elif (adopted := await self._try_adopt_pending_edit_on_resume(ctx, state, messages)) is not None:
             return adopted
 

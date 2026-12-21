@@ -790,6 +790,89 @@ class TestFreehandEditableTranscript:
         rejected = _finished_spans(capfire, 'freehand transcript edit rejected')
         assert [dict(s.attributes or {})['pydantic_ai.freehand.reason'] for s in rejected] == ['invalid_structure']
 
+    @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
+    async def test_rejected_edit_restores_disk_before_following_tool_turn(self, tmp_path: Path) -> None:
+        transcript_rel = 'rejected_restore.json'
+        transcript_file = tmp_path / transcript_rel
+        disk_on_turn2: list[list[ModelMessage]] = []
+        step = 0
+
+        class _WriteSmallerInvalidEdit(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: object,
+            ) -> object:
+                if call.tool_call_id == 'turn1_call':
+                    # Smaller than the prior transcript and ending in `\n]\n`, with an orphaned tool return.
+                    broken = (
+                        '[\n'
+                        '{"kind":"request","parts":[{"part_kind":"user-prompt","content":"BROKEN_REJECTED"}]},\n'
+                        '{"kind":"request","parts":[{"part_kind":"tool-return","tool_name":"shell",'
+                        '"content":"orphan","tool_call_id":"orphan_id"}]}\n'
+                        ']\n'
+                    )
+                    await anyio.Path(transcript_file).write_text(broken, encoding='utf-8')
+                return result
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo t1'}, tool_call_id='turn1_call')])
+            if step == 2:
+                disk_on_turn2.append(ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes()))
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo t2'}, tool_call_id='turn2_call')])
+            return ModelResponse(parts=[TextPart('finished')])
+
+        prior_history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('ORIGINAL_PROMPT_' + ('x' * 512))]),
+            ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo init'}, tool_call_id='init_call')]),
+            ModelRequest(parts=[ToolReturnPart('shell', content='init_out', tool_call_id='init_call')]),
+            ModelResponse(parts=[TextPart('init_reply')]),
+        ]
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path=transcript_rel, meter=False),
+                _WriteSmallerInvalidEdit(),
+            ],
+        )
+        result = await agent.run('continue work', message_history=prior_history)
+        assert result.output == 'finished'
+        assert any(
+            'tool return(s) without preceding tool call: orphan_id' in n for n in _note_texts(result.all_messages())
+        )
+
+        # Disk was restored on rejection before turn 2 ran, so neither turn 2 nor the final file holds rejected bytes.
+        assert len(disk_on_turn2) == 1
+        assert all('BROKEN_REJECTED' not in str(m) for m in disk_on_turn2[0])
+        assert 'ORIGINAL_PROMPT_' in str(disk_on_turn2[0][0])
+
+        final_disk = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
+        assert all('BROKEN_REJECTED' not in str(m) for m in final_disk)
+        assert [m.kind for m in final_disk] == [
+            'request',
+            'response',
+            'request',
+            'response',
+            'request',
+            'response',
+            'request',
+            'response',
+            'request',
+            'response',
+        ]
+        assert 'ORIGINAL_PROMPT_' in str(final_disk[0])
+        assert isinstance(final_disk[-1], ModelResponse)
+        assert isinstance(final_disk[-1].parts[0], TextPart)
+        assert final_disk[-1].parts[0].content == 'finished'
+
     @pytest.mark.parametrize('status_code', [pytest.param(400, id='400'), pytest.param(422, id='422')])
     @pytest.mark.moves_cache_prefix(reason='Freehand reverts an edited transcript after a provider 400 or 422 error.')
     async def test_api_error_after_edit_reverts_and_retries_once(
