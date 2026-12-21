@@ -297,9 +297,10 @@ The rest of each such MCP content block, such as a resource's `uri`, is kept for
 ### Interactions settings
 
 [`GoogleInteractionsModelSettings`][pydantic_ai.models.google_interactions.GoogleInteractionsModelSettings]
-provides typed Interactions settings. Use the shared `thinking`, `tool_choice`, and `service_tier`
+provides typed Interactions settings. Use the shared `thinking`, `thinking_summary`, `tool_choice`, and `service_tier`
 settings for portable configuration. `google_interactions_thinking_level` overrides the shared `thinking` setting with
-a native level, and `google_interactions_thinking_summaries` controls whether the API includes thought summaries. On
+a native level, and `google_interactions_thinking_summaries` controls whether the API includes thought summaries,
+taking precedence over the shared `thinking_summary` setting. On
 Google Cloud, the shared `service_tier` is ignored so Provisioned Throughput is never skipped silently; set
 `google_interactions_service_tier` to choose a tier there. `google_labels` and `google_video_resolution` use the same types
 as `GoogleModelSettings`. Safety settings have a different API shape: use
