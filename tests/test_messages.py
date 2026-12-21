@@ -13,7 +13,7 @@ import warnings
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from types import FrameType
@@ -5237,51 +5237,6 @@ def test_tool_return_timedelta_content_keeps_outer_adapter_spelling():
     assert dumped_dict[0]['parts'][0]['content'] == {'wait_time': 90.0}
 
 
-def test_tool_return_temporal_content_keeps_outer_adapter_spelling():
-    """Dict content holding `datetime`/`date`/`time` values keeps the handler form, so the
-    outer adapter's `ser_json_temporal` mode spells them, as for `timedelta`.
-    """
-    at = datetime(2026, 1, 2, tzinfo=UTC)
-    content = {'at': at, 'd': date(2026, 1, 2), 't': time(3, 4, 5)}
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[ToolReturnPart(tool_name='t', content=content, tool_call_id='c1')])
-    ]
-    custom = TypeAdapter(list[ModelMessage], config=ConfigDict(ser_json_temporal='seconds'))
-    dumped = custom.dump_python(messages, mode='json')
-    assert dumped[0]['parts'][0]['content'] == {
-        'at': at.timestamp(),
-        'd': datetime(2026, 1, 2, tzinfo=UTC).timestamp(),
-        't': 3 * 3600 + 4 * 60 + 5.0,
-    }
-
-
-def test_tool_return_excluded_computed_fields_are_not_evaluated_by_the_walk():
-    """With `exclude_computed_fields=True` the walk does not evaluate computed properties:
-    they are never spelled by either dump, so evaluating them would be pure side effect.
-    """
-    calls: list[int] = []
-
-    class Counter(BaseModel):
-        x: int
-
-        @computed_field
-        @property
-        def doubled(self) -> int:
-            calls.append(self.x)
-            return self.x * 2
-
-    messages: list[ModelMessage] = [
-        ModelRequest(parts=[ToolReturnPart(tool_name='t', content=Counter(x=2), tool_call_id='c1')])
-    ]
-    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json', exclude_computed_fields=True)
-    assert dumped[0]['parts'][0]['content'] == {'x': 2}
-    assert calls == []
-
-    dumped_default = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
-    assert dumped_default[0]['parts'][0]['content'] == {'x': 2, 'doubled': 4}
-    assert calls == [2, 2]
-
-
 def test_tool_return_nested_model_keeps_handler_form():
     """A `timedelta` nested inside a multi-field model keeps the handler form: the walk finds
     it even though the outer model's iteration yields transient tuples along the way.
@@ -5440,9 +5395,6 @@ def test_needs_handler_form_edge_shapes():
 
     assert _needs_handler_form(SlotAndDict()) is True
     assert _needs_handler_form({'wait': timedelta(seconds=90)}) is True
-    assert _needs_handler_form({'at': datetime(2026, 1, 2, tzinfo=UTC)}) is True
-    assert _needs_handler_form({'d': date(2026, 1, 2)}) is True
-    assert _needs_handler_form({'t': time(3, 4, 5)}) is True
     assert _needs_handler_form({'value': float('inf')}) is True
     assert _needs_handler_form({'value': 1.5}) is False
 

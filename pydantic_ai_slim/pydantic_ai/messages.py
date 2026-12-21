@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import cached_property, wraps
 from os import PathLike
@@ -1450,15 +1450,12 @@ def _is_int_key(key: int | str) -> TypeGuard[int]:
     return isinstance(key, int) and not isinstance(key, bool)
 
 
-def _needs_handler_form(value: Any, *, exclude_computed_fields: bool = False) -> bool:
+def _needs_handler_form(value: Any) -> bool:
     """Whether the alias dump would spell `value` differently from the handler.
 
-    That is `bytes`/`bytearray` (the alias dump always base64-writes), a
-    `datetime`/`date`/`time`/`timedelta` (spelled by the outer adapter's `ser_json_temporal`
-    mode), a `Decimal` (by its `ser_decimal` config), or a non-finite float (by its
-    `ser_json_inf_nan` config). A model's
-    computed fields are only walked when the dump includes them: an excluded computed field
-    is never spelled by either dump, so its property is not evaluated here either.
+    That is `bytes`/`bytearray` (the alias dump always base64-writes), a `timedelta` or
+    `Decimal` (spelled by the outer adapter's `ser_json_timedelta`/`ser_decimal` config), or a
+    non-finite float (by its `ser_json_inf_nan` config).
 
     One iterative walk, however deep the value is nested. This walks every node in Python, so it
     costs one walk per JSON dump of tool-return content (measured ~4x the dump on a 2,000-item
@@ -1473,7 +1470,7 @@ def _needs_handler_form(value: Any, *, exclude_computed_fields: bool = False) ->
     stack: list[Any] = [value]
     while stack:
         item = stack.pop()
-        if isinstance(item, (bytes, bytearray, datetime, date, time, timedelta, Decimal)) or (
+        if isinstance(item, (bytes, bytearray, timedelta, Decimal)) or (
             isinstance(item, float) and not math.isfinite(item)
         ):
             return True
@@ -1493,13 +1490,13 @@ def _needs_handler_form(value: Any, *, exclude_computed_fields: bool = False) ->
                 or hasattr(item, '__dict__')
                 or hasattr(item, '__slots__')
             ):
-                stack.extend(_child_nodes(item, exclude_computed_fields))
+                stack.extend(_child_nodes(item))
         except Exception:
             return True
     return False
 
 
-def _child_nodes(item: Any, exclude_computed_fields: bool) -> Iterable[Any]:
+def _child_nodes(item: Any) -> Iterable[Any]:
     """The nodes directly inside `item` for `_needs_handler_form`.
 
     Every object source present is read: `__dict__` and `__slots__` values side by side, a
@@ -1514,7 +1511,7 @@ def _child_nodes(item: Any, exclude_computed_fields: bool) -> Iterable[Any]:
     """
     if hasattr(item, '__next__'):
         raise TypeError('one-shot iterator')
-    children = _attribute_children(item, exclude_computed_fields)
+    children = _attribute_children(item)
     if hasattr(item, '__iter__') and not isinstance(item, str):
         if not (
             hasattr(item, '__dict__')
@@ -1526,7 +1523,7 @@ def _child_nodes(item: Any, exclude_computed_fields: bool) -> Iterable[Any]:
     return children
 
 
-def _attribute_children(item: Any, exclude_computed_fields: bool) -> list[Any]:
+def _attribute_children(item: Any) -> list[Any]:
     """The attribute values of `item`.
 
     Its `__dict__` and `__slots__` values side by side, plus a model's computed-field
@@ -1542,26 +1539,9 @@ def _attribute_children(item: Any, exclude_computed_fields: bool) -> list[Any]:
         children.extend(getattr(item, slot) for slot in slots if hasattr(item, slot))
     # Read from the class: instance access is deprecated since pydantic 2.11.
     computed = getattr(item.__class__, 'model_computed_fields', None)
-    if computed and not exclude_computed_fields:
+    if computed:
         children.extend(getattr(item, name) for name in computed)
     return children
-
-
-def _should_dump_content_by_alias(value: Any, info: pydantic.FieldSerializationInfo) -> bool:
-    """Whether JSON-mode tool-return content dumps by alias instead of through the handler.
-
-    A bool or callable-containing `include`/`exclude` selection can't be forwarded to the
-    alias dump, so those dumps keep the handler's form, as does content `_needs_handler_form`
-    flags.
-    """
-    return (
-        info.mode_is_json()
-        and not _needs_handler_form(value, exclude_computed_fields=info.exclude_computed_fields)
-        and not isinstance(info.include, bool)
-        and not isinstance(info.exclude, bool)
-        and not _has_callable_selection(info.include)
-        and not _has_callable_selection(info.exclude)
-    )
 
 
 class _RecordsContentFiles:
@@ -1606,7 +1586,14 @@ class _RecordsContentFiles:
         outer_digests = _dumped_file_digests.get()
         token = _dumped_file_digests.set(record.digests)
         try:
-            if _should_dump_content_by_alias(value, info):
+            if (
+                info.mode_is_json()
+                and not _needs_handler_form(value)
+                and not isinstance(info.include, bool)
+                and not isinstance(info.exclude, bool)
+                and not _has_callable_selection(info.include)
+                and not _has_callable_selection(info.exclude)
+            ):
                 # The model-facing text of a tool return is always dumped with aliases (see
                 # `_tool_return_text`); dump the stored form the same way so a history round trip
                 # reloads content whose keys match the text resumed runs send, whatever
