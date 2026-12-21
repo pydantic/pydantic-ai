@@ -1460,14 +1460,14 @@ def _contains_bytes(value: Any) -> bool:
             return True
         if id(item) in seen:
             continue
-        item_type: type[Any] = type(item)
-        if item_type is dict:
+        if type(item) is dict:
             seen.add(id(item))
-            stack.extend(item.keys())
-            stack.extend(item.values())
-        elif item_type in (list, tuple, set, frozenset):
+            mapping = cast(Mapping[Any, Any], item)
+            stack.extend(mapping.keys())
+            stack.extend(mapping.values())
+        elif type(item) in (list, tuple, set, frozenset):
             seen.add(id(item))
-            stack.extend(item)
+            stack.extend(cast(Iterable[Any], item))
         elif hasattr(item, '__dict__'):
             seen.add(id(item))
             stack.extend(item.__dict__.values())
