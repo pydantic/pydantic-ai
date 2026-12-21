@@ -1582,9 +1582,10 @@ def _shell_prefix(text: str) -> tuple[str, int]:
         return '', 0
     first_end = len(text) - len(stripped) + 1
     after_first = text[first_end:].lstrip()
-    if after_first.startswith('!'):
-        return '!!', len(text) - len(after_first) + 1
-    return '!', first_end
+    marker, end = ('!!', len(text) - len(after_first) + 1) if after_first.startswith('!') else ('!', first_end)
+    # Whitespace before the command hides too, once a command follows: a bare `! ` still shows its space.
+    command = text[end:].lstrip()
+    return marker, len(text) - len(command) if command else end
 
 
 def _capped(rows: list[str], *, limit: int, room: int, more: str) -> list[str]:
