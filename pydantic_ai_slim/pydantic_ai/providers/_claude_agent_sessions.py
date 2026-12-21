@@ -478,15 +478,6 @@ def _mcp_content(content: JsonValue) -> list[JsonValue] | None:
     return result
 
 
-def _build_mcp_results(results: dict[str, dict[str, JsonValue]]) -> dict[str, dict[str, JsonValue]] | None:
-    mcp_results: dict[str, dict[str, JsonValue]] = {}
-    for tool_use_id, block in results.items():
-        if (content := _mcp_content(block.get('content', ''))) is None:  # pragma: no cover
-            return None
-        mcp_results[tool_use_id] = {'content': content, 'is_error': bool(block.get('is_error'))}
-    return mcp_results
-
-
 def _sse(event: Mapping[str, JsonValue]) -> bytes:
     return f'event: {event["type"]}\ndata: {json.dumps(event)}\n\n'.encode()
 
@@ -688,21 +679,29 @@ class _Session:
         return True
 
     async def _send_tool_results(self, blocks: list[dict[str, JsonValue]]) -> bool:
-        results = {str(block.get('tool_use_id')): block for block in blocks if block.get('type') == 'tool_result'}
-        extra = [block for block in blocks if block.get('type') != 'tool_result']
-        if (
-            len(results) + len(extra) != len(blocks)
-            or set(results) != set(self.awaiting_results)
-            or any(block.get('type') != 'text' for block in extra)
-        ):
+        results: dict[str, dict[str, JsonValue]] = {}
+        extra: list[dict[str, JsonValue]] = []
+        for block in blocks:
+            match block.get('type'):
+                case 'tool_result':
+                    results[str(block.get('tool_use_id'))] = block
+                case 'text':
+                    extra.append(block)
+                case _:
+                    # Non-text blocks (such as `document` or `image`) are dropped from mid-turn queued frames
+                    # (verified against the bundled Claude Code CLI), so those must replay into a new session.
+                    return False
+        if len(results) + len(extra) != len(blocks) or set(results) != set(self.awaiting_results):
             return False
-        mcp_results = _build_mcp_results(results)
-        if mcp_results is None:  # pragma: no cover
-            return False
+        mcp_results: dict[str, dict[str, JsonValue]] = {}
+        for tool_use_id, block in results.items():
+            if (content := _mcp_content(block.get('content', ''))) is None:  # pragma: no cover
+                return False
+            mcp_results[tool_use_id] = {'content': content, 'is_error': bool(block.get('is_error'))}
         if extra:
-            # Queue mid-turn text blocks (such as `InstructionDeltaPart` from `on_change='append'` or a follow-up
-            # prompt after an output tool) before resolving the MCP tool calls. Claude Code delivers queued user
-            # messages within the running turn alongside the next tool result rather than restarting the session
+            # Queue mid-turn text blocks (such as `InstructionDeltaPart` from `on_change='append'`, lookalike notes,
+            # or a follow-up prompt after an output tool) on stdin before resolving the MCP tool calls so Claude Code
+            # delivers them within the running turn alongside the tool results rather than restarting the session
             # (https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode#send-more-than-one-message-to-a-session).
             await self.client.query(_one_frame(_frame('user', extra)))
         for tool_use_id, mcp_result in mcp_results.items():

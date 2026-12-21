@@ -151,6 +151,8 @@ class FakeSession(Transport):
         self.session_id = session_id
         self.frames: list[dict[str, Any]] = []
         """The user and assistant frames the SDK sent, history replay included."""
+        self.midturn_frames: list[dict[str, Any]] = []
+        """User frames queued while a turn waited on tool results and consumed before its next response."""
         self.tool_results: list[dict[str, Any]] = []
         self.tool_names: list[str] = []
         """The tools the SDK's MCP server offered when the last turn started."""
@@ -171,6 +173,8 @@ class FakeSession(Transport):
         """How many times the SDK asked for the MCP servers' status."""
         self._counter = 0
         self._tasks: set[asyncio.Task[None]] = set()
+        self._awaiting_tools = False
+        self._queued: list[dict[str, Any]] = []
 
     @property
     def keeps_transcript(self) -> bool:
@@ -247,7 +251,11 @@ class FakeSession(Transport):
                             return
                         self._send(self._init())
                         self._send(self._result(num_turns=0))
-                    elif not self._tasks:
+                    elif self._awaiting_tools:
+                        # Claude Code queues a user frame sent while a turn awaits tool results and delivers it before
+                        # the turn's next API response.
+                        self._queued.append(message)
+                    else:
                         task = asyncio.create_task(self._turn())
                         self._tasks.add(task)
                         task.add_done_callback(self._tasks.discard)
@@ -350,10 +358,16 @@ class FakeSession(Transport):
             if response.stop_reason != 'tool_use':
                 self._send(self._result(num_turns=1))
                 return
-            for block in calls:
-                # Alongside other calls, Claude Code answers its own `StructuredOutput` itself and continues the turn.
-                if block is not answer and block['id'] not in run:
-                    await self._call_tool(block)
+            self._awaiting_tools = True
+            try:
+                for block in calls:
+                    # Alongside other calls, Claude Code answers its own `StructuredOutput` itself and continues the turn.
+                    if block is not answer and block['id'] not in run:
+                        await self._call_tool(block)
+            finally:
+                self._awaiting_tools = False
+            self.midturn_frames.extend(self._queued)
+            self._queued.clear()
 
     def _report_error(self, response: FakeResponse) -> None:
         if response.rate_limit_rejected or response.rate_limit_resets_at is not None:

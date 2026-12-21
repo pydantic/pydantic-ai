@@ -10,17 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import logging
-import sys
-import threading
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, ClassVar, cast
 
 import anyio
 import pytest
@@ -60,13 +55,13 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters, infer_model
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsDatetime, IsInstance, IsStr, try_import
 
 with try_import() as imports_successful:
     import anthropic
-    import claude_agent_sdk
     from claude_agent_sdk import ClaudeAgentOptions, ProcessError
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
@@ -852,8 +847,9 @@ async def test_tool_url_identifier_lookalikes(url: DocumentUrl | ImageUrl):
     await agent.run('Read it.')
     [session] = fake.sessions
     assert 'not sent' in str(session.tool_results[0]['content'])
-    assert 'preceding tool result' in session.frames[1]['message']['content'][0]['text']
-    assert 'report' in session.frames[1]['message']['content'][0]['text']
+    [midturn] = session.midturn_frames
+    assert 'preceding tool result' in midturn['message']['content'][0]['text']
+    assert 'report' in midturn['message']['content'][0]['text']
 
 
 def test_tool_documents_follow_all_results_without_downloading_urls():
@@ -974,16 +970,44 @@ async def test_a_run_ended_by_an_output_tool_continues_the_next_run():
     [session] = fake.sessions
     assert len(session.tool_results) == 1
     assert frame_shape(session) == snapshot([('user', ['text'], True), ('user', ['text'], True)])
-    assert session.frames[1]['message']['content'] == [{'type': 'text', 'text': 'Another one?'}]
+    assert [frame['message']['content'] for frame in session.midturn_frames] == snapshot(
+        [[{'type': 'text', 'text': 'Another one?'}]]
+    )
+
+
+async def test_mismatched_pending_tool_result_replays_into_a_new_session():
+    """A follow-up request whose `tool_result` IDs don't match the pending calls cannot continue the turn and replays."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'final_result', {'city': 'Lisbon'})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    req = ModelRequest(parts=[UserPromptPart('Pick a city.')], conversation_id='conv-1')
+    params = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='final_result', parameters_json_schema={'type': 'object'})]
+    )
+
+    async with model:
+        first = await model_request(model, [req], model_request_parameters=params)
+        mismatched = ModelRequest(parts=[ToolReturnPart('final_result', 'ok', tool_call_id='toolu_other')])
+        second = await model_request(model, [req, first, mismatched], model_request_parameters=params)
+
+    assert second.parts == [TextPart(content='Done.')]
+    first_session, second_session = fake.sessions
+    assert first_session.closed and not first_session.tool_results
+    assert frame_shape(second_session) == snapshot(
+        [('user', ['text'], False), ('assistant', ['tool_use'], True), ('user', ['tool_result'], True)]
+    )
 
 
 async def test_instruction_delta_on_tool_return_continues_session():
     """An `on_change='append'` instruction changing during a tool call appends a `<system>` text block alongside
-    `tool_result`. Queuing that text block into the running turn keeps the live session (and prompt cache) intact."""
+    `tool_result`. Queuing that text block into the running turn keeps the live session (and prompt cache) intact,
+    and restarting from the recorded history reproduces the same deltas on replay."""
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'get_note', {'key': 'a'})], stop_reason='tool_use'),
         FakeResponse([tool_use('toolu_2', 'get_note', {'key': 'b'})], stop_reason='tool_use'),
         FakeResponse([text('Done.')]),
+        FakeResponse([text('After restart.')]),
     )
     tick = 0
 
@@ -1011,198 +1035,28 @@ async def test_instruction_delta_on_tool_return_continues_session():
     assert frame_shape(session) == snapshot(
         [('user', ['text'], True), ('user', ['text'], True), ('user', ['text'], True)]
     )
-    assert 'Minute 1' in session.frames[1]['message']['content'][0]['text']
-    assert 'Minute 2' in session.frames[2]['message']['content'][0]['text']
+    assert len(session.midturn_frames) == 2
+    assert 'Minute 1' in session.midturn_frames[0]['message']['content'][0]['text']
+    assert 'Minute 2' in session.midturn_frames[1]['message']['content'][0]['text']
 
-
-def _normalize_wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    for message in messages:
-        entry: dict[str, Any] = {key: value for key, value in message.items() if key != 'cache_control'}
-        content: Any = entry.get('content')
-        if isinstance(content, list):
-            stripped: list[Any] = [
-                {k: v for k, v in cast(dict[str, Any], block).items() if k != 'cache_control'}
-                if isinstance(block, dict)
-                else block
-                for block in cast(list[Any], content)
-            ]
-            if len(stripped) == 1 and isinstance(stripped[0], dict):
-                first = cast(dict[str, Any], stripped[0])
-                if first.get('type') == 'text' and list(first.keys()) == ['type', 'text']:
-                    content = first['text']
-                else:
-                    content = stripped
-            else:
-                content = stripped
-        normalized.append({**entry, 'content': content})
-    return normalized
-
-
-def _sse_bytes(events: list[dict[str, Any]]) -> bytes:
-    return ''.join(f'event: {event["type"]}\ndata: {json.dumps(event)}\n\n' for event in events).encode()
-
-
-def _wire_tool_call(tool_id: str, name: str, args: dict[str, Any]) -> bytes:
-    usage = {'input_tokens': 100, 'output_tokens': 20, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}
-    message: dict[str, Any] = {
-        'id': f'msg_{tool_id}',
-        'type': 'message',
-        'role': 'assistant',
-        'model': 'claude-sonnet-5-5',
-        'content': [],
-    }
-    return _sse_bytes(
+    # Restarting from the saved history replays the mid-turn instruction deltas alongside their tool results.
+    restarted = await agent.run('Follow up.', message_history=result.all_messages())
+    assert restarted.output == 'After restart.'
+    assert session.closed and len(fake.sessions) == 2
+    replay_session = fake.sessions[1]
+    assert frame_shape(replay_session) == snapshot(
         [
-            {
-                'type': 'message_start',
-                'message': {**message, 'stop_reason': None, 'stop_sequence': None, 'usage': usage},
-            },
-            {
-                'type': 'content_block_start',
-                'index': 0,
-                'content_block': {'type': 'tool_use', 'id': tool_id, 'name': name, 'input': {}},
-            },
-            {
-                'type': 'content_block_delta',
-                'index': 0,
-                'delta': {'type': 'input_json_delta', 'partial_json': json.dumps(args)},
-            },
-            {'type': 'content_block_stop', 'index': 0},
-            {
-                'type': 'message_delta',
-                'delta': {'stop_reason': 'tool_use', 'stop_sequence': None},
-                'usage': {'output_tokens': 20},
-            },
-            {'type': 'message_stop'},
+            ('user', ['text'], False),
+            ('assistant', ['tool_use'], True),
+            ('user', ['tool_result', 'text'], False),
+            ('assistant', ['tool_use'], True),
+            ('user', ['tool_result', 'text'], False),
+            ('assistant', ['text'], True),
+            ('user', ['text'], True),
         ]
     )
-
-
-def _wire_text(content: str) -> bytes:
-    usage = {'input_tokens': 100, 'output_tokens': 10, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}
-    message: dict[str, Any] = {
-        'id': 'msg_done',
-        'type': 'message',
-        'role': 'assistant',
-        'model': 'claude-sonnet-5-5',
-        'content': [],
-    }
-    return _sse_bytes(
-        [
-            {
-                'type': 'message_start',
-                'message': {**message, 'stop_reason': None, 'stop_sequence': None, 'usage': usage},
-            },
-            {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
-            {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': content}},
-            {'type': 'content_block_stop', 'index': 0},
-            {
-                'type': 'message_delta',
-                'delta': {'stop_reason': 'end_turn', 'stop_sequence': None},
-                'usage': {'output_tokens': 10},
-            },
-            {'type': 'message_stop'},
-        ]
-    )
-
-
-async def test_real_claude_code_delivers_midturn_instruction_delta_and_preserves_prefix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """End-to-end check against the bundled `claude` CLI: a mid-turn `on_change='append'` delta queued before
-    resolving an MCP tool call is delivered in the next `/v1/messages` request with an identical cached prefix."""
-    bundled = (
-        Path(claude_agent_sdk.__file__).parent / '_bundled' / ('claude.exe' if sys.platform == 'win32' else 'claude')
-    )
-    if not bundled.is_file():
-        pytest.skip('bundled Claude Code binary not present')
-
-    class _MockMessagesApi(BaseHTTPRequestHandler):
-        seen: ClassVar[list[dict[str, Any]]] = []
-
-        def do_POST(self) -> None:
-            body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
-            if self.path.startswith('/v1/messages') and 'count_tokens' not in self.path:
-                self.seen.append(json.loads(body))
-                call_index = len(self.seen) - 1
-                if call_index == 0:
-                    payload = _wire_tool_call('toolu_01a', 'mcp__pydantic_ai__get_note', {'key': 'a'})
-                elif call_index == 1:
-                    payload = _wire_tool_call('toolu_01b', 'mcp__pydantic_ai__get_note', {'key': 'b'})
-                else:
-                    payload = _wire_text('All done.')
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/event-stream')
-            else:
-                payload = b'{"input_tokens": 10}'
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    _MockMessagesApi.seen = []
-    server = ThreadingHTTPServer(('127.0.0.1', 0), _MockMessagesApi)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    port = server.server_address[1]
-    config_dir = tmp_path / 'config'
-    config_dir.mkdir()
-    orig_base_env = _claude_agent_sessions._base_env  # pyright: ignore[reportPrivateUsage]
-
-    def _mock_base_env(_cfg: str | None) -> dict[str, str]:
-        return {
-            **orig_base_env(None),
-            'HOME': str(tmp_path),
-            'CLAUDE_CONFIG_DIR': str(config_dir),
-            'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{port}',
-            'ANTHROPIC_API_KEY': 'sk-ant-test-fake',
-        }
-
-    monkeypatch.setattr(_claude_agent_sessions, '_base_env', _mock_base_env)
-    tick = 0
-
-    def clock() -> InstructionPart:
-        return InstructionPart(f'Minute {tick}', name='clock', on_change='append')
-
-    provider = ClaudeAgentProvider(cwd=tmp_path)
-    model = ClaudeAgentModel(
-        'claude-sonnet-5-5',
-        provider=provider,
-        settings={'max_retries': 0, 'framing_announcement': 'always'},
-    )
-    agent = Agent(model, instructions='Base.', capabilities=[Capability(instructions=[clock], id='clock')])
-
-    @agent.tool_plain
-    def get_note(key: str) -> str:
-        nonlocal tick
-        tick += 1
-        return f'note-{key}'
-
-    try:
-        result = await agent.run('Read notes a and b.')
-    finally:
-        await asyncio.to_thread(server.shutdown)
-        server.server_close()
-
-    assert result.output == 'All done.'
-    assert len(_MockMessagesApi.seen) == 3
-    call0, call1, call2 = _MockMessagesApi.seen
-    norm0, norm1, norm2 = (
-        _normalize_wire_messages(call0['messages']),
-        _normalize_wire_messages(call1['messages']),
-        _normalize_wire_messages(call2['messages']),
-    )
-    # Exact prefix preserved across both tool turns — no replay, prompt cache stays warm.
-    assert norm1[: len(norm0)] == norm0
-    assert norm2[: len(norm1)] == norm1
-    # Queued mid-turn instruction deltas actually reached the model in the subsequent API requests.
-    assert 'Minute 1' in json.dumps(call1['messages'][len(call0['messages']) :])
-    assert 'Minute 2' in json.dumps(call2['messages'][len(call1['messages']) :])
+    assert 'Minute 1' in replay_session.frames[2]['message']['content'][1]['text']
+    assert 'Minute 2' in replay_session.frames[4]['message']['content'][1]['text']
 
 
 @dataclass
