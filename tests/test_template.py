@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, TypeVar
 
 import pytest
 from pydantic import TypeAdapter
@@ -143,37 +143,55 @@ class _TemplateCap(AbstractCapability[Any]):
 class _ContainerTemplateCap(AbstractCapability[Any]):
     """Test capability with templates in abstract containers in its `from_spec` hints."""
 
+    lines: Sequence[TemplateStr[Any] | str] = ()
+    named: Mapping[str, TemplateStr[Any] | str] = field(default_factory=dict[str, TemplateStr[Any] | str])
+
     @classmethod
     def from_spec(
         cls, lines: Sequence[TemplateStr[Any] | str], named: Mapping[str, TemplateStr[Any] | str]
     ) -> _ContainerTemplateCap:
-        return cls()  # pragma: no cover
+        return cls(lines=lines, named=named)
 
 
 @dataclass
 class _CallableOrTemplateCap(AbstractCapability[Any]):
     """Test capability whose `from_spec` takes a template or a callable for the same parameter."""
 
+    prompt: TemplateStr[Any] | str | Callable[..., str] = ''
+
     @classmethod
     def from_spec(cls, prompt: TemplateStr[Any] | str | Callable[..., str] = '') -> _CallableOrTemplateCap:
-        return cls()  # pragma: no cover
+        return cls(prompt=prompt)
 
 
-class TestValidateFromSpecArgs:
+CapT = TypeVar('CapT', bound=AbstractCapability[Any])
+
+
+def _load_with_deps(cls: type[CapT], arguments: dict[str, Any]) -> CapT:
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': [{cls.__name__: arguments}]},
+        deps_type=MyDeps,
+        custom_capability_types=[cls],
+    )
+    return next(c for c in agent.root_capability.capabilities if isinstance(c, cls))
+
+
+class TestTemplatesInSpecArguments:
     def test_resolves_template_beside_a_callable(self) -> None:
         """A `Callable` member keeps other values as given, but a string is still compiled into a template."""
-        ctx: dict[str, Any] = {'deps_type': MyDeps}
-        _args, kwargs = validate_from_spec_args(_CallableOrTemplateCap, (), {'prompt': 'Hello {{name}}'}, ctx)
-        assert isinstance(kwargs['prompt'], TemplateStr)
+        capability = _load_with_deps(_CallableOrTemplateCap, {'prompt': 'Hello {{name}}'})
+        assert isinstance(capability.prompt, TemplateStr)
 
     def test_resolves_templates_in_abstract_containers(self) -> None:
         """A `Sequence` or `Mapping` of templates gets its strings compiled, as a `list` or `dict` of them does."""
-        ctx: dict[str, Any] = {'deps_type': MyDeps}
-        arguments = {'lines': ['Hello {{name}}'], 'named': {'a': 'Hello {{name}}'}}
-        _args, kwargs = validate_from_spec_args(_ContainerTemplateCap, (), arguments, ctx)
-        assert isinstance(kwargs['lines'][0], TemplateStr)
-        assert isinstance(kwargs['named']['a'], TemplateStr)
+        capability = _load_with_deps(
+            _ContainerTemplateCap, {'lines': ['Hello {{name}}'], 'named': {'a': 'Hello {{name}}'}}
+        )
+        assert isinstance(capability.lines[0], TemplateStr)
+        assert isinstance(capability.named['a'], TemplateStr)
 
+
+class TestValidateFromSpecArgs:
     def test_resolves_template_in_positional_arg(self) -> None:
         ctx: dict[str, Any] = {'deps_type': MyDeps}
         args, _kwargs = validate_from_spec_args(_TemplateCap, ('Hello {{name}}',), {}, ctx)

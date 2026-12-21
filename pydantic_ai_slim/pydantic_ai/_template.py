@@ -125,7 +125,7 @@ def _validate_argument(name: str, hint: Any, value: Any, validation_context: dic
     else:
         # A compiled template is kept even beside a type whose value is passed on as given, such as a `Callable`.
         return validated if _passes_validated(hint) or _is_template(validated) else value
-    if not _raises_on_mismatch(hint):
+    if not _raises_on_mismatch(hint, value):
         # The capability converts such data itself, and its `from_spec` explains a bad value in its own terms.
         return value
     raise ValueError(f'invalid value for `{name}`: {mismatch}')
@@ -136,18 +136,21 @@ def _is_template(value: Any) -> bool:
     return isinstance(value, TemplateStr)
 
 
-def _raises_on_mismatch(hint: Any) -> bool:
-    """Whether a value that doesn't match `hint` is refused here, rather than left to the capability's `from_spec`.
+def _raises_on_mismatch(hint: Any, value: Any) -> bool:
+    """Whether a `value` that doesn't match `hint` is refused here, rather than left to the capability's `from_spec`.
 
-    A hint made of scalars and classes is checked here, which is what keeps a quoted `'false'` out of a `bool`, also
-    when the `bool` shares the hint with `Literal` choices. A capability typically checks the rest itself, with its own
-    error message, so a mismatch is left to it: a hint of only `Literal` choices, and one with a container or a
-    structured type in it, such as a `tuple[int, int]`, a model or a dataclass.
+    A capability typically converts and checks data itself, with its own error message: a list or mapping for a
+    container or structured type in the hint, such as a `tuple[int, int]`, a model or a dataclass, and a choice among
+    `Literal`s. Such a mismatch is left to it. A scalar for a hint with a scalar or class in it is checked here,
+    which is what keeps a quoted `'false'` out of a `bool`, also beside `Literal` choices or a native tool's dataclass.
     """
     members = _members(hint)
-    if any(_is_structured(member) for member in members):
-        return False
-    return not all(get_origin(member) is Literal or member is type(None) for member in members)
+    if isinstance(value, Mapping | list | tuple | set | frozenset):
+        return not any(_is_structured(member) for member in members)
+    return any(
+        not _is_structured(member) and get_origin(member) is not Literal and member is not type(None)
+        for member in members
+    )
 
 
 def _members(hint: Any) -> list[Any]:

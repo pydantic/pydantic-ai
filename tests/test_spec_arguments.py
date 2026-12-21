@@ -7,7 +7,7 @@ Not VCR tests: loading a spec builds capabilities locally, with no model request
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Annotated, Any, Dict, Literal  # noqa: UP035
+from typing import TYPE_CHECKING, Annotated, Any, Dict, Literal, TypeVar  # noqa: UP035
 
 import pytest
 from pydantic import BaseModel, Field, PydanticUserError
@@ -117,7 +117,10 @@ class _Unresolved(AbstractCapability[Any]):
         return cls(received=value)
 
 
-def _load(cls: type[AbstractCapability[Any]], arguments: Any) -> Any:
+CapT = TypeVar('CapT', bound=AbstractCapability[Any])
+
+
+def _load(cls: type[CapT], arguments: Any) -> CapT:
     agent = Agent.from_spec(
         {'model': 'test', 'capabilities': [{cls.__name__: arguments}]},
         custom_capability_types=[cls],
@@ -163,8 +166,9 @@ def test_valid_values_load_and_whole_numbers_convert() -> None:
     assert capability.switches == [True, False]
     assert capability.named_switches == {'a': False}
     assert capability.counts == (1, 2)
-    assert capability.count == 3 and isinstance(capability.count, int)
-    assert capability.ratio == 2.0 and isinstance(capability.ratio, float)
+    # Declared `int` and `float`, so check the runtime types too: a spec's `3.0` and `2` were converted.
+    assert (capability.count, type(capability.count)) == (3, int)
+    assert (capability.ratio, type(capability.ratio)) == (2.0, float)
     assert capability.label == 'text'
 
 
@@ -220,11 +224,21 @@ def test_a_directly_structured_value_is_checked_but_passed_on_as_given() -> None
         assert _load(_DirectlyStructured, invalid).received == invalid
 
 
+@pytest.mark.parametrize('capability', ['WebSearch', 'WebFetch', 'ImageGeneration'])
+def test_a_quoted_bool_beside_a_native_tool_is_refused(capability: str) -> None:
+    """A capability converts a mapping into its native tool itself, but a scalar can only be the `bool`."""
+    with pytest.raises(ValueError, match='invalid value for `native`'):
+        Agent.from_spec({'model': 'test', 'capabilities': [{capability: {'native': 'false'}}]})
+
+
 def test_a_mismatch_in_a_container_is_left_to_the_capability() -> None:
     """A capability checks container arguments itself, with its own message, so a mismatch in one isn't refused here."""
     capability = _load(_Flags, {'switches': ['false'], 'named_switches': {'a': 'true'}})
-    assert capability.switches == ['false']
-    assert capability.named_switches == {'a': 'true'}
+    # Not the declared `list[bool]` and `dict[str, bool]`: that's the capability's to check.
+    switches: Any = capability.switches
+    named_switches: Any = capability.named_switches
+    assert switches == ['false']
+    assert named_switches == {'a': 'true'}
     with pytest.raises(ValueError, match='`dimensions` must contain exactly two integers'):
         Agent.from_spec(
             {'model': 'test', 'capabilities': [{'ImageGeneration': {'local': False, 'dimensions': [1280]}}]}
@@ -271,7 +285,9 @@ def test_literal_choices_alone_are_left_to_the_capability() -> None:
     [thinking] = [c for c in agent.root_capability.capabilities if isinstance(c, Thinking)]
     assert thinking.effort == 'high'
 
-    assert _load(_Choice, {'mode': 'c'}).mode == 'c'
+    # Not one of the declared choices: that's the capability's to check.
+    mode: Any = _load(_Choice, {'mode': 'c'}).mode
+    assert mode == 'c'
 
 
 def test_unresolved_hints_pass_arguments_on_as_given() -> None:
