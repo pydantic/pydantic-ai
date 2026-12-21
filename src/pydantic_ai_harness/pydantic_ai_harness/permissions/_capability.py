@@ -63,8 +63,8 @@ from pydantic_ai_harness.permissions._rules import (
     PermissionRule,
     PermissionRuleSpec,
     PermissionVerdict,
-    command_matches,
     decide,
+    matching_rule,
     tool_names,
 )
 
@@ -120,6 +120,7 @@ class _Asked(BaseModel):
     reason: str
     person_only: bool = False
     protected_matches: tuple[ProtectedMatch, ...] = ()
+    protected_command: str | None = None
 
 
 class _PersonOnly(BaseModel):
@@ -229,6 +230,13 @@ class PermissionRequest:
 
     Empty for a call held for another reason, for one of `protected_commands`, for a command whose paths can't be
     checked, which counts as protected, or for one naming an environment variable, which may hold a secret.
+    """
+
+    protected_command: str | None = None
+    """The one of `protected_commands` this command matched, as given; `None` for any other call.
+
+    Also `None` for a command too long to check, which counts as protected whatever it runs. When several entries
+    match, this is only one of them.
     """
 
 
@@ -594,7 +602,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Whether the rules, protected paths, or mode allow, ask about, or deny this call, before approvals and memory."""
         command = shell_command(tool_def, args)
         posix = ctx.workspace.platform != 'windows'
-        sent = call.args_as_dict()
+        sent = _with_defaults(call.args_as_dict(), tool_def, args)
         # A managed deny inside quotes stays a deny: the person it restricts mustn't approve their way past it.
         managed = await _decided(
             ctx, self.managed_rules, tool_def=tool_def, args=args, sent=sent, command=command, posix=posix, strict=True
@@ -667,30 +675,30 @@ class Permissions(AbstractCapability[AgentDepsT]):
         # `protected_paths` and `protected_commands` don't reach a tool call's subject.
         if action == 'tool' or (matched := await self._protects(ctx, subject, posix=posix)) is None:
             return None
+        matches, command = ((), matched) if isinstance(matched, str) else (matched, None)
         return _Asked(
             action=action,
             subject=text,
             reason=_PROTECTED_REASONS[action],
             person_only=True,
-            protected_matches=matched,
+            protected_matches=matches,
+            protected_command=command,
         )
 
     async def _protects(
         self, ctx: RunContext[AgentDepsT], subject: tuple[PermissionAction, str], *, posix: bool
-    ) -> tuple[ProtectedMatch, ...] | None:
+    ) -> tuple[ProtectedMatch, ...] | str | None:
         """The `protected_paths` a protected file write or command matched, `None` when it isn't protected.
 
-        Empty for one of `protected_commands`, a command that can't be checked and so counts as protected, or one
-        naming a variable, whose value, maybe a secret, the request's metadata would otherwise hold.
+        For one of `protected_commands`, that command, as given. Empty for a command that can't be checked and so
+        counts as protected, or one naming a variable, whose value, maybe a secret, the request's metadata would
+        otherwise hold.
         """
         action, text = subject
         if not (self.protected_paths or self.protected_commands):
             return None
-        if action == 'command' and (
-            # Too long to check in reasonable time: it counts as protected.
-            len(text) > COMMAND_LIMIT or command_matches(self._protected_rules, text, posix=posix)
-        ):
-            return ()
+        if action == 'command' and (held := self._protected_command(text, posix=posix)) is not None:
+            return held
         if not self.protected_paths:
             return None
         durable = ctx.durability.active
@@ -712,6 +720,14 @@ class Permissions(AbstractCapability[AgentDepsT]):
             if found and command_names_variable(text, posix=posix):
                 return ()
         return () if found is None else tuple(found) or None
+
+    def _protected_command(self, text: str, *, posix: bool) -> tuple[()] | str | None:
+        """The one of `protected_commands` command `text` runs, `()` when it is too long to check, else `None`."""
+        # Too long to check in reasonable time: it counts as protected.
+        if len(text) > COMMAND_LIMIT:
+            return ()
+        rule = matching_rule(self._protected_rules, text, posix=posix)
+        return None if rule is None else rule.command or ()
 
     def _mode_asks(
         self,
@@ -812,6 +828,25 @@ async def _decided(
         posix=posix,
         strict=strict,
     )
+
+
+def _with_defaults(sent: dict[str, Any], tool_def: ToolDefinition, args: dict[str, Any]) -> dict[str, Any]:
+    """`sent` plus the schema default of each argument `tool_def` declares that neither `sent` nor `args` holds.
+
+    Some tools get their arguments only parsed, not validated, before they run, such as a dynamic tool under durable
+    execution or an MCP tool, so `args` lacks the defaults filled in when the tool runs. An ask or deny rule has to
+    match the value the tool runs with. An allow rule reads only `args`, so a default never makes one match.
+    """
+    properties = tool_def.parameters_json_schema.get('properties')
+    # An external schema, such as an MCP server's, may hold anything here.
+    if not is_str_keyed_dict(properties):
+        return sent
+    defaults: dict[str, Any] = {
+        name: schema['default']
+        for name, schema in properties.items()
+        if name not in sent and name not in args and is_str_keyed_dict(schema) and 'default' in schema
+    }
+    return {**defaults, **sent}
 
 
 def _declares(tool_def: ToolDefinition, name: str) -> bool:
@@ -1095,6 +1130,7 @@ def permission_requests(requests: DeferredToolRequests) -> list[PermissionReques
                 reason=asked.reason,
                 person_only=asked.person_only,
                 protected_matches=asked.protected_matches,
+                protected_command=asked.protected_command,
             )
         )
     return found

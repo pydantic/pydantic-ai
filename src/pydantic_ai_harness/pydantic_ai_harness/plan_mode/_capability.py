@@ -41,6 +41,7 @@ from pydantic_ai_harness._plan_mode_kinds import (
     ExitPlanModeArgs,
     ExitPlanModeCallPart,
 )
+from pydantic_ai_harness._plan_mode_markers import DENIED_IN_PLAN_MODE_METADATA_KEY
 from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness.capability_creation._toolset import AUTHORING_TOOL_METADATA_KEY, WRITING_AUTHORING_TOOL_NAMES
@@ -297,6 +298,7 @@ class PlanMode(CombinedCapability[AgentDepsT]):
     While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
     shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells,
     `DynamicWorkflow` workflows, `CapabilityCreation`'s `author_capability` and `disable_authored_capability`,
+    `LocalStack`'s `aws_cli` commands,
     and `SubAgents` delegations (plus `message_task`/`answer_task` calls) whose target delegate is not marked
     `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` while active. Other
     custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not
@@ -426,8 +428,14 @@ def _denied_delegation(
 
 
 def _denied_harness_tool(tool_def: ToolDefinition) -> tuple[_PlanAction, str] | None:
-    """Deny `DynamicWorkflow`'s `run_workflow` and `CapabilityCreation`'s writing tools, found by their metadata."""
+    """Deny the harness tools marked for plan mode, `DynamicWorkflow`'s workflows and `CapabilityCreation`'s writes."""
     metadata = tool_def.metadata or {}
+    if isinstance(denied := metadata.get(DENIED_IN_PLAN_MODE_METADATA_KEY), str):
+        return (
+            'command',
+            f'Plan mode is active: {denied} are disabled until the user approves the plan. '
+            'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
+        )
     if metadata.get(RUN_WORKFLOW_METADATA_KEY):
         # A workflow agent may have write tools, and nothing marks one read-only, so every workflow is denied.
         return (

@@ -376,9 +376,14 @@ class HostWorkspaceBackend(
         def remove() -> None:
             target = self._path(path)
             root = self._ensure_alive()
-            # Never allow a recursive delete to take the workspace itself or its parents.
-            if not target.is_symlink() and target.resolve() in (root, *root.parents):
-                raise ValueError('cannot remove the workspace root or its ancestor')
+            # Never allow a recursive delete to take the workspace itself or its parents. Compared by file identity:
+            # on a case-insensitive filesystem `Path.resolve` keeps the spelling it is given, so `<base>/WS` names a
+            # root at `<base>/ws` without resolving to it. A missing target falls through to `unlink`'s error.
+            if not target.is_symlink():
+                with suppress(FileNotFoundError):
+                    target_stat = target.stat()
+                    if any(os.path.samestat(target_stat, candidate.stat()) for candidate in (root, *root.parents)):
+                        raise ValueError('cannot remove the workspace root or its ancestor')
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target)
             else:

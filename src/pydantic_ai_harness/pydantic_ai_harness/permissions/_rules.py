@@ -609,9 +609,11 @@ def decide(
     With `strict`, as for managed rules, a deny matched only inside quoted text in `command` stays a deny.
 
     An ask or deny rule also globs the value the model `sent`, which is the text of one validation turned into
-    another type, such as a URL, and holds a function tool parameter by its alias. One that names its tools also
-    matches on an argument no glob could match, missing or not text, that the model didn't send and that `takes`
-    says no tool the rule names declares: a misspelled name, or an aliased parameter named by its Python name.
+    another type, such as a URL, and holds a function tool parameter by its alias. The caller adds to `sent` the schema
+    default of each argument the call leaves out, which an allow rule, reading only `args`, never matches. One that
+    names its tools also matches on an argument no glob could match, missing or not text, that the model didn't send
+    and that `takes` says no tool the rule names declares: a misspelled name, or an aliased parameter named by its
+    Python name.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
     With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
@@ -634,10 +636,10 @@ def decide(
     return _strictest(found)
 
 
-def command_matches(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> bool:
-    """Whether one of the ask `rules` matches `command`, not counting the ask for a command too complex to split."""
+def matching_rule(rules: Sequence[PermissionRule[Any]], command: str, *, posix: bool) -> PermissionRule[Any] | None:
+    """The one of the ask `rules` that matches `command`, not counting the ask for a command too complex to split."""
     found = _command_rule(rules, command, posix=posix, assigned=True) if rules else None
-    return found is not None and found is not _UNSPLITTABLE_RULE
+    return None if found is _UNSPLITTABLE_RULE else found
 
 
 def command_segments(command: str) -> list[tuple[list[str], bool]] | None:

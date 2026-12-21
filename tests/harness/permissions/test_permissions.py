@@ -57,7 +57,7 @@ from pydantic_ai.tools import (
     ToolApproved,
     ToolDefinition,
 )
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -189,6 +189,12 @@ class _AgentlessUnitDurability(SerializedContextDurability):
 
     def _durable_run_context(self, ctx: RunContext[object]) -> RunContext[object]:
         return replace(super()._durable_run_context(ctx), agent=None)
+
+
+class _DynamicUnitDurability(RecordingDurability):
+    """Runs a dynamic toolset's tools in units of their own, as Temporal does, whose arguments the run only parses."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, wrapped_toolset_kinds=frozenset({'dynamic'}))
 
 
 class TestPermissions:
@@ -1586,6 +1592,70 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
+    @pytest.mark.parametrize(
+        ('rule', 'mode', 'args', 'dynamic', 'expected'),
+        [
+            # A durable dynamic tool's unit fills in the default the run's arguments leave out, so the rules see it.
+            (PermissionRule('deny', tools=['read'], args={'path': 'secrets/*'}), 'full', {}, True, 'deny'),
+            (PermissionRule('ask', tools=['read'], args={'path': 'secrets/*'}), 'full', {}, True, 'ask'),
+            (PermissionRule('deny', args={'path': 'secrets/*'}), 'full', {}, True, 'deny'),
+            (PermissionRule('deny', tools=['read'], args={'path': 'secrets/*'}), 'full', {'path': 'a'}, True, 'ran'),
+            # An allow rule matches only the arguments as given, so a default never widens one.
+            (PermissionRule('allow', tools=['read'], args={'path': 'secrets/*'}), 'read-only', {}, True, 'ask'),
+            (
+                PermissionRule('allow', tools=['read'], args={'path': 'secrets/*'}),
+                'read-only',
+                {'path': 'secrets/key'},
+                True,
+                'ran',
+            ),
+            # A function tool's validated arguments hold the default already, as before.
+            (PermissionRule('deny', tools=['read'], args={'path': 'secrets/*'}), 'full', {}, False, 'deny'),
+            (PermissionRule('allow', tools=['read'], args={'path': 'secrets/*'}), 'read-only', {}, False, 'ran'),
+        ],
+    )
+    async def test_ask_and_deny_rules_match_the_default_a_tool_runs_with(
+        self, rule: PermissionRule, mode: PermissionMode, args: dict[str, object], dynamic: bool, expected: str
+    ) -> None:
+        def read(path: str = 'secrets/key') -> str:
+            return 'ran'
+
+        tool = Tool(read, annotations=ToolAnnotations(read_only=False))
+
+        def tools(ctx: RunContext[None]) -> FunctionToolset[None]:
+            return FunctionToolset([tool])
+
+        toolset = DynamicToolset[None](tools, id='dynamic') if dynamic else FunctionToolset([tool])
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('read', args)),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            toolsets=[toolset],
+            capabilities=[Permissions(mode, rules=[rule]), _DynamicUnitDurability(name='durable')],
+        )
+
+        output = (await agent.run('go')).output
+
+        assert _outcome(output) == expected
+
+    async def test_a_schema_whose_properties_isnt_an_object_runs(self) -> None:
+        """A tool from an external schema, such as an MCP server's, whose `properties` isn't an object has no defaults."""
+
+        def odd() -> str:
+            return 'ran'
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('odd', {})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool.from_schema(odd, 'odd', None, {'type': 'object', 'properties': None})],
+            capabilities=[Permissions('full')],
+        )
+
+        output = (await agent.run('go')).output
+
+        assert _outcome(output) == 'ran'
+
     async def test_shared_schema_definitions_are_followed_once(self) -> None:
         """Each definition refers to the next twice, which would take 2**40 steps if every reference were followed."""
 
@@ -1973,7 +2043,9 @@ class TestProtectedPaths:
         person = await _protected_run(
             tmp_path, *(('run_command', {'command': c}) for c in commands), protected_commands=['settings set']
         )
-        assert [(asked.subject, asked.person_only) for asked in person.asked] == [(commands[0], True)]
+        assert [(asked.subject, asked.person_only, asked.protected_command) for asked in person.asked] == [
+            (commands[0], True, 'settings set')
+        ]
 
     async def test_a_protected_command_asks_in_any_case(self, tmp_path: Path) -> None:
         commands = ['SETTINGS Set model x', 'settings.exe set model x', 'settings get model']

@@ -47,6 +47,7 @@ from pydantic_ai import (
     ThinkingPartDelta,
 )
 from pydantic_ai_harness.peers import PeerMessagePart
+from pydantic_ai_harness.sub_agents import TaskOutputPart
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
@@ -57,8 +58,10 @@ from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.native_tool_calls import native_stream_event
+from pydantic_ai_pax.ui.rendering.task_reports import print_task_report
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
 from pydantic_ai_pax.ui.rendering.tool_output import (
+    PROSE,
     ColorSystemName,
     ToolOutput,
     color_system,
@@ -80,7 +83,9 @@ def prompt_line(text: str) -> Text:
     """
     background = theme.prompt_background()
     on = '' if background is None else f' on {background}'
-    return Text.assemble((PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text), 'bold' + on))
+    return Text.assemble(
+        (PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text, keep=PROSE), 'bold' + on)
+    )
 
 
 def peer_message_row(part: PeerMessagePart) -> Group:
@@ -196,6 +201,11 @@ class MarkdownRenderer(Renderer):
         super().render(event)
 
     def _format_inline(self, text: str) -> str:
+        # Code and link targets show joiners and marks as escapes, as a command does, so what is copied or opened
+        # has no hidden characters; a link's label is prose.
+        text = CODE_SPAN_RE.sub(lambda code: terminal_text(code[0]), text)
+        text = LINK_RE.sub(lambda link: f'[{link[1]}]({terminal_text(link[2])})', text)
+        text = _URL_RE.sub(lambda url: terminal_text(url[0]), text)
         # Each pattern's matches are disjoint, so marking them is linear in the line length.
         taken = bytearray(len(text))
         for pattern in (CODE_SPAN_RE, IMAGE_RE, LINK_RE):
@@ -383,15 +393,17 @@ class MarkdownPipeline:
             if self.preview:
                 self._show_code_rule()
         elif isinstance(event, CodeBlockLineEvent):
-            self._code_lines.append(event.line)
-            self._code_chars += len(event.line) + 1
+            # Code shows joiners and marks as escapes, as a command does, so copied code has no hidden characters.
+            line = terminal_text(event.line)
+            self._code_lines.append(line)
+            self._code_chars += len(line) + 1
             if self._code_chars > _MAX_CODE_CHARS:
                 self._write_code()
             elif self.preview:
                 if not self._code_shown:
                     self._show_code_rule()
                 # Lexed alone, a line inside a multiline string may be off until the fence lexes the block.
-                self._rendered.write(self._code(event.line))
+                self._rendered.write(self._code(line))
         elif self._continued_fence and not self._code_lines:
             # Steering immediately before the closing fence has no code left to display.
             self._continued_fence = False
@@ -453,7 +465,7 @@ def render_markdown(
     system would change what the main console emits afterwards.
     """
     output = io.StringIO()
-    source = terminal_text(source)
+    source = terminal_text(source, keep=PROSE)
     console = Console(file=io.StringIO(), force_terminal=True, color_system=colors, width=width)
     if thinking and source:
         output.write(thinking_heading(console))
@@ -566,16 +578,28 @@ class StreamRenderer:
             case FunctionToolCallEvent() | FunctionToolResultEvent():
                 await self._render_tool(event)
             case EnqueuedMessagesEvent():
-                await self._render_peer_messages(event)
+                await self._render_enqueued_messages(event)
             case _:
                 pass
 
-    async def _render_peer_messages(self, event: EnqueuedMessagesEvent) -> None:
-        """Print a row for each peer message `event` delivered."""
+    async def _render_enqueued_messages(self, event: EnqueuedMessagesEvent) -> None:
+        """Print a row for each peer message or background task report `event` delivered."""
         for message in event.messages:
             for part in message.parts:
                 if isinstance(part, PeerMessagePart):
                     await self.print_renderable(peer_message_row(part))
+                elif isinstance(part, TaskOutputPart):
+                    await self.render_task_report(part)
+
+    async def _prepare_standalone_block(self) -> None:
+        """Flush open output before a standalone transcript block."""
+        await self.finish()
+
+    async def render_task_report(self, part: TaskOutputPart) -> None:
+        """Render a delivered or replayed background task report."""
+        await self._prepare_standalone_block()
+        self.stop_loading()
+        print_task_report(self.console, part, render_markdown=render_markdown)
 
     def _open_plugin_rendered_part(self, event: AgentStreamEvent) -> None:
         """Open a text or thinking part a plugin rendered the start of, so the rest of it streams as usual."""
@@ -749,7 +773,7 @@ class StreamRenderer:
         return PartWriter(output, tick_interval=0.012, catch_up_seconds=self.smooth_seconds, min_chars_per_tick=1)
 
     def _feed(self, content: str) -> None:
-        content = terminal_text(content)
+        content = terminal_text(content, keep=PROSE)
         if content and not self._heading_printed:
             # Only a part that shows something ends the group; reasoning can arrive with no text.
             self._close_group()

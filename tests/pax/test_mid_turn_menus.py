@@ -189,9 +189,12 @@ def test_session_changes_saved_during_a_turn_wait_for_it_to_end() -> None:
         applied('run.tool_retries', Settings(tool_retries=7))
         applied('model', Settings(model='test:third'))
         applied('run.instructions', Settings(instructions='Be brief.'))
+        applied('run.interrupt_note', Settings(interrupt_note='Stopped.'))
         applied('display.theme', Settings(theme='default'))
         assert (session.model, session.tool_retries, session.instructions) == ('test:first', None, '')
+        assert session.interrupt_note == ''
     assert (session.model, session.tool_retries, session.instructions) == ('test:third', 7, 'Be brief.')
+    assert session.interrupt_note == 'Stopped.'
     applied('run.request_limit', Settings(request_limit=12))
     assert session.usage_limits is not None and session.usage_limits.request_limit == 12
 

@@ -122,6 +122,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.imported_history import with_imported_parts
+from pydantic_ai_pax.runtime.interrupt_note import with_interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
@@ -151,6 +152,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
 )
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, WriteDiffs
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.prompt.interrupts import CancelStage
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 DepsT = TypeVar('DepsT')
@@ -200,8 +202,11 @@ _TASK_MODELS: ContextVar[AsyncExitStack | None] = ContextVar('pax_task_models', 
 """The models a task prompt resolves, closed once it and the tasks running when it ends have settled."""
 _SUPPRESSED_FALLBACK: ContextVar[frozenset[object]] = ContextVar('pax_suppressed_fallback', default=frozenset())
 """The `_reselect` tokens of session `SelectionFallback`s to keep off for one override run (core runs a per-run
-copy, which shares the token). Delegated tasks run under a child id and keep the session fallback.
+copy, which shares the token). Delegated tasks run under a child id and keep the session fallback, unless the turn
+hands them its own through `_ACTIVE_FALLBACK`.
 """
+_ACTIVE_FALLBACK: ContextVar['SelectionFallback[object] | None'] = ContextVar('pax_active_fallback', default=None)
+"""The active turn's `SelectionFallback`, inherited by delegates via `InheritedSelectionFallback`."""
 
 
 @contextmanager
@@ -214,6 +219,15 @@ def _suppressed_fallback(suppressed: frozenset[object]) -> Generator[None]:
         yield
     finally:
         _SUPPRESSED_FALLBACK.reset(token)
+
+
+@contextmanager
+def _active_fallback(fallback: 'SelectionFallback[object] | None') -> Generator[None]:
+    token = _ACTIVE_FALLBACK.set(fallback)
+    try:
+        yield
+    finally:
+        _ACTIVE_FALLBACK.reset(token)
 
 
 async def workspace_authority(directory: str | Path) -> Authority:
@@ -363,6 +377,16 @@ LocalBackend = LocalWorkspaceBackend | WindowsWorkspaceBackend
 def local_workspace_backend(directory: str | Path) -> LocalBackend:
     """The folder backend Pax gives runs on this platform, in `directory`."""
     return LocalWorkspaceBackend(directory) if supports_local_workspace() else WindowsWorkspaceBackend(directory)
+
+
+@dataclass
+class _RunStarted(AbstractCapability[DepsT]):
+    """Calls `started` once the run has bound every capability, so each has taken the input pending for it."""
+
+    started: Callable[[], None]
+
+    async def before_run(self, ctx: RunContext[DepsT]) -> None:
+        self.started()
 
 
 @dataclass
@@ -965,6 +989,18 @@ class SelectionFallback(ModelFallback[DepsT]):
         self._judged_step = None
         self._on_selection = False
 
+    @property
+    def token(self) -> object:
+        """Identity token shared by this fallback and its per-run or delegate copies."""
+        return self._reselect
+
+    def for_delegate(self) -> 'SelectionFallback[object]':
+        """A `SelectionFallback` sharing this selection's identity and ran-as map, usable by any delegate."""
+        copy: SelectionFallback[object] = SelectionFallback(*(model for model in self.models if isinstance(model, str)))
+        copy._reselect = self._reselect
+        copy._ran_as = self._ran_as
+        return copy
+
     def suppression_token(self, models: Sequence[str]) -> object | None:
         """This fallback's token when any of `models` is in the selection, else `None`.
 
@@ -980,6 +1016,11 @@ class SelectionFallback(ModelFallback[DepsT]):
         model = _unwrapped(model)
         return next((name for ref, name in self._ran_as if ref() is model), None)
 
+    def _kept_in_child(self) -> bool:
+        """Whether a delegated task keeps this suppressed fallback: yes, unless the turn hands it another one."""
+        active = _ACTIVE_FALLBACK.get()
+        return DelegationTasks.child_id() is not None and (active is None or active.token is self._reselect)
+
     async def prepare_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -988,7 +1029,7 @@ class SelectionFallback(ModelFallback[DepsT]):
         if self._judged_step != ctx.run_step:
             self._judged_step = ctx.run_step
             self._on_selection = name in self.selection and (
-                self._reselect not in _SUPPRESSED_FALLBACK.get() or DelegationTasks.child_id() is not None
+                self._reselect not in _SUPPRESSED_FALLBACK.get() or self._kept_in_child()
             )
         if known is None and name is not None:
             # Recorded even off-selection: a delegated task inherits this instance and is named by it.
@@ -1014,6 +1055,32 @@ class SelectionFallback(ModelFallback[DepsT]):
         if not self._on_selection:
             return response
         return await super().after_model_request(ctx, request_context=request_context, response=response)
+
+
+@dataclass
+class InheritedSelectionFallback(AbstractCapability[object]):
+    """Attach the parent session's active `SelectionFallback` (and resolver when needed) to non-`self` delegates."""
+
+    resolve_model: 'ModelNameResolver | None' = None
+
+    async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+        fallback = _ACTIVE_FALLBACK.get()
+        if fallback is None:
+            return CombinedCapability([])
+        bound: list[object] = []
+        if ctx.agent is not None:  # pragma: no branch
+            ctx.agent.root_capability.apply(bound.append)
+        if any(isinstance(cap, SelectionFallback) and cap.token is fallback.token for cap in bound):
+            return CombinedCapability([])
+        child_fallback = await fallback.for_run(ctx)
+        if self.resolve_model is not None:
+            resolve = self.resolve_model
+
+            async def _resolve(_ctx: ModelResolutionContext[object], model_id: str) -> Model | None:
+                return await resolve_model_name(resolve, model_id)
+
+            return CombinedCapability([SessionModels[object](_resolve), child_fallback])
+        return child_fallback
 
 
 ModelNameResolver = Callable[[str], Model | str | Awaitable[Model | str]]
@@ -1068,10 +1135,10 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
 
 
 def command_env() -> dict[str, str]:
-    """The environment Pax's commands get: this process's, minus LLM API keys.
+    """The environment Pax's commands get: this process's, minus LLM API keys and variables a `.env` set.
 
     Pax is a local coding CLI, so the model's commands see the user's shell environment the way
-    the user's own commands would; only provider credentials are held back.
+    the user's own commands would; only provider credentials and Pax's own `.env` configuration are held back.
     """
     return without_api_keys(os.environ)
 
@@ -1128,9 +1195,14 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
 
     Empty when there is no `.gitmodules`. `['.']`, the whole folder, when git can't read it, isn't installed, or it
-    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it.
+    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it. Also
+    `['.']` when `.gitmodules` is a symlink, which is never followed: its target may be anywhere, even a network share.
     """
-    if not (gitmodules := working_dir / '.gitmodules').is_file():
+    gitmodules = working_dir / '.gitmodules'
+    # Checked before `is_file`, `stat` and git, which would all follow the link.
+    if gitmodules.is_symlink():
+        return ['.']
+    if not gitmodules.is_file():
         return []
     try:
         if gitmodules.stat().st_size > _MAX_GITMODULES_BYTES:
@@ -1421,6 +1493,21 @@ def _capped(granted: Mapping[str, Authority], limits: Mapping[str, Authority]) -
             level = min(level, limits[max(within, key=lambda limit: len(real[limit].parts))], key=_RANK.__getitem__)
         capped[path] = level
     return capped
+
+
+def _cancelled_messages(
+    messages: list[ModelMessage],
+    *,
+    previous: Sequence[ModelMessage],
+    submitted: Sequence[ModelMessage],
+    run_id: str,
+) -> list[ModelMessage]:
+    """Keep `submitted` when cancellation lands before any message for `run_id` reached `messages`."""
+    if not messages:
+        return [*previous, *submitted]
+    if submitted and not any(message.run_id == run_id for message in messages):
+        return [*messages, *submitted]
+    return messages
 
 
 def interrupted_history(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
@@ -1744,6 +1831,8 @@ class Session(Generic[DepsT, OutputT]):
         """Reserves a conversation for `resume`, raising `ValueError` when another live session holds it."""
         self.on_resumed: Callable[[], Awaitable[None]] | None = None
         """Shows the restored history after a recorded `resume`; the shell's `Sessions` sets it."""
+        self.on_cancel_stage: Callable[[CancelStage], None] | None = None
+        """Told what shielded cleanup step a cancelled turn is waiting on."""
         self._published = (self.conversation_id, self.title)
         self.step_store: StepStore | None = step_store(conversations) if conversations else None
         if isinstance(self.step_store, SessionStepStore):
@@ -1782,6 +1871,8 @@ class Session(Generic[DepsT, OutputT]):
 
         A stock agent rebuilt for its plugins binds them too, so delegated tasks get them; otherwise each run
         gets them. Either way they are read on each request, so changing them does not rebuild the agent."""
+        self.interrupt_note = ''
+        """What a cancelled turn tells the model, the `run.interrupt_note` setting; empty is Pax's own note."""
         self.trust: WorkspaceTrust | None = None
         """Whether you trust `workspace`, which sets the `authority` of the `LocalWorkspace` Pax adds to each run.
 
@@ -1835,6 +1926,8 @@ class Session(Generic[DepsT, OutputT]):
         self.plugins: Sequence[AgentCapability[DepsT]] = tuple(plugins)
         self.usage_limits = usage_limits
         self.on_stream_event = on_stream_event
+        self.on_run_start: Callable[[], None] | None = None
+        """Called when a prompt's run starts, after its capabilities took their pending input, before its first request."""
         self._messages: list[ModelMessage] = list(message_history)
         self._unsaved_turn = False
         self._record_resumed: Callable[[], None] | None = None
@@ -3129,6 +3222,8 @@ class Session(Generic[DepsT, OutputT]):
             capabilities.append(self.tool_reports())
         if self.usage_limits is not None:
             capabilities.append(_FallbackWrapUp[DepsT]())
+        if self.on_run_start is not None:
+            capabilities.append(_RunStarted[DepsT](self.on_run_start))
 
     def _run_workspace(self, previous: Sequence[ModelMessage], *, added_local: bool) -> Literal['new'] | None:
         """A run's `workspace`: `'new'` when `previous` last worked in a local directory none of its roots are.
@@ -3238,6 +3333,7 @@ class Session(Generic[DepsT, OutputT]):
         effective_text = text if text is not None else (extra_prompts[0][0] if extra_prompts else None)
         self.typed_prompt = content
         self._running = self._in_turn = True
+        cancelled = False
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
@@ -3262,6 +3358,9 @@ class Session(Generic[DepsT, OutputT]):
                     pending=pending,
                     deferred_results=deferred_results,
                 )
+        except get_cancelled_exc_class():
+            cancelled = True
+            raise
         finally:
             # The teardown owner: `_running` clears only here, together with the models settle, so a
             # second prompt cannot enter its models while this turn's stack is still closing. Held
@@ -3273,6 +3372,8 @@ class Session(Generic[DepsT, OutputT]):
             self._steering_ids.clear()
             self._running = False
             self.typed_prompt = None
+            if cancelled and self.on_cancel_stage is not None:
+                self.on_cancel_stage('closing model')
             await self._end_turn_models()
             # Saving and snapshotting the turn serialized the whole history, and glibc keeps what that freed.
             release_freed_memory_soon()
@@ -3304,6 +3405,10 @@ class Session(Generic[DepsT, OutputT]):
                     pending=pending,
                     deferred_results=deferred_results,
                 )
+            except get_cancelled_exc_class() as cancelled:
+                self._checkpoint.requests = pending
+                await self._save_cancelled_turn(cancelled, [*previous, *submitted], run_id=run_id)
+                raise
             except Exception:
                 # Ownership stays with the caller until `_begin_turn` succeeds: a strict-delete lock
                 # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
@@ -3346,9 +3451,8 @@ class Session(Generic[DepsT, OutputT]):
                     await self._checkpoint.clear()
                     return result
                 except get_cancelled_exc_class() as cancelled:
-                    # Core captures partial responses and tool results during cleanup.
-                    # If cancellation precedes graph startup, retain at least the prompt.
-                    await self._save_cancelled_turn(cancelled, messages or [*previous, *submitted], run_id=run_id)
+                    captured = _cancelled_messages(messages, previous=previous, submitted=submitted, run_id=run_id)
+                    await self._save_cancelled_turn(cancelled, captured, run_id=run_id)
                     raise
                 except Exception as exc:
                     await self._save_failed_turn(exc, messages, run_id=run_id)
@@ -3361,6 +3465,17 @@ class Session(Generic[DepsT, OutputT]):
                 self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
             )
 
+    async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
+        """Record prompts popped for a turn cancelled before `prompt()` ran its own save, with the interrupt note."""
+        parts: list[ModelRequestPart] = [UserPromptPart(_prompt_content(text, images)) for text, images in prompts]
+        request = ModelRequest(parts=parts, state='interrupted')
+        self._messages = with_interrupt_note([*self._messages, request], self.interrupt_note)
+        try:
+            with move_on_after(5, shield=True):
+                await self._save_turn(outcome='cancelled')
+        except Exception as exc:  # noqa: BLE001 -- a failed save keeps the prompts in memory; the next save writes them.
+            logging.getLogger(__name__).error('Could not save cancelled turn: %s', exc)
+
     async def _save_cancelled_turn(
         self, cancelled: BaseException, messages: list[ModelMessage], *, run_id: str
     ) -> None:
@@ -3368,11 +3483,17 @@ class Session(Generic[DepsT, OutputT]):
         self._close_steering()
         self._messages = messages
         self._mark_interrupted()
+        if self.on_cancel_stage is not None:
+            self.on_cancel_stage('saving turn')
         try:
             with move_on_after(5, shield=True):
                 self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                     self._messages, run_id=run_id, response_ran=False
                 )
+                # In the history, so every later commit, run and restart carries it. Every cancel comes from the
+                # user or a supervisor today (Esc, Ctrl+C, `host.interrupt`, closing Pax): a new source that
+                # isn't, such as a timeout, should skip the note.
+                self._messages = with_interrupt_note(self._messages, self.interrupt_note)
                 await self._save_turn(outcome='cancelled')
         except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
             cancelled.add_note(f'Could not save cancelled turn: {exc}')
@@ -3428,7 +3549,17 @@ class Session(Generic[DepsT, OutputT]):
         suppressed: frozenset[object] = frozenset()
         if model is not None and (token := self._reselect_for_override(active_models)) is not None:
             suppressed = frozenset({token})
-        with _suppressed_fallback(suppressed):
+        override_fallback: SelectionFallback[object] | None = next(
+            (c.for_delegate() for c in capabilities if isinstance(c, SelectionFallback)), None
+        )
+        delegate_fallback = (
+            override_fallback
+            if override_fallback is not None
+            else self._bound_fallback.for_delegate()
+            if self._bound_fallback is not None
+            else None
+        )
+        with _suppressed_fallback(suppressed), _active_fallback(delegate_fallback):
             return await self.agent.run(
                 content,
                 deps=self.deps,
