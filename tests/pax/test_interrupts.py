@@ -544,7 +544,7 @@ async def test_empty_enter_continues_held_task_and_peer_wakes_after_interrupt(tm
                     await anyio.lowlevel.checkpoint()
                 assert calls == 1
                 assert 'Still running in background:' in output.getvalue()
-                assert 'task report' in live.notice
+                assert 'background task results' in live.notice
                 # Empty Enter resumes the held task report and automated wake-up.
                 live.feed('enter')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):

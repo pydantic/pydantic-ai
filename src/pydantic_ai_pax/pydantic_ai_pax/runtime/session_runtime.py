@@ -2325,10 +2325,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self._held_wake:
             parts.append('automated wake-up')
         if self.tasks.waiting(cid):
-            count = len(self.tasks.owner.reports(conversation_id=cid)) + len(
-                self.tasks.owner.questions(conversation_id=cid)
-            )
-            parts.append('1 task report' if count <= 1 else f'{count} task reports')
+            parts.append('background task results')
         if self.shell_jobs.waiting(cid):
             parts.append('background shell output')
         if self.session.peer_input.pending:
