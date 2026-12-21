@@ -510,17 +510,19 @@ class TestShellTool:
         recorder = Recorder()
         # The command removes the job directory once the launcher and the log watcher have written their last files
         # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. Reads of the
-        # job's files wait until it's gone.
+        # job's files wait until it's gone. The launcher waits on the command while it removes them. The call's
+        # timeout only bounds that wait: a command still running when it ends reports no exit code, so a short one
+        # would race the wrapper's startup on a slow runner.
         wait_for_job_files = bounded_until('[ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]')
         command = (
             'for job in .pydantic-ai-harness/shell/*; do'
             f' {wait_for_job_files};'
-            ' done; rm -rf .pydantic-ai-harness/shell/*; sleep 0.3'
+            ' done; rm -rf .pydantic-ai-harness/shell/*'
         )
         output = await call_tool(
             [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
             'shell',
-            {'command': command, 'timeout': 0.5},
+            {'command': command, 'timeout': MAX_FOREGROUND_WAIT},
             workspace=ReadsAfterJobsRemoved(tmp_path),
         )
         assert output.startswith('PID: ')
