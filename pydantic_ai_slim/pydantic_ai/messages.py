@@ -6046,16 +6046,15 @@ class CapabilityPart:
         if self.rendering.voice == 'instruction':
             if not isinstance(content, str):
                 raise UserError(f"{owner} speaks in the application's voice, so its `content` must be a string.")
-            self._lower_to_text_origin(content)
+            self._lower_to_text_origin(_held_text_origin(content))
         elif self.scope == 'request':
             raise UserError(f"{owner} is data; only an `InstructionCapabilityPart` can have `scope='request'`.")
 
-    def _lower_to_text_origin(self, content: object) -> None:
-        """Lower the source to the workspace `content` was read from, if it's an `OperatorText` with less authority.
+    def _lower_to_text_origin(self, origin: WorkspaceSource | None) -> None:
+        """Lower the source to `origin`, the workspace the part's text was read from, if it has less authority.
 
         Text read from a workspace never has more authority than that workspace, whatever source the part names.
         """
-        origin = content._source if isinstance(content, OperatorText) else None  # pyright: ignore[reportPrivateUsage]
         if origin is not None and _lower_authority(origin.authority, self.source.authority) != self.source.authority:
             self.source = origin
 
@@ -6596,6 +6595,45 @@ def _is_unsourced(part: StatePart) -> bool:
     return part.source == _UNSOURCED
 
 
+def _held_text_origin(value: object) -> WorkspaceSource | None:
+    """The workspace with the least authority that an `OperatorText` in `value` was read from, or `None`.
+
+    `value` is the text itself, or holds it at any depth of a `StructuredContent`, dict, list, tuple, set, model or
+    dataclass: serializing a container keeps the text and drops where it was read from, so this is asked first.
+    """
+    return _lowest_text_origin(value, set())
+
+
+def _lowest_text_origin(value: object, seen: set[int]) -> WorkspaceSource | None:
+    if isinstance(value, OperatorText):
+        return value._source  # pyright: ignore[reportPrivateUsage]
+    items = _held_items(value)
+    if items is None or id(value) in seen:
+        return None
+    seen.add(id(value))
+    origins = [origin for item in items if (origin := _lowest_text_origin(item, seen)) is not None]
+    return min(origins, key=lambda origin: _AUTHORITY_RANK[origin.authority], default=None)
+
+
+def _held_items(value: object) -> Iterable[object] | None:
+    """The values `value` holds, for `_held_text_origin` to look through, or `None` for a value that holds none."""
+    match value:
+        case StructuredContent():
+            return (value.value,)
+        case dict():
+            mapping = cast('dict[object, object]', value)
+            return (*mapping.keys(), *mapping.values())
+        case list() | tuple() | set() | frozenset():
+            return cast('Collection[object]', value)
+        case pydantic.BaseModel():
+            # A model's extra fields aren't in `__dict__`, and they're serialized too.
+            return (*value.__dict__.values(), *(value.__pydantic_extra__ or {}).values())
+        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return [getattr(value, f.name) for f in dataclasses.fields(value)]
+        case _:
+            return None
+
+
 _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
 """What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
 
@@ -6628,8 +6666,8 @@ class _StateContentPart(CapabilityPart, _register=False):
     def _check_voice(self, owner: str) -> None:
         super()._check_voice(owner)
         # State reaches the model at up to `'operator'` authority, as an instruction does, so text read from a
-        # workspace caps it the same way.
-        self._lower_to_text_origin(self.content)
+        # workspace caps it the same way, also when it's held in structured content.
+        self._lower_to_text_origin(_held_text_origin(self.content))
 
 
 PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
