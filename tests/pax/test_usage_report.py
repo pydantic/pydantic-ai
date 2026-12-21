@@ -35,7 +35,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
-from pydantic_ai_harness.shell._watcher import ShellJobFinishedPart
+from pydantic_ai_harness.shell import ShellJobFinishedPart
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import Session, chat
 from pydantic_ai_pax.config.settings_store import SettingsStore
