@@ -44,6 +44,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
+    UnavailableWorkspace,
     Workspace,
     WorkspaceBackend,
     WorkspaceRef,
@@ -1138,7 +1139,7 @@ class TestIPythonCodeModeConfiguration:
         with pytest.raises(UserError) as exc_info:
             await agent.run('Hi', workspace=_NoRefWorkspace(tmp_path))
         assert str(exc_info.value) == snapshot(
-            '`IPythonCodeModeToolset` runs its kernel on this machine, so it cannot run with an attached '
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with an attached '
             "workspace with no ref: the model's code would run on the host, outside that workspace. Use it "
             'with a local, writable workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
         )
@@ -1183,8 +1184,7 @@ class TestIPythonCodeModeConfiguration:
     ) -> None:
         """A workspace only a capability `for_run` returns is selected before toolset `for_run`.
 
-        The toolset's `for_run` therefore refuses it, deferred or not. Removing the check from
-        toolset `for_run` lets the code run, so this test fails without it.
+        The toolset's `for_run` therefore refuses it, deferred or not.
         """
         backend: WorkspaceBackend = (
             _SandboxWorkspace(tmp_path)
@@ -1198,12 +1198,18 @@ class TestIPythonCodeModeConfiguration:
                 _LateWorkspace(backend),
             ],
         )
-        with pytest.raises(UserError, match=f'`IPythonCodeModeToolset` runs its kernel.*{detail}'):
+        with pytest.raises(UserError, match=f'`IPythonCodeMode` runs its kernel.*{detail}'):
             await agent.run('Hi')
 
     async def test_a_local_writable_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
         result = await agent.run('Hi', workspace=LocalWorkspaceBackend(tmp_path))
+        assert _returns(result.all_messages()) == [2]
+        assert result.output == 'done'
+
+    async def test_an_unavailable_workspace_still_runs_code(self, kernel: IPythonKernel) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        result = await agent.run('Hi', workspace=UnavailableWorkspace('no workspace on purpose'))
         assert _returns(result.all_messages()) == [2]
         assert result.output == 'done'
 

@@ -43,12 +43,13 @@ _HOST_PROVIDERS = frozenset({'local', 'windows'})
 """The workspace providers that name this machine: `LocalWorkspace`'s and `WindowsWorkspace`'s."""
 
 
-def check_workspace(workspace: Workspace, owner: str) -> None:
+def check_workspace(workspace: Workspace) -> None:
     """Raise `UserError` when an attached `workspace` is not this machine, writable.
 
     The kernel is a host process, so under a sandbox workspace the model's code would run on the
     host, outside the sandbox, and under a read-only one it could still write here. A run with no
-    workspace is left alone: the kernel on the host is what such a run signed up for.
+    workspace, including an explicit `UnavailableWorkspace`, is left alone: the kernel on the host is
+    what such a run signed up for.
     """
     if not workspace.attached:
         return
@@ -56,13 +57,13 @@ def check_workspace(workspace: Workspace, owner: str) -> None:
     if ref is None or ref.provider not in _HOST_PROVIDERS:
         where = f'the `{ref.provider}:{ref.id}` workspace' if ref is not None else 'an attached workspace with no ref'
         raise UserError(
-            f'`{owner}` runs its kernel on this machine, so it cannot run with {where}: '
+            f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run with {where}: '
             "the model's code would run on the host, outside that workspace. Use it with a local, writable "
             'workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
         )
     if workspace.read_only:
         raise UserError(
-            f'`{owner}` runs its kernel on this machine, so it cannot run with a read-only workspace: '
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a read-only workspace: '
             'the kernel could write here even though the workspace is read-only. Use it with a writable '
             'local workspace or no workspace.'
         )
@@ -271,7 +272,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 f"`IPythonCodeModeToolset` does not support durable execution with {durability.name}: a kernel's "
                 f'state cannot be replayed. Use it on an agent that runs outside the {durability.container_noun}.'
             )
-        check_workspace(ctx.workspace, 'IPythonCodeModeToolset')
+        check_workspace(ctx.workspace)
         return replace(self, wrapped=await self.wrapped.for_run(ctx))
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
