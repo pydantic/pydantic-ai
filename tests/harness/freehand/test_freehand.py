@@ -1002,6 +1002,22 @@ class TestFreehandEditableTranscript:
                 id='unanswered-call',
             ),
             pytest.param(True, '[]', 'transcript must contain at least one message', id='emptied'),
+            pytest.param(
+                True,
+                json.dumps(
+                    [
+                        {'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'start'}]},
+                        {
+                            'kind': 'response',
+                            'parts': [
+                                {'part_kind': 'tool-call', 'tool_name': 'shell', 'args': {}, 'tool_call_id': 'x'}
+                            ],
+                        },
+                    ]
+                ),
+                'transcript ends with unanswered tool call(s)',
+                id='trimmed-ends-on-call',
+            ),
         ],
     )
     async def test_bad_edit_between_output_retries_keeps_previous_transcript(

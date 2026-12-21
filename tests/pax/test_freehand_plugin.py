@@ -88,6 +88,29 @@ async def test_enabling_freehand_replaces_coder_and_compaction(tmp_path: Path) -
     assert by_id['compaction'].status == 'on'
 
 
+async def test_default_settings_add_the_meter(tmp_path: Path) -> None:
+    host: PluginHost[object] = PluginHost(
+        name='freehand', console=Console(file=io.StringIO()), directory=lambda: tmp_path, settings={}
+    )
+    loaded = load_plugin(FreehandPlugin[object], host)
+    workspace: LocalWorkspace[object] = (
+        WindowsWorkspace[object](tmp_path) if sys.platform == 'win32' else LocalWorkspace[object](tmp_path)
+    )
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+        capabilities=[workspace, *loaded.capabilities],
+    )
+    result = await agent.run('hello')
+    meters = [
+        p
+        for m in result.all_messages()
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, FreehandMeterPart)
+    ]
+    assert len(meters) == 1
+
+
 async def test_non_default_settings_configure_freehand(tmp_path: Path) -> None:
     host: PluginHost[object] = PluginHost(
         name='freehand',

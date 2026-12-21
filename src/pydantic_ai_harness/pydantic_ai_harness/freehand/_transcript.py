@@ -1143,6 +1143,15 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             return None
         return await self._adopt_edit(ctx, state, messages, raw, anchor=anchor, parsed=on_disk)
 
+    async def _read_since_last_write(
+        self, ctx: RunContext[AgentDepsT], state: _TranscriptState
+    ) -> tuple[_TranscriptReadResult, int] | None:
+        """Hash-check `transcript.json` against this run's last write, with the size limit used, or `None` before one."""
+        if state.saved_sha is None or state.workspace_path is None:
+            return None
+        max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, state.saved_bytes)
+        return await self._read_transcript_op(ctx, state.workspace_path, max_bytes, state.saved_sha), max_bytes
+
     async def process_history(
         self,
         ctx: RunContext[AgentDepsT],
@@ -1150,9 +1159,8 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
     ) -> list[ModelMessage]:
         """Adopt model edits to `transcript.json`, or sync the current history to disk."""
         state = self._state(ctx)
-        if state.saved_sha is not None and state.workspace_path is not None:
-            max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, state.saved_bytes)
-            read = await self._read_transcript_op(ctx, state.workspace_path, max_bytes, state.saved_sha)
+        if (checked := await self._read_since_last_write(ctx, state)) is not None:
+            read, max_bytes = checked
             if read.status == 'oversized':
                 display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
                 return await self._reject_edit(
@@ -1258,12 +1266,9 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state = self._state(ctx)
         if isinstance(result.output, DeferredToolRequests):
             return result
-        if state.saved_sha is not None and state.workspace_path is not None:
-            max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, state.saved_bytes)
-            read = await self._read_transcript_op(ctx, state.workspace_path, max_bytes, state.saved_sha)
-            if read.status in ('ok', 'oversized'):
-                return result
-        await self._persist_transcript(ctx, state, result.all_messages())
+        checked = await self._read_since_last_write(ctx, state)
+        if checked is None or checked[0].status not in ('ok', 'oversized'):
+            await self._persist_transcript(ctx, state, result.all_messages())
         return result
 
     async def before_tool_execute(
