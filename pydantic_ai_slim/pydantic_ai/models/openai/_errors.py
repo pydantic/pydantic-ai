@@ -4,7 +4,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 from openai import (
@@ -23,11 +23,13 @@ from ... import ModelAPIError, ModelHTTPError, _model_errors, _utils
 from ..._utils import is_str_dict as _is_str_dict
 from ...exceptions import ModelConnectionError, ModelContextWindowExceededError, ModelRequestRejectedError
 from ...messages import ModelResponse
-from ...tools import ToolDefinition
 from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
 )
 from .._transport_errors import transport_error_message
+
+if TYPE_CHECKING:
+    from ...tools import ToolDefinition
 
 
 @contextmanager

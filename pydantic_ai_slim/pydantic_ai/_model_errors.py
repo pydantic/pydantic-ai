@@ -441,13 +441,14 @@ def bedrock_code_category(code: str | None, message: object) -> HTTPErrorCategor
             return None
 
 
-_TOOL_DEFINITION_NAME_FIELD = re.compile(r'\btools[\[.]\d+\]?(?:(?!\.parameters\b)\.\w+)*\.name\b')
+_TOOL_DEFINITION_NAME_FIELD = re.compile(r'\btools[\[.]\d+\]?(?:\.(?:function|custom|member|toolSpec))*\.name\b')
 """A provider message field path that names a tool definition's `name`.
 
 OpenAI Chat sends `tools[0].function.name`, OpenAI Responses `tools[0].name`, Anthropic `tools.0.custom.name`, and
 Bedrock Converse `toolConfig.tools.1.member.toolSpec.name`, each pinned by a recorded 400 in the provider tests.
-A name in message history (`messages[1].tool_calls[0].function.name`), a tool schema property
-(`tools[0].function.parameters.properties.name`), or a `tool_choice` is not a tool definition, so it never matches.
+Only those recorded wrapper segments are allowed between the tool index and `name`, so a name in message history
+(`messages[1].tool_calls[0].function.name`), a tool schema property (`tools[0].function.parameters.properties.name`,
+Anthropic's `tools.0.input_schema.properties.name`), or a `tool_choice` never matches.
 """
 
 

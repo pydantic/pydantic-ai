@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import httpx2
 from anthropic import APIConnectionError, APIStatusError, APITimeoutError
@@ -18,12 +19,14 @@ from ...exceptions import (
     ModelRateLimitError,
     ModelSchemaTooComplexError,
 )
-from ...tools import ToolDefinition
 from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
 )
 from .._anthropic_schema_limits import SCHEMA_TOO_COMPLEX_HINT, is_schema_too_complex_error
 from .._transport_errors import transport_error_message
+
+if TYPE_CHECKING:
+    from ...tools import ToolDefinition
 
 # https://platform.claude.com/docs/en/api/errors#http-errors
 ERROR_TYPE_STATUS_CODES = {

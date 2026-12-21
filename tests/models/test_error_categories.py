@@ -3683,6 +3683,19 @@ def test_invalid_tool_name_hint_wordings(message: str):
             _INVALID_NAME_TOOL_DEFS,
             id='tool-schema-property-name',
         ),
+        pytest.param(
+            400,
+            "tools.0.input_schema.properties.name: String should match pattern '^[a-zA-Z0-9_-]+$'",
+            _INVALID_NAME_TOOL_DEFS,
+            id='anthropic-schema-property-name',
+        ),
+        pytest.param(
+            400,
+            "1 validation error detected: Value 'name' at "
+            "'toolConfig.tools.1.member.toolSpec.inputSchema.json.properties.name' failed to satisfy constraint",
+            _INVALID_NAME_TOOL_DEFS,
+            id='bedrock-schema-property-name',
+        ),
         pytest.param(400, "Invalid 'tool_choice.function.name'", _INVALID_NAME_TOOL_DEFS, id='tool-choice'),
         pytest.param(
             400,

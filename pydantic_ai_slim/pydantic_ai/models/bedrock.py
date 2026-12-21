@@ -292,11 +292,12 @@ def _map_client_error(
             # Bedrock sends an unknown model ID as a 400 `ValidationException`, identifiable only by its message.
             category = ModelNotFoundError
             suggested_model_id = _suggest_known_model_id_from_provider_error(model_id_namespace, model_name)
-        hint_category, hint = _bedrock_error_hint(
-            status_code, message, strict_schema_limits=strict_schema_limits, tool_defs=tool_defs
-        )
-        if hint_category is not None:
-            category = hint_category
+        if strict_schema_limits and status_code == 400 and is_schema_too_complex_error(message):
+            category, hint = ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
+        elif isinstance(message, str) and 'data retention mode' in message.lower():
+            hint = _DATA_RETENTION_HINT
+        else:
+            hint = _model_errors.invalid_tool_name_hint(status_code, message, tool_defs or {})
         return ModelHTTPError.for_category(
             category or _model_errors.http_status_category(status_code, message),
             status_code=status_code,
@@ -316,25 +317,6 @@ def _map_client_error(
         provider_error_code=provider_error_code,
         in_stream=in_stream,
     )
-
-
-def _bedrock_error_hint(
-    status_code: int,
-    message: object,
-    *,
-    strict_schema_limits: bool,
-    tool_defs: Mapping[str, ToolDefinition] | None,
-) -> tuple[_model_errors.HTTPErrorCategory | None, str | None]:
-    """The category override and hint a Bedrock error message earns, if any.
-
-    A schema too complex to compile (on a model that compiles strict schemas with Anthropic's limits) earns its
-    category and hint; a data retention refusal or a rejected tool name earns only a hint.
-    """
-    if strict_schema_limits and status_code == 400 and is_schema_too_complex_error(message):
-        return ModelSchemaTooComplexError, SCHEMA_TOO_COMPLEX_HINT
-    if isinstance(message, str) and 'data retention mode' in message.lower():
-        return None, _DATA_RETENTION_HINT
-    return None, _model_errors.invalid_tool_name_hint(status_code, message, tool_defs or {})
 
 
 _STREAM_EXCEPTION_STATUS_CODES: dict[str, int] = {
