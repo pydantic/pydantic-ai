@@ -4262,7 +4262,7 @@ The secret phrase retrieved is **"emerald tiger"**.\
                                         'name': 'get_secret',
                                     },
                                     'thoughtSignature': IsStr(),
-                                }
+                                },
                             ],
                             'role': 'model',
                         },

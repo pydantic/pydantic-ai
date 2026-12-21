@@ -1378,9 +1378,7 @@ async def test_full_pipeline_idempotent_and_deterministic():
                 parts=[
                     ToolCallPart('real_tool', {'a': 1}, tool_call_id='real_1'),
                     # The model's own, so `prepare_messages` sends it as it is rather than as a frame.
-                    NativeToolCallPart(
-                        'code_execution', {'code': 'x'}, tool_call_id='srv_1', provider_name='function'
-                    ),
+                    NativeToolCallPart('code_execution', {'code': 'x'}, tool_call_id='srv_1', provider_name='function'),
                     NativeToolReturnPart('code_execution', 'y', tool_call_id='srv_1', provider_name='function'),
                 ],
                 timestamp=TS,

@@ -10,7 +10,7 @@ OpenAI is `test_anthropic_web_search_on_openai_responses` in `tests/models/test_
 from __future__ import annotations as _annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -72,6 +72,7 @@ needs_google = pytest.mark.skipif(not google_imports_successful(), reason='googl
 needs_bedrock = pytest.mark.skipif(not bedrock_imports_successful(), reason='boto3 not installed')
 needs_groq = pytest.mark.skipif(not groq_imports_successful(), reason='groq not installed')
 needs_xai = pytest.mark.skipif(not xai_imports_successful(), reason='xai-sdk not installed')
+
 
 def native_exchange(
     provider_name: str, tool_name: str, args: Any, content: Any, *, tool_call_id: str, **details: Any
@@ -242,7 +243,7 @@ EVERY_KIND: list[NativeToolCallPart | NativeToolReturnPart] = [
         {'query': 'coffee near Utrecht'},
         {
             'places': [{'name': 'Koffie', 'signature': 'SECRET-PLACE', 'detail': {'encrypted_index': 'SECRET-INDEX'}}],
-            'updated': datetime(2026, 12, 1, tzinfo=timezone.utc),
+            'updated': datetime(2026, 12, 1, tzinfo=UTC),
         },
         tool_call_id='google_maps',
     ),
