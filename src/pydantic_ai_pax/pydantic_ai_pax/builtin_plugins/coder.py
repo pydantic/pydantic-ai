@@ -54,7 +54,7 @@ from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
 from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config import INSTRUCTION_FILENAMES
+from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, AccountSettings
 from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.accounts import Account, accounts as configured_accounts
@@ -73,6 +73,7 @@ from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, S
 from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
+    InheritedSelectionFallback,
     LocalBackend,
     ModelDefaults,
     SessionModels,
@@ -629,28 +630,45 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             return self._skills
         return self._model_skills(await self._skill_libraries(directories))
 
+    def _host_setting(self, key: str) -> JsonValue:
+        try:
+            return self.host.setting(key)
+        except KeyError:
+            return None
+
+    def _model_filter_options(self) -> tuple[bool, list[AccountSettings], dict[str, list[str]]]:
+        pool_raw = self._host_setting('accounts.pool')
+        pool_accounts = pool_raw if isinstance(pool_raw, bool) else False
+        accounts_raw = self._host_setting('accounts.list')
+        listed_accounts = (
+            [AccountSettings.model_validate(item) for item in accounts_raw] if isinstance(accounts_raw, list) else []
+        )
+        chains_raw = self._host_setting('models.chains')
+        configured_chains = (
+            {
+                k: [m for m in v if isinstance(m, str)]
+                for k, v in chains_raw.items()
+                if isinstance(k, str) and isinstance(v, list)
+            }
+            if isinstance(chains_raw, dict)
+            else {}
+        )
+        return pool_accounts, listed_accounts, configured_chains
+
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
 
         Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Excludes saved models whose signed-in account or profile credentials are missing.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
         """
         database = self.host.settings_database
         if self.settings.sub_agent_models or not self.settings.sub_agents or database is None:
             return ()
-        store = SettingsStore(database)
-        names = [name for name in await anyio.to_thread.run_sync(store.models) if _is_clean_name(name)]
-        signed_in_profiles = [
-            acct
-            for acct in await anyio.to_thread.run_sync(configured_accounts, store)
-            if acct.profile and acct.signed_in
-        ]
-        expanded = _expand_profile_models(names, signed_in_profiles)
-        try:
-            configured = self.host.setting('model')
-        except KeyError:
-            configured = None
+        options = self._model_filter_options()
+        expanded = await anyio.to_thread.run_sync(lambda: _usable_saved_models(SettingsStore(database), *options))
+        configured = self._host_setting('model')
         active = configured if isinstance(configured, str) else await self.host.default_model_name()
         if active and _is_clean_name(active) and active not in expanded:
             expanded.append(active)
@@ -708,6 +726,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             else []
         )
         shared.append(_DelegateCooldownTracker[DepsT](self._cooldowns))
+        shared.append(InheritedSelectionFallback(None if has_options else self.host.resolve_model))
         shared.append(ClampOversizedParts[DepsT]())
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
@@ -869,6 +888,37 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
                 'instructions': source.edit_instructions,
             },
         )
+
+
+def _usable_saved_models(
+    store: SettingsStore,
+    pool_accounts: bool,
+    listed_accounts: list[AccountSettings],
+    configured_chains: dict[str, list[str]],
+) -> list[str]:
+    """Saved models with usable credentials, plus their variants on signed-in provider profiles."""
+    saved = store.models()
+    if not saved:
+        return []
+    from pydantic_ai_pax.models.resolver import model_has_credentials, saved_key_names
+
+    all_chains = {**store.chains(), **configured_chains}
+    keys = saved_key_names()
+    usable = [
+        name
+        for name in saved
+        if _is_clean_name(name)
+        and model_has_credentials(
+            store,
+            name,
+            pool_accounts=pool_accounts,
+            listed_accounts=listed_accounts,
+            chains=all_chains,
+            keys=keys,
+        )
+    ]
+    profiles = [acct for acct in configured_accounts(store) if acct.profile and acct.signed_in]
+    return _expand_profile_models(usable, profiles)
 
 
 def _expand_profile_models(names: Sequence[str], profiles: Sequence[Account]) -> list[str]:
