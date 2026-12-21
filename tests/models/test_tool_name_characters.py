@@ -193,6 +193,8 @@ def test_openai_compatible_provider_unaffected() -> None:
 
 
 async def test_fallback_model_falls_back_on_invalid_tool_name(allow_model_requests: None) -> None:
+    """A unit test, not a VCR one: the guard raises before any request is sent, and `FunctionModel` answers the fallback without a recording."""
+
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('ok')])
 
