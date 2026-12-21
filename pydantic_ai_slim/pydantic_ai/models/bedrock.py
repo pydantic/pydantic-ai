@@ -894,7 +894,8 @@ class BedrockModelSettings(ModelSettings, total=False):
 
     When enabled, an extra `cachePoint` is appended to the system prompt so Bedrock can cache system instructions.
 
-    Set to `True` or `'5m'` for a 5-minute TTL (the default), or `'1h'` for a 1-hour TTL.
+    Set to `True` for the provider's default TTL (5 minutes for Claude and Nova, 30 minutes for Ergo), `'5m'` for a
+    5-minute TTL, or `'1h'` for a 1-hour TTL.
     See https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html for more information.
     """
 
