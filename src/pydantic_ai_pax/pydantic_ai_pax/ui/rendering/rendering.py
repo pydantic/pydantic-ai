@@ -612,7 +612,7 @@ class StreamRenderer:
         self._tool_output.render_background_completion(part, info)
 
     def replay_background_handoff(self, tool_call_id: str) -> None:
-        """Show the next result for `tool_call_id` as a Ctrl+B handoff, for a restored conversation."""
+        """Show the next result for `tool_call_id` as a background handoff, for a restored conversation."""
         self._replayed_handoffs.add(tool_call_id)
 
     def _is_background_handoff(self, tool_call_id: str) -> bool:
