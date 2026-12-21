@@ -306,6 +306,50 @@ async def test_tasks_stop_ends_a_line_esc_does_not_reach(
         assert 'Interrupted' in await saved(runtime)
 
 
+async def test_tasks_stop_typed_during_a_turn_ends_the_line_before_the_turn(
+    tmp_path: Path, shown: dict[str, anyio.Event]
+) -> None:
+    """`/tasks stop ID` for a line runs at once mid-turn, through the editor, rather than waiting in the queue."""
+    answer = anyio.Event()
+
+    async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        await answer.wait()
+        yield 'done'
+
+    async with (
+        live_shell(tmp_path, model=FunctionModel(stream_function=reply)) as (runtime, live),
+        anyio.create_task_group() as group,
+    ):
+        group.start_soon(runtime._dispatch_input, 'hello')  # pyright: ignore[reportPrivateUsage]
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not runtime.session.running:
+                await anyio.wait_all_tasks_blocked()
+        assert runtime.run_now('!echo mid-turn; exec sleep 30')
+        line = await running_line(runtime, shown, 'mid-turn')
+        live.buffer.replace(f'/tasks stop {line.id}')
+        live.feed('enter')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await line.done.wait()
+        assert runtime.session.running
+        assert live.queued_messages == ()
+        assert live.notice == f'Stopping `! echo mid-turn; exec sleep 30` [{line.id}].'
+        # `/tasks stop` for anything else still waits for the turn, as before.
+        assert not runtime.run_now('/tasks stop nothing')
+        # With the session off the terminal, it still stops, with no editor to show the notice.
+        assert runtime.run_now('!echo second; exec sleep 30')
+        second = await running_line(runtime, shown, 'second')
+        runtime.bind(None)
+        assert runtime.run_now(f'/tasks stop {second.id}')
+        runtime.bind(live)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await second.done.wait()
+        answer.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while runtime.session.running:
+                await anyio.wait_all_tasks_blocked()
+        assert 'Interrupted' in await saved(runtime)
+
+
 async def test_a_line_from_a_cleared_conversation_is_not_saved_into_the_next(
     tmp_path: Path, shown: dict[str, anyio.Event]
 ) -> None:
@@ -318,7 +362,7 @@ async def test_a_line_from_a_cleared_conversation_is_not_saved_into_the_next(
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await line.done.wait()
         assert 'old-convo' not in await saved(runtime)
-        assert 'ended after its conversation closed' in transcript(runtime, live)
+        assert 'ended after you left its conversation' in transcript(runtime, live)
 
 
 async def test_a_line_waits_for_a_dialog_holding_the_screen(tmp_path: Path) -> None:

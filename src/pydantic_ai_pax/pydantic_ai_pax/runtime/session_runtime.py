@@ -1758,11 +1758,10 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return await open_tasks(self.tasks)
         if len(args) != 2 or args[0] not in ('stop', 'background', 'resume'):
             raise ValueError('Usage: /tasks [stop|background|resume ID]')
+        if (stopped := self._stop_line(f'/tasks {args[0]} {args[1]}')) is not None:
+            return stopped
         if (line := self.bang_lines.find(args[1])) is not None:
-            if args[0] != 'stop':
-                raise ValueError(f'A `!` line [{line.id}] can only be stopped.')
-            line.cancel()
-            return f'Stopping `! {one_line(line.command)}` [{line.id}].'
+            raise ValueError(f'A `!` line [{line.id}] can only be stopped.')
         target = self.tasks.resolve_target(args[1])
         if isinstance(target, BackgroundToolRecord):
             name = terminal_text(target.tool_name, keep='')
@@ -2133,6 +2132,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """
         if self._mid_turn_commands is None:
             return False
+        if (stopped := self._stop_line(text)) is not None:
+            # A line Esc doesn't reach stops at once: it needs no screen, so it waits for no menu or turn.
+            if self.editor is not None:
+                self.editor.notice = stopped
+            return True
         if self._runs_beside(command := shell_command(text)):
             # Out of `interrupts`, so Esc keeps stopping the turn: it runs as in the background.
             assert command is not None
@@ -2441,6 +2445,14 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Whether `command` runs beside the live composer: a `!` line, not a `!!` one that takes the terminal."""
         return command is not None and not command.startswith('!') and self.editor is not None and self.bang_lines.open
 
+    def _stop_line(self, text: str) -> str | None:
+        """Stop the `!` line `text` names as `/tasks stop ID`, returning the notice; `None` if it names none."""
+        words = text.split()
+        if len(words) != 3 or words[:2] != ['/tasks', 'stop'] or (line := self.bang_lines.find(words[2])) is None:
+            return None
+        line.cancel()
+        return f'Stopping `! {one_line(line.command)}` [{line.id}].'
+
     def _finished(self, command: str, conversation_id: str, parts: list[ModelRequestPart] | None) -> None:
         if parts:
             self._shell_parts.append(_FinishedLine(command, conversation_id, parts))
@@ -2470,7 +2482,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             if line.conversation_id != current:
                 # Its conversation was cleared or switched away while it ran: its output stays out of this one.
                 _report_muted(
-                    f'Not saved: `! {one_line(line.command)}` ended after its conversation closed.', self.console
+                    f'Not saved: `! {one_line(line.command)}` ended after you left its conversation.', self.console
                 )
         if parts := [part for line in finished if line.conversation_id == current for part in line.parts]:
             await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
