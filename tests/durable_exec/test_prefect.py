@@ -818,14 +818,10 @@ async def test_prefect_streamed_same_model_retry_model_request_gets_a_new_respon
         calls += 1
         yield 'BAD' if calls == 1 else 'good'
 
-    async def collect(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
-        async for _event in stream:
-            pass
-
     agent = Agent(
         FunctionModel(stream_function=first_bad_stream),
         name='prefect_streamed_same_model_retry',
-        capabilities=[PrefectDurability(event_stream_handler=collect), _RetryBadResponse()],
+        capabilities=[PrefectDurability(event_stream_handler=drain_events), _RetryBadResponse()],
     )
 
     @flow(name='test_prefect_streamed_same_model_retry_model_request')
