@@ -387,8 +387,10 @@ Use `Peers` for independently run sessions, not delegated child runs. Pass a sha
 (call `register()`/`unregister()` on session startup/shutdown), or a custom `PeerNetwork` (such as
 Postgres) for multi-worker servers. `Peers(network)` uses `address` or the agent's `name`; for one
 `Agent` serving many conversations or tenants concurrently, pass a per-run resolver
-`address=lambda ctx: ...`. Pass `tools=()` for receive-only agents (or a subset of `PEER_TOOL_NAMES`:
-`'list_peers'`, `'send_message'`).
+`address=lambda ctx: ...` along with `allow_discover=` and `allow_send=` callbacks (without those
+callbacks, every registered address on `InMemoryPeerNetwork` or `SqlitePeerNetwork` can discover and
+message every other registered address). Pass `tools=()` for receive-only agents (or a subset of
+`PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`).
 
 ```python
 from pydantic_ai import Agent

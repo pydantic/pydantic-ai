@@ -67,14 +67,19 @@ With a sequential `InputGuardrail`, the guard checks the user prompt before queu
 
 ## One agent serving many conversations
 
-In a server where one `Agent` serves many users or conversations concurrently, do not bind a single static address at agent construction time. Pass a per-run `address` resolver so each run gets its own scoped [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] from the shared [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork]:
+In a server where one `Agent` serves many users or conversations concurrently, do not bind a single static address at agent construction time. Pass a per-run `address` resolver so each run gets its own scoped [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] from the shared [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork], and pass `allow_discover` and `allow_send` callbacks to enforce tenant boundaries:
 
 ```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import Peers
 from pydantic_ai_harness.peers import InMemoryPeerNetwork
 
-network = InMemoryPeerNetwork()
+
+def same_tenant(sender: str, target: str) -> bool:
+    return sender.split(':', 1)[0] == target.split(':', 1)[0]
+
+
+network = InMemoryPeerNetwork(allow_discover=same_tenant, allow_send=same_tenant)
 assistant = Agent(
     '{{ anthropic:large }}',
     deps_type=str,
@@ -82,7 +87,7 @@ assistant = Agent(
 )
 ```
 
-Because dynamic addresses are only known per run, `Peers` does not pre-register them when the agent is built. Call `await network.register(addr, ...)` to make a conversation discoverable in `list_peers` and reachable via `send_message`, or call `await network.deliver(...)` to queue host-delivered messages directly to an unregistered address.
+Without `allow_discover` and `allow_send`, every registered address on `InMemoryPeerNetwork` or `SqlitePeerNetwork` can discover and message every other registered address. Always pass both callbacks whenever one network is shared across tenants. Because dynamic addresses are only known per run, `Peers` does not pre-register them when the agent is built. Call `await network.register(addr, ...)` to make a conversation discoverable in `list_peers` and reachable via `send_message`, or call `await network.deliver(...)` to queue host-delivered messages directly to an unregistered address.
 
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart] items without adding peer tools or extra instructions. You can also expose a subset of [PEER_TOOL_NAMES][pydantic_ai_harness.peers.PEER_TOOL_NAMES], such as `tools=['list_peers']` or `tools=['send_message']`.
 
