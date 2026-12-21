@@ -1,0 +1,66 @@
+# description: Runs `latest-versions-canary.yml` on a same-repository pull request when a maintainer applies the `trigger:latest-versions` label.
+name: Latest Versions Canary PR
+
+# Opt-in PR run of `latest-versions-canary.yml`, mirroring `latest-versions-canary-tag.yml`
+# and `latest-versions-canary-nightly.yml`. Keeping `pull_request: types: [labeled]` here
+# preserves the `paths:` self-test on `latest-versions-canary.yml` without starting runs on
+# normal PR opens or pushes. Only a user with write or admin permission can request it, only
+# on a same-repository PR, and this workflow holds only `contents: read` (no secrets, no write
+# token, so the label is not removed automatically).
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  authorize:
+    name: Verify a maintainer requested the canary
+    if: >-
+      github.event.label.name == 'trigger:latest-versions'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      # Triage, below write, can add labels too. `.permission` maps maintain and custom
+      # roles onto their base level; `.role_name` would not.
+      - name: Verify a maintainer requested the canary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SENDER: ${{ github.event.sender.login }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+        run: |
+          if [[ "$SENDER_TYPE" != 'User' ]]; then
+            echo '::error::Only a GitHub User can request a latest-versions canary run.'
+            exit 1
+          fi
+          if ! permission=$(gh api "repos/${REPO}/collaborators/${SENDER}/permission" --jq '.permission' 2>/dev/null); then
+            echo '::error::Could not verify the request sender permission.'
+            exit 1
+          fi
+          case "$permission" in
+            write | admin) ;;
+            *)
+              echo '::error::The request sender must have write or admin permission.'
+              exit 1
+              ;;
+          esac
+
+  canary:
+    needs: authorize
+    if: needs.authorize.result == 'success'
+    # Distinct from the callee's `latest-versions-canary-${{ github.ref }}` group so caller
+    # and callee never cancel each other, and scoped to this job so unrelated labels and
+    # unauthorized requests cannot cancel a running canary. On a PR that edits
+    # `latest-versions-canary.yml`, the callee's group still resolves to `refs/pull/<n>/merge`
+    # and shares that slot with the `paths:` self-test.
+    concurrency:
+      group: latest-versions-canary-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    uses: ./.github/workflows/latest-versions-canary.yml

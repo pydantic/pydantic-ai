@@ -428,7 +428,7 @@ def _created_order(part: CapabilityPart) -> tuple[datetime, str]:
     return timestamp, part.record_id
 
 
-def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+def surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
     """The latest part per key of each capability part kind with `compaction_survival`, in the order they were found.
 
     Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
@@ -467,10 +467,10 @@ def keep_surviving_parts(
     """
     window = post_compaction_window(compacted)
     kept = {part.record_id for message in window for part in message.parts if isinstance(part, CapabilityPart)}
-    newest = {part._compaction_survival_key(): part for part in _surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
+    newest = {part._compaction_survival_key(): part for part in surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
     dropped = [
         part
-        for part in _surviving_parts(original)
+        for part in surviving_parts(original)
         if part.record_id not in kept
         and not (
             (superseding := newest.get(part._compaction_survival_key())) is not None  # pyright: ignore[reportPrivateUsage]

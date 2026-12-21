@@ -1849,7 +1849,10 @@ paste to reveal it for editing; recalled history shows the full text.
 While a turn or command runs, the rule above the draft shows how long it has run
 and that Esc interrupts it; with a draft or a queued message it also shows the
 queue and steer keys, which keep their place first on a narrow terminal. While you
-edit a queued message, it shows the keys that finish the edit instead.
+edit a queued message, it shows the keys that finish the edit instead. Once you
+press Esc, the rule switches immediately to `─ Interrupting ⠋ 12s ─` without the
+Esc hint, and names the active cleanup stage (`saving turn`, `closing model` or `stopping tasks`)
+if cleanup runs past a second.
 A turn that finishes ends with a muted `Done in 12s` row; an interrupted one with
 `Interrupted. Type what to do instead.`
 Each submitted prompt is echoed into the transcript after a `>` marker in the theme's
@@ -1961,9 +1964,14 @@ this way and are never steered.
 
 With `input.busy_delivery=after-turn`, Enter queues messages and slash commands
 in submission order after the current turn, and the steer key steers instead.
-After an interrupted turn, consecutive plain queued prompts go into one turn as
-separate user parts; the batch stops at a slash command, a `!` line, a
-`$MODEL`/`+EFFORT` override, a held edit, or an `on_turn_start` cancellation.
+After an interrupted turn, Pax prints `Interrupted. Sending N queued message(s)...`
+before sending consecutive plain queued prompts in one turn as separate user parts;
+the batch stops at a slash command, a `!` line, a `$MODEL`/`+EFFORT` override, a held
+edit, or an `on_turn_start` cancellation. For the first 1.5 seconds of that queued
+turn, a single Esc warns (`Sending queued message(s). Press Esc again to cancel.`)
+instead of cancelling it; pressing Esc again cancels normally, and submitted prompts
+are preserved in conversation history even if cancellation lands before the model
+request starts.
 F4 (configurable in `/input`) then `m` switches delivery persistently,
 or use `/set input.busy_delivery after-turn`. Changing delivery mode does not promote
 existing entries. F4 opens delivery controls even with an empty queue, showing only the
@@ -2144,13 +2152,29 @@ on the remote host with `export WT_SESSION=1` before starting Pax.
 
 Press Esc or Ctrl+C to cancel the active agent turn without discarding your draft.
 Queued messages, slash commands, and `!` shell commands stay queued and run next, in
-the order you queued them. While you edit a queued message, the first Esc stops
-editing instead of interrupting. Ctrl+C interrupts and ends the edit as Esc does:
+the order you queued them. When plain follow-up prompts are queued, Pax prints
+`Interrupted. Sending N queued message(s)...` before starting the next turn, and a
+stray Esc within 1.5 seconds warns instead of cancelling that queued turn. While
+you edit a queued message, the first Esc stops editing instead of interrupting.
+Ctrl+C interrupts and ends the edit as Esc does:
 the message goes back to its place unchanged, since only Enter saves an edit, or is
 removed if you cleared it. Up finds your edit in history, and the draft you had
 before pressing Up comes back.
-Tool cleanup finishes before the next queued message starts. Esc does not request
-exit, even when pressed repeatedly. Arrow keys and Alt+key shortcuts keep their
+Tool cleanup finishes before the next queued message starts. Pressing Esc switches
+the rule above the draft to `Interrupting` right away (naming the cleanup stage once
+cleanup passes a second) and updates the footer's `activity` field to `interrupting`
+(or `interrupting: <stage>`). Pressing Esc again while cleanup is still running shows
+`Still interrupting...` (or `Still interrupting (<stage>)...`) in the footer notice
+rather than being ignored silently. When nothing is queued, automated wake-ups
+(timers, background task reports, background shell job completions, and peer
+messages) pause instead of immediately restarting the agent; Pax lists any
+still-running background tasks or shell jobs and shows waiting items in the footer
+(`Waiting while paused: ... Enter continues.`). Press Enter on an empty draft to run
+waiting wake-ups, or type a prompt to resume normally. When Pax reads lines (its
+console is not a terminal), for a session the terminal is not showing, or while
+wake-ups are paused after an error, only a prompt resumes, and the line says
+`Send a prompt to continue.` instead. Esc does not request exit, even when pressed
+repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
 than passing it to the agent turn; its behavior depends on that interface.
 After cancelling with Ctrl+C, press Ctrl+C again within two seconds to exit,
@@ -2584,7 +2608,7 @@ Every field is independently selectable and reorderable:
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
 | `output` | Streamed output estimate, then reported output tokens |
 | `cost` | Retained-history cost; hidden until priced usage exists |
-| `activity` | Current activity, including the tool name while one runs and the sub-agent it belongs to |
+| `activity` | Current activity, including the tool name while one runs, the sub-agent it belongs to, and `interrupting` / `interrupting: <stage>` while a turn cleans up after Esc |
 | `plugins` | All plugin status fragments as one group, in registration order; hidden when empty |
 | `updates` | Available-update notice; hidden when none is available |
 | `live` | Live-session indicator; hidden with only one live session |
@@ -3008,7 +3032,9 @@ Choose it to type your own answer instead of the suggested options, including fo
 multi-select questions. Enter submits nonblank text. Esc returns to the choices
 and keeps your draft; Ctrl+C declines the whole request. Backspace and arrow keys
 edit the text. Multiline paste is inserted as text and waits for Enter; it does
-not submit an answer or select choices. The conversation stays visible while you type. Custom answers
+not submit an answer or select choices. A paste on one of the choices is ignored, and so is the Enter
+right after it, so text pasted and sent into the terminal, such as a message another tool delivers,
+never approves a tool call or picks an answer; press Enter again to choose. The conversation stays visible while you type. Custom answers
 appear in the transcript and reach the model as a one-item list under the question's header.
 A question from a session the terminal does not show, such as one the browser opened, waits until
 you show that session there with `/resume` before the picker opens, so keys you type for the session
@@ -3025,6 +3051,8 @@ In the composer, sending text while a question waits offers **Answer this questi
 or **Queue follow-up** (`q`), naming the answer target. Enter does not choose for
 you. `r` toggles **Remember my choice**; `/input` changes or resets the preference
 later. Cancellation preserves the draft; a successful text answer clears it.
+Pasting while the choice is shown closes it, queues the draft as a follow-up, and starts a new draft
+with the pasted text, so messages pasted in while a question waits stay separate entries.
 Question answers cannot carry images: queue an image-bearing draft instead.
 The setting remembers interaction preference only, never answer text or approval.
 Each subsequent question in a batch requires review or an explicit routing choice;
@@ -3102,7 +3130,7 @@ per run rather than bound to the agent. The model is told to do the work itself 
 Outside `full`, a change to Pax's own settings or the web orchestrator's state always asks, and only you can approve it, one call at a time
 (the question offers no **Approve for this session**): a file write to your
 [Pax folder](#files) (its settings database, credential files, and `plugins/`), to the database and `plugins/`
-folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log`, `asyncio.log` and `pax.log`, the last three with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json` or its workspace registry under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
+folder `--database` names, to the files Pax keeps beside that database (`sessions.db`, `plan.db`, `sessions.repl/`, `work-logs/`, `input-history`, `telemetry.log`, `asyncio.log` and `pax.log`, the last three with their rotated copies), to any `.pax/` or `.clai/` folder, to the web orchestrator's chat file `orchestrator.json`, its workspace registry, or the `hooks/` folder pinned hooks run from, under your state folder (`$XDG_STATE_HOME/pydantic-ai-pax/`), to `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`, or to a
 repository's `.git/hooks/`, `.git/config` or worktree `config.worktree`, or a submodule's `config`, `config.worktree` or `hooks/` under `.git/modules/` or `.git/worktrees/*/modules/` (where `core.hooksPath` can move the hooks); a shell command
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset`, `pax --login`, `pax plugins add`, `enable`, `disable`, or `remove`, `pax sessions send`, which can start a turn in another session, `pax sessions prune`, and `pax sessions compact`; and `git config`,
@@ -3533,8 +3561,12 @@ not a result. Pax delivers a settled child's report through core's native
 queued-message API, as the child's output in a
 `<pyai:data kind="subagents.task_output">` frame, never in system voice. Reports are not user
 instructions or permission grants, and the transcript, `/rewind` and the web
-history don't show them as prompts you typed. In the interactive stock CLI, a report
-that arrives while idle automatically continues the parent. No extra user prompt
+history don't show them as prompts you typed. Instead, each delivered report appears where the
+model receives it (before the model's reply, and on `/resume` and web reload) as a collapsible row
+showing the agent name, short task ID, outcome, and a one-line preview; press Ctrl+O in the
+interactive terminal or click the row in the web UI to expand the full report. In both the
+interactive stock CLI and served/web sessions, a report that arrives while idle (including after a
+restart or `/resume`) automatically wakes and continues the parent. No extra user prompt
 is needed, and your unfinished draft and queued input are preserved. Reports
 arriving during a turn use that run's queue; completed reports are not replayed.
 Nested children join their descendants and receive their reports before settling.
@@ -3575,10 +3607,12 @@ activity, and failures each have their own role colour.
 
 #### Sub-agent models and review directory
 
-With **Sub-agents** on and a saved model besides the active one, `delegate_task` takes an optional `model` argument,
-and the model can pick any model `/model` lists, by its `/model` name (`anthropic:claude-haiku-5-5`,
-`chain:cheap`), for a sub-agent. Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no
-setting for this. Omitting `model` keeps the delegate's existing default, and with no other saved model nothing changes. A
+With **Sub-agents** on and a usable saved model besides the active one, `delegate_task` takes an optional `model` argument,
+and the model can pick any saved `/model` entry whose account, connection, or profile currently has credentials, by its
+`/model` name (`anthropic:claude-haiku-5-5`, `chain:cheap`), for a sub-agent. Saved models for signed-out accounts or
+missing profiles are left out; sign in (or save credentials) and run `/reload` (or start a new session) to offer them.
+Ask for one of them in your prompt: "use `openai:gpt-5.6` for the review". There is no setting for this. Omitting
+`model` keeps the delegate's existing default, and with no other usable saved model nothing changes. A
 sub-agent sends its task and any files it reads to the provider of the model it runs on. The
 list is read when Pax starts or the plugin reloads, in name order, so it changes only when your saved models
 do: `/reload` after `/model add` offers a new one. It carries no descriptions; use **Sub-agent models** for those.
@@ -3898,9 +3932,10 @@ reads the message from stdin. The model reads it as a peer message from the name
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 
-- `started`: the session was idle, and starts a turn on it.
-- `queued`: with `--when-idle`, a turn runs, and reads it before it ends, without touching your queued input
-  or draft. While the turn waits for you, it adds what it waits for.
+- `started`: the session was idle (and not paused after a user interrupt), and starts a turn on it.
+- `queued`: with `--when-idle`, a turn runs and reads it before it ends, without touching your queued input
+  or draft, or the session is paused after a user interrupt and holds it until the user resumes. While a turn
+  waits for you, it adds what it waits for.
 - `steered`: the session accepts it for the next feasible model request or, if the run has none
   left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
 
