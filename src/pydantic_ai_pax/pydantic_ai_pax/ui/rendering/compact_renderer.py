@@ -29,7 +29,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering.compact_transcript import CompactTranscript
 from pydantic_ai_pax.ui.rendering.rendering import MarkdownPipeline, StreamRenderer, render_markdown
-from pydantic_ai_pax.ui.rendering.tool_output import color_system
+from pydantic_ai_pax.ui.rendering.tool_output import BackgroundCompletionLookup, color_system
 
 _MAX_PROVISIONAL_CHARS = 4_000_000
 """Per-segment cap on non-live buffered compact reply text, matching `TranscriptBuffer.max_chars`."""
@@ -72,6 +72,8 @@ class CompactStreamRenderer(StreamRenderer):
         renderers: Sequence[Callable[[AgentStreamEvent], RenderableType | None]] = (),
         smooth: bool = True,
         clock: Callable[[], float] = time.monotonic,
+        is_background_handoff: Callable[[str], bool] | None = None,
+        background_completion: BackgroundCompletionLookup | None = None,
     ) -> None:
         """Configure compact turn layout for `console`; `clock` times thinking steps when `smooth` is true."""
         super().__init__(
@@ -86,6 +88,8 @@ class CompactStreamRenderer(StreamRenderer):
             tool_calls=tool_calls,
             renderers=renderers,
             smooth=smooth,
+            is_background_handoff=is_background_handoff,
+            background_completion=background_completion,
         )
         self._compact = CompactTranscript(
             console,
@@ -94,6 +98,7 @@ class CompactStreamRenderer(StreamRenderer):
             measure_thinking=smooth,
             clock=clock,
             render_markdown=render_markdown,
+            is_background_handoff=is_background_handoff,
         )
         self._compact_thinking_index: int | None = None
         self._steered_thinking: int | None = None
@@ -141,6 +146,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def _stream_part(self, index: int, part: TextPart | ThinkingPart) -> None:
         """Start streaming a text part or fold a thinking part into the compact process block."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         await self._drain()
         self.stop_loading()
@@ -186,6 +192,7 @@ class CompactStreamRenderer(StreamRenderer):
         return await super()._render_sandbox_call(event)
 
     async def _render_tool(self, event: FunctionToolCallEvent | FunctionToolResultEvent) -> None:
+        self._compaction.cancel()
         self._end_compact_thinking()
         self.stop_loading()
         if isinstance(event, FunctionToolResultEvent):
@@ -207,9 +214,8 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def print_renderable(self, renderable: RenderableType) -> None:
         """Flush the current compact segment and print a standalone renderable followed by a blank line."""
-        self._end_compact_thinking()
-        await self._drain()
-        self._flush_compact_segment(break_only=True)
+        self._compaction.cancel()
+        await self._prepare_standalone_block()
         self.stop_loading()
         self.console.print(renderable)
         self.console.print()
@@ -259,6 +265,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def finish(self) -> None:
         """Finalize the open turn's compact process block and flush the final reply."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         await self._drain()
         self._flush_compact_segment(break_only=False)
@@ -269,6 +276,7 @@ class CompactStreamRenderer(StreamRenderer):
 
     async def abort(self) -> None:
         """Freeze partial output on cancellation and flush the compact process block and any buffered reply."""
+        self._compaction.cancel()
         self._end_compact_thinking()
         if self._block is not None:
             self._block.abort()

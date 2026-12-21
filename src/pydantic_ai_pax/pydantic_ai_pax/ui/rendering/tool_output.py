@@ -7,7 +7,7 @@ handles by the harness, which writes them.
 import io
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Literal
@@ -18,15 +18,57 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from pydantic_ai import AgentStreamEvent, FunctionToolCallEvent, FunctionToolResultEvent, ToolCallPart
+from pydantic_ai.messages import TextContent, UserContent
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEditedEvent, FileWrittenEvent
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._persistent import command_output
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
+from pydantic_ai_pax.ui.prompt.prompt_transcript import JOINERS_AND_MARKS, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.command_syntax import highlight_command
+from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.native_tool_calls import NativeToolResultEvent
+
+BACKGROUND_HANDOFF_TEXT = 'moved to background · /tasks to inspect'
+"""Transcript result row shown when Ctrl+B moves a running tool call to the background."""
+
+BackgroundOutcome = Literal['ok', 'failed', 'cancelled', 'error']
+
+_BACKGROUND_OUTCOME_LABELS: dict[BackgroundOutcome, tuple[str, str]] = {
+    'ok': ('finished in background', theme.SUCCESS),
+    'cancelled': ('cancelled in background', theme.WARNING),
+    'failed': ('failed in background', theme.ERROR),
+    'error': ('error in background', theme.ERROR),
+}
+
+
+@dataclass(frozen=True, kw_only=True)
+class BackgroundCompletionInfo:
+    """Display metadata for one finished backgrounded tool call."""
+
+    tool_name: str
+    preview: str = ''
+    outcome: BackgroundOutcome = 'ok'
+    elapsed: float | None = None
+
+
+BackgroundCompletionLookup = Callable[[str], BackgroundCompletionInfo | None]
+"""Consumes display metadata for a delivered `BackgroundToolResultPart` by `EnqueuedMessagesEvent.enqueue_id`."""
+
+
+def _background_output_text(content: str | Sequence[UserContent]) -> str:
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, TextContent):
+            parts.append(item.content)
+    return '\n'.join(parts)
+
 
 ColorSystemName = Literal['standard', '256', 'truecolor', 'windows']
 
@@ -50,6 +92,9 @@ def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     """Make untrusted control characters inert before terminal rendering, except those in `keep`."""
     return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
 
+
+PROSE = '\n\t' + JOINERS_AND_MARKS
+"""What `terminal_text` keeps in prose: answers and prompts show emoji sequences and joined or mixed-direction text."""
 
 PREVIEW_CHARS = 200
 
@@ -520,8 +565,15 @@ class ToolOutput:
         """Name a call whose header was not printed, for a result row that lands under other output."""
         self._labels[tool_call_id] = label
 
+    def render_background_handoff(self, tool_call_id: str, *, name: str) -> None:
+        """Print the background-handoff result row for a call moved to the background with Ctrl+B."""
+        self._outputs.pop(tool_call_id, None)
+        self._shells.pop(tool_call_id, None)
+        self._row(tool_call_id, BACKGROUND_HANDOFF_TEXT, role=theme.MUTED, name=name)
+        self.console.print()
+
     def render_result(self, event: FunctionToolResultEvent) -> None:
-        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows only a native call's summary."""
+        """Mark a call that failed, was refused, was interrupted, or has to be retried."""
         reason = tool_failure_reason(event, change=self._file_changes.change(event.part.tool_call_id))
         pending = self._outputs.pop(event.part.tool_call_id, None)
         if pending is not None and isinstance(event.part.content, str):
@@ -535,6 +587,30 @@ class ToolOutput:
             summary = event.part.model_response_str().strip().split('\n', 1)[0]
             self._row(event.part.tool_call_id, summary, role=theme.MUTED, name=event.part.tool_name)
             self.console.print()
+
+    def render_background_completion(
+        self, part: BackgroundToolResultPart, info: BackgroundCompletionInfo | None = None
+    ) -> None:
+        """Print a transcript row for a settled background tool call, with expandable Ctrl+O output."""
+        tool_name = info.tool_name if info is not None else part.tool_name
+        preview = info.preview if info is not None else ''
+        outcome: BackgroundOutcome = (
+            'failed'
+            if part.outcome == 'denied'
+            else (info.outcome if info is not None else ('failed' if part.outcome == 'failed' else 'ok'))
+        )
+        label, role = _BACKGROUND_OUTCOME_LABELS[outcome]
+        parts = [label]
+        if info is not None and info.elapsed is not None:
+            parts.append(format_duration(info.elapsed))
+        output = _background_output_text(part.content)
+        call_key = f'bg:{part.tool_call_id}'
+        self.header(call_key, name=tool_name, argument=preview)
+        block = self._row(call_key, ' · '.join(parts), role=role, expandable=bool(output.strip()))
+        if block is not None and output.strip():
+            block.extend(output)
+        self._labels.pop(call_key, None)
+        self.console.print()
 
     def _shell_chunk(self, event: CommandOutputEvent) -> None:
         preview = self._shells.setdefault(event.tool_call_id, ShellPreview())

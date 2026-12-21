@@ -30,9 +30,8 @@ _HISTORY_ANNOTATION = re.compile(r'Model(Message|Request|Response)|Part\b')
 _PART_NAMES = {'UserPromptPart', 'TextPart', 'ToolReturnPart', 'user_prompt_text', 'user_prompt_texts'}
 _ROLE_LINE = re.compile(r'^\s*(user|assistant|system|human|ai)\s*:\s*$', re.IGNORECASE)
 
-# `path:function` -> why it is not a reader that hands a history to a model. The `TrajectoryJudge` and the decision
-# model render JSON entries keyed by who spoke, which can't forge a speaker; the judge's goal-pinning clamp has no
-# general `keep` mode (#16538).
+# `path:function` -> why it is not a reader that hands a history to a model. The decision model renders JSON entries
+# keyed by who spoke, which can't forge a speaker.
 READERS: dict[str, str] = {
     'pydantic_ai/_capability_parts.py:_authored_texts': 'finds lowered text again after rendering, not a prompt',
     'pydantic_ai/_capability_parts.py:lowered_text_in_system_voice': 'finds lowered text again after rendering, not a prompt',
@@ -42,6 +41,7 @@ READERS: dict[str, str] = {
     'pydantic_ai/_utils.py:guard_tool_call_id': 'a tool call id, no history text',
     'pydantic_ai/models/decision.py:_prompt_text': 'the text of one prompt, in a JSON entry keyed by who spoke',
     'pydantic_ai/realtime/_session.py:_user_prompt_text': 'the text of one prompt, sent to the session as the user',
+    'pydantic_ai/realtime/_session.py:_deliver_tool_result': 'tool names its reveal records, no history text',
     'pydantic_ai/realtime/openai_live.py:_prompt_text': 'the text of one prompt, seeded into the session as the user',
     'pydantic_ai/result.py:_output_text': "the model's own output text, validated as output",
     'pydantic_ai/ui/ag_ui/_event_stream.py:_tool_return_content': 'serialized for the UI event stream',
@@ -52,7 +52,6 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/step_persistence/conversations.py:conversation_text': 'stored search text; the namer uses `_naming_transcript`',
     'pydantic_ai_harness/compaction/_relevance_compaction.py:_user_text': 'the user prompts, escaped into the judge prompt',
     'pydantic_ai_harness/compaction/_shared.py:harness_data_origin': "reads a part's origin metadata, no history text",
-    'pydantic_ai_harness/compaction/_summarizing_compaction.py:_request_part_element': '#16538',
     'pydantic_ai_harness/guardrails/_capability.py:_screened_text': 'the text of one user-level part, for the guard to screen',
     'pydantic_ai_harness/detect_loops/_capability.py:_result_digest': 'a digest to compare calls, not a prompt',
     'pydantic_ai_harness/detect_loops/_capability.py:_start_part': 'a digest to compare calls, not a prompt',
@@ -61,8 +60,6 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/system_reminders/_capability.py:_recent_texts': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/trajectory_judge/_capability.py:_steering_judge': 'names the judge a steering part came from',
     'pydantic_ai_pax/runtime/rewind.py:_context_reason': 'a fixed reason string',
-    # Already one escaped element per part with a role; moving them to the shared helper is #16538.
-    'pydantic_ai_harness/compaction/_summarizing_compaction.py:_response_part_element': '#16538',
     'pydantic_ai_pax/runtime/imported_history.py:final_answer': 'resume text for the user, not a model prompt',
     'pydantic_ai_pax/runtime/rewind.py:_last_response_text': 'rewind text for the user, not a model prompt',
     'pydantic_ai_pax/builtin_plugins/web/protocol.py:tool_result_text': 'rendering for the web UI',
