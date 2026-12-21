@@ -541,7 +541,8 @@ class TurnFeed:
     escaped: bool = False
     """Size turns with non-ASCII text escaped, as the engine sends them; see `wire_bytes`."""
     tool_names: Collection[str] = field(default_factory=frozenset[str])
-    """The session's tool names, carried on each request so a turn binds one used as a value."""
+    """Bound session tools (not output functions), empty when the run predates the gate; carried on each
+    request so a turn binds one used as a value."""
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
@@ -695,9 +696,9 @@ class MontyExecutor:
 
     dispatch: DispatchFn
     valid_names: Container[str]
-    # The `valid_names` a lookup may bind as callable values; empty keeps every name undefined.
+    # Names a lookup may bind as callable values, a subset of `valid_names`; empty keeps every name undefined.
     # CodeMode passes its replay-gated session tools; every other caller binds nothing.
-    tool_value_names: Container[str] = field(default_factory=frozenset[str])
+    tool_names: Container[str] = field(default_factory=frozenset[str])
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
     # Functions resolved inline like sync module functions: a call returns at once instead of a future.
@@ -755,9 +756,7 @@ class MontyExecutor:
             state = await call_monty(self.portal, feed_start)
             while not isinstance(state, MontyComplete | TurnComplete):
                 if isinstance(state, AsyncNameLookupSnapshot):
-                    if (
-                        value := bound_tool_value(state.variable_name, state.object_id, self.tool_value_names)
-                    ) is not None:
+                    if (value := bound_tool_value(state.variable_name, state.object_id, self.tool_names)) is not None:
                         # Bind a tool name used as a value, so a call through it suspends as a direct call.
                         state = await call_monty(self.portal, partial(state.resume, value=value))
                     else:

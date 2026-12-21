@@ -2069,14 +2069,14 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # Set after any restore, which can reset the session and with it the record.
         execution.file_digests = run_state.file_digests
         # Output functions are submitted, not called as tools, so only session tools bind as values.
-        bound_tool_names: set[str] = (
+        tool_names: set[str] = (
             {name for name in callable_defs if name not in tool.output_names} if run_state.binds_tool_values else set()
         )
         executor = partial(
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
             valid_names=callable_defs,
-            tool_value_names=bound_tool_names,
+            tool_names=tool_names,
             sequential_names=sequential_tools,
             inline_names=set(tool.inline_names),
             global_sequential=global_sequential,
@@ -2099,7 +2099,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
                 blocks_thread_wakeups=blocks_thread_wakeups,
-                tool_names=bound_tool_names,
+                tool_names=tool_names,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 

@@ -298,7 +298,8 @@ class TurnRequest:
     escaped: bool = False
     """The engine sends JSON with non-ASCII text escaped, as Azure Durable Task does; see `wire_bytes`."""
     tool_names: tuple[str, ...] = ()
-    """The session's tool names: a lookup of one binds it as a callable value, as `MontyExecutor` does live."""
+    """Bound session tools (not output functions), empty when the run predates the gate: a lookup of one
+    binds it as a callable value, as `MontyExecutor` does live."""
 
 
 @dataclass
@@ -635,7 +636,7 @@ def tool_value(name: str) -> Callable[..., object]:
     """
 
     def placeholder(*args: object, **kwargs: object) -> object:
-        raise AssertionError(name)  # pragma: no cover - Monty never calls the placeholder on the host
+        raise AssertionError(f'sandbox tool placeholder {name!r} was called on the host')  # pragma: no cover
 
     placeholder.__name__ = name
     placeholder.__qualname__ = name
