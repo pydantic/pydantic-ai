@@ -182,12 +182,37 @@ async def test_stream_renderer_handles_cancelled_skipped_opaque_and_non_tty_comp
     surface.transcript.toggle_details()
 
     # Provider-streamed CompactionPart renders on PartEndEvent; empty part is ignored.
+    before_empty = _surface_rows(surface)
     await renderer.on_stream_event(PartStartEvent(index=0, part=CompactionPart()))
     await renderer.on_stream_event(PartEndEvent(index=0, part=CompactionPart()))
+    assert _surface_rows(surface) == before_empty
     await renderer.on_stream_event(
         PartEndEvent(index=1, part=CompactionPart(content='Provider summary', provider_name='anthropic'))
     )
     assert '● Compacted history (native, anthropic) · ctrl+o to expand' in _surface_rows(surface)[-1]
+
+    # Pending compaction rows are cleared by tool calls, standalone renderables, finish(), and abort()
+    # on both full and compact stream renderers.
+    for renderer_cls in (StreamRenderer, CompactStreamRenderer):
+        s = PromptSurface(output=io.StringIO(), size=lambda: (100, 30))
+        c = Console(file=s, force_terminal=True, color_system='truecolor', width=100)
+        r = renderer_cls(c, stop_loading=lambda: None, smooth=False)
+
+        await r.on_stream_event(_start_event('threshold'))
+        await r.on_stream_event(FunctionToolCallEvent(part=ToolCallPart('read_file', {'path': 'a.py'})))
+        assert not any('Compacting history' in line for line in _surface_rows(s))
+
+        await r.on_stream_event(_start_event('threshold'))
+        await r.print_renderable(Text('standalone'))
+        assert not any('Compacting history' in line for line in _surface_rows(s))
+
+        await r.on_stream_event(_start_event('threshold'))
+        await r.finish()
+        assert not any('Compacting history' in line for line in _surface_rows(s))
+
+        await r.on_stream_event(_start_event('threshold'))
+        await r.abort()
+        assert not any('Compacting history' in line for line in _surface_rows(s))
 
     # Non-TTY plain console prints start and completion lines without expand hints.
     plain_out = io.StringIO()
@@ -284,10 +309,24 @@ def test_web_event_translator_and_item_log_handle_compaction_lifecycle() -> None
     assert log.items['live1'].text == '## Summary\n- Kept key decisions'
     assert log.items['live1'].state == 'done'
 
+    # Skipped start followed by a second start emits CompactionSkipped for the first and adds the second.
+    first_start = translator.translate(_start_event('threshold'))
+    assert len(first_start) == 1 and isinstance(first_start[0], ItemAdded)
+    first_id = first_start[0].item.id
+    log.apply(first_start[0])
+    second_start = translator.translate(_start_event('context_overflow'))
+    assert len(second_start) == 2 and second_start[0] == CompactionSkipped(id=first_id)
+    assert isinstance(second_start[1], ItemAdded) and second_start[1].item.state == 'running'
+    for msg in second_start:
+        log.apply(msg)
+    assert first_id not in log.items and second_start[1].item.id in log.items
+
     # Skipped start followed by normal text emits CompactionSkipped and removes the temporary item from ItemLog.
     skipped_start = translator.translate(_start_event('threshold'))
-    assert len(skipped_start) == 1 and isinstance(skipped_start[0], ItemAdded)
-    skipped_id = skipped_start[0].item.id
+    assert len(skipped_start) == 2 and isinstance(skipped_start[1], ItemAdded)
+    skipped_id = skipped_start[1].item.id
+    for msg in skipped_start:
+        log.apply(msg)
     log.apply(skipped_start[0])
     follow_up = translator.translate(PartStartEvent(index=0, part=TextPart('Hi')))
     assert follow_up[0] == CompactionSkipped(id=skipped_id)

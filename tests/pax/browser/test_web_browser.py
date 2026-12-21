@@ -37,6 +37,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ItemAdded,
     OrchestratorMessage,
     OrchestratorState,
+    TurnEnded,
 )
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.plugins import InstallProgress
@@ -2874,4 +2875,22 @@ async def test_compaction_row_folds_its_summary(page: Page, web_ui: WebUI) -> No
     )
     await expect(shimmer).to_have_count(1)
     web_ui.fleet.portal.call(lambda: publish(CompactionSkipped(id='live-compaction-skip'), session=session_id))
+    await expect(shimmer).to_have_count(0)
+
+    web_ui.fleet.portal.call(
+        lambda: publish(
+            ItemAdded(
+                item=Item(
+                    id='live-compaction-cancel',
+                    kind='compaction',
+                    name='Compacting history (threshold)...',
+                    text='',
+                    state='running',
+                )
+            ),
+            session=session_id,
+        )
+    )
+    await expect(shimmer).to_have_count(1)
+    web_ui.fleet.portal.call(lambda: publish(TurnEnded(outcome='cancelled'), session=session_id))
     await expect(shimmer).to_have_count(0)

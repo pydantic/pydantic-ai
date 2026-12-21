@@ -860,6 +860,10 @@ async def test_the_shell_shows_the_saved_window_without_compaction(
 
 
 def test_status_observes_compaction_events() -> None:
+    """`Status.observe` shows `compacting` on active start events and clears on end.
+
+    Not a VCR test: feeds synthetic compaction lifecycle events to `Status` without model requests.
+    """
     status = Status()
     status.observe(
         CompactionStartEvent(
