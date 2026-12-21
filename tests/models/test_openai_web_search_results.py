@@ -165,11 +165,19 @@ async def test_anthropic_web_search_on_openai_responses(
             },
             {
                 'role': 'assistant',
+                'content': '<pyai:native_tool_call provider="anthropic" tool="code_execution" id="srvtoolu_012THWsPCGu7Je5E5JCpHfkJ">{"code":"import json\\nresult = await web_search({\\"query\\": \\"Hallgrimskirkja Wikipedia\\"})\\nprint(result[:500] if isinstance(result, str) else json.dumps(result)[:500])"}</pyai:native_tool_call>',
+            },
+            {
+                'role': 'assistant',
                 'content': '<pyai:native_tool_call provider="anthropic" tool="web_search" id="srvtoolu_012QMPSAWUKHg3q2VRJijVGv">{"query":"Hallgrimskirkja Wikipedia"}</pyai:native_tool_call>',
             },
             {
                 'role': 'assistant',
                 'content': '<pyai:native_tool_result provider="anthropic" tool="web_search" id="srvtoolu_012QMPSAWUKHg3q2VRJijVGv">[{"title":"Talk:Hallgrímskirkja","url":"https://en.wikipedia.org/wiki/Talk:Hallgr%C3%ADmskirkja"},{"title":"Hallgr%C3%ADmskirkja","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja"},{"title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q5642953"},{"title":"Hallgr%C3%ADmskirkja (Hvalfj%C3%B6r%C3%B0ur)","url":"https://en.wikipedia.org/wiki/Hallgr%C3%ADmskirkja_(Hvalfj%C3%B6r%C3%B0ur)"},{"title":"Hallgrímskirkja - Wikidata","url":"https://www.wikidata.org/wiki/Q271466"},{"title":"Hallgrímskirkja - Wikimapia","url":"http://wikimapia.org/55020/Hallgr%C3%ADmskirkja"},{"title":"Hallgrímskirkja - Wikiwand","url":"https://www.wikiwand.com/en/Hallgr%C3%ADmskirkja","page_age":"158 days ago"},{"title":"Hallgrímskirkja Church","url":"https://www.greaticeland.com/place/hallgrimskirkja"},{"title":"hallgrimskirkja VA2048","url":"https://www.aaa.com/tripcanvas/attraction/hallgrimskirkja-VA2048"}]</pyai:native_tool_result>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_result provider="anthropic" tool="code_execution" id="srvtoolu_012THWsPCGu7Je5E5JCpHfkJ">{"stderr":"","return_code":0}</pyai:native_tool_result>',
             },
             {'role': 'assistant', 'content': 'DONE'},
             {

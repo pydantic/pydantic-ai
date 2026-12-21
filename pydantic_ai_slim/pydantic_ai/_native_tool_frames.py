@@ -141,10 +141,17 @@ _RESULT_SHAPES: Final[Mapping[str, _ResultShape]] = {
         items={'title': 'title', 'url': 'url', 'uri': 'url', 'page_age': 'page_age'},
         item_lists=('results', 'sources'),
     ),
-    # Anthropic: one `web_fetch_result` with the page as a document, or an error block. Google and Google
-    # Interactions: a list of URLs with a retrieval status.
+    # Anthropic: one `web_fetch_result` with the page as a document, or an error block. DeepSeek: a status and the
+    # `page` read. Google and Google Interactions: a list of URLs with a retrieval status.
     WebFetchTool.kind: _ResultShape(
-        fields={'content.title': 'title', 'url': 'url', 'status': 'status', 'error_code': 'error_code'},
+        fields={
+            'content.title': 'title',
+            'page.title': 'title',
+            'url': 'url',
+            'page.url': 'url',
+            'status': 'status',
+            'error_code': 'error_code',
+        },
         items={
             'url': 'url',
             'retrieved_url': 'url',

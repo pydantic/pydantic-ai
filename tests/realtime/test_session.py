@@ -7799,9 +7799,10 @@ async def test_grounding_streams_and_folds_native_tool_parts() -> None:
 
 
 async def test_grounded_history_hands_off_with_native_parts_intact() -> None:
-    # The native tool parts from a grounded voice turn survive the `all_messages()` → `agent.run` handoff:
-    # `Model.prepare_messages` passes `NativeToolCallPart`/`NativeToolReturnPart` through untouched (only
-    # the `SpeechPart`s are converted to the plain user-prompt / text shapes any model can consume).
+    # The native tool parts from a grounded voice turn survive the `all_messages()` → `agent.run` handoff: the
+    # session's history keeps `NativeToolCallPart`/`NativeToolReturnPart` as they are, and `Model.prepare_messages`
+    # sends them to a model that can't replay Gemini's, here a `FunctionModel`, as `<pyai:native_tool_call>` and
+    # `<pyai:native_tool_result>` frames (the `SpeechPart`s become the plain user-prompt / text shapes any model takes).
     conn = FakeRealtimeConnection(
         [
             InputTranscript(text='weather in rome?', is_final=True),
@@ -7822,6 +7823,12 @@ async def test_grounded_history_hands_off_with_native_parts_intact() -> None:
     agent = Agent(FunctionModel(respond))
     await agent.run('and now?', message_history=session.all_messages())
 
+    assert [
+        type(part).__name__
+        for message in session.all_messages()
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    ] == ['NativeToolCallPart', 'NativeToolReturnPart', 'SpeechPart']
     assert received == snapshot(
         [
             ModelRequest(
@@ -7829,18 +7836,11 @@ async def test_grounded_history_hands_off_with_native_parts_intact() -> None:
             ),
             ModelResponse(
                 parts=[
-                    NativeToolCallPart(
-                        tool_name='web_search',
-                        args={'queries': ['weather rome']},
-                        tool_call_id='g1',
-                        provider_name='google',
+                    TextPart(
+                        content='<pyai:native_tool_call provider="google" tool="web_search" id="g1">{"queries":["weather rome"]}</pyai:native_tool_call>'
                     ),
-                    NativeToolReturnPart(
-                        tool_name='web_search',
-                        content=[{'domain': 'example.com', 'title': 'Example', 'uri': 'https://example.com'}],
-                        tool_call_id='g1',
-                        timestamp=IsDatetime(),
-                        provider_name='google',
+                    TextPart(
+                        content='<pyai:native_tool_result provider="google" tool="web_search" id="g1">[{"title":"Example","url":"https://example.com"}]</pyai:native_tool_result>'
                     ),
                     TextPart(content='It is sunny in Rome'),
                 ],
@@ -7880,7 +7880,7 @@ def _code_execution_parts() -> list[NativeToolCallPart | NativeToolReturnPart]:
 async def test_code_execution_history_hands_off_with_native_parts_intact() -> None:
     # A code-execution voice turn writes the `NativeToolCallPart`/`NativeToolReturnPart` pair into history
     # (ahead of the speech, like the classic `GoogleModel`), and those parts survive the `all_messages()`
-    # → `agent.run` handoff untouched by `Model.prepare_messages` — the same path grounding takes.
+    # → `agent.run` handoff, going as frames to a model that can't replay Gemini's — the same path grounding takes.
     conn = FakeRealtimeConnection(
         [
             InputTranscript(text='what is 1 + 1?', is_final=True),
@@ -7901,6 +7901,12 @@ async def test_code_execution_history_hands_off_with_native_parts_intact() -> No
     agent = Agent(FunctionModel(respond))
     await agent.run('and 2 + 2?', message_history=session.all_messages())
 
+    assert [
+        type(part).__name__
+        for message in session.all_messages()
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    ] == ['NativeToolCallPart', 'NativeToolReturnPart', 'SpeechPart']
     assert received == snapshot(
         [
             ModelRequest(
@@ -7908,18 +7914,11 @@ async def test_code_execution_history_hands_off_with_native_parts_intact() -> No
             ),
             ModelResponse(
                 parts=[
-                    NativeToolCallPart(
-                        tool_name='code_execution',
-                        args={'code': 'print(1 + 1)', 'language': 'PYTHON'},
-                        tool_call_id='c1',
-                        provider_name='google',
+                    TextPart(
+                        content='<pyai:native_tool_call provider="google" tool="code_execution" id="c1">{"code":"print(1 + 1)"}</pyai:native_tool_call>'
                     ),
-                    NativeToolReturnPart(
-                        tool_name='code_execution',
-                        content={'outcome': 'OUTCOME_OK', 'output': '2\n'},
-                        tool_call_id='c1',
-                        timestamp=IsDatetime(),
-                        provider_name='google',
+                    TextPart(
+                        content='<pyai:native_tool_result provider="google" tool="code_execution" id="c1">{"output":"2\\n","outcome":"OUTCOME_OK"}</pyai:native_tool_result>'
                     ),
                     TextPart(content='The answer is 2.'),
                 ],

@@ -695,6 +695,13 @@ class DecisionModel(Model[InterfaceClient]):
             messages = _without_catalog_changes(messages)
         return super().prepare_messages(messages, model_request_parameters)
 
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # The state reads every native tool call and result as a tool entry, its images included, whichever provider
+        # ran it, so none goes as a frame.
+        return True
+
     @abstractmethod
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         """Send one request to the backend and return its answers.

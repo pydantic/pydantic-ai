@@ -11,7 +11,6 @@ from typing import Any, Literal, assert_never, cast, get_args
 from openai.types import responses
 from pydantic_core import to_json
 
-from ..._native_tool_frames import CITATION_MARKER
 from ..._utils import is_str_dict
 from ...exceptions import UserError
 from ...images._media_type import image_media_type_from_bytes
@@ -231,7 +230,7 @@ def map_web_search_call_for_replay(
     )
 
 
-_WEB_SEARCH_RESULT_REFS = re.compile(CITATION_MARKER + r'|(?<=ref_id\\":\\")turn\d+[a-z]+\d+')
+_WEB_SEARCH_RESULT_REFS = re.compile(r'\ue200cite(?:\ue202\w+)+\ue201|(?<=ref_id\\":\\")turn\d+[a-z]+\d+')
 """The refs to a result in the JSON of web search results: its citation marker, and the `ref_id` of a page opened from it."""
 
 

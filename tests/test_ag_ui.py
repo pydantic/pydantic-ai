@@ -14795,7 +14795,10 @@ async def test_client_held_history_drops_provider_part_state():
 
 
 async def test_server_held_history_keeps_provider_part_state():
-    """With the history on the server, the model is sent the stored native tool parts and provider state as they are."""
+    """With the history on the server, the model is sent the stored provider state as it is.
+
+    The native code execution call and result go as frames: `FunctionModel` can't replay OpenAI's.
+    """
     agent, requests, _ = server_history_agent()
     stored = history_with_provider_part_state()
     run_input = create_input(*AGUIAdapter.dump_messages(stored), UserMessage(id='u2', content='and now?'))
@@ -14805,8 +14808,8 @@ async def test_server_held_history_keeps_provider_part_state():
     assert provider_part_state_view(requests[-1]) == snapshot(
         [
             ('ThinkingPart', 'rs_1', {'type': 'reasoning.text', 'container_id': 'cntr_1'}),
-            ('NativeToolCallPart', 'ci_1', {'container_id': 'cntr_1'}),
-            ('NativeToolReturnPart', None, {'container_id': 'cntr_1'}),
+            ('TextPart', None, None),
+            ('TextPart', None, None),
             ('ToolCallPart', 'fc_1', {'extra_content': {'item': 'fc_1'}}),
             ('TextPart', 'msg_1', {'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]}),
         ]

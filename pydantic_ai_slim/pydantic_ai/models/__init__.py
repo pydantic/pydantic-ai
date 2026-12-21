@@ -3036,22 +3036,14 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             if _is_frame_to_announce(original, part, inline_system=inline_system):
                 framed.append(part)
             after = self._lookalike_notes_follow_item(parts, first_request=first_request)
-            notes = (
-                self._carried_frame_lookalike_notes(
-                    request, part, preceding=after, genuine_change=genuine_change, framed_kinds=framed_kinds
-                )
-                if isinstance(part, _CarriedNativeToolFrames)
-                else self._item_lookalike_notes(
-                    request,
-                    sources,
-                    preceding=after,
-                    has_genuine=has_genuine,
-                    genuine_change=genuine_change,
-                    naming=part.naming if isinstance(part, _RenderedCapabilityBody) else LookalikeNaming(),
-                    request_scoped=isinstance(part, _RenderedCapabilityBody) and part.request_scoped,
-                    about_state=isinstance(part, _RenderedCapabilityBody) and part.about_state,
-                    framed_kinds=framed_kinds,
-                )
+            notes = self._lookalike_notes_for_item(
+                request,
+                part,
+                sources,
+                preceding=after,
+                has_genuine=has_genuine,
+                genuine_change=genuine_change,
+                framed_kinds=framed_kinds,
             )
             framed.extend(notes)
             parts.extend([part, *notes] if after else [*notes, part])
@@ -3112,6 +3104,39 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             )
             for _, found in sources
         ]
+
+    def _lookalike_notes_for_item(
+        self,
+        request: ModelRequest,
+        part: ModelRequestPart,
+        sources: _LookalikeSources,
+        *,
+        preceding: bool,
+        has_genuine: bool,
+        genuine_change: bool,
+        framed_kinds: FramedKinds,
+    ) -> list[_FrameworkNote]:
+        """The notes for the lookalikes in a request's item `part` that isn't a tool result, which `sources` found.
+
+        Native tool frames carried in a user turn get theirs from their bodies (`_carried_frame_lookalike_notes`), a
+        capability part's body names its author and says how long it applies, and any other item is a user prompt's.
+        """
+        if isinstance(part, _CarriedNativeToolFrames):
+            return self._carried_frame_lookalike_notes(
+                request, part, preceding=preceding, genuine_change=genuine_change, framed_kinds=framed_kinds
+            )
+        body = part if isinstance(part, _RenderedCapabilityBody) else None
+        return self._item_lookalike_notes(
+            request,
+            sources,
+            preceding=preceding,
+            has_genuine=has_genuine,
+            genuine_change=genuine_change,
+            naming=body.naming if body is not None else LookalikeNaming(),
+            request_scoped=body is not None and body.request_scoped,
+            about_state=body is not None and body.about_state,
+            framed_kinds=framed_kinds,
+        )
 
     def _carried_frame_lookalike_notes(
         self,
@@ -3864,20 +3889,7 @@ def _native_tool_frames_in_user_turns(
             result.append(message)
             continue
         assert isinstance(message, ModelResponse) and isinstance(original, ModelResponse)
-        replaced = [
-            (new, old)
-            for new, old in zip(message.parts, original.parts)
-            if new is not old
-            and isinstance(new, TextPart)
-            and isinstance(old, NativeToolCallPart | NativeToolReturnPart)
-        ]
-        carried: list[ModelRequestPart] = [
-            _CarriedNativeToolFrames(
-                content='\n\n'.join(new.content for new, _ in replaced),
-                timestamp=message.timestamp,
-                bodies=[(old.tool_name, native_tool_frame_body(old)) for _, old in replaced],
-            )
-        ]
+        carried: list[ModelRequestPart] = [_carried_native_tool_frames(message, original)]
         if message is noted and note is not None:
             carried.append(note)
         if result and isinstance(previous := result[-1], ModelRequest):
@@ -3887,6 +3899,20 @@ def _native_tool_frames_in_user_turns(
         if kept := [new for new, old in zip(message.parts, original.parts) if new is old]:
             result.append(replace(message, parts=kept))
     return result
+
+
+def _carried_native_tool_frames(framed: ModelResponse, original: ModelResponse) -> _CarriedNativeToolFrames:
+    """The frames in `framed`, the `original` response with its native tool parts framed, as one user-turn part."""
+    replaced = [
+        (new, old)
+        for new, old in zip(framed.parts, original.parts)
+        if new is not old and isinstance(new, TextPart) and isinstance(old, NativeToolCallPart | NativeToolReturnPart)
+    ]
+    return _CarriedNativeToolFrames(
+        content='\n\n'.join(new.content for new, _ in replaced),
+        timestamp=framed.timestamp,
+        bodies=[(old.tool_name, native_tool_frame_body(old)) for _, old in replaced],
+    )
 
 
 def _standing_prompt_ahead_of_frames(

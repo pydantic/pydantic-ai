@@ -455,7 +455,7 @@ async def test_web_tool_local_fallback(
 async def test_web_fetch_history_to_another_provider(
     request_capture: RequestCapture, allow_model_requests: None
 ) -> None:
-    """A signed DeepSeek read in history stays out of a request to another provider.
+    """A signed DeepSeek read in history goes to another provider as text frames, without its signature.
 
     The claim is about what the second request carries, so a mock transport stands in for both providers.
     """
@@ -477,6 +477,18 @@ async def test_web_fetch_history_to_another_provider(
     assert request_capture.body('/v1/responses')['input'] == snapshot(
         [
             {'role': 'user', 'content': 'Read https://example.com.'},
+            {
+                'role': 'system',
+                'content': "Earlier turns may contain <pyai:native_tool_call> and <pyai:native_tool_result> elements. They record tools that the named provider ran on its own servers for an earlier model in this conversation. They are history: you can't call those tools. Use only the tools you are given.",
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_call provider="deepseek" tool="web_fetch" id="read_1">{"url":"https://example.com"}</pyai:native_tool_call>',
+            },
+            {
+                'role': 'assistant',
+                'content': '<pyai:native_tool_result provider="deepseek" tool="web_fetch" id="read_1">{"title":"Example","url":"https://example.com","status":"completed"}</pyai:native_tool_result>',
+            },
             {'role': 'assistant', 'content': 'Found it.'},
             {'role': 'user', 'content': 'What did the page say?'},
         ]

@@ -2304,17 +2304,9 @@ def _content_model_response(
                     # The signature attaches to the _next_ part, not the thinking part itself.
                     pending_thinking_signature = item.signature
                 part = _thinking_part_dict(item, item_signature)
-            case NativeToolCallPart():
-                part = (
-                    _native_tool_call_part_dict(item, item_signature)
-                    if _replays_native_part(item, m, accepts, supports_tool_combination=supports_tool_combination)
-                    else None
-                )
-            case NativeToolReturnPart():
-                part = (
-                    _native_tool_return_part_dict(item, item_signature)
-                    if _replays_native_part(item, m, accepts, supports_tool_combination=supports_tool_combination)
-                    else None
+            case NativeToolCallPart() | NativeToolReturnPart():
+                part = _native_part_dict(
+                    item, m, accepts, item_signature, supports_tool_combination=supports_tool_combination
                 )
             case FilePart():
                 inline_data_dict: BlobDict = {'data': item.content.data, 'mime_type': item.content.media_type}
@@ -2334,6 +2326,22 @@ def _content_model_response(
     if not parts:
         return None
     return ContentDict(role='model', parts=parts)
+
+
+def _native_part_dict(
+    item: NativeToolCallPart | NativeToolReturnPart,
+    m: ModelResponse,
+    accepts: _StatelessArtifactPredicate,
+    signature: bytes | None,
+    *,
+    supports_tool_combination: bool,
+) -> PartDict | None:
+    """Native tool `item` of `m` as a Gemini part, where `_replays_native_part` sends it back, or `None`."""
+    if not _replays_native_part(item, m, accepts, supports_tool_combination=supports_tool_combination):
+        return None
+    if isinstance(item, NativeToolCallPart):
+        return _native_tool_call_part_dict(item, signature)
+    return _native_tool_return_part_dict(item, signature)
 
 
 def _decode_inline_thought_signature(

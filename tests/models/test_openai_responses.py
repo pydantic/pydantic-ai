@@ -20547,8 +20547,9 @@ async def test_openai_responses_function_call_grouping_includes_local_tool_searc
                     parts=[
                         ToolCallPart('read', {}, tool_call_id='call-a'),
                         ThinkingPart(content='native item follows'),
-                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='other'),
-                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='other'),
+                        # The provider's own: another provider's native item goes as a frame, which is plain text.
+                        NativeToolCallPart('web_search', {}, tool_call_id='native-a', provider_name='openai'),
+                        NativeToolReturnPart('web_search', 'result', tool_call_id='native-a', provider_name='openai'),
                     ]
                 ),
                 ModelRequest(parts=[ToolReturnPart('read', 'contents', tool_call_id='call-a')]),

@@ -1025,7 +1025,7 @@ def test_web_tool_profile_scope() -> None:
 
 
 async def test_history_to_another_provider(request_capture: RequestCapture, allow_model_requests: None) -> None:
-    """A signed DeepSeek read in history stays out of a request to another provider.
+    """A signed DeepSeek read in history goes to another provider as text frames, without its signature.
 
     The claim is about what the second request carries, so a mock transport stands in for both providers.
     """
@@ -1036,7 +1036,15 @@ async def test_history_to_another_provider(request_capture: RequestCapture, allo
     )
     openai = OpenAIChatModel('gpt-5.4', provider=OpenAIProvider(api_key='test', http_client=request_capture.client))
     await Agent(openai).run('What did the page say?', message_history=result.all_messages())
-    assert _assistant_message(request_capture.body('/v1/chat/completions')) == {
-        'role': 'assistant',
-        'content': 'Found it.',
-    }
+    assert _assistant_message(request_capture.body('/v1/chat/completions')) == snapshot(
+        {
+            'role': 'assistant',
+            'content': """\
+<pyai:native_tool_call provider="deepseek" tool="web_fetch" id="read_1">{"url":"https://example.com"}</pyai:native_tool_call>
+
+<pyai:native_tool_result provider="deepseek" tool="web_fetch" id="read_1">{"title":"Example","url":"https://example.com","status":"completed"}</pyai:native_tool_result>
+
+Found it.\
+""",
+        }
+    )
