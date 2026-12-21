@@ -118,7 +118,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         title='Telemetry',
         scope='instrumentation, spans, logs and the content controls on them, and the version check',
         paths=re.compile(
-            r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|_telemetry|_version_check|capabilities/instrumentation'
+            r'pydantic_ai_slim/pydantic_ai/(_instrumentation|_otel_messages|_telemetry|_tool_args_trace|_version_check|capabilities/instrumentation'
             r'|models/instrumented|embeddings/instrumented|images/instrumented|transcription/instrumented'
             r'|realtime/_instrumentation)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/logfire/.*'
