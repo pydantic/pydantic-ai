@@ -38,9 +38,10 @@ name: Latest Versions Canary
 # not run them. The interior versions are left to `ci.yml`, which covers all five at the
 # bottom of the range.
 #
-# To keep every leg well under the 45-minute timeout and out of runner OOMs (#17628), the
-# workflow resolves once in `resolve` and then fans out to 12 test legs (2 Python endpoints ×
-# 6 suite/shard legs: `durable-exec`, `harness-temporal`, and `all-extras` across 4 shards).
+# To keep every leg well under the 45-minute timeout and the mid-suite runner shutdowns seen
+# in #17628, the workflow resolves once in `resolve` and then fans out to 12 test legs
+# (2 Python endpoints × 6 suite/shard legs: `durable-exec`, `harness-temporal`, and
+# `all-extras` across 4 shards).
 # Every leg runs a cache-less `uv sync --frozen --all-extras --all-packages` from the shared
 # lock (the `durable-exec` and `harness-temporal` legs without `sentence-transformers`, as in
 # `ci.yml`), trading up to 6x the install cost per tag and nightly run for bounded test runtime
