@@ -51,7 +51,7 @@ _CONNECTS = ('github-copilot', 'openrouter', *COMPATIBLE)
 """Providers `/model add` connects to first: a sign-in, or an address to discover models at."""
 
 
-class _AddModel(Enum):
+class AddModel(Enum):
     """The `Custom model...` row's value, kept apart from provider names, which never contain a colon."""
 
     CUSTOM = 'pax:custom'
@@ -305,7 +305,7 @@ class ModelMenu:
     def items(self) -> list[MenuItem]:
         """One row per model, marking the current one; a provider with no catalog models says so below the custom row."""
         return [
-            MenuItem('Custom model...', value=_AddModel.CUSTOM),
+            MenuItem('Custom model...', value=AddModel.CUSTOM),
             *[
                 MenuItem(
                     f'{display_label(self.store, model.name)}{" (current)" if model.name == self.current else ""}',
@@ -318,7 +318,7 @@ class ModelMenu:
 
     def details(self, item: MenuItem) -> str:
         """The right-hand panel: provider, context window, prices, saved overrides."""
-        if item.value is _AddModel.CUSTOM:
+        if item.value is AddModel.CUSTOM:
             return 'Add a model not listed in the catalog.\nEnter its provider model ID and an optional display label, then configure its endpoint and settings.'
         model = self.model_for(item.value)
         if model is None:
@@ -380,7 +380,7 @@ class ModelMenu:
             .style(markdown_style())
             .items(
                 [
-                    MenuItem('Custom model...', value=_AddModel.CUSTOM),
+                    MenuItem('Custom model...', value=AddModel.CUSTOM),
                     *[MenuItem(provider, value=provider) for provider in providers],
                 ]
             )
@@ -412,7 +412,7 @@ def run_model_flow(menu: ModelMenu, runners: Runners = TERMINAL, *, connect_prov
         selection = runners.run_list(menu.build_providers())
         if selection.cancelled or selection.item is None:
             return messages
-        if selection.item.value is _AddModel.CUSTOM:
+        if selection.item.value is AddModel.CUSTOM:
             raise _CreateCustom(provider=None)
         if not isinstance(selection.item.value, str):
             return messages
@@ -430,7 +430,7 @@ def _run_provider(menu: ModelMenu, runners: Runners, messages: list[str], *, foc
         if result.cancelled or result.item is None:
             return False
         value = result.item.value
-        if value is _AddModel.CUSTOM:
+        if value is AddModel.CUSTOM:
             raise _CreateCustom(provider=menu.provider)
         if isinstance(value, _EditSettings):
             raise _OpenSettings(menu=menu, model=value.model)
@@ -566,7 +566,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
             title='Add a model: provider',
             options=[
                 Option(
-                    value=_AddModel.CUSTOM.value,
+                    value=AddModel.CUSTOM.value,
                     label='Custom model...',
                     description='Enter a provider and model ID not listed in the catalog.',
                 ),
@@ -577,7 +577,7 @@ async def add_model(context: CommandContext, dialogs: Dialogs) -> list[str]:
         )
         if picked is None:
             return []
-        if picked == _AddModel.CUSTOM.value:
+        if picked == AddModel.CUSTOM.value:
             name = await create_custom_model(context, dialogs)
             if name is None:
                 continue

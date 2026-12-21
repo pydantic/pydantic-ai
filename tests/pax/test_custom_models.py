@@ -29,7 +29,7 @@ from pydantic_ai_pax.ui.menus.model_identity import (
     display_label_problem,
     provider_problem,
 )
-from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, add_model
+from pydantic_ai_pax.ui.menus.model_menu import AddModel, ModelSettingsSource, add_model
 from pydantic_ai_pax.ui.menus.model_picker import (
     build_model_picker,
     model_command,
@@ -43,7 +43,7 @@ CLOSE = MenuResult(cancelled=True)
 async def test_create_custom_model_and_select_without_command_syntax(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     dialogs = ScriptedDialogs(
-        [Pick(value='pax:custom'), Type(text='openai'), Type(text='my-deployment'), Type(text='Work')]
+        [Pick(value=AddModel.CUSTOM.value), Type(text='openai'), Type(text='my-deployment'), Type(text='Work')]
     )
     assert await add_model(context, dialogs) == ['Saved model. Applied.']
     assert not dialogs.unused
@@ -220,7 +220,7 @@ async def test_custom_creation_from_a_provider_catalog_and_cancelled_creation(
     cancelled = Script(lists=[custom, CLOSE], choices=[], texts=[TextInputResult(cancelled=True)])
     assert await model_command(context, ['add'], console=QUIET, runners=cancelled.runners) == 'No changes.'
     assert context.store.models() == before
-    dialogs = ScriptedDialogs([Pick(value='pax:custom'), Back(), Back()])
+    dialogs = ScriptedDialogs([Pick(value=AddModel.CUSTOM.value), Back(), Back()])
     assert await add_model(context, dialogs) == []
     assert not dialogs.unused
 

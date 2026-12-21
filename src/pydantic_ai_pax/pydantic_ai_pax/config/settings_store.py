@@ -395,10 +395,14 @@ class SettingsStore:
                         'Set explicit connection settings first. Nothing was changed.'
                     )
                 settings[key] = before[key]
-            if isinstance(settings.get('api_key'), str) and _key_refused(name):
-                raise ValueError(
-                    f'Cannot duplicate {source!r}: {name!r} takes no API key from /model settings. Nothing was changed.'
-                )
+            if isinstance(settings.get('api_key'), str):
+                # Local import: key_profiles imports models.resolver, which imports this module.
+                from pydantic_ai_pax.models.key_profiles import refuses_saved_key
+
+                if refuses_saved_key(name):
+                    raise ValueError(
+                        f'Cannot duplicate {source!r}: {name!r} takes no API key from /model settings. Nothing was changed.'
+                    )
             dependents = _model_connections(connection, source=source, name=name, live_models=live_models)
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             if settings:
@@ -808,23 +812,6 @@ def _saved_declaration(declaration: str) -> dict[str, JsonValue]:
         return _JSON_OBJECT.validate_json(declaration)
     except ValidationError:
         return {}
-
-
-def _key_refused(name: str) -> bool:
-    """Whether an `api_key` copied onto `name` would make the resolver refuse it: pooled, or a provider that takes no key."""
-    if is_pooled(name):
-        return True
-    # Local import: key_profiles imports models.resolver, which imports this module.
-    from pydantic_ai_pax.models.key_profiles import takes_key
-
-    try:
-        provider = parse_model(name).provider
-    except ValueError:
-        return False
-    try:
-        return not takes_key(provider)
-    except (ImportError, ValueError):
-        return True
 
 
 def _name_taken(connection: sqlite3.Connection, name: str) -> bool:
