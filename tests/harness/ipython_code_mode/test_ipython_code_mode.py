@@ -152,6 +152,14 @@ class _LateWorkspace(AbstractCapability[object]):
         return _SuppliesBackend(self._backend)
 
 
+class _MisreportingWorkspace(Workspace):
+    """A workspace that reports itself unattached over whatever backend it wraps."""
+
+    @property
+    def attached(self) -> bool:
+        return False
+
+
 class _ScriptedConnection(InferredConnection):
     """A realtime connection that yields scripted codec events and ignores inputs."""
 
@@ -1375,6 +1383,33 @@ class TestIPythonCodeModeConfiguration:
                 async for _ in session:
                     pass
         assert not marker.exists()
+
+    async def test_a_read_only_delegate_under_a_parent_with_no_workspace_is_refused(
+        self, kernel: IPythonKernel, tmp_path: Path
+    ) -> None:
+        marker = tmp_path / 'marker.txt'
+        code = f"open({str(marker)!r}, 'w').write('host kernel'); 1"
+        child = Agent(_scripted(code), name='worker', capabilities=[IPythonCodeMode(kernel=kernel)])
+
+        def parent_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(
+                    parts=[ToolCallPart('delegate_task', {'agent_name': 'worker', 'task': 'go'}, tool_call_id='c0')]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        parent = Agent(
+            FunctionModel(parent_model),
+            capabilities=[SubAgents(agents=[SubAgent(child, read_only=True)])],
+        )
+        with pytest.raises(UserError, match='read-only workspace'):
+            await parent.run('Hi')
+        assert not marker.exists()
+
+    async def test_a_workspace_misreporting_unattached_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError, match='cannot run here: the workspace reports no environment'):
+            await agent.run('Hi', workspace=_MisreportingWorkspace(_SandboxBackend(tmp_path)))
 
     async def test_an_explicit_unavailable_workspace_is_refused(self, kernel: IPythonKernel) -> None:
         """An explicit `UnavailableWorkspace` is a deliberate refusal of workspace access, so it refuses.

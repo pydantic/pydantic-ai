@@ -56,14 +56,17 @@ def check_workspace(workspace: Workspace) -> None:
     when the agent has a workspace capability.
     """
     if not workspace.attached:
+        if workspace.read_only:
+            raise UserError(
+                '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a read-only workspace: '
+                'the kernel could write here even though the workspace is read-only. Use it with a writable '
+                'local workspace or no workspace.'
+            )
         if is_unattached(workspace):
             return
         backend = innermost_backend(workspace)
-        if isinstance(backend, UnavailableWorkspace):
-            raise UserError(
-                f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run here: {backend.reason}'
-            )
-        return
+        reason = backend.reason if isinstance(backend, UnavailableWorkspace) else 'the workspace reports no environment'
+        raise UserError(f'`IPythonCodeMode` runs its kernel on this machine, so it cannot run here: {reason}')
     if any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace)):
         raise UserError(
             '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a bubblewrapped workspace: '

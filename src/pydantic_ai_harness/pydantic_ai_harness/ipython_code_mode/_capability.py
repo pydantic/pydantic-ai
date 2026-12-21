@@ -48,8 +48,8 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     refused with `UserError` before any code runs: the code would run on the host, outside that
     workspace, or could write here despite the read-only workspace. A local, writable workspace and
     a run with no workspace at all are unaffected, but an explicit `UnavailableWorkspace` is refused
-    with its reason; a realtime session whose agent has a workspace capability is refused, since
-    realtime sessions do not support workspaces yet.
+    with its reason; a realtime session is refused when its agent has a workspace capability or runs
+    under `override(workspace=...)`, since realtime sessions do not support workspaces yet.
     """
 
     tools: ToolSelector[AgentDepsT] = field(default='all')
