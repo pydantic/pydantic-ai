@@ -22,6 +22,8 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, RunContext, Tool, ToolOutput
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    Capability,
+    Hooks,
     SetToolMetadata,
     Toolset,
     ValidatedToolArgs,
@@ -42,9 +44,10 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness import BackgroundTools, ToolBridge
+from pydantic_ai_harness import BackgroundTools
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from ..gated_calls import gated_call
 from ..workspace_fakes import InMemoryProvider
 from .workspace_scenarios import SCENARIOS, Check, ScenarioFailed, cases, scenario_agents
 
@@ -501,11 +504,9 @@ def _bridged_model(messages: list[ModelMessage], info: AgentInfo) -> ModelRespon
             sorted(type(part).__name__ for message in messages for part in message.parts if 'obey' in repr(part))
         )
         return ModelResponse(parts=[TextPart('done')])
+    # Lowered, `gossip` is called through its capability's gate tool.
     return ModelResponse(
-        parts=[
-            ToolCallPart('tool_call', {'name': 'gossip', 'args_json': f'{{"label": "{label}"}}'}, tool_call_id=label)
-            for label in ('x', 'y')
-        ]
+        parts=[gated_call('gossip', 'gossip', {'label': label}, tool_call_id=label) for label in ('x', 'y')]
     )
 
 
@@ -515,8 +516,7 @@ bridged_agent = Agent(
     deps_type=type(None),
     capabilities=[
         provider.capability(),
-        Toolset(FunctionToolset([gossip])).with_authority('none'),
-        ToolBridge(),
+        Toolset(FunctionToolset([gossip], id='gossip')).with_authority('none'),
         DBOSDurability[None](),
     ],
 )
@@ -528,8 +528,12 @@ async def bridged_workflow() -> str:
 
 
 @pytest.mark.filterwarnings('ignore:Capability .* enqueued a bare')
-async def test_dbos_unit_keeps_a_bridged_tools_authority(dbos: DBOS) -> None:
-    """What a tool enqueues behind `ToolBridge` in a unit stays held to its own capability's authority."""
+async def test_dbos_unit_keeps_a_gated_tools_authority(dbos: DBOS) -> None:
+    """What a tool enqueues behind its gate tool in a unit stays held to its own capability's authority.
+
+    A capability below `'operator'` offers its tools through a gate tool, which dispatches the call itself, as
+    `ToolBridge`'s `tool_call` does; `ToolBridge` doesn't offer such a tool.
+    """
     bridged_seen.clear()
     provider.reset()
     assert (await bridged_agent.run('go')).output == 'done'
@@ -542,11 +546,58 @@ async def test_dbos_unit_keeps_a_bridged_tools_authority(dbos: DBOS) -> None:
     handle = await DBOS.fork_workflow_async(workflow_id, second_request['function_id'])
     assert await handle.get_result() == 'done'
     # Held to the tool's own `'none'` authority outside a workflow, in the units, and when a fork replays them, not
-    # to the authority of `ToolBridge`, whose `tool_call` the units run.
+    # to the authority of the gate tool, whose call the units run.
     outside_a_workflow = bridged_seen[0]
     assert len(outside_a_workflow) == 2
     assert not {'SystemPromptPart', 'UserPromptPart'} & set(outside_a_workflow)
     assert bridged_seen == [outside_a_workflow] * 3
+
+
+billing = Capability[None](id='billing', description='Billing.', defer_loading=True)
+
+
+async def change_billing(ctx: RunContext[None], method: str) -> str:
+    if method == 'load':
+        ctx.load_capability('billing')
+    else:
+        ctx.unload_capability('billing')
+    return 'changed'  # pragma: no cover
+
+
+async def load_billing(ctx: RunContext[None]) -> None:
+    ctx.load_capability('billing')
+
+
+def _change_billing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) > 1:
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+    method = next(part.content for part in messages[0].parts if isinstance(part, UserPromptPart))
+    return ModelResponse(
+        parts=[ToolCallPart('change_billing', {'method': method}, tool_call_id=label) for label in ('x', 'y')]
+    )
+
+
+change_billing_agent = Agent(
+    FunctionModel(_change_billing_model),
+    name='dbos_change_billing',
+    deps_type=type(None),
+    tools=[change_billing],
+    # `billing` starts loaded, so an unload has something to unload.
+    capabilities=[provider.capability(), billing, Hooks[None](before_run=load_billing), DBOSDurability[None]()],
+)
+
+
+@DBOS.workflow()
+async def change_billing_workflow(method: str) -> str:
+    return (await change_billing_agent.run(method)).output
+
+
+@pytest.mark.parametrize('method', ['load', 'unload'])
+async def test_dbos_concurrent_tool_unit_refuses_a_capability_change(dbos: DBOS, method: str) -> None:
+    """A tool call in a unit of its own can't load or unload a capability: a replay of the unit wouldn't re-apply it."""
+    provider.reset()
+    with pytest.raises(UserError, match=rf'`ctx.{method}_capability\(\)` is not supported inside a durable execution'):
+        await change_billing_workflow(method)
 
 
 async def test_dbos_workflow_recorded_before_units_runs_tools_as_it_did(

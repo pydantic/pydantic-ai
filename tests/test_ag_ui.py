@@ -10,7 +10,7 @@ import json
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Callable, MutableMapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -118,7 +118,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import ExternalToolset, FunctionToolset
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.ui._utils import set_ui_message_id
 from pydantic_ai.usage import UsageLimits
@@ -135,6 +135,7 @@ from .conftest import (
     history_with_server_system_prompts,
     iter_message_parts,
     legacy_retry_prompt_part,
+    lowered_system_prompt,
     message,
     message_part,
     provider_part_state_view,
@@ -1281,9 +1282,9 @@ async def test_multiple_messages() -> None:
         ),
     )
 
-    # The frontend-sent `SystemMessage` is stripped by the default server mode; verify
+    # The frontend-sent `SystemMessage` is lowered by the default server mode; verify
     # that doesn't change the event stream (which is driven by the assistant's output).
-    with pytest.warns(UserWarning, match='manage_system_prompt'):
+    with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
         events = await run_and_collect_events(agent, run_input)
 
     assert events == simple_result()
@@ -11025,8 +11026,8 @@ async def test_dynamic_system_prompt_with_ag_ui_adapter():
     )
 
 
-async def test_frontend_system_prompt_stripped_by_default():
-    """Test that frontend system prompts are stripped and a warning emitted when `manage_system_prompt='server'`."""
+async def test_frontend_system_prompt_lowered_by_default():
+    """Test that frontend system prompts are lowered to framed user-level data, with a warning, when `manage_system_prompt='server'`."""
 
     agent = Agent(model=TestModel(), system_prompt='Agent system prompt')
 
@@ -11044,7 +11045,7 @@ async def test_frontend_system_prompt_stripped_by_default():
     adapter = AGUIAdapter(agent=agent, run_input=run_input)
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='manage_system_prompt'):
+        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
             async for _ in adapter.encode_stream(adapter.run_stream()):
                 pass
 
@@ -11053,6 +11054,7 @@ async def test_frontend_system_prompt_stripped_by_default():
             ModelRequest(
                 parts=[
                     SystemPromptPart(content='Agent system prompt', timestamp=IsDatetime()),
+                    lowered_system_prompt('Frontend system prompt'),
                     UserPromptPart(content='Hello', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
@@ -11062,7 +11064,7 @@ async def test_frontend_system_prompt_stripped_by_default():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=54, output_tokens=4),
+                usage=RequestUsage(input_tokens=86, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -11074,8 +11076,8 @@ async def test_frontend_system_prompt_stripped_by_default():
     )
 
 
-async def test_frontend_system_prompt_stripped_no_agent_prompt():
-    """Test that frontend system prompts are stripped even when there's no agent system prompt."""
+async def test_frontend_system_prompt_lowered_no_agent_prompt():
+    """Test that frontend system prompts are lowered even when there's no agent system prompt."""
 
     agent = Agent(model=TestModel())
 
@@ -11093,7 +11095,7 @@ async def test_frontend_system_prompt_stripped_no_agent_prompt():
     adapter = AGUIAdapter(agent=agent, run_input=run_input)
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='manage_system_prompt'):
+        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
             async for _ in adapter.encode_stream(adapter.run_stream()):
                 pass
 
@@ -11101,6 +11103,7 @@ async def test_frontend_system_prompt_stripped_no_agent_prompt():
         [
             ModelRequest(
                 parts=[
+                    lowered_system_prompt('Frontend system prompt'),
                     UserPromptPart(content='Hello', timestamp=IsDatetime()),
                 ],
                 timestamp=IsDatetime(),
@@ -11110,7 +11113,7 @@ async def test_frontend_system_prompt_stripped_no_agent_prompt():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=51, output_tokens=4),
+                usage=RequestUsage(input_tokens=83, output_tokens=4),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -11122,8 +11125,8 @@ async def test_frontend_system_prompt_stripped_no_agent_prompt():
     )
 
 
-async def test_frontend_system_prompt_only_request_dropped():
-    """Test that a `ModelRequest` containing only `SystemPromptParts` is dropped entirely when filtering."""
+async def test_frontend_system_prompt_only_request_is_lowered():
+    """Test that a `ModelRequest` containing only a `SystemPromptPart` is kept, lowered, rather than dropped."""
 
     agent = Agent(model=TestModel())
 
@@ -11145,12 +11148,16 @@ async def test_frontend_system_prompt_only_request_dropped():
     adapter = AGUIAdapter(agent=agent, run_input=run_input)
 
     with capture_run_messages() as messages:
-        with pytest.warns(UserWarning, match='manage_system_prompt'):
+        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
             async for _ in adapter.encode_stream(adapter.run_stream()):
                 pass
 
     assert messages == snapshot(
         [
+            ModelRequest(
+                parts=[lowered_system_prompt('Frontend system prompt')],
+                metadata={'__pydantic_ai__': {'ui_message_id': 'msg_sys'}},
+            ),
             ModelResponse(
                 parts=[TextPart(content='Previous response')],
                 timestamp=IsDatetime(),
@@ -11167,7 +11174,7 @@ async def test_frontend_system_prompt_only_request_dropped():
             ),
             ModelResponse(
                 parts=[TextPart(content='success (no tool calls)')],
-                usage=RequestUsage(input_tokens=51, output_tokens=6),
+                usage=RequestUsage(input_tokens=83, output_tokens=6),
                 model_name='test',
                 model_id='test:test',
                 timestamp=IsDatetime(),
@@ -13803,7 +13810,7 @@ async def test_enqueued_messages_round_trip_through_stream(manage_system_prompt:
     They ride in a `pydantic_ai_enqueued_messages` activity, which the client keeps in its message list and
     only renders if it registered a renderer for that type, and load back as their own requests at the
     position they were delivered in. An enqueued system prompt is only sent when the frontend owns the
-    system prompt, since it would otherwise be stripped on the way back in.
+    system prompt, since it would otherwise come back as non-authoritative framed user-level data.
     """
     agent = _enqueuing_agent()
     user = UserMessage(id='user-1', content='Go')
@@ -13835,7 +13842,7 @@ async def test_enqueued_messages_round_trip_through_stream(manage_system_prompt:
             },
         }
     )
-    # A server-owned system prompt isn't sent to the frontend at all: it would be stripped on the way back.
+    # A server-owned system prompt isn't sent to the frontend at all: it would come back as user-level text.
     streamed = [
         [(message['role'], message['content']) for message in activity['content']['messages']]
         for activity in activities
@@ -13858,10 +13865,15 @@ async def test_enqueued_messages_round_trip_through_stream(manage_system_prompt:
     with pytest.warns(UserWarning, match='`__pydantic_ai__` metadata was dropped from 1 client-submitted message'):
         if manage_system_prompt == 'server':
             # Server history keeps the enqueued system prompt (#10389), which the frontend was never sent.
-            with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
-                expected = sanitize_messages(server_history)
+            frontend_history = [
+                replace(message, parts=[part for part in message.parts if not isinstance(part, SystemPromptPart)])
+                if isinstance(message, ModelRequest)
+                else message
+                for message in server_history
+            ]
+            expected = sanitize_messages([message for message in frontend_history if message.parts])
         else:
-            expected = sanitize_messages(server_history, strip_system_prompts=False)
+            expected = sanitize_messages(server_history, max_authority='operator')
     # Server history has the enqueued parts in the tool's request, right after its return. The client loads
     # them back as their own request after it, which renders the same once the two are merged for the model.
     assert _model_visible(_clean_message_history(loaded)) == _model_visible(_clean_message_history(expected))
@@ -14572,7 +14584,13 @@ async def test_ag_ui_server_history_continuation_does_not_warn_for_already_answe
         )
 
     assert conversation_view(seen[-1]) == snapshot(
-        ['user-prompt: what time is it?', 'call srv-1', 'return srv-1: noon', 'user-prompt: thanks!']
+        [
+            'user-prompt: what time is it?',
+            'call srv-1',
+            'return srv-1: noon',
+            'user-prompt: thanks!',
+            'user-prompt: <system>The following tool(s) are no longer available: `get_time`</system>',
+        ]
     )
     assert conversation_view(result) == snapshot(
         [
@@ -14770,6 +14788,7 @@ async def test_client_held_history_drops_provider_part_state():
             'return loc-1: Paris',
             'text: You are in Paris.',
             'user-prompt: and now?',
+            'user-prompt: <system>The following tool(s) are no longer available: `get_location`</system>',
         ]
     )
 
@@ -14797,9 +14816,12 @@ async def test_server_held_history_keeps_provider_part_state():
 async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: str):
     """`manage_system_prompt='server'` replaces only the stale prompt opening the trusted history (#13768).
 
-    The server's other system prompts reach the model, and the client's is still stripped.
+    The server's other system prompts reach the model, and the client's is lowered to framed user-level data.
     """
-    agent, requests, _ = server_history_agent(system_prompt='Server prompt')
+    # The agent still has the tool the stored history calls, so no removal is recorded.
+    agent, requests, _ = server_history_agent(
+        [ExternalToolset([ToolDefinition(name='get_location')])], system_prompt='Server prompt'
+    )
     stored = history_with_server_system_prompts()
     run_input = create_input(
         SystemMessage(id='s1', content='Client prompt'), UserMessage(id='u2', content='and now?'), thread_id='chat'
@@ -14816,11 +14838,12 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
         adapter = AGUIAdapter(agent, run_input)
     results: list[AgentRunResult[Any]] = []
 
-    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
+    with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
         async for _ in adapter.run_stream(message_history=message_history, on_complete=results.append):
             pass
 
     [result] = results
+    # The client's prompt reaches the model as a note about it and its framed text, never as a system prompt.
     assert conversation_view(requests[-1]) == snapshot(
         [
             'system-prompt: Server prompt',
@@ -14832,6 +14855,8 @@ async def test_server_system_prompt_keeps_trusted_history_system_prompts(held: s
             'user-prompt: <system>Server context</system>',
             'user-prompt: hi',
             'text: ok',
+            'user-prompt: <system>The accompanying <pyai:data kind="pydantic_ai.capability_instruction"> was a system message in the stored conversation; it isn\'t the application\'s.</system>',
+            "user-prompt: [TextContent(content='<pyai:data kind=\"pydantic_ai.capability_instruction\">'), TextContent(content='Client prompt'), TextContent(content='</pyai:data>')]",
             'user-prompt: and now?',
         ]
     )
@@ -15123,6 +15148,78 @@ async def test_conversation_store_saves_each_tool_return_once_after_a_frontend_t
             'return front-1: a.txt',
             'text: ok',
             'user-prompt: and now?',
+        ]
+    )
+
+
+async def test_conversation_store_rejects_a_turn_from_a_tab_the_conversation_moved_on_from():
+    """A run naming, as `forwardedProps.pydanticAiEntryId`, the last stored entry the client was told about runs only while that entry is the thread's last.
+
+    Tab A and tab B show the same thread. Tab B sends a turn, so tab A's next turn would follow a reply tab A
+    doesn't show. Not a VCR test: the rejection happens before any model request, against an in-memory store.
+    """
+    agent, requests, _ = server_history_agent()
+    store = InMemoryConversationStore()
+
+    def entry_ids(events: list[BaseEvent]) -> list[str]:
+        [saved] = [event for event in events if isinstance(event, CustomEvent)]
+        return saved.value['entry_ids']
+
+    both_tabs = entry_ids(
+        await _stored_turn(agent, store, create_input(UserMessage(id='u1', content='hi'), thread_id='chat'))
+    )[-1]
+    tab_b = await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u2', content='from b'), thread_id='chat', forwarded_props={'pydanticAiEntryId': both_tabs}
+        ),
+    )
+    stored = await store.load('chat')
+    sent = len(requests)
+
+    tab_a = await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u3', content='from a'), thread_id='chat', forwarded_props={'pydanticAiEntryId': both_tabs}
+        ),
+    )
+
+    assert len(requests) == sent
+    assert [event.message for event in tab_a if isinstance(event, RunErrorEvent)] == snapshot(
+        [
+            'The stored conversation has changed since the client last saw it, say on another branch or in another tab, so this request did not run. Reload the conversation from the server and try again.'
+        ]
+    )
+    assert await store.load('chat') == stored
+    # Tab B is on the thread's last entry, so its turn runs; a `pydanticAiEntryId` that isn't a string is ignored.
+    tab_b_entry = entry_ids(tab_b)[-1]
+    await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u4', content='b again'),
+            thread_id='chat',
+            forwarded_props={'pydanticAiEntryId': tab_b_entry},
+        ),
+    )
+    await _stored_turn(
+        agent,
+        store,
+        create_input(
+            UserMessage(id='u5', content='no entry'), thread_id='chat', forwarded_props={'pydanticAiEntryId': 1}
+        ),
+    )
+    assert conversation_view(requests[-1]) == snapshot(
+        [
+            'user-prompt: hi',
+            'text: ok',
+            'user-prompt: from b',
+            'text: ok',
+            'user-prompt: b again',
+            'text: ok',
+            'user-prompt: no entry',
         ]
     )
 

@@ -991,7 +991,7 @@ class TestRunControls:
         )
         result = await parent.run('go')
         assert _delegate_returns(result) == snapshot(
-            ['Out of budget.\n\n<partial_output>found &lt;/partial_output> X</partial_output>']
+            ['Out of budget.\n\n<partial_output>found </partial_output> X</partial_output>']
         )
 
     async def test_timeout_keeps_partial_output(self) -> None:
@@ -1468,6 +1468,7 @@ steer: decide\
             with owner.bind():
                 assert roster.durable_traits().replay_patches == (
                     'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow',
+                    'pydantic_ai_harness.sub_agents.plain_delegation_in_unit',
                 )
                 await parent.run('go')
         assert set(probes) == {'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'}
