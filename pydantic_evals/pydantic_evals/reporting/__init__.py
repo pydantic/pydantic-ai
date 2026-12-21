@@ -295,18 +295,12 @@ class ReportCaseAggregate(BaseModel):
 def _average_by_original_case(cases: list[ReportCase]) -> ReportCaseAggregate:
     """Average a case list the way `EvaluationReport.averages` averages a whole report.
 
-    Repeated runs are grouped by their original case (`source_case_name`, falling back to the case name) and the
-    per-group aggregates are averaged, so each original case weighs the same however many runs or assertions it has.
-    A list with no repeated runs (no `source_case_name` anywhere) keeps the flat average over its cases.
+    Building a report from just these (possibly filtered) cases applies the summary aggregation to exactly
+    this list: repeated runs are grouped by their original case and each original case weighs the same
+    however many runs or assertions it has, while a list with no repeated runs keeps the flat average.
     """
-    if not any(case.source_case_name for case in cases):
-        return ReportCaseAggregate.average(cases)
-    runs_by_original_case: dict[str, list[ReportCase]] = {}
-    for case in cases:
-        runs_by_original_case.setdefault(case.source_case_name or case.name, []).append(case)
-    return ReportCaseAggregate.average_from_aggregates(
-        [ReportCaseAggregate.average(runs) for runs in runs_by_original_case.values()]
-    )
+    averages = EvaluationReport(cases=cases, name='Averages').averages()
+    return averages if averages is not None else ReportCaseAggregate.average(cases)
 
 
 def _scores_averages(scores_by_name: list[dict[str, int | float | bool]]) -> dict[str, float]:
@@ -1710,9 +1704,9 @@ class EvaluationRenderer:
 
         if self.include_averages:  # pragma: no branch
             # Weight each original case equally on both sides, as build_table does via report.averages(),
-            # so a report compared with itself shows its summary averages. baseline_cases is already
-            # filtered to only cases matching the report, so applying the same weighting to both
-            # filtered lists keeps the comparison symmetric.
+            # so a report compared with itself shows its summary averages. baseline_cases holds only the
+            # runs matching the report's case names unless include_removed_cases is set; weighting both
+            # lists the same way keeps the comparison symmetric.
             report_average = _average_by_original_case(report_cases) if report_cases else None
             baseline_average = _average_by_original_case(baseline_cases) if baseline_cases else None
             if report_average and baseline_average:  # pragma: no branch
