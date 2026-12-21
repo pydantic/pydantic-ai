@@ -322,6 +322,10 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             tools=group.tools,
             failed_tools=parent.failed_tools,
             succeeded_tools=parent.succeeded_tools,
+            availability_refused=parent.availability_refused,
+            default_max_retries=parent.default_max_retries,
+            resolved_capability_ids=parent.resolved_capability_ids,
+            _tool_concurrency_limiter=parent._tool_concurrency_limiter,  # pyright: ignore[reportPrivateUsage]
         )
         # A deferred-call handler gets this context, so it must resolve the real tool, not the local one that shares its name.
         manager.ctx = replace(ctx, tool_manager=manager)

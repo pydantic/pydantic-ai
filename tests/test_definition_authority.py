@@ -70,6 +70,8 @@ from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolse
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
+from pydantic_ai.concurrency import ConcurrencyLimiter
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.toolsets._definition_gate import DefinitionGate, gate_tool_name, visible_tool_names
 from pydantic_ai.usage import RunUsage
 
@@ -1403,3 +1405,76 @@ async def test_a_deferred_gate_call_presents_the_validated_arguments() -> None:
         message_history=pending.all_messages(), deferred_tool_results=requests.build_results(approve_all=True)
     )
     assert paid == [1000]
+
+
+async def test_gated_unavailable_tool_shares_availability_refused_across_steps() -> None:
+    """A gated tool's nested manager shares `availability_refused` with the parent so repeated refusals charge retries."""
+    toolset = FunctionToolset[None](id='docs')
+
+    @toolset.tool_plain(retries=5)
+    def ok(text: str) -> str:
+        """Return `text`."""
+        return text  # pragma: no cover
+
+    @toolset.tool_plain(retries=0)
+    def withdrawn_op() -> str:
+        """A tool recorded as withdrawn in history."""
+        return 'never'  # pragma: no cover
+
+    step = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        return ModelResponse(parts=[ToolCallPart(DOCS_GATE, {'tool_name': 'withdrawn_op', 'args_json': '{}'})])
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start'), ToolAvailabilityDeltaPart(tools_removed=['withdrawn_op'])]),
+        ModelResponse(parts=[TextPart('noted')]),
+    ]
+    agent = Agent(
+        FunctionModel(model),
+        deps_type=type(None),
+        toolsets=[DefinitionAuthorityToolset(toolset, authority='none')],
+        retries=5,
+    )
+    with pytest.raises(UnexpectedModelBehavior, match="Tool 'withdrawn_op' exceeded max retries count of 0"):
+        await agent.run('call withdrawn_op repeatedly', message_history=history)
+    # Step 1 spends the one free availability refusal; step 2 charges `withdrawn_op`'s `max_retries=0`.
+    assert step == 2
+
+
+async def test_gated_nested_manager_preserves_parent_manager_state() -> None:
+    """`DefinitionGate._nested_manager` propagates `default_max_retries`, `_tool_concurrency_limiter`, and `resolved_capability_ids`."""
+    captured: dict[str, object] = {}
+    toolset = FunctionToolset[None](id='docs', max_retries=4)
+
+    @toolset.tool
+    def inspect_tm(ctx: RunContext[None], text: str) -> str:
+        """Capture the nested `ToolManager` state visible inside a gated tool."""
+        tm = ctx.tool_manager
+        assert tm is not None
+        captured['default_max_retries'] = tm.default_max_retries
+        captured['limiter'] = tm._tool_concurrency_limiter  # pyright: ignore[reportPrivateUsage]
+        captured['resolved_capability_ids'] = tm.resolved_capability_ids
+        return text
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart(DOCS_GATE, {'tool_name': 'inspect_tm', 'args_json': '{"text": "hi"}'})]
+        )
+
+    agent = Agent(
+        FunctionModel(model),
+        deps_type=type(None),
+        toolsets=[DefinitionAuthorityToolset(toolset, authority='none')],
+        retries=4,
+        max_tool_concurrency=2,
+    )
+    result = await agent.run('inspect')
+    assert result.output == 'done'
+    assert captured['default_max_retries'] == 4
+    assert isinstance(captured['limiter'], ConcurrencyLimiter)
+    assert captured['resolved_capability_ids'] is not None
