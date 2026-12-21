@@ -455,7 +455,11 @@ async def test_resume_from_history_keeps_an_approved_load() -> None:
 
 
 def _editing(shape: str) -> AbstractCapability[object]:
-    """A `'require_approval'` capability with the id `editing`, as a group, a wrapper, or a wrapper over a group."""
+    """A `'require_approval'` capability with the id `editing`, as a group, a wrapper, or a wrapper over a group.
+
+    In the `own_id_*` shapes a wrapper with its own `id` stands over a `'require_approval'` capability or group and
+    carries the approval over.
+    """
 
     def edit_document(doc_id: str) -> str:
         return f'edited {doc_id}'
@@ -469,12 +473,26 @@ def _editing(shape: str) -> AbstractCapability[object]:
         return PrefixTools[object](
             wrapped=member, prefix='doc', id='editing', description='Editing.', defer_loading='require_approval'
         )
+    if shape == 'own_id_wrapper':
+        inner = Capability[object](
+            id='inner',
+            description='Inner.',
+            instructions='Editing instructions.',
+            tools=[edit_document],
+            defer_loading='require_approval',
+        )
+        return PrefixTools[object](wrapped=inner, prefix='doc', id='editing', description='Editing.')
+    if shape == 'own_id_wrapped_group':
+        inner_group = CombinedCapability[object](
+            [member], id='inner', description='Inner.', defer_loading='require_approval'
+        )
+        return PrefixTools[object](wrapped=inner_group, prefix='doc', id='editing', description='Editing.')
     # The wrapper adopts the group's `id` and `defer_loading`, and is registered for the pair.
     group = CombinedCapability[object]([member], id='editing', description='Editing.', defer_loading='require_approval')
     return PrefixTools[object](wrapped=group, prefix='doc')
 
 
-@pytest.mark.parametrize('shape', ['group', 'wrapper', 'wrapped_group'])
+@pytest.mark.parametrize('shape', ['group', 'wrapper', 'wrapped_group', 'own_id_wrapper', 'own_id_wrapped_group'])
 async def test_require_approval_container_pauses_then_loads(shape: str) -> None:
     """A `'require_approval'` group or wrapper is deferred as a whole, and its load waits for approval."""
     tool_name = 'edit_document' if shape == 'group' else 'doc_edit_document'
@@ -597,49 +615,16 @@ def test_require_approval_is_rejected_on_a_wrapper_toolset(shape: str) -> None:
         Agent(FunctionModel(_model_requests_load), capabilities=[capability])
 
 
-def test_require_approval_is_rejected_under_a_wrapper_that_is_not_deferred() -> None:
-    """A wrapper with its own `id` isn't deferred, so it is registered without the leaf it wraps: still refused.
+def test_require_approval_is_rejected_under_a_wrapper_with_its_own_id() -> None:
+    """A wrapper with its own `id` carries the approval over, but the toolset wrapper inside it still can't be gated.
 
     Not a VCR test: the error is raised at construction, before any model request.
     """
     wrapper = PrefixTools[object](wrapped=_RunCode(id='code', defer_loading='require_approval'), prefix='x', id='p')
 
     with pytest.raises(
-        UserError, match=r"`defer_loading='require_approval'` on 'code' can't gate `_RunCode`: it wraps the agent's"
+        UserError, match=r"`defer_loading='require_approval'` on 'p' can't gate `_RunCode`: it wraps the agent's"
     ):
-        Agent(FunctionModel(_model_requests_load), capabilities=[wrapper])
-
-
-@pytest.mark.parametrize('wrapper_defer_loading', [False, True])
-def test_require_approval_is_rejected_under_a_wrapper_loaded_without_approval(wrapper_defer_loading: bool) -> None:
-    """A wrapper with its own `id` is registered in place of the capability it wraps, so it would skip the approval.
-
-    It doesn't adopt the wrapped capability's `defer_loading`, and its tools and instructions are the wrapped
-    capability's, so they'd be offered from the first request, or once the wrapper is loaded, without approval. Not a
-    VCR test: the error is raised at construction, before any model request.
-    """
-    wrapper = PrefixTools[object](
-        wrapped=_browser(), prefix='x', id='p', description='Prefixed.', defer_loading=wrapper_defer_loading
-    )
-
-    with pytest.raises(
-        UserError,
-        match=r"`defer_loading='require_approval'` on 'browser' is inside `PrefixTools` 'p', which is loaded in its "
-        r'place without the approval',
-    ):
-        Agent(FunctionModel(_model_requests_load), capabilities=[wrapper])
-
-
-def test_require_approval_group_is_rejected_under_a_wrapper_loaded_without_approval() -> None:
-    """A wrapper with its own `id` over a `'require_approval'` group would offer the group's tools from the start.
-
-    The group is registered too, but the wrapper hands out its tools and instructions. Not a VCR test: the error is
-    raised at construction, before any model request.
-    """
-    group = CombinedCapability[object]([_browser(defer_loading=False)], id='g', defer_loading='require_approval')
-    wrapper = PrefixTools[object](wrapped=group, prefix='x', id='p')
-
-    with pytest.raises(UserError, match=r"`defer_loading='require_approval'` on 'g' is inside `PrefixTools` 'p'"):
         Agent(FunctionModel(_model_requests_load), capabilities=[wrapper])
 
 

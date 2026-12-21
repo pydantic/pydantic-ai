@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import ValidationError
 
-from pydantic_ai._deferred_capabilities import is_deferred
+from pydantic_ai._deferred_capabilities import is_deferred, requires_load_approval
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, normalize_instructions
 from pydantic_ai._utils import aclose_all, await_maybe, replace_no_init
 from pydantic_ai.exceptions import ModelRetry
@@ -121,10 +121,11 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
             self._adopted_wrapped_id = True
             self.id = self.wrapped.id
             self.defer_loading = self.wrapped.defer_loading
-        elif self.wrapped.defer_loading is True:
+        elif is_deferred(self.wrapped) and not requires_load_approval(self):
             # An `id` of its own makes the wrapper its own capability, but its tools are still the
-            # wrapped capability's, so it carries the deferral over rather than revealing them early.
-            self.defer_loading = True
+            # wrapped capability's, so it carries the deferral over rather than revealing them early,
+            # and the approval its load needs with it: `'require_approval'` is the stricter value.
+            self.defer_loading = self.wrapped.defer_loading
 
     def _derived_id_source(self) -> str | None:
         # A wrapper that adopted the wrapped capability's `id` is that capability under the same
