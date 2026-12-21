@@ -315,7 +315,11 @@ remember-my-choice option. It never approves tools: approvals require explicitly
 
 Start a line with `!` to run it as a shell command, without asking the model. The command and
 its output are saved, so the model sees them on your next prompt. In a `/workspace` conversation it runs in
-the sandbox. Use `!!` for interactive programs, such as `!!python`, to give them the whole terminal.
+the sandbox. The prompt stays usable while it runs, with a row above it showing the command, its time and
+latest output: <kbd>Esc</kbd> stops it, <kbd>Ctrl</kbd>+<kbd>B</kbd> moves it to the background, and a `!` line
+typed during a turn starts at once. Keys go to Pax, not the command: a full-screen program such as
+`!vim` still gets the terminal, and `!!` gives interactive programs, such as `!!python` or `sudo`, the whole
+terminal from the start.
 
 ![Running git log and the project's CLI with !](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/shell.png)
 
