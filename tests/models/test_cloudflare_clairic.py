@@ -1360,6 +1360,8 @@ async def test_request_settings_override_model_defaults(reference_date: date | s
     [datetime(2026, 10, 19, 12), datetime(2026, 10, 19, 12, tzinfo=UTC)],
 )
 async def test_reference_date_survives_temporal_converter(reference_date: datetime):
+    pytest.importorskip('temporalio')
+
     from temporalio.contrib.pydantic import pydantic_data_converter
 
     from pydantic_ai.durable_exec.temporal._transports import _RequestParams
