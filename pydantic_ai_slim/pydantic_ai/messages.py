@@ -1565,68 +1565,6 @@ def _attribute_children(item: Any, exclude_computed_fields: bool) -> list[Any]:
     return children
 
 
-_exclude_computed_info_reliable: bool | None = None
-
-
-def _exclude_computed_fields_info_reliable() -> bool:
-    """Whether nested field-serializer `info.exclude_computed_fields` reflects the caller's flag.
-
-    Older pydantic leaves it `False` in nested wrap serializers even when the dump passed
-    `exclude_computed_fields=True` (the plain serializer still honors the flag internally),
-    so forwarding it would silently include excluded computed fields. Probed once, lazily.
-    """
-    global _exclude_computed_info_reliable
-    if _exclude_computed_info_reliable is None:
-        seen: list[bool] = []
-
-        class _ProbeInner(pydantic.BaseModel):
-            x: int
-
-            @pydantic.computed_field
-            @property
-            def doubled(self) -> int:
-                return self.x * 2
-
-        class _ProbeOuter(pydantic.BaseModel):
-            v: Any
-
-            @pydantic.field_serializer('v', mode='wrap')
-            def _ser(self, value: Any, handler: Any, info: Any) -> Any:
-                seen.append(bool(getattr(info, 'exclude_computed_fields', False)))
-                return handler(value)
-
-        pydantic.TypeAdapter(list[_ProbeOuter]).dump_python(
-            [_ProbeOuter(v=_ProbeInner(x=1))], mode='json', exclude_computed_fields=True
-        )
-        _exclude_computed_info_reliable = seen == [True]
-    return _exclude_computed_info_reliable
-
-
-def _has_computed_fields(value: Any) -> bool:
-    """Whether any model inside `value` declares computed fields (reading types only, no evaluation)."""
-    stack: list[Any] = [value]
-    seen: dict[int, Any] = {}
-    try:
-        while stack:
-            item = stack.pop()
-            marker = id(item)
-            if marker in seen:
-                continue
-            seen[marker] = item
-            if isinstance(item, pydantic.BaseModel) and type(item).model_computed_fields:
-                return True
-            if isinstance(item, Mapping):
-                stack.extend(cast(Mapping[Any, Any], item).values())
-            elif isinstance(item, (list, tuple, set, frozenset)):
-                stack.extend(cast(Iterable[Any], item))
-            elif hasattr(item, '__dict__'):
-                stack.extend(vars(item).values())
-    except Exception:
-        # An unreadable container counts as computed-bearing: the handler form is the safe dump.
-        return True
-    return False
-
-
 def _should_dump_content_by_alias(value: Any, info: pydantic.FieldSerializationInfo) -> bool:
     """Whether JSON-mode tool-return content dumps by alias instead of through the handler.
 
@@ -1634,11 +1572,6 @@ def _should_dump_content_by_alias(value: Any, info: pydantic.FieldSerializationI
     alias dump, so those dumps keep the handler's form, as does content `_needs_handler_form`
     flags.
     """
-    if not _exclude_computed_fields_info_reliable() and _has_computed_fields(value):
-        # The caller's `exclude_computed_fields` can't be read from `info` on this pydantic,
-        # so forwarding it would include computed fields the caller excluded; the handler
-        # form honors the flag internally.
-        return False
     return (
         info.mode_is_json()
         and getattr(info, 'by_alias', None) is not False
