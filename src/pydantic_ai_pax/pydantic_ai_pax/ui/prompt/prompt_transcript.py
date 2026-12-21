@@ -500,8 +500,10 @@ class MarkdownBlock(io.StringIO):
         if self.streaming:
             self._resized_while_streaming |= key != self._key
             return self._stream.all()
-        # A block that can expand renders from its source each time, as its source arrives after its row.
-        unchanged = key == self._key and not self._resized_while_streaming and self.expanded is None
+        # A block that can expand or was invalidated renders from its source each time, as its state arrives after its row.
+        unchanged = (
+            key == self._key and not self._resized_while_streaming and self.expanded is None and self._revision == 0
+        )
         if self.source is None or unchanged:
             return self._stream.all()
         rendered = _Lines(max_chars=self._stream.max_chars, max_lines=self._stream.max_lines)
