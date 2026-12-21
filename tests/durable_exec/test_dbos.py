@@ -1822,6 +1822,7 @@ async def test_dbos_run_stream_refuses_a_streamed_output_with_queued_content_beh
                 'streamed_queued_output_agent__model.request_stream',
                 'DBOS.patch-pydantic_ai:refuse_output_while_pending',
                 'streamed_queued_output_agent__model.request_stream',
+                'DBOS.patch-pydantic_ai:streamed_tool_results',
             ]
         )
     else:
