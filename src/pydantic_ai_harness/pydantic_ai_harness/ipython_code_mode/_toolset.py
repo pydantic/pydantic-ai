@@ -54,9 +54,9 @@ def check_workspace(workspace: Workspace, owner: str) -> None:
         return
     ref = workspace.ref
     if ref is None or ref.provider not in _HOST_PROVIDERS:
-        where = f'`{ref.provider}:{ref.id}`' if ref is not None else 'an attached workspace with no ref'
+        where = f'the `{ref.provider}:{ref.id}` workspace' if ref is not None else 'an attached workspace with no ref'
         raise UserError(
-            f'`{owner}` runs its kernel on this machine, so it cannot run with the {where} workspace: '
+            f'`{owner}` runs its kernel on this machine, so it cannot run with {where}: '
             "the model's code would run on the host, outside that workspace. Use it with a local, writable "
             'workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
         )
@@ -262,6 +262,9 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         Refuses durable execution here, before any code runs: an engine replays a workflow's code on
         recovery, and a kernel's state can't be rebuilt that way. `IPythonCodeMode` is refused earlier,
         when its agent is built or its run starts; this covers the toolset used without the capability.
+        Refuses a sandbox or read-only workspace here too: the workspace is selected before toolset
+        `for_run`, including one only a capability `for_run` returns, and a deferred instance's wrapper
+        `for_run` runs at run start, so this one check covers every path that can start the kernel.
         """
         if (durability := ctx.durability).active:
             raise UserError(
@@ -301,11 +304,7 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
                 await kernel.shutdown()
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """Return the `run_code` tool plus the tools that stay native.
-
-        Checks the workspace again: a deferred `IPythonCodeMode` loaded mid-run skips `for_run`.
-        """
-        check_workspace(ctx.workspace, 'IPythonCodeModeToolset')
+        """Return the `run_code` tool plus the tools that stay native."""
         wrapped_tools = await self.wrapped.get_tools(ctx)
         in_kernel: dict[str, ToolsetTool[AgentDepsT]] = {}
         native: dict[str, ToolsetTool[AgentDepsT]] = {}

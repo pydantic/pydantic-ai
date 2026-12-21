@@ -8,12 +8,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolSelector
+from pydantic_ai.tools import AgentDepsT, ToolSelector
 from pydantic_ai_harness._code_tools import check_native_capabilities
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness.ipython_code_mode._kernel import IPythonKernel
-from pydantic_ai_harness.ipython_code_mode._toolset import IPythonCodeModeToolset, check_workspace
+from pydantic_ai_harness.ipython_code_mode._toolset import IPythonCodeModeToolset
 from pydantic_ai_harness.tool_bridge import ToolBridge
 
 if TYPE_CHECKING:
@@ -127,13 +127,6 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         check_native_capabilities(self.native_capabilities)
-
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Refuse a sandbox or read-only workspace up front, rather than on the first `run_code` call.
-
-        A deferred instance skips this hook until it loads; its toolset then refuses in `get_tools`.
-        """
-        check_workspace(ctx.workspace, 'IPythonCodeMode')
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)

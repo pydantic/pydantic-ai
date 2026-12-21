@@ -45,6 +45,7 @@ from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
     Workspace,
+    WorkspaceBackend,
     WorkspaceRef,
     WorkspaceUnavailableError,
 )
@@ -97,6 +98,42 @@ class _SandboxWorkspace(LocalWorkspaceBackend):
     @property
     def ref(self) -> WorkspaceRef:
         return WorkspaceRef(provider='sandbox', id='box-1')
+
+
+class _WindowsWorkspace(LocalWorkspaceBackend):
+    """A backend that names the `windows` host provider, as `WindowsWorkspaceBackend`'s does."""
+
+    @property
+    def ref(self) -> WorkspaceRef:
+        return WorkspaceRef(provider='windows', id='box-1')
+
+
+class _NoRefWorkspace(LocalWorkspaceBackend):
+    """An attached backend whose env has no ref yet."""
+
+    @property
+    def ref(self) -> WorkspaceRef | None:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return None
+
+
+class _LateWorkspaceProvider(AbstractCapability[object]):
+    """Supplies a fixed backend as the run's workspace."""
+
+    def __init__(self, backend: WorkspaceBackend) -> None:
+        self._backend = backend
+
+    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
+        return self._backend
+
+
+class _LateWorkspace(AbstractCapability[object]):
+    """Returns a workspace provider from `for_run`, so the workspace is selected after `for_run`."""
+
+    def __init__(self, backend: WorkspaceBackend) -> None:
+        self._backend = backend
+
+    async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+        return _LateWorkspaceProvider(self._backend)
 
 
 class _OutsideRecordingDurability(RecordingDurability):
@@ -1088,46 +1125,91 @@ class TestIPythonCodeModeConfiguration:
 
     async def test_a_sandbox_workspace_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
-        with pytest.raises(UserError, match='runs its kernel on this machine'):
+        with pytest.raises(UserError, match='sandbox:box-1'):
             await agent.run('Hi', workspace=_SandboxWorkspace(tmp_path))
 
     async def test_a_read_only_workspace_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
-        with pytest.raises(UserError, match='read-only'):
+        with pytest.raises(UserError, match='read-only workspace'):
             await agent.run('Hi', workspace=ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
 
-    async def test_the_bare_toolset_is_refused_in_a_sandbox_workspace(
-        self, kernel: IPythonKernel, tmp_path: Path
+    async def test_a_workspace_with_no_ref_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('Hi', workspace=_NoRefWorkspace(tmp_path))
+        assert str(exc_info.value) == snapshot(
+            '`IPythonCodeModeToolset` runs its kernel on this machine, so it cannot run with an attached '
+            "workspace with no ref: the model's code would run on the host, outside that workspace. Use it "
+            'with a local, writable workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
+        )
+
+    @pytest.mark.parametrize(
+        ('kind', 'detail'),
+        [('sandbox', 'sandbox:box-1'), ('read-only', 'read-only workspace')],
+    )
+    async def test_the_bare_toolset_is_refused_in_a_sandbox_or_read_only_workspace(
+        self, kernel: IPythonKernel, tmp_path: Path, kind: str, detail: str
     ) -> None:
         agent = Agent(
             _scripted('1 + 1'),
             toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'), kernel=kernel)],
         )
-        with pytest.raises(UserError, match='runs its kernel on this machine'):
-            await agent.run('Hi', workspace=_SandboxWorkspace(tmp_path))
+        workspace: WorkspaceBackend = (
+            _SandboxWorkspace(tmp_path)
+            if kind == 'sandbox'
+            else ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        )
+        with pytest.raises(UserError, match=detail):
+            await agent.run('Hi', workspace=workspace)
 
-    async def test_a_deferred_code_mode_is_refused_in_a_sandbox_workspace(
+    async def test_a_deferred_code_mode_is_refused_at_run_start_in_a_sandbox_workspace(
         self, kernel: IPythonKernel, tmp_path: Path
     ) -> None:
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            turn = sum(isinstance(message, ModelResponse) for message in messages)
-            call = (
-                ToolCallPart('load_capability', {'id': 'code'})
-                if turn == 0
-                else ToolCallPart('run_code', {'code': '1 + 1'})
-            )
-            return ModelResponse(parts=[call])
-
+        """A deferred instance's wrapper `for_run` runs at run start, with the pre-`for_run` workspace."""
         agent = Agent(
-            FunctionModel(respond),
+            _scripted('1 + 1'),
             capabilities=[IPythonCodeMode(kernel=kernel, id='code', defer_loading=True)],
         )
-        with pytest.raises(UserError, match='runs its kernel on this machine'):
+        with pytest.raises(UserError, match='sandbox:box-1'):
             await agent.run('Hi', workspace=_SandboxWorkspace(tmp_path))
+
+    @pytest.mark.parametrize('deferred', [False, True], ids=['capability', 'deferred'])
+    @pytest.mark.parametrize(
+        ('kind', 'detail'),
+        [('sandbox', 'sandbox:box-1'), ('read-only', 'read-only workspace')],
+    )
+    async def test_a_workspace_selected_after_for_run_is_refused(
+        self, kernel: IPythonKernel, tmp_path: Path, deferred: bool, kind: str, detail: str
+    ) -> None:
+        """A workspace only a capability `for_run` returns is selected before toolset `for_run`.
+
+        The toolset's `for_run` therefore refuses it, deferred or not. Removing the check from
+        toolset `for_run` lets the code run, so this test fails without it.
+        """
+        backend: WorkspaceBackend = (
+            _SandboxWorkspace(tmp_path)
+            if kind == 'sandbox'
+            else ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        )
+        agent = Agent(
+            _scripted('1 + 1'),
+            capabilities=[
+                IPythonCodeMode(kernel=kernel, id='code', defer_loading=deferred),
+                _LateWorkspace(backend),
+            ],
+        )
+        with pytest.raises(UserError, match=f'`IPythonCodeModeToolset` runs its kernel.*{detail}'):
+            await agent.run('Hi')
 
     async def test_a_local_writable_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
         agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
         result = await agent.run('Hi', workspace=LocalWorkspaceBackend(tmp_path))
+        assert _returns(result.all_messages()) == [2]
+        assert result.output == 'done'
+
+    async def test_a_windows_workspace_runs_code(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        result = await agent.run('Hi', workspace=_WindowsWorkspace(tmp_path))
         assert _returns(result.all_messages()) == [2]
         assert result.output == 'done'
 
