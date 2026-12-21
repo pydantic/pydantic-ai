@@ -681,6 +681,12 @@ async def test_duplicate_refuses_when_a_saved_chain_member_would_change_endpoint
     await _duplicate_proxy_to_dest(context)
 
 
+async def test_duplicate_refuses_when_a_pooled_dependent_would_change_endpoint(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.save_chain(name='team', models=['openai@*:dest', 'openai:backup'])
+    await _duplicate_proxy_to_dest(context)
+
+
 async def test_duplicate_refuses_when_a_saved_plugin_pin_would_change_endpoint(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.save_plugin(PluginSettings(id='advisor', factory='x:Plugin', settings={'model': 'openai@work:dest'}))
@@ -721,7 +727,6 @@ async def test_duplicate_model_copies_settings_and_opens_the_copy_editor(tmp_pat
     )
     result = await model_command(context, [], console=QUIET, runners=script.runners)
     assert 'Duplicated openai:source as openai:copy.' in result
-    # The copy's editor opened and changed only the copy.
     assert context.store.model_settings('openai:copy') == {**saved, 'max_tokens': 128}
     assert context.store.model_settings('openai:source') == saved
     assert 'openai:copy' in context.store.models()

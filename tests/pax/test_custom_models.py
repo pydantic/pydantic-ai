@@ -100,6 +100,15 @@ async def test_custom_model_with_known_provider_and_no_label(tmp_path: Path, lab
     assert display_label(context.store, name) == name
 
 
+def test_display_label_ignores_a_non_string_saved_label(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name='openai:odd')
+    context.store.save_model_settings('openai:odd', {'display_name': 42})
+    assert display_label(context.store, 'openai:odd') == 'openai:odd'
+    context.store.save_model_settings('openai:odd', {'display_name': ''})
+    assert display_label(context.store, 'openai:odd') == 'openai:odd'
+
+
 @pytest.mark.parametrize('provider', ['', 'openai:model', 'open ai', 'openai\x1b[0m', 'openai@Invalid', 'chain'])
 def test_custom_provider_validation(provider: str) -> None:
     assert provider_problem(provider)

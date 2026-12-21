@@ -140,7 +140,8 @@ class ModelSettingsSource:
         """The effective value, without persisting inherited defaults."""
         saved = self._store.model_settings(self.model)
         if row.key == DISPLAY_NAME:
-            return str(saved.get(DISPLAY_NAME, ''))
+            label = saved.get(DISPLAY_NAME, '')
+            return label if isinstance(label, str) else ''
         values = {**model_defaults(model=self._settings_as, saved=saved), **chosen_codex_speed(saved)}
         return shown(values.get(row.key))
 

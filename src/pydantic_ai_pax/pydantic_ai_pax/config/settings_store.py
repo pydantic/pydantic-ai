@@ -715,8 +715,12 @@ class SettingsStore:
     def model_settings(self, model: str) -> dict[str, JsonValue]:
         """Saved overrides for one model; empty when none."""
         with self._connect() as connection:
-            row = connection.execute('SELECT settings_json FROM model_settings WHERE model = ?', (model,)).fetchone()
-        return _JSON_OBJECT.validate_json(row[0]) if row else {}
+            return _stored_model_settings(connection, model)
+
+    def name_taken(self, name: str) -> bool:
+        """Whether a saved model or an unlisted settings row owns the identity."""
+        with self._connect() as connection:
+            return _name_taken(connection, name)
 
     def all_model_settings(self) -> dict[str, dict[str, JsonValue]]:
         """Saved overrides for every model that has any."""
