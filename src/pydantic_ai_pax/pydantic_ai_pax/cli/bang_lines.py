@@ -6,10 +6,11 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 import anyio
-from anyio import CancelScope, create_task_group
+from anyio import create_task_group
 from anyio.abc import TaskGroup
 from rich.text import Text
 
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.duration import format_duration
 from pydantic_ai_pax.ui.rendering.tool_output import one_line, terminal_text
@@ -28,7 +29,7 @@ class BangLine:
     backgrounded: bool = False
     moved: anyio.Event = field(default_factory=anyio.Event)
     done: anyio.Event = field(default_factory=anyio.Event)
-    _scope: CancelScope = field(default_factory=CancelScope)
+    _interrupts: Interrupts = field(default_factory=lambda: Interrupts(signals=False))
 
     def output(self, text: str) -> None:
         """Show the last non-blank line of `text` in the row."""
@@ -36,13 +37,12 @@ class BangLine:
             self.activity = one_line(line)
 
     async def run(self, operation: Awaitable[None]) -> bool:
-        """Await `operation`, returning false if `cancel` stopped it."""
-        with self._scope:
-            await operation
-        return not self._scope.cancelled_caught
+        """Await `operation`, returning false if `cancel` stopped it; cancelled once, so its cleanup can await."""
+        return await self._interrupts.run(operation)
 
     def cancel(self) -> None:
-        self._scope.cancel()
+        """Stop the innermost `run`: the command once it started, else the workspace resolution."""
+        self._interrupts.cancel(exit_on_repeat=False)
 
     async def settled(self) -> None:
         """Wait until the line ends or moves to the background."""
@@ -98,7 +98,7 @@ class BangLines:
 
         async def body() -> None:
             try:
-                await execute(line)
+                await line.run(execute(line))
             finally:
                 self.lines.remove(line)
                 line.done.set()

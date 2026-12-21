@@ -84,7 +84,9 @@ def transcript(runtime: SessionRuntime[None, str], live: LivePrompt) -> str:
     return stream.getvalue()
 
 
-def saved(runtime: SessionRuntime[None, str]) -> str:
+async def saved(runtime: SessionRuntime[None, str]) -> str:
+    """The conversation once the read loop saved finished lines, as it does before its next input."""
+    await runtime._save_shell_parts()  # pyright: ignore[reportPrivateUsage]
     return '\n'.join(str(message) for message in runtime.session.messages)
 
 
@@ -138,7 +140,7 @@ async def test_a_running_line_keeps_the_composer_and_moves_to_the_background(
         release.write_text('go')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await line.done.wait()
-        assert 'finished bg' in saved(runtime)
+        assert 'finished bg' in await saved(runtime)
         assert 'Ran in the background; command and output saved for the next prompt' in transcript(runtime, live)
         assert rows(runtime) == []
         assert not runtime.background_running()
@@ -151,7 +153,7 @@ async def test_esc_stops_a_running_line(tmp_path: Path, shown: dict[str, anyio.E
         assert runtime.interrupts.cancel()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await line.done.wait()
-        assert 'Interrupted' in saved(runtime)
+        assert 'Interrupted' in await saved(runtime)
         assert not runtime.interrupts.active
 
 
@@ -183,13 +185,13 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
             await line.done.wait()
         assert runtime.session.running
         # Held while the turn's run holds the conversation, and kept out of the streaming transcript.
-        assert 'mid-turn-output' not in saved(runtime)
+        assert 'mid-turn-output' not in await saved(runtime)
         assert 'Ran in the background; command and output saved for the next prompt' in transcript(runtime, live)
         answer.set()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while runtime.session.running:
                 await anyio.wait_all_tasks_blocked()
-            while 'mid-turn-output' not in saved(runtime):
+            while 'mid-turn-output' not in await saved(runtime):
                 await anyio.wait_all_tasks_blocked()
 
 
@@ -215,11 +217,19 @@ async def test_workspace_resolution_shows_in_the_panel(tmp_path: Path) -> None:
         assert live._suspended == 0  # pyright: ignore[reportPrivateUsage]
         [row] = rows(runtime)
         assert ' · resolving workspace · ' in row
+        # Esc stops a line still waiting for its workspace: nothing ran, so nothing is saved.
+        assert runtime.interrupts.cancel()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while runtime.bang_lines.busy():
+                await anyio.wait_all_tasks_blocked()
+        assert runtime.session.messages == []
+        group.start_soon(runtime._dispatch_input, '!echo hi')  # pyright: ignore[reportPrivateUsage]
+        await anyio.wait_all_tasks_blocked()
         attach.set()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while runtime.bang_lines.busy():
                 await anyio.wait_all_tasks_blocked()
-        assert 'hi' in saved(runtime)
+        assert 'hi' in await saved(runtime)
 
 
 def test_rows_and_promote_without_a_foreground_line() -> None:

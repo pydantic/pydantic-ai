@@ -1964,6 +1964,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                     if (profiled := self._window_model()) is not None:
                         await to_thread.run_sync(infer_model_profile, profiled)
                     reason = await self._read_loop()
+                    await self._save_shell_parts()
                     return reason
         finally:
             self.session.delegations = None
@@ -2342,6 +2343,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             or self.shell_jobs.waiting(self.session.summary.id)
         ):
             return None
+        await self._save_shell_parts()
         with self._handling_input():
             async with self.forks.busy():
                 if await self._turn(None):
@@ -2373,13 +2375,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return None
 
     async def _dispatch_input(self, text: str, *, batch: bool = False) -> bool:
+        await self._save_shell_parts()
         if (command := shell_command(text)) is not None:
             if self._runs_beside(command):
                 async with self.forks.busy():
                     await self._bang_line(command)
             else:
                 async with self.forks.busy(), self._released():
-                    await self._save_shell_parts(await self._shell_line(command))
+                    self._shell_parts.extend(await self._shell_line(command) or ())
+            await self._save_shell_parts()
             return self.interrupts.exit_requested
         if is_command_input(text):
             return await self._command(text)
@@ -2411,16 +2415,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Run `command` beside the composer until it ends, Esc stops it, or Ctrl+B moves it to the background."""
 
         async def execute(line: BangLine) -> None:
-            await self._save_shell_parts(await self._shell_line(command, line=line))
+            self._shell_parts.extend(await self._shell_line(command, line=line) or ())
 
         line = self.bang_lines.start(command, execute, echo=not during_turn)
         if not await self.interrupts.run(line.settled()):
             line.cancel()
             await line.done.wait()
 
-    async def _save_shell_parts(self, parts: list[ModelRequestPart] | None) -> None:
-        """Save a `!` line's parts for the next prompt, after the run that holds the conversation now."""
-        self._shell_parts.extend(parts or ())
+    async def _save_shell_parts(self) -> None:
+        """Save finished `!` lines' parts for the next prompt; only the read loop does, between runs."""
         if self._shell_parts and not self.session.running:
             parts, self._shell_parts = self._shell_parts, []
             await self.session.commit_messages([*self.session.messages, ModelRequest(parts=parts)])
@@ -3002,7 +3005,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 self.show_model()
         if ended.outcome == 'completed' and override.model is None:
             self._measured_model = session_model
-        await self._save_shell_parts(None)
+        await self._save_shell_parts()
         return ended
 
 

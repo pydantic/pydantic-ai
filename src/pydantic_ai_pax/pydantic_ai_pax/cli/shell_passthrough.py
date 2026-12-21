@@ -192,16 +192,20 @@ async def run_shell_command(
     )
     output.pty = pty
 
+    # Beside the editor, a command without a pseudo-terminal must not read the composer's keys.
+    stdin = None if line is None else subprocess.DEVNULL
+
     async def execute() -> None:
         if pty is None or line is None or released is None:
-            return await _execute(command, output=output, cwd=cwd)
+            return await _execute(command, output=output, cwd=cwd, stdin=stdin)
         finished = anyio.Event()
-        async with anyio.create_task_group() as group:
-            group.start_soon(_terminal_on_demand, pty, line, released, finished)
-            try:
-                await _execute(command, output=output, cwd=cwd)
-            finally:
-                finished.set()
+        # A task, not a task group, so a launch error reaches the handler below unwrapped.
+        screen = asyncio.create_task(_terminal_on_demand(pty, line, released, finished))
+        try:
+            await _execute(command, output=output, cwd=cwd)
+        finally:
+            finished.set()
+            await screen
 
     started = time.monotonic()
     error: str | None = None
@@ -324,12 +328,17 @@ async def _terminal_on_demand(
         race.start_soon(stop)
         await pty.wants_terminal.wait()
         race.cancel_scope.cancel()
-    if finished.is_set() or line.backgrounded:
+    if finished.is_set():
+        return
+    if line.backgrounded:
+        pty.discard_screen()
         return
     async with released():
-        pty.take_terminal()
-        await finished.wait()
-        pty.close()
+        try:
+            pty.take_terminal()
+            await finished.wait()
+        finally:
+            pty.close()
 
 
 def _truncated() -> str:
@@ -342,7 +351,7 @@ def _capped(text: str) -> str:
     return text if len(text) <= _MAX_OUTPUT_CHARS else text[:_MAX_OUTPUT_CHARS] + _truncated()
 
 
-async def _execute(command: str, *, output: _ShellOutput, cwd: Path) -> None:
+async def _execute(command: str, *, output: _ShellOutput, cwd: Path, stdin: int | None = None) -> None:
     """Run `command` in `cwd` through `output`, on its pseudo-terminal if it has one, and record its exit status."""
     pty = output.pty
     loop = asyncio.get_running_loop()
@@ -355,7 +364,7 @@ async def _execute(command: str, *, output: _ShellOutput, cwd: Path) -> None:
             lambda: output,
             command,
             start_new_session=True,
-            stdin=None,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=cwd,

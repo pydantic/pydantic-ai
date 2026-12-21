@@ -154,6 +154,8 @@ class PtyRun:
         self.wants_terminal = asyncio.Event()
         self._held = b''
         """Output from the command's switch to full screen on, until it has the terminal."""
+        self._discard = False
+        """Whether output is dropped: the command went full screen with no terminal to go to."""
         self._alternate = False
         self._switch = b''
         """The start of a screen switch split across reads."""
@@ -191,6 +193,11 @@ class PtyRun:
         self._stack.enter_context(raw_mode(self.terminal.input))
         self._loop.add_reader(self.terminal.input, self._key)
         self._stack.callback(self._loop.remove_reader, self.terminal.input)
+
+    def discard_screen(self) -> None:
+        """Keep reading a full-screen command that cannot have the terminal, dropping its output."""
+        self._discard = True
+        self._loop.add_reader(self.leader, self._output)
 
     def take_terminal(self) -> None:
         """Give a command that went full screen Pax's terminal and its keys, once the editor is off the screen."""
@@ -243,6 +250,8 @@ class PtyRun:
         if not data:
             asyncio.get_running_loop().remove_reader(self.leader)
             self.closed.set()
+        elif self._discard:
+            pass
         elif self.handed_over:
             self._relay(data)
         elif full := FULL_SCREEN.search(data := self._text.release(data)):

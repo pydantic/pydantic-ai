@@ -258,6 +258,22 @@ async def test_a_line_going_full_screen_gets_the_terminal_once_the_editor_leaves
     assert 'before\n' in console.getvalue()
 
 
+async def test_a_backgrounded_line_going_full_screen_still_finishes(terminal: tuple[int, int], tmp_path: Path) -> None:
+    """With no terminal to take, a backgrounded command's full-screen output is dropped, not left to block it."""
+    line = BangLine('cmd', started=0.0, backgrounded=True, echo=False)
+    command = "printf 'before\\n'; printf '\\033[?1049h'; head -c 200000 /dev/zero; printf '\\033[?1049l'"
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        parts = await run_shell_command(
+            command,
+            console=Console(file=io.StringIO()),
+            interrupts=Interrupts(),
+            cwd=tmp_path,
+            line=line,
+            released=_unexpected_release,
+        )
+    assert _output_text(parts).startswith('Exit code 0\n\nstdout:\nbefore\n')
+
+
 async def test_cancelling_a_full_screen_program_restores_the_terminal(
     user: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
