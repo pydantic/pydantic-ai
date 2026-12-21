@@ -154,7 +154,9 @@ Use native tools (`NativeTool(WebSearchTool(...))`) when:
 ## Continuing a Conversation on Another Provider
 
 A history with native tool calls can be sent to any model. Where the model can't send another provider's native
-tool call back as it is (Claude's web search on an OpenAI model, say), Pydantic AI sends it as
-`<pyai:native_tool_call>` and `<pyai:native_tool_result>` text in the assistant turn (on Claude, in a user turn ahead
-of it), with only the readable fields, announced once. Nothing needs to be done for it, and the stored history isn't
-changed. See [Native tool calls from another provider](https://pydantic.dev/docs/ai/core-concepts/message-history/#native-tool-calls-from-another-provider).
+tool call back as it is (Claude's web search on an OpenAI model, say), Pydantic AI sends it as a call to a function
+tool of the native tool's name (`web_search`) and its result as that tool's return, with only the readable fields,
+announced once. A name one of the request's tools or native tools has gets the provider's name in front
+(`anthropic_web_search`), and a request where both names are taken raises `UserError`. On Anthropic and Bedrock, a
+request without tools declares a stub for each such tool. Nothing needs to be done for it, and the stored history
+isn't changed. See [Native tool calls from another provider](https://pydantic.dev/docs/ai/core-concepts/message-history/#native-tool-calls-from-another-provider).
