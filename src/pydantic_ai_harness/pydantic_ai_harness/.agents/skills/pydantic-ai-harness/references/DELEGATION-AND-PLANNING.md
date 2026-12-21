@@ -106,7 +106,8 @@ Gotchas:
 
 Read-only planning mode (`PlanMode` bundles `PlanModeGuard` with `Planning`) with an in-run approval gate
 (`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
-shell-declared commands, `IPythonCodeMode` cells, and non-`read_only` `SubAgents` delegations (plus
+shell-declared commands, `IPythonCodeMode` cells, `DynamicWorkflow` workflows, `CapabilityCreation`'s
+`author_capability` and `disable_authored_capability`, and non-`read_only` `SubAgents` delegations (plus
 `message_task`/`answer_task`), downgrades `CodeMode` `'read-write'` mounts to `'read-only'` (`'overlay'` mounts stay
 writable), and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
 
@@ -183,9 +184,13 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file below
-  `'operator'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
-  can't shadow an operator one; read operator-owned ones through `workspace=`.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file at
+  `'none'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
+  can't shadow another one; read operator-owned ones through `workspace=`. One at `'user'` loads, with none of its
+  text in the application's voice: its name and description are listed in the parent's conversation as framed
+  data (the instructions' listing points there), and its body goes in the child's user turn, after the delegated
+  task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never reach
+  `tool_resolver` (a warning when it names any), so the child has no tools of its own.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
 - `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
@@ -199,8 +204,8 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   `pydantic_ai_harness.sub_agents`. Validate permitted delegates and paths in the callback.
   Keep returned workspaces alive until background children finish. Parent/delegate read-only restrictions
   still apply, and the delegate's workspace gets the lowest authority the parent gives anything in or above
-  that directory: `'none'` for a directory outside the parent's working directory unless a parent
-  `path_authority` entry contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
+  that directory: `'none'` for a directory outside the parent's working directory unless an entry of the parent's
+  `authority` mapping contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
   capabilities). `max_depth=3` caps nesting, counting the top-level run.
@@ -616,7 +621,10 @@ the tool wrote it, not the user or the application. This tells the model the tex
 rather than something the user said, and which pending call it completes. The output goes out as
 written: text in it that looks like `<pyai:data>` or an application frame such as `<system>` gets a
 further note naming the tool as its author, so it cannot end the frame early. A failed call is framed
-the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`.
+the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`. A
+`SkipToolExecution` raised by a hook instead delivers its result as the call's result — a `ToolDenied`
+with its message and `outcome="denied"` — counts as a successful call, and resets retries, rather than
+ending the run.
 
 ```python
 import asyncio

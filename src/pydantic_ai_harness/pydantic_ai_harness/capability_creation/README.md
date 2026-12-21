@@ -176,21 +176,22 @@ repository or a user's upload. A run therefore also refuses to start unless
 [`authority_of`](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority)
 gives `directory` `'operator'` authority:
 
-- A workspace with `authority='user'` or `authority='none'` is refused, unless `path_authority`
-  gives `directory` `'operator'`.
+- A workspace with `authority='user'` or `authority='none'` is refused, unless its `authority`
+  mapping gives `directory` `'operator'`.
 - A lower directory inside an operator workspace, such as one under
-  `path_authority={'vendor': 'none'}`, is refused, including through a symlink.
+  `authority={'vendor': 'none'}`, is refused, including through a symlink.
 - A directory outside the workspace's working directory has `'none'` authority, so name it:
-  `LocalWorkspace('./project', path_authority={'/var/lib/my-app/authored': 'operator'})`.
+  `LocalWorkspace('./project', authority={'/var/lib/my-app/authored': 'operator'})`.
 
 With `defer_loading=True`, a run starts before the capability loads, so these checks, and the
 writable `LocalWorkspace` one above, refuse each authoring tool call instead, failing the run.
 
 `creation.load_active(workspace)` makes the same checks against `workspace` before it loads
-anything. It checks only the workspace it is given, so pass the one the run uses: configure
-the workspace with `agent.run(..., workspace=...)` rather than a `LocalWorkspace` capability,
-and pass the same object to both. For a `directory` outside the working directory, name it in
-an `AuthorityWorkspace`, whose `path_authority` refuses `~` paths:
+anything, and also refuses an active module file below `'operator'`, such as one the workspace's
+`authority` mapping lowers or one linked to a lower path. It checks only the workspace it is given,
+so pass the one the run uses: configure the workspace with `agent.run(..., workspace=...)` rather
+than a `LocalWorkspace` capability, and pass the same object to both. For a `directory` outside the
+working directory, name it in an `AuthorityWorkspace`, whose `authority` mapping refuses `~` paths:
 
 ```python
 from pathlib import Path
@@ -201,8 +202,7 @@ from pydantic_ai_harness import CapabilityCreation
 
 workspace = AuthorityWorkspace(
     Workspace(LocalWorkspaceBackend('./project')),
-    authority='operator',
-    path_authority={'/var/lib/my-app/authored': 'operator'},
+    authority={'/var/lib/my-app/authored': 'operator'},
 )
 creation = CapabilityCreation(directory=Path('/var/lib/my-app/authored'))
 agent = Agent('anthropic:claude-sonnet-5', capabilities=[creation])

@@ -1,5 +1,6 @@
 """Workspace API, backend protocols, and implementations."""
 
+from ._host import host_realpath
 from .authority import AuthorityWorkspace
 from .local import LocalWorkspaceBackend
 from .path_policy import PathPolicyWorkspace
@@ -56,5 +57,6 @@ __all__ = (
     'SupportsRealpath',
     'SupportsRunInDirectory',
     'UnavailableWorkspace',
+    'host_realpath',
     'lowest_authority_under',
 )

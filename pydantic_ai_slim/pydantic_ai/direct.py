@@ -20,6 +20,7 @@ import anyio
 from pydantic_ai.usage import RequestUsage
 
 from . import agent, messages, models, settings
+from ._instructions import instruction_window, recorded_prefix
 from ._special_tokens import break_special_tokens_in_messages
 from ._sync_stream import SyncStreamBridge
 from ._utils import run_until_complete as _run_until_complete
@@ -39,6 +40,7 @@ from .models._batch_settings import (
     transient,
 )
 from .models._request_timeout import enforce_request_deadline, open_request_stream, start_request_deadline
+from .models._unwrap import unwrap_model
 
 __all__ = (
     'model_request',
@@ -53,59 +55,116 @@ __all__ = (
 def _ensure_instruction_parts(
     msgs: Sequence[messages.ModelMessage],
     model_request_parameters: models.ModelRequestParameters,
+    model: models.Model | None = None,
 ) -> models.ModelRequestParameters:
     """Populate instruction_parts from message history if not already set.
 
     When using the direct API, users set `instructions` on `ModelRequest` but may not set
     `instruction_parts` on `ModelRequestParameters`. This bridges the gap so models that
     read `instruction_parts` directly still see the instructions.
+
+    Given the `model` the history is prepared for, a request an agent run sent in an `on_change='append'`
+    instruction window gets the parts that run sent, as `_recorded_instruction_parts` describes. The batch helper
+    doesn't prepare a stored history, so it passes no model.
     """
     if model_request_parameters.instruction_parts is not None:
         return model_request_parameters
-    for message in reversed(msgs):
+    for index in range(len(msgs) - 1, -1, -1):
+        message = msgs[index]
         if isinstance(message, messages.ModelRequest) and message.instructions is not None:
             return dataclasses.replace(
                 model_request_parameters,
-                instruction_parts=[messages.InstructionPart(content=message.instructions)],
+                instruction_parts=_recorded_instruction_parts(model, msgs[: index + 1], message.instructions)
+                if model is not None
+                else [messages.InstructionPart(content=message.instructions)],
             )
     return model_request_parameters
 
 
-def _prepare_messages_carrying_a_retry(
+def _recorded_instruction_parts(
+    model: models.Model, msgs: Sequence[messages.ModelMessage], instructions: str
+) -> list[messages.InstructionPart]:
+    """The instruction parts for the recorded `instructions` of the request `msgs` end in.
+
+    The history records the joined text. In an `on_change='append'` window, an agent run sends the append-mode
+    blocks tagged with their ids, with the sentence saying a later element with the same id replaces the earlier
+    one, and the deltas `prepare_messages` renders refer to those ids. So the parts are rebuilt from the text and
+    the window's baseline, as an agent run continuing the history does. Any other text is one part, as before.
+    """
+    if (baseline := instruction_window(msgs)) is not None and (
+        parts := recorded_prefix(
+            baseline,
+            instructions,
+            rewrites_outside_prefix=model._rewrite_instructions_outside_prefix,  # pyright: ignore[reportPrivateUsage]
+        )
+    ) is not None:
+        return parts
+    return [messages.InstructionPart(content=instructions)]
+
+
+_PARTS_ONLY_PREPARATION_RENDERS = (
+    messages.RetryFeedbackPart,
+    # TODO(v3): remove `RetryPromptPart`
+    messages.RetryPromptPart,  # pyright: ignore[reportDeprecated]
+    messages.InstructionDeltaPart,
+    messages.InstructionBaselinePart,
+    messages.CapabilityLoadDeltaPart,
+    messages.CapabilityPart,
+    messages.SpeechPart,
+)
+"""The parts an agent run records that only [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] turns into
+something a model can send. An adapter handed one unprepared raises a `UserError`, or, for a deprecated
+`RetryPromptPart`, sends it in the shape it had before deprecation. A
+[`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] is one too, on a model that can't
+express a tool-availability change natively: see `_needs_preparation`."""
+
+
+def _needs_preparation(model: models.Model, msgs: list[messages.ModelMessage]) -> bool:
+    """Whether `msgs` holds a part the model can only be sent once `prepare_messages` has rendered it.
+
+    Preparation renders them away, so an already prepared history, like the one `InContextCompaction` sends, isn't
+    prepared twice: preparation isn't known to give the same bytes when it runs again, and that request has to match
+    the conversation's cached prefix.
+    """
+    parts = [part for message in msgs for part in message.parts]
+    if any(isinstance(part, _PARTS_ONLY_PREPARATION_RENDERS) for part in parts):
+        return True
+    if not any(isinstance(part, messages.ToolAvailabilityDeltaPart) for part in parts):
+        return False
+    try:
+        # A model that expresses a tool-availability change natively sends the part as it is.
+        return unwrap_model(model).tool_addition_mode is None
+    except NotImplementedError:
+        # A router like `FallbackModel` prepares the messages for each model it sends them to.
+        return False
+
+
+def _prepare_messages_if_needed(
     model: models.Model,
     msgs: Sequence[messages.ModelMessage],
     model_settings: settings.ModelSettings | None,
     model_request_parameters: models.ModelRequestParameters,
 ) -> list[messages.ModelMessage]:
-    """Run the model's message preparation, for the one history shape that cannot go out without it.
+    """Run the model's message preparation for a history that cannot go out without it.
 
-    A [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] is kept model-neutrally and only
-    becomes something a model can send at
-    [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] time, so an untranslated one
-    reaching an adapter raises a `UserError` naming that step. A deprecated
-    [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] would reach a model in the shape it had
-    before deprecation, so a history holding one is prepared too, to send it in the current shape:
-    a tool-less one in the voice its cause calls for, rather than as bare user text.
+    A history an agent run stored can hold parts that are kept model-neutrally and only become something a model
+    can send at [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] time: retry feedback, instruction
+    deltas and baselines, capability parts and loads, tool-availability deltas and realtime speech. Handed to an
+    adapter as they are, most raise a `UserError` naming that step, so a history holding any of them is prepared
+    the way an agent run prepares it.
 
     A [`ModelSettingsDeltaPart`][pydantic_ai.messages.ModelSettingsDeltaPart] an agent run recorded is removed
     first: these helpers send the `model_settings` they're given at request level, and no run records what
     this request changes, so an earlier change replayed in place would override them.
 
-    Preparation does more than translate retries, though — it wraps mid-conversation system prompts,
-    synthesizes tool-search exchanges, announces tool-availability deltas, converts realtime speech
-    parts — and these helpers are documented as thin wrappers around
-    [`Model.request`][pydantic_ai.models.Model.request], sending the history they are handed. Scoping
-    preparation to histories holding a retry leaves every other caller's request as it was, except for
+    Preparation does more than render those parts, though — it wraps mid-conversation system prompts,
+    synthesizes tool-search exchanges, notes frame lookalikes — and these helpers are documented as thin wrappers
+    around [`Model.request`][pydantic_ai.models.Model.request], sending the history they are handed. Scoping
+    preparation to histories holding such a part leaves every other caller's request as it was, except for
     the special-token break, which isn't optional on the routes that need it.
     """
     msgs = models._without_model_settings_deltas(list(msgs))  # pyright: ignore[reportPrivateUsage]
-    # TODO(v3): remove `RetryPromptPart`
-    if any(
-        isinstance(part, messages.RetryFeedbackPart | messages.RetryPromptPart)  # pyright: ignore[reportDeprecated]
-        for message in msgs
-        if isinstance(message, messages.ModelRequest)
-        for part in message.parts
-    ):
+    if _needs_preparation(model, msgs):
         return model.prepare_messages(
             msgs,
             models._with_framing_announcement(model_request_parameters, model_settings),  # pyright: ignore[reportPrivateUsage]
@@ -174,11 +233,13 @@ async def model_request(
     """
     model_instance = _prepare_model(model, instrument)
     check_resumable(model_instance, messages)
-    mrp = _ensure_instruction_parts(messages, model_request_parameters or models.ModelRequestParameters())
+    mrp = _ensure_instruction_parts(
+        messages, model_request_parameters or models.ModelRequestParameters(), model_instance
+    )
     deadline = start_request_deadline(model_instance, model_settings, stream=False)
     with enforce_request_deadline(deadline):
         return await model_instance.request(
-            _prepare_messages_carrying_a_retry(model_instance, messages, model_settings, mrp),
+            _prepare_messages_if_needed(model_instance, messages, model_settings, mrp),
             model_settings,
             mrp,
         )
@@ -568,10 +629,12 @@ def model_request_stream(
     """
     model_instance = _prepare_model(model, instrument)
     check_resumable(model_instance, messages)
-    mrp = _ensure_instruction_parts(messages, model_request_parameters or models.ModelRequestParameters())
+    mrp = _ensure_instruction_parts(
+        messages, model_request_parameters or models.ModelRequestParameters(), model_instance
+    )
     return open_request_stream(
         model_instance,
-        _prepare_messages_carrying_a_retry(model_instance, messages, model_settings, mrp),
+        _prepare_messages_if_needed(model_instance, messages, model_settings, mrp),
         model_settings,
         mrp,
     )
