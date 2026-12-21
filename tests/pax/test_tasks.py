@@ -1662,9 +1662,10 @@ async def test_headless_session_without_editor_wakes_and_delivers_background_rep
             group.start_soon(shell.run)
             shell.send_input('go')
             await child_started.wait()
-            if shell.turning:
-                idle.clear()
-                await idle.wait()
+            # Wait for the turn to end, whether it ended before the child started or ends later.
+            idle.clear()
+            track()
+            await idle.wait()
             release.set()
             await delivered.wait()
             shell.send_input('/exit')
