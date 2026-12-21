@@ -2322,8 +2322,7 @@ async def test_settled_tasks_leave_only_their_records(tmp_path: Path) -> None:
 
 RECEIPT_REST = (
     'This is an acceptance receipt, not a result. Do not claim completion or invent findings. '
-    'A task report will be delivered after it settles. '
-    'Use `check_task` to check on it, or resume it with `resume={task_id!r}` once it settles.'
+    'A task report will be delivered after it settles, or resume it with `resume={task_id!r}` once it settles.'
 )
 
 
@@ -2617,7 +2616,7 @@ async def test_delegating_an_acceptance_receipt_is_refused_without_starting_or_c
     ]
     assert len(retries) == 1
     assert prior_id in retries[0]
-    assert 'check_task' in retries[0]
+    assert ('check_task' in retries[0]) is task_control
     assert f'resume={prior_id!r}' in retries[0]
     assert child_calls == 1
     assert len(owner.records) == 1

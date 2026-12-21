@@ -320,13 +320,14 @@ _ACCEPTANCE_RECEIPT = re.compile(
     r'Task\s+(?P<task_id>\S+)\s+is running in the background\.\s*'
     r'This is an acceptance receipt,\s*not a result\.'
     r'(?:\s*Do not claim completion or invent findings\.)?'
-    r'(?:\s*A task report will be delivered after it settles\.)?'
+    r'(?:\s*A task report will be delivered after it settles'
+    r'(?:,\s*or resume it with `?resume=[^\s`]+`? once it settles)?\.)?'
     r'(?:\s*Use `?check_task`? to check on it,\s*or resume it with `?resume=[^\s`]+`? once it settles\.)?',
     re.IGNORECASE,
 )
 
 
-def reject_acceptance_receipt(task: str) -> None:
+def reject_acceptance_receipt(task: str, *, has_task_control: bool = False) -> None:
     """Raise `ModelRetry` when `task` is, or consists mostly of, a background acceptance receipt."""
     matches = list(_ACCEPTANCE_RECEIPT.finditer(task))
     if not matches:
@@ -335,9 +336,10 @@ def reject_acceptance_receipt(task: str) -> None:
     total = len(''.join(task.split()))
     if matched * 3 >= total * 2:
         receipt_id = matches[0].group('task_id')
+        inspect = ' inspect it with `check_task`,' if has_task_control else ''
         raise ModelRetry(
             f'Refused: `task` is an acceptance receipt for background task {receipt_id!r}, not its result or '
-            f'new task instructions. Wait for task {receipt_id!r} to report, inspect it with `check_task`, or '
+            f'new task instructions. Wait for task {receipt_id!r} to report,{inspect} or '
             f'resume it with `resume={receipt_id!r}` once it settles.'
         )
 
@@ -1202,8 +1204,8 @@ class DelegationTasks:
     def _receipt(record: DelegationTask) -> str:
         return (
             f'Task {record.id} is running in the background. This is an acceptance receipt, not a result. '
-            'Do not claim completion or invent findings. A task report will be delivered after it settles. '
-            f'Use `check_task` to check on it, or resume it with `resume={record.id!r}` once it settles.'
+            'Do not claim completion or invent findings. A task report will be delivered after it settles, '
+            f'or resume it with `resume={record.id!r}` once it settles.'
         )
 
     def background(self, task_id: str) -> None:
