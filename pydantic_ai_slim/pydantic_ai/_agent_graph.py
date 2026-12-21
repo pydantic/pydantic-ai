@@ -40,7 +40,7 @@ from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 from typing_extensions import TypeVar
 
-from pydantic_ai._deferred_capabilities import is_deferred
+from pydantic_ai._deferred_capabilities import is_deferred, requires_load_approval
 from pydantic_ai._fallback import AttemptLog, has_no_actionable_output
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instrumentation import (
@@ -153,6 +153,7 @@ from ._context_size import (
 )
 from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
+    LOAD_APPROVAL_CATALOG_SUFFIX,
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     code_unloaded_capability_ids,
     code_unloaded_prepared_tools,
@@ -2790,7 +2791,8 @@ async def _add_lowered_catalog_entries(
     """State each deferred capability below `'operator'` (its id and description) as a block of data at its authority.
 
     The catalog in the instruction prefix leaves such a capability out, since its id and description are text a
-    lower authority wrote. With `only`, just those blocks are resolved, but the authorities are still added for all.
+    lower authority wrote. A block for one whose load needs the user's approval ends with the same static suffix as
+    its catalog line would. With `only`, just those blocks are resolved, but the authorities are still added for all.
     """
     if (loader := _deferred_capability_loader(run_context)) is None:
         return
@@ -2800,9 +2802,12 @@ async def _add_lowered_catalog_entries(
         authorities[block_id] = authority
         if only is not None and block_id not in only:
             continue  # Not held back by a deferred group, so a hook's edits to it stand.
+        content = f'{capability_id}: {description}' if description else capability_id
+        if requires_load_approval(run_context.capabilities[capability_id]):
+            content += LOAD_APPROVAL_CATALOG_SUFFIX
         parts[block_id] = [
             _messages.InstructionPart(
-                content=f'{capability_id}: {description}' if description else capability_id,
+                content=content,
                 dynamic=True,
                 name='description',
                 id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name='description'),

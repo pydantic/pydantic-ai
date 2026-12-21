@@ -377,6 +377,20 @@ async def test_catalog_line_says_loading_needs_approval() -> None:
     assert f'- bare{APPROVAL_SUFFIX}' in lines
 
 
+async def test_lowered_catalog_entry_says_loading_needs_approval() -> None:
+    """A capability below `'operator'` is stated as a block of data, not a catalog line, and that block says it too."""
+    sent: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(repr(messages))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    browser = _browser().with_authority('none')
+    await Agent(FunctionModel(model), capabilities=[browser]).run('Hi')
+
+    assert f'browser: A browser.{APPROVAL_SUFFIX}' in sent[0]
+
+
 async def test_resume_from_history_keeps_an_approved_load() -> None:
     agent = _agent()
     paused = await agent.run('Browse.')
