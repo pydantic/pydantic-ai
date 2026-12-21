@@ -1509,7 +1509,7 @@ async def test_stream_pulling_stops_when_send_fails_during_teardown(close_sender
     pulls: list[int] = []
 
     async def recording_stream() -> AsyncIterator[int]:
-        for item in (1, 2, 3):
+        for item in (1, 2, 3):  # pragma: no branch
             pulls.append(item)
             yield item
 
