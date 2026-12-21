@@ -236,7 +236,16 @@ async def _not_shown() -> AsyncGenerator[bool]:
     yield False
 
 
-async def test_a_line_going_full_screen_gets_the_terminal_once_the_editor_leaves(user: int) -> None:
+async def test_a_line_going_full_screen_gets_the_terminal_once_the_editor_leaves(
+    user: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The switch to full screen wakes the line to hand the terminal over, rather than its next timed check.
+
+    #19307: nothing reads a command that waits for the terminal, so its output drain runs out soon after it exits.
+    A handover left to the next check could come after that and never show the screen. With the checks this far
+    apart, only the switch can wake the line in time.
+    """
+    monkeypatch.setattr('pydantic_ai_pax.cli.shell_passthrough._SECRET_POLL', 30.0)
     events: list[str] = []
 
     @asynccontextmanager

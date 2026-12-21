@@ -333,7 +333,21 @@ async def _terminal_on_demand(
         if pty.reading_secret() and not line.backgrounded:
             await _relay_secret(pty, released, finished)
         with anyio.move_on_after(_SECRET_POLL):
-            await finished.wait()
+            # Woken by the switch to full screen too, not only by the next check: nothing reads the command while
+            # it waits, so its output drain runs out and ends the line, screen unshown, if this checked later.
+            await _either(finished, pty.wants_terminal)
+
+
+async def _either(first: anyio.Event, second: asyncio.Event) -> None:
+    """Return once either event is set."""
+    async with anyio.create_task_group() as group:
+
+        async def wait(event: anyio.Event | asyncio.Event) -> None:
+            await event.wait()
+            group.cancel_scope.cancel()
+
+        group.start_soon(wait, first)
+        group.start_soon(wait, second)
 
 
 @asynccontextmanager
