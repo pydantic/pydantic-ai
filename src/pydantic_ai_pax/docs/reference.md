@@ -1101,7 +1101,7 @@ the model when you leave settings.
 
 In `/model`, **Ctrl+E** opens an ordinary model's settings and **Ctrl+R** edits its
 display label. **Ctrl+Y** copies an ordinary model's saved settings to a new model
-under a new ID, then opens the copy's settings; the terminal picker only has this
+under a new ID, then opens the copy's settings; only the terminal picker has this
 shortcut. The copy keeps the source's provider and account exactly as written, so
 only the model ID changes, and a pooled (`@*`) model can neither be copied nor
 created by duplicating; to use another provider or account, add the model by hand.

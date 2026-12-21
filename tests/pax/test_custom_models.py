@@ -4,6 +4,7 @@ Unit tests, not VCR tests: they drive local menus and the settings store directl
 """
 
 import importlib
+import threading
 from pathlib import Path
 from types import UnionType
 from typing import Union, get_args, get_origin
@@ -168,6 +169,38 @@ async def test_custom_model_wizard_reasks_with_the_edit_message_when_the_account
     assert 'Edit it with /model settings.' in retry.description
     assert 'saved elsewhere meanwhile' not in retry.description
     assert context.store.model_settings('openai@team:my-deployment') == {'max_tokens': 5}
+
+
+async def test_custom_model_wizard_checks_the_account_name_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context, _ = make_context(tmp_path)
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    save_credentials(account='openai@team', value='{}')
+    context.settings = Settings.model_validate({'accounts': [{'account': 'openai'}, {'account': 'openai@team'}]})
+    context.store.add_model(name='openai@team:my-deployment', settings={'max_tokens': 5})
+    loop_thread = threading.get_ident()
+    checked: list[tuple[str, int]] = []
+    real_taken = context.store.name_taken
+
+    def recording_taken(name: str) -> bool:
+        checked.append((name, threading.get_ident()))
+        return real_taken(name)
+
+    monkeypatch.setattr(context.store, 'name_taken', recording_taken)
+    dialogs = ScriptedDialogs(
+        [
+            Type(text='my-deployment'),
+            Type(text='Work'),
+            Pick(value='openai@team:my-deployment'),
+            Type(text='free'),
+            Type(text='Work'),
+            Pick(value='openai@team:free'),
+        ]
+    )
+    assert await create_custom_model(context, dialogs, provider='openai') == 'openai@team:free'
+    qualified = [ident for name, ident in checked if name == 'openai@team:my-deployment']
+    assert qualified and loop_thread not in qualified
 
 
 @pytest.mark.parametrize('label', ['', '  '])
