@@ -2397,32 +2397,26 @@ async def _after_model_request_held(
     if held is None or type(capability).after_model_request is AbstractCapability.after_model_request:
         return await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     said = copy_said(response)
-    snapshot = snapshot_messages(request_context.messages)
-    history = _RunHistory.of(cap_ctx, held)
-
-    def hold_added() -> None:
-        hold_added_messages(request_context.messages, snapshot, *held)
-        history.hold_added(request_context.messages)
-
+    edit = HeldEdit.of(cap_ctx, held, request_context.messages)
     try:
         returned = await capability.after_model_request(cap_ctx, request_context=request_context, response=response)
     except SkipModelRequest as e:
         raise _writes_model_turn(held, 'raise `SkipModelRequest` with a response') from e
     except RetryModelRequest:
         # The next attempt starts from the request's messages as the hook left them.
-        hold_added()
+        edit.commit(request_context.messages)
         raise
     except ModelRetry as e:
         # The retry keeps the request and the response in history, so it can't have changed either.
-        hold_added()
+        edit.commit(request_context.messages)
         _check_handler_responses_unchanged(held, [(response, said)], 'in `after_model_request`')
         hold_feedback(e, held)
         raise
     except Exception:
         # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
-        hold_added()
+        edit.commit(request_context.messages)
         raise
-    hold_added()
+    edit.commit(request_context.messages)
     # A durable hook's return comes back through its engine as a new object, so what the model reads is compared.
     if returned is not response and not says_the_same(returned, said):
         raise _writes_model_turn(held, 'return a different response from `after_model_request`')
