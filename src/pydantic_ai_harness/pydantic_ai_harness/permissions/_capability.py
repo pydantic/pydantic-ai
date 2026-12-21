@@ -88,10 +88,10 @@ _FILE_SYSTEM_KINDS = frozenset(kind.id for kind in FILE_SYSTEM_TOOL_KINDS.values
 """The kinds of `FileSystem`'s tools, whose `path` argument names a file in the workspace."""
 
 _RESOLVED_PATHS_PATCH = 'pydantic_ai_harness.permissions.resolved_paths'
-"""Matching path rules against the file a call reaches, and keying remembered approvals on the workspace.
+"""Matching `'ask'` and `'deny'` path rules against the file a call reaches.
 
-Both look up the workspace, in durable units a run recorded before doesn't have, and a remembered approval recorded
-before holds no workspace: such a run replays with neither, as it ran.
+That looks up the workspace, in durable units a run recorded before doesn't have: such a run replays matching the path
+as given, as it ran.
 """
 
 
@@ -187,8 +187,6 @@ class _Remembered(BaseModel):
     subject: str
     workspace: WorkspaceRef | None = None
     """The workspace the call ran in; `None` for none, and on an entry recorded before it was kept."""
-    target: str | None = None
-    """Where a file write landed, symlinks followed; `None` for any other call."""
 
 
 class _RememberedMetadata(BaseModel):
@@ -230,7 +228,8 @@ class RememberedApproval(NamedTuple):
     """Where a file write landed: the path resolved against the working directory, symlinks followed.
 
     `None` for any other call. A write to the same path that lands elsewhere, such as through a link since pointed
-    at another folder, asks again.
+    at another folder, asks again. Inside durable execution, where approvals are remembered in the message history,
+    the target isn't kept: looking it up would add a durable unit that a run recorded before doesn't have.
     """
 
 
@@ -418,8 +417,13 @@ class Permissions(AbstractCapability[AgentDepsT]):
         self._protected_rules = tuple(PermissionRule[AgentDepsT]('ask', command=c) for c in self.protected_commands)
 
     def durable_traits(self) -> DurableTraits:
-        """The replay patch for resolved paths, asked at the start of a run, before any call is decided."""
-        return DurableTraits(replay_patches=(_RESOLVED_PATHS_PATCH,))
+        """The replay patch for resolved paths, asked when a rule globs `path`, before any call is decided."""
+        return DurableTraits(replay_patches=(_RESOLVED_PATHS_PATCH,) if self._resolves_paths else ())
+
+    @property
+    def _resolves_paths(self) -> bool:
+        """Whether an `'ask'` or `'deny'` rule globs `path`, so a `FileSystem` call's resolved file is matched too."""
+        return any(rule.verdict != 'allow' and 'path' in rule.args for rule in (*self.managed_rules, *self.rules))
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -587,13 +591,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         # Read the workspace only when an approval of this tool in this conversation could hold.
         if not self._may_remember(ctx, tool_name):
             return False
-        workspace, target = await _remembered_as(ctx, asked)
         if ctx.durability.active:
             # In-process memory would not survive a replay or a move to another worker; history does.
-            remembered = _Remembered(
-                conversation_id=ctx.conversation_id, subject=asked.subject, workspace=workspace, target=target
-            )
-            return _remembered_in(ctx.messages, remembered, tool_name)
+            return _remembered_in(ctx.messages, _remembered_entry(ctx, asked), tool_name)
+        workspace, target = await _remembered_as(ctx, asked)
         return RememberedApproval(ctx.conversation_id, tool_name, asked.subject, workspace, target) in self.remembered
 
     def _may_remember(self, ctx: RunContext[AgentDepsT], tool_name: str) -> bool:
@@ -628,12 +629,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         namespace: object = existing.get(_PYDANTIC_AI_METADATA_KEY, {})
         if not is_str_dict(namespace) or 'permissions' in namespace:
             return tool_return
-        workspace, target = await _remembered_as(ctx, asked)
-        remembered = _RememberedMetadata(
-            permissions=_Remembered(
-                conversation_id=ctx.conversation_id, subject=asked.subject, workspace=workspace, target=target
-            )
-        )
+        remembered = _RememberedMetadata(permissions=_remembered_entry(ctx, asked))
         # Without a workspace, the entry keeps the shape it had before the workspace was recorded.
         dumped = remembered.model_dump(exclude_defaults=True)
         return replace(tool_return, metadata={**existing, _PYDANTIC_AI_METADATA_KEY: {**namespace, **dumped}})
@@ -717,7 +713,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if (
             tool_def.tool_kind not in _FILE_SYSTEM_KINDS
             or not isinstance(path, str)
-            or not any(rule.verdict != 'allow' and 'path' in rule.args for rule in (*self.managed_rules, *self.rules))
+            or not self._resolves_paths
             or not await replay_patched(ctx, _RESOLVED_PATHS_PATCH)
             or (root := await working_dir(workspace)) is None
         ):
@@ -1119,18 +1115,29 @@ async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[Workspace
 
     The subject stays the path as written: a tool such as an editor's `write_file` may resolve it against another
     directory than the workspace's, so the target alone mustn't let a differently written path run unasked.
+
     """
-    if not await replay_patched(ctx, _RESOLVED_PATHS_PATCH):
-        return None, None
     workspace = ctx.workspace
+    # A tool's approval doesn't depend on the workspace, which may not exist yet when it is given.
+    if asked.action == 'tool':
+        return None, None
     target = None
     if asked.action == 'write':
         target = (await write_locations(workspace, asked.subject))[-1]
-    elif asked.action == 'command':
+    else:
         # A workspace has its ref once it exists: name the one the command runs in, not none.
         await working_dir(workspace)
-    # A tool's approval doesn't depend on the workspace, which may not exist yet when it is given.
-    return (None if asked.action == 'tool' else workspace.ref), target
+    return workspace.ref, target
+
+
+def _remembered_entry(ctx: RunContext[Any], asked: _Asked) -> _Remembered:
+    """The entry a durable run remembers an approval of `asked` by in history: with the workspace the run names.
+
+    Without looking the workspace up, which would add a durable unit that a run recorded before doesn't have, so
+    without a write's target either.
+    """
+    workspace = None if asked.action == 'tool' else ctx.workspace.ref
+    return _Remembered(conversation_id=ctx.conversation_id, subject=asked.subject, workspace=workspace)
 
 
 def _from_root(paths: WorkspacePaths, location: str, root: str) -> str:
@@ -1140,7 +1147,15 @@ def _from_root(paths: WorkspacePaths, location: str, root: str) -> str:
 
 
 def _remembered_in(messages: Sequence[ModelMessage], remembered: _Remembered, tool_name: str) -> bool:
-    return any(_remembered_by(part, tool_name) == remembered for message in messages for part in message.parts)
+    """Whether `messages` remember `remembered`; an entry recorded before approvals named a workspace holds in any."""
+    for message in messages:
+        for part in message.parts:
+            found = _remembered_by(part, tool_name)
+            if found is not None and found.workspace is None:
+                found = found.model_copy(update={'workspace': remembered.workspace})
+            if found == remembered:
+                return True
+    return False
 
 
 def _remembered_by(part: object, tool_name: str) -> _Remembered | None:

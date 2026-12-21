@@ -5541,18 +5541,20 @@ class _RealpathRecorder(LocalWorkspaceBackend):
 class TestRulesMatchTheFileACallReaches:
     """An `'ask'` or `'deny'` rule on a `FileSystem` tool's `path` also matches the file the call reaches."""
 
+    @pytest.mark.parametrize('managed', [False, True])
     @pytest.mark.parametrize('tool', ['read_file', 'write_file'])
-    async def test_a_link_into_a_denied_folder_is_denied(self, tmp_path: Path, tool: str) -> None:
+    async def test_a_link_into_a_denied_folder_is_denied(self, tmp_path: Path, tool: str, managed: bool) -> None:
         (tmp_path / 'export').mkdir()
         (tmp_path / 'export' / 'a.txt').write_text('secret')
         (tmp_path / 'link').symlink_to('export')
         args = {'path': 'link/a.txt', **({'content': 'x'} if tool == 'write_file' else {})}
         rules = [PermissionRule[None]('deny', tools=[tool], args={'path': 'export/*'})]
+        permissions = Permissions[None]('full', rules=() if managed else rules, managed_rules=rules if managed else ())
 
-        result = await _agent(tmp_path, _calls((tool, args)), 'full', rules=rules).run('go')
+        result = await _agent(tmp_path, _calls((tool, args)), permissions=permissions).run('go')
 
         assert isinstance(result.output, str)
-        assert result.output.startswith('A permission rule denied this')
+        assert result.output.startswith(f'A {"managed " if managed else ""}permission rule denied this')
         assert (tmp_path / 'export' / 'a.txt').read_text() == 'secret'
 
     async def test_the_folders_the_workspace_is_in_do_not_match(self, tmp_path: Path) -> None:
@@ -5590,14 +5592,18 @@ class TestRulesMatchTheFileACallReaches:
         assert isinstance(result.output, str)
         assert result.output.startswith('A permission rule denied this')
 
-    @pytest.mark.parametrize('path', ['../secrets/key', 'secrets/key\x00'])
+    @pytest.mark.parametrize(('path', 'inside'), [('../secrets/key', False), ('secrets/key\x00', True)])
     async def test_a_path_outside_the_workspace_or_holding_a_nul_is_matched_as_resolved(
-        self, tmp_path: Path, path: str
+        self, tmp_path: Path, path: str, inside: bool
     ) -> None:
-        """A location outside the working directory isn't looked up, and one the host can't look up is kept as is."""
+        """A location outside the working directory isn't looked up, and one the host can't look up is kept as is.
+
+        Only the absolute location matches an absolute glob, so a match here is on the resolved path.
+        """
         project = tmp_path / 'project'
         project.mkdir()
-        rules = [PermissionRule[None]('deny', tools=['read_file'], args={'path': 'secrets/*'})]
+        secrets = (project if inside else tmp_path).resolve() / 'secrets'
+        rules = [PermissionRule[None]('deny', tools=['read_file'], args={'path': f'{secrets}/*'})]
 
         result = await _agent(project, _calls(('read_file', {'path': path})), 'full', rules=rules).run('go')
 
@@ -5667,9 +5673,7 @@ class _PatchAnswering(RecordingDurability):
     def realpaths(self) -> list[str]:
         """The paths the run looked up symlinks in, each a durable unit of its own."""
         return [
-            call.path
-            for _, (call, *_) in self.calls
-            if isinstance(call, WorkspaceCall) and call.method == 'realpath'
+            call.path for _, (call, *_) in self.calls if isinstance(call, WorkspaceCall) and call.method == 'realpath'
         ]
 
 
@@ -5700,37 +5704,6 @@ class TestARunRecordedBeforeResolvedPaths:
         assert isinstance(result.output, DeferredToolRequests)
         assert ('patch', ('pydantic_ai_harness.permissions.resolved_paths',)) in durability.calls
         assert bool(durability.realpaths()) is not recorded_before
-
-    @pytest.mark.parametrize('recorded_before', [False, True], ids=['new', 'recorded-before'])
-    async def test_a_remembered_approval_keeps_its_old_entry_in_a_run_recorded_before(
-        self, tmp_path: Path, recorded_before: bool
-    ) -> None:
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
-                return ModelResponse(parts=[TextPart('done')])
-            return ModelResponse(parts=[ToolCallPart('run_command', {'command': 'echo hi'})])
-
-        person = _Person(*[PermissionDecision(approved=True, remember=True)] * 2)
-        agent = Agent[None, str](
-            FunctionModel(respond),
-            deps_type=type(None),
-            capabilities=[
-                _PatchAnswering(patched=not recorded_before),
-                LocalWorkspace(tmp_path),
-                Shell(denied_commands=[]),
-                Permissions('read-only'),
-                HandleDeferredToolCalls[None](handler=lambda ctx, requests: ask_permissions(requests, person)),
-            ],
-        )
-
-        first = await agent.run('go', conversation_id='c')
-        await agent.run('again', message_history=first.all_messages(), conversation_id='c')
-
-        entry: dict[str, object] = {'conversation_id': 'c', 'subject': 'echo hi'}
-        if not recorded_before:
-            entry['workspace'] = {'provider': 'local', 'id': str(tmp_path)}
-        assert _return_metadata(first.all_messages()) == [{'__pydantic_ai__': {'permissions': entry}}]
-        assert len(person.asked) == 1
 
 
 class TestRememberedApprovalsHoldInTheirWorkspace:
@@ -5780,12 +5753,13 @@ class TestRememberedApprovalsHoldInTheirWorkspace:
         assert (tmp_path / 'one' / 'a.txt').exists()
         assert (tmp_path / 'two' / 'a.txt').exists()
 
-    @pytest.mark.parametrize('recorded', [False, True])
-    async def test_inside_durable_execution_an_entry_for_no_workspace_asks_again(
-        self, tmp_path: Path, recorded: bool
+    @pytest.mark.parametrize(('recorded', 'asks'), [(None, 0), ('this', 0), ('other', 1)])
+    async def test_inside_durable_execution_an_entry_holds_in_its_workspace_only(
+        self, tmp_path: Path, recorded: Literal['this', 'other'] | None, asks: int
     ) -> None:
-        """Such as one recorded before the workspace was kept with it."""
-        workspace = {'workspace': {'provider': 'local', 'id': str(tmp_path)}} if recorded else {}
+        """One recorded before approvals named a workspace, with none, holds as it did, so a replay runs as it ran."""
+        ids = {'this': str(tmp_path), 'other': str(tmp_path / 'other')}
+        workspace = {} if recorded is None else {'workspace': {'provider': 'local', 'id': ids[recorded]}}
         entry = {'conversation_id': 'c', 'subject': 'echo hi', **workspace}
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('go')]),
@@ -5823,4 +5797,4 @@ class TestRememberedApprovalsHoldInTheirWorkspace:
 
         await agent.run('again', message_history=history, conversation_id='c')
 
-        assert len(person.asked) == (0 if recorded else 1)
+        assert len(person.asked) == asks
