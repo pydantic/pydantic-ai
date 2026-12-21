@@ -646,19 +646,19 @@ def test_picker_management_keys_ignore_status_rows(tmp_path: Path, monkeypatch: 
     assert build_model_picker(context, message='Deleted unused:model.').run().cancelled
 
 
-async def _duplicate_proxy_to_dest(context: CommandContext) -> str:
+async def _duplicate_proxy_to_dest(context: CommandContext, *, in_use: str = 'openai@work:dest') -> str:
     context.store.add_model(
         name='openai:proxy', settings={'base_url': 'https://proxy.example/v1', 'api_key': 'WORK_KEY'}
     )
     script = Script(lists=[pick(DuplicateModel(name='openai:proxy')), CLOSE], choices=[], texts=[typed('openai:dest')])
     result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'dependent model' in result and 'would use different connection settings' in result
+    assert f"'{in_use}' already uses this model ID" in result
     assert 'openai:dest' not in context.store.models()
     assert context.store.model_settings('openai:dest') == {}
     return result
 
 
-async def test_duplicate_refuses_when_a_chain_member_would_change_endpoint(tmp_path: Path) -> None:
+async def test_duplicate_refuses_when_a_chain_member_uses_the_new_id(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.settings = context.settings.model_copy(update={'chains': {'team': ['openai@work:dest', 'openai:backup']}})
     await _duplicate_proxy_to_dest(context)
@@ -672,7 +672,7 @@ async def test_duplicate_refuses_when_a_chain_member_would_change_endpoint(tmp_p
         {'models.chains': {'team': ['openai@work:dest', 'openai:backup']}},
     ],
 )
-async def test_duplicate_refuses_when_a_project_override_would_change_endpoint(
+async def test_duplicate_refuses_when_a_project_override_uses_the_new_id(
     tmp_path: Path, overrides: dict[str, JsonValue]
 ) -> None:
     context, _ = make_context(tmp_path)
@@ -680,7 +680,7 @@ async def test_duplicate_refuses_when_a_project_override_would_change_endpoint(
     await _duplicate_proxy_to_dest(context)
 
 
-async def test_duplicate_refuses_when_a_project_plugin_pin_would_change_endpoint(tmp_path: Path) -> None:
+async def test_duplicate_refuses_when_a_project_plugin_pin_uses_the_new_id(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.project = ProjectSettings(
         path=tmp_path / '.pax' / 'settings.json',
@@ -693,7 +693,7 @@ async def test_duplicate_refuses_when_a_project_plugin_pin_would_change_endpoint
     await _duplicate_proxy_to_dest(context)
 
 
-async def test_duplicate_refuses_when_another_sessions_model_would_change_endpoint(tmp_path: Path) -> None:
+async def test_duplicate_refuses_when_another_sessions_model_uses_the_new_id(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     other = CommandContext(
         settings=context.settings.model_copy(update={'model': 'openai@work:dest'}),
@@ -707,19 +707,19 @@ async def test_duplicate_refuses_when_another_sessions_model_would_change_endpoi
     await _duplicate_proxy_to_dest(context)
 
 
-async def test_duplicate_refuses_when_a_saved_chain_member_would_change_endpoint(tmp_path: Path) -> None:
+async def test_duplicate_refuses_when_a_saved_chain_member_uses_the_new_id(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.save_chain(name='team', models=['openai@work:dest', 'openai:backup'])
     await _duplicate_proxy_to_dest(context)
 
 
-async def test_duplicate_refuses_when_a_pooled_dependent_would_change_endpoint(tmp_path: Path) -> None:
+async def test_duplicate_refuses_when_a_pooled_chain_member_uses_the_new_id(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.save_chain(name='team', models=['openai@*:dest', 'openai:backup'])
-    await _duplicate_proxy_to_dest(context)
+    await _duplicate_proxy_to_dest(context, in_use='openai@*:dest')
 
 
-async def test_duplicate_refuses_when_a_saved_plugin_pin_would_change_endpoint(tmp_path: Path) -> None:
+async def test_duplicate_refuses_when_a_saved_plugin_pin_uses_the_new_id(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.save_plugin(PluginSettings(id='advisor', factory='x:Plugin', settings={'model': 'openai@work:dest'}))
     await _duplicate_proxy_to_dest(context)
@@ -787,6 +787,25 @@ def test_duplicate_refuses_a_different_account(tmp_path: Path, source: str, name
     context.store.add_model(name=source, settings={'api_key': 'WORK_KEY'})
     with pytest.raises(ValueError, match='provider and account'):
         context.store.duplicate_model(source=source, name=name, live_models=())
+    assert name not in context.store.models()
+    assert context.store.model_settings(name) == {}
+
+
+@pytest.mark.parametrize(
+    ('existing', 'source', 'name'),
+    [
+        ('openai@*:y', 'openai@work:src', 'openai@work:y'),
+        ('openai:y', 'openai@work:src', 'openai@work:y'),
+        ('openai@work:b', 'openai:src', 'openai:b'),
+    ],
+)
+def test_duplicate_refuses_an_id_in_use_on_the_provider(tmp_path: Path, existing: str, source: str, name: str) -> None:
+    context, _ = make_context(tmp_path)
+    context.store.add_model(name=existing, settings={'max_tokens': 5})
+    context.store.add_model(name=source, settings={'base_url': 'https://proxy.example/v1'})
+    with pytest.raises(ValueError) as excinfo:
+        context.store.duplicate_model(source=source, name=name, live_models=())
+    assert existing in str(excinfo.value) and 'already uses this model ID' in str(excinfo.value)
     assert name not in context.store.models()
     assert context.store.model_settings(name) == {}
 
@@ -900,21 +919,7 @@ async def test_duplicate_model_carries_inherited_connection_settings(tmp_path: P
     assert context.store.model_settings('openai@default:my-vllm-2') == {}
 
 
-async def test_duplicate_model_refuses_a_destination_inheriting_a_different_endpoint(tmp_path: Path) -> None:
-    context, _ = make_context(tmp_path)
-    context.store.save_model_settings('openai:dest', {'base_url': 'https://other.example/v1'})
-    script = Script(
-        lists=[pick(DuplicateModel(name='openai@work:src')), CLOSE],
-        choices=[],
-        texts=[typed('openai@work:dest')],
-    )
-    result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert "Cannot duplicate 'openai@work:src'" in result and "inherits a different 'base_url'" in result
-    assert 'openai@work:dest' not in context.store.models()
-    assert context.store.model_settings('openai@work:dest') == {}
-
-
-async def test_duplicate_model_refuses_when_a_dependent_would_change_endpoint(tmp_path: Path) -> None:
+async def test_duplicate_model_refuses_when_the_new_id_is_in_use_on_another_account(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.store.add_model(name='openai:proxy', settings={'base_url': 'https://proxy.example/v1'})
     context.store.add_model(name='openai@work:dest')
@@ -924,7 +929,7 @@ async def test_duplicate_model_refuses_when_a_dependent_would_change_endpoint(tm
         texts=[typed('openai:dest')],
     )
     result = await model_command(context, [], console=QUIET, runners=script.runners)
-    assert 'dependent model' in result and 'would use different connection settings' in result
+    assert "'openai@work:dest' already uses this model ID" in result
     assert 'openai:dest' not in context.store.models()
     assert context.store.model_settings('openai:dest') == {}
 

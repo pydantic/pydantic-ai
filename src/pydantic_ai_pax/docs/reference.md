@@ -1106,11 +1106,10 @@ shortcut. The copy keeps the source's provider and account exactly as written, s
 only the model ID changes, and a pooled (`@*`) model can neither be copied nor
 created by duplicating; to use another provider or account, add the model by hand.
 The copy keeps the source's display label and any inherited endpoint or API key.
-Pax refuses the duplicate, changing nothing, when the new ID would inherit a
-different endpoint or key, or when another model depending on the new ID would
-change connection settings; set explicit connection settings first. The dependent
-check covers models in use in this Pax process or saved in the database, not a
-model that another running Pax process takes only from its project file. An
+Pax refuses the duplicate, changing nothing, when the new ID is already in use
+on that provider, on any account; choose another ID or add the model by hand.
+The check covers models in use in this Pax process or saved in the database, not
+a model that another running Pax process takes only from its project file. An
 account's model uses the endpoint saved for the plain name when it has none of its
 own. Plugin pins in other shapes are not inventoried. These keys still edit and
 rename fallback chains on chain rows.

@@ -3561,11 +3561,11 @@ settings to a new model under a new ID and opens the copy's settings (terminal
 picker only). The copy keeps the source's provider and account exactly as written,
 so only the model ID changes, and a pooled (`@*`) model can neither be copied nor
 created by duplicating. To use another provider or account, add the model by hand.
-The copy keeps the source's display label and inherited endpoint or key, and Pax
-refuses the duplicate, changing nothing, when the new ID would inherit a different
-endpoint or key, or a dependent model would change connection settings. The
-dependent check covers models in use in this Pax process or saved in the database,
-not a model that another running Pax process takes only from its project file.
+The copy keeps the source's display label and inherited endpoint or key. Pax
+refuses the duplicate, changing nothing, when the new ID is already in use on
+that provider, on any account; choose another ID or add the model by hand. The
+check covers models in use in this Pax process or saved in the database, not a
+model that another running Pax process takes only from its project file.
 Chain rows keep their chain editing and renaming actions.
 
 The list persists across sessions. The currently configured model is retained

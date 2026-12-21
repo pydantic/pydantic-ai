@@ -22,12 +22,10 @@ from pydantic_ai_pax.config.model_references import (
 from pydantic_ai_pax.config.plugin_requirements import Requirements, merged_requirements
 from pydantic_ai_pax.config.private_files import read_regular_file
 from pydantic_ai_pax.models.profiles import (
-    DEFAULT,
     base_model,
     connection_candidates,
     is_pooled,
     parse_model,
-    with_profile,
 )
 
 # Re-exported: plugins imported them from here before `paths` existed.
@@ -383,9 +381,9 @@ class SettingsStore:
         """Copy `source`'s saved settings to `name`, carrying inherited connection bindings.
 
         The copy keeps the source's provider and account exactly as written; only the model ID changes,
-        and a pooled (`@*`) model can neither be copied nor created by duplicating. The copy inherits the
-        source's saved settings verbatim, display label included, so it opens as a renamed twin the
-        user can relabel in its settings.
+        and a pooled (`@*`) model can neither be copied nor created by duplicating. The new ID must be
+        unused on the provider, on any account. The copy inherits the source's saved settings verbatim,
+        display label included, so it opens as a renamed twin the user can relabel in its settings.
         """
         if is_pooled(source) or is_pooled(name):
             raise ValueError(
@@ -401,28 +399,27 @@ class SettingsStore:
             connection.execute('BEGIN IMMEDIATE')
             if _name_taken(connection, name):
                 raise ValueError(f'{name!r} already has a saved entry or settings. Nothing was changed.')
+            new_base = base_model(name)
+            for model in sorted(_model_inventory(connection, live_models)):
+                if base_model(model) != new_base:
+                    continue
+                try:
+                    parse_model(model)
+                except ValueError:
+                    continue
+                raise ValueError(
+                    f'Cannot duplicate {source!r} as {name!r}: {model!r} already uses this model ID. '
+                    'Choose another ID or add the model by hand. Nothing was changed.'
+                )
             settings = _stored_model_settings(connection, source)
             before = _model_connection_settings(connection, source, settings)
             carried = _model_connection_settings(connection, name, settings)
-            for key in ('base_url', 'api_key'):
-                if before.get(key) == carried.get(key):
-                    continue
-                if key not in before:
-                    raise ValueError(
-                        f'Cannot duplicate {source!r}: {name!r} inherits a different {key!r}. '
-                        'Set explicit connection settings first. Nothing was changed.'
-                    )
-                settings[key] = before[key]
-            dependents = _model_connections(connection, source=source, name=name, live_models=live_models)
+            for key, value in before.items():
+                if carried.get(key) != value:
+                    settings[key] = value
             connection.execute('INSERT OR IGNORE INTO models VALUES (?)', (name,))
             if settings:
                 connection.execute('INSERT INTO model_settings VALUES (?, ?)', (name, setting_json(settings)))
-            for model, expected in dependents.items():
-                if _model_connection_settings(connection, model, _stored_model_settings(connection, model)) != expected:
-                    raise ValueError(
-                        f'Cannot duplicate {source!r}: dependent model {model!r} would use different connection '
-                        'settings. Set explicit endpoint and API-key references for it first. Nothing was changed.'
-                    )
 
     def remove_model(self, *, name: str) -> bool:
         """Forget a model and its overrides; return `False` if a saved `model`, naming or decision model names it."""
@@ -861,10 +858,8 @@ def _saved_chains(connection: sqlite3.Connection) -> dict[str, list[str]]:
     return chains
 
 
-def _model_connections(
-    connection: sqlite3.Connection, *, source: str, name: str, live_models: Iterable[str]
-) -> dict[str, dict[str, str]]:
-    """Snapshot other saved or live models whose inherited connection bindings duplicating can affect."""
+def _model_inventory(connection: sqlite3.Connection, live_models: Iterable[str]) -> set[str]:
+    """Every model name duplicating must not reuse: saved models and settings, references, chains, and this process's live models."""
     placeholders = ', '.join('?' * len(MODEL_REFERENCES))
     values = {
         key: _JSON.validate_json(raw)
@@ -887,14 +882,4 @@ def _model_connections(
     )
     for chain in _saved_chains(connection).values():
         models.update(chain)
-    models.update(with_profile(base_model(model), DEFAULT) for model in models - {source, name} if is_pooled(model))
-    connections: dict[str, dict[str, str]] = {}
-    for model in models - {source, name}:
-        if base_model(model) not in (base_model(source), base_model(name)):
-            continue
-        try:
-            parse_model(model)
-        except ValueError:
-            continue
-        connections[model] = _model_connection_settings(connection, model, _stored_model_settings(connection, model))
-    return connections
+    return models
