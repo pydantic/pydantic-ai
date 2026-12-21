@@ -129,6 +129,12 @@ async def test_saved_instructions_follow_plugin_instructions_and_reach_the_next_
     assert first.count('Saved before launch.') == 1, 'bound into a stock agent or passed to the run, never both'
     agent = shell.session.agent
     assert (await shell.fork_session(None, [])).instructions == 'Saved before launch.'
+    # `/set` takes the interrupt note as raw text, and a fork keeps it with the instructions.
+    assert shell.context.set_setting(['run.interrupt_note', 'Stopped on purpose.']).startswith(
+        'Saved run.interrupt_note.'
+    )
+    assert store.load().interrupt_note == shell.session.interrupt_note == 'Stopped on purpose.'
+    assert (await shell.fork_session(None, [])).interrupt_note == 'Stopped on purpose.'
 
     async def menu(*lists: MenuResult, replies: tuple[str | None, ...] = ()) -> str:
         _, editor = replying(*replies)
