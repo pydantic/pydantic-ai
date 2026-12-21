@@ -199,8 +199,14 @@ def capability_statements(
                 'to the model as user content, and state its name or URL instead.'
             )
         content = statement_content(value)
-        if template is None and content is not None and (origin := _held_text_origin(value)) is not None:
-            # Stated from the workspace, as a part holding the text is, so the note names the file's author.
+        if (
+            template is None
+            and content is not None
+            and (origin := _held_text_origin(value)) is not None
+            and _lower_authority(origin.authority, authority) != authority
+        ):
+            # Stated from the workspace when that lowers it, as a part holding the text is, so the note names the file's
+            # author. A workspace with the capability's authority leaves the statement as it was.
             template = StatePart(key=key, content=content, source=origin, on_change=on_change)
         statements.append(
             StateStatement(

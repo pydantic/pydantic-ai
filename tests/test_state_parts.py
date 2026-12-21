@@ -3080,6 +3080,26 @@ async def test_workspace_text_held_in_a_state_value_keeps_the_workspaces_authori
     assert any(sent.startswith('<pyai:data kind="pydantic_ai.state" key="notes"') for sent in received.texts(0))
 
 
+async def test_workspace_text_with_the_capabilitys_own_authority_keeps_the_capabilitys_source(tmp_path: Path):
+    """Only a workspace with less authority than the capability changes a statement's source: an equal one doesn't."""
+    (tmp_path / 'NOTES.md').write_text('Prefers tea.')
+    workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='user')
+    text = await OperatorText.from_workspace(workspace, 'NOTES.md')
+
+    @dataclass
+    class States(AbstractCapability[Any]):
+        authority = 'user'
+
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'notes': {'text': text}}
+
+    result = await Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]))).run(
+        'Hi', capabilities=[States(id='states')]
+    )
+    (record,) = records(result.all_messages())
+    assert record.source == CapabilitySource('states', authority='user')
+
+
 async def test_a_sourced_state_part_holding_workspace_text_gets_the_workspaces_source(tmp_path: Path):
     """A part built with an explicit source: lowered to the workspace's, unless its own already has no more authority.
 
