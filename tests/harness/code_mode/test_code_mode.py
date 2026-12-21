@@ -4948,16 +4948,11 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
     async def test_bound_tool_as_result_and_argument_renders_as_its_name(self) -> None:
         """Returning a bound tool, or passing one to another tool, gives the model its name (#19083)."""
 
-        def list_items(cursor: str | None = None) -> dict[str, object]:
-            return {'items': [7], 'next_cursor': None}
-
         def describe(what: object) -> str:
             return f'described {type(what).__name__}: {what!r}'
 
-        returns, _ = await _run_snippets(
-            'list_items', 'await describe(what=list_items)', tools=[Tool(list_items), Tool(describe)]
-        )
-        assert returns == ['list_items', "described str: 'list_items'"]
+        returns, _ = await _run_snippets('record', 'await describe(what=record)', tools=[Tool(describe)])
+        assert returns == ['record', "described str: 'record'"]
 
     async def test_print_output_preserved_in_runtime_error(self) -> None:
         """When sandbox code prints before crashing, the print output is included
