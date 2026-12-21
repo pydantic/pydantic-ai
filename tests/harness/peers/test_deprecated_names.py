@@ -1,8 +1,8 @@
 """Deprecation warnings for legacy peer APIs scheduled for removal in a future major release."""
 
-# pyright: reportDeprecated=false
-
 from __future__ import annotations
+
+import re
 
 import pytest
 
@@ -21,11 +21,24 @@ async def test_legacy_join_and_connection_inbox_emit_deprecation_warnings() -> N
     network = InMemoryPeerNetwork()
     inbox = LocalPeerInbox()
 
-    with pytest.warns(HarnessDeprecationWarning, match=r'InMemoryPeerNetwork\.join\(\)'):
-        connection = network.join(handle='alice', inbox=inbox)
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            '`InMemoryPeerNetwork.join()` is deprecated; use `Peers(network, address=...)` or '
+            '`network.register()` / `network.endpoint()` instead. It will be removed in a future major release.'
+        ),
+    ):
+        connection = network.join(handle='alice', inbox=inbox)  # pyright: ignore[reportDeprecated]
 
-    with pytest.warns(HarnessDeprecationWarning, match='PeerConnection'):
-        peers_cap = Peers(connection, inbox=inbox)
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            'Passing a `PeerConnection` and `inbox=` to `Peers` is deprecated; pass a `PeerNetwork` '
+            'implementing `endpoint(address) -> PeerEndpoint` (or an endpoint factory) instead. '
+            'It will be removed in a future major release.'
+        ),
+    ):
+        peers_cap = Peers(connection, inbox=inbox)  # pyright: ignore[reportDeprecated]
 
     agent = Agent(TestModel(call_tools=[]), name='alice', capabilities=[peers_cap])
     result = await agent.run('hello')
@@ -35,12 +48,24 @@ async def test_legacy_join_and_connection_inbox_emit_deprecation_warnings() -> N
 async def test_deprecated_handle_and_inbox_kwargs_on_network_warn() -> None:
     network = InMemoryPeerNetwork()
 
-    with pytest.warns(HarnessDeprecationWarning, match=r'Peers\(handle=\.\.\.\)'):
-        cap = Peers(network, handle='alice')
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            '`Peers(handle=...)` is deprecated; use `Peers(network, address=...)` instead. '
+            'It will be removed in a future major release.'
+        ),
+    ):
+        cap = Peers(network, handle='alice')  # pyright: ignore[reportDeprecated]
     assert cap.address == 'alice'
 
-    with pytest.warns(HarnessDeprecationWarning, match=r'Peers\(network, inbox=\.\.\.\)'):
-        Peers(network, inbox=LocalPeerInbox())
+    with pytest.warns(
+        HarnessDeprecationWarning,
+        match=re.escape(
+            '`Peers(network, inbox=...)` is deprecated; use a `PeerNetwork` implementation '
+            '(such as `SqlitePeerNetwork`) directly. It will be removed in a future major release.'
+        ),
+    ):
+        Peers(network, inbox=LocalPeerInbox())  # pyright: ignore[reportDeprecated]
 
     with pytest.raises(UserError, match='not both'):
-        Peers(network, address='a', handle='b')
+        Peers(network, address='a', handle='b')  # pyright: ignore[reportDeprecated]

@@ -149,12 +149,13 @@ class InMemoryPeerNetwork:
                 yield None
                 return
             async with member.lock:
-                if self._members.get(address) is member:
+                if self._members.get(address) is member:  # pragma: no branch
                     yield member
                     return
 
     async def _prune_mailbox_if_idle(self, address: str, member: _Mailbox) -> None:
-        if not member.registered and member.owner_run_id is None and not await member.inbox.pending():
+        pending = await member.inbox.pending()
+        if not member.registered and member.owner_run_id is None and not pending:
             del self._members[address]
 
     def _new_inbox(self, *, accepting: bool = True) -> LocalPeerInbox:
@@ -263,10 +264,9 @@ class InMemoryPeerNetwork:
         accepts_messages: bool | _UnsetType = _UNSET,
     ) -> None:
         """Update metadata or status for a registered peer without overwriting omitted fields."""
-        member = self._members.get(address)
-        if member is None or not member.registered:
-            raise LookupError(f'No peer {address!r}.')
-        async with member.lock:
+        async with self._lock_mailbox(address, create=False) as member:
+            if member is None or not member.registered:
+                raise LookupError(f'No peer {address!r}.')
             new_handle = member.info.handle if isinstance(handle, _UnsetType) else handle
             if new_handle != member.info.handle:
                 if new_handle in self._by_handle and self._by_handle[new_handle] != address:

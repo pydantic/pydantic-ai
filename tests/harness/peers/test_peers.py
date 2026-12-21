@@ -1,7 +1,5 @@
 """Peer messages cross an agent-run boundary without becoming the receiving user's words."""
 
-# pyright: reportDeprecated=false
-
 from __future__ import annotations
 
 import gc
@@ -162,8 +160,8 @@ def sent_peer_frames(messages: Sequence[ModelMessage]) -> list[UserPromptPart]:
 
 async def delivered_parts(inbox: LocalPeerInbox) -> list[PeerMessagePart]:
     """The peer messages a run's first request delivered, as its history stores them."""
-    view = InMemoryPeerNetwork().join(handle='receiver', inbox=inbox)
-    result = await Agent(text_model(), capabilities=[Peers(network=view, inbox=inbox)]).run('inspect messages')
+    view = InMemoryPeerNetwork().join(handle='receiver', inbox=inbox)  # pyright: ignore[reportDeprecated]
+    result = await Agent(text_model(), capabilities=[Peers(network=view, inbox=inbox)]).run('inspect messages')  # pyright: ignore[reportDeprecated]
     history = result.all_messages()
     first_response = next(index for index, message in enumerate(history) if isinstance(message, ModelResponse))
     return peer_parts(history[:first_response])
@@ -192,17 +190,17 @@ class ScriptedNetwork:
 class TestPeers:
     async def test_lists_and_sends_from_an_agent(self) -> None:
         network = InMemoryPeerNetwork()
-        sending = network.join(handle='client')
+        sending = network.join(handle='client')  # pyright: ignore[reportDeprecated]
         inbox = LocalPeerInbox()
-        network.join(handle='api', inbox=inbox, workspace='/api', title='Fix auth')
-        agent = Agent(tool_model('list_peers', {}), capabilities=[Peers(network=sending)])
+        network.join(handle='api', inbox=inbox, workspace='/api', title='Fix auth')  # pyright: ignore[reportDeprecated]
+        agent = Agent(tool_model('list_peers', {}), capabilities=[Peers(network=sending)])  # pyright: ignore[reportDeprecated]
         result = await agent.run('who is here?')
         assert tool_results(result.all_messages()) == snapshot(
             ['api [<id>] idle (0 pending; accepts messages) Fix auth /api']
         )
         agent = Agent(
             tool_model('send_message', {'to': 'api', 'text': 'Please check auth'}),
-            capabilities=[Peers(network=sending)],
+            capabilities=[Peers(network=sending)],  # pyright: ignore[reportDeprecated]
         )
         sent = await agent.run('send a message')
         assert tool_results(sent.all_messages()) == snapshot(
@@ -218,15 +216,15 @@ class TestPeers:
         path = tmp_path / 'inbox.json'
         inbox = LocalPeerInbox(path=path)
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='api')
-        receiving = network.join(handle='client', inbox=inbox)
+        sender = network.join(handle='api')  # pyright: ignore[reportDeprecated]
+        receiving = network.join(handle='client', inbox=inbox)  # pyright: ignore[reportDeprecated]
         target = (await sender.peers())[0]
         delivery = await sender.send(target.id, 'check auth', key='check auth')
         assert delivery.status == 'queued'
         assert len(await LocalPeerInbox(path=path).pending()) == 1
 
         requests: list[list[ModelMessage]] = []
-        agent = Agent(text_model(requests), capabilities=[Peers(network=receiving, inbox=inbox)])
+        agent = Agent(text_model(requests), capabilities=[Peers(network=receiving, inbox=inbox)])  # pyright: ignore[reportDeprecated]
         result = await agent.run('please work')
         assert len(requests) == 1
         assert request_text(requests[0]) == snapshot("""\
@@ -298,9 +296,9 @@ class TestPeers:
             return ModelResponse(parts=[TextPart('ok')])
 
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='api')
+        sender = network.join(handle='api')  # pyright: ignore[reportDeprecated]
         inbox = LocalPeerInbox()
-        receiving = network.join(handle='client', inbox=inbox)
+        receiving = network.join(handle='client', inbox=inbox)  # pyright: ignore[reportDeprecated]
         recipient = (await sender.peers())[0]
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -310,7 +308,8 @@ class TestPeers:
             yield part.content
 
         agent = Agent(
-            FunctionModel(respond, stream_function=stream), capabilities=[Peers(network=receiving, inbox=inbox)]
+            FunctionModel(respond, stream_function=stream),
+            capabilities=[Peers(network=receiving, inbox=inbox)],  # pyright: ignore[reportDeprecated]
         )
         async with anyio.create_task_group() as group:
 
@@ -439,9 +438,9 @@ class TestPeers:
 
     async def test_tool_refuses_duplicate_and_limits_sends_per_run(self) -> None:
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='client')
+        sender = network.join(handle='client')  # pyright: ignore[reportDeprecated]
         inbox = LocalPeerInbox()
-        network.join(handle='api', inbox=inbox)
+        network.join(handle='api', inbox=inbox)  # pyright: ignore[reportDeprecated]
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             attempts = sum(isinstance(part, ToolCallPart) for msg in messages for part in msg.parts)
@@ -475,7 +474,7 @@ class TestPeers:
 
         agent = Agent(
             FunctionModel(respond, stream_function=stream),
-            capabilities=[Peers(network=sender, max_messages_per_run=1)],
+            capabilities=[Peers(network=sender, max_messages_per_run=1)],  # pyright: ignore[reportDeprecated]
         )
         result = await agent.run('send')
         returns = [part for msg in result.all_messages() for part in msg.parts if isinstance(part, ToolReturnPart)]
@@ -493,9 +492,9 @@ class TestPeers:
 
     async def test_input_guard_does_not_treat_peer_data_as_a_user_prompt(self) -> None:
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='api')
+        sender = network.join(handle='api')  # pyright: ignore[reportDeprecated]
         inbox = LocalPeerInbox()
-        receiving = network.join(handle='client', inbox=inbox)
+        receiving = network.join(handle='client', inbox=inbox)  # pyright: ignore[reportDeprecated]
         recipient = (await sender.peers())[0]
         await sender.send(recipient.id, 'untrusted peer text', key='untrusted peer text')
         calls: list[str] = []
@@ -504,7 +503,7 @@ class TestPeers:
             calls.append(text)
             return GuardrailResult.replace('[redacted]')
 
-        agent = Agent(text_model(), capabilities=[InputGuardrail(guard=guard), Peers(network=receiving, inbox=inbox)])
+        agent = Agent(text_model(), capabilities=[InputGuardrail(guard=guard), Peers(network=receiving, inbox=inbox)])  # pyright: ignore[reportDeprecated]
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('a real user prompt')]),
             ModelResponse(parts=[TextPart('ok')]),
@@ -520,9 +519,9 @@ class TestPeers:
         self, parallel: bool, peers_first: bool
     ) -> None:
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='api')
+        sender = network.join(handle='api')  # pyright: ignore[reportDeprecated]
         inbox = LocalPeerInbox()
-        receiving = network.join(handle='client', inbox=inbox)
+        receiving = network.join(handle='client', inbox=inbox)  # pyright: ignore[reportDeprecated]
         await sender.send((await sender.peers())[0].id, 'peer context', key='peer context')
         calls: list[str] = []
         requested = anyio.Event()
@@ -567,8 +566,8 @@ class TestPeers:
                 return await super().pending()
 
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='a')
-        network.join(handle='b', inbox=WaitingInbox())
+        sender = network.join(handle='a')  # pyright: ignore[reportDeprecated]
+        network.join(handle='b', inbox=WaitingInbox())  # pyright: ignore[reportDeprecated]
         result: list[PeerInfo] = []
         async with anyio.create_task_group() as group:
 
@@ -577,7 +576,7 @@ class TestPeers:
 
             group.start_soon(listing)
             await started.wait()
-            network.join(handle='c')
+            network.join(handle='c')  # pyright: ignore[reportDeprecated]
             release.set()
         assert [peer.handle for peer in result] == ['b']
         assert [peer.handle for peer in await sender.peers()] == ['b', 'c']
@@ -591,7 +590,7 @@ class TestPeers:
         )
         network = ScriptedNetwork([first, PeerDelivery(message_id='m2', status='queued', pending=1)])
         model = sequence_model([('send_message', {'to': 'api', 'text': 'same'})] * 2)
-        result = await Agent(model, capabilities=[Peers(network=network, max_messages_per_run=1)]).run('send')
+        result = await Agent(model, capabilities=[Peers(network=network, max_messages_per_run=1)]).run('send')  # pyright: ignore[reportDeprecated]
         returned = tool_results(result.all_messages())
         assert returned[-1] == snapshot(
             'api has no active run: message queued (1 pending). It reads it at its next model request. id m2'
@@ -611,24 +610,24 @@ class TestPeers:
             status_since=datetime(2026, 1, 1, tzinfo=UTC),
             accepts_messages=False,
         )
-        result = await Agent(tool_model('list_peers', {}), capabilities=[Peers(network=network)]).run('list')
+        result = await Agent(tool_model('list_peers', {}), capabilities=[Peers(network=network)]).run('list')  # pyright: ignore[reportDeprecated]
         assert tool_results(result.all_messages()) == snapshot(
             ['api [api-id] waiting: approval since 2026-01-01T00:00:00+00:00 (0 pending; messages disabled)']
         )
 
     async def test_listing_query_empty_and_capped(self) -> None:
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='a')
+        sender = network.join(handle='a')  # pyright: ignore[reportDeprecated]
         model = tool_model('list_peers', {})
-        first = await Agent(model, capabilities=[Peers(network=sender)]).run('list')
+        first = await Agent(model, capabilities=[Peers(network=sender)]).run('list')  # pyright: ignore[reportDeprecated]
         assert tool_results(first.all_messages()) == snapshot(['No peers found.'])
-        network.join(handle='b')
-        network.join(handle='c')
-        capped = await Agent(model, capabilities=[Peers(network=sender, max_listed=1)]).run('list')
+        network.join(handle='b')  # pyright: ignore[reportDeprecated]
+        network.join(handle='c')  # pyright: ignore[reportDeprecated]
+        capped = await Agent(model, capabilities=[Peers(network=sender, max_listed=1)]).run('list')  # pyright: ignore[reportDeprecated]
         assert tool_results(capped.all_messages()) == snapshot(
             ['b [<id>] idle (0 pending; messages disabled)\n+1 more; narrow the query']
         )
-        filtered = await Agent(tool_model('list_peers', {'query': 'C'}), capabilities=[Peers(network=sender)]).run(
+        filtered = await Agent(tool_model('list_peers', {'query': 'C'}), capabilities=[Peers(network=sender)]).run(  # pyright: ignore[reportDeprecated]
             'list'
         )
         assert tool_results(filtered.all_messages()) == snapshot(['c [<id>] idle (0 pending; messages disabled)'])
@@ -637,7 +636,7 @@ class TestPeers:
         network = ScriptedNetwork([PeerDelivery(message_id='m2', status='delivered')])
         result = await Agent(
             tool_model('send_message', {'to': 'api-id', 'text': 'hello', 'reply_to': 'm1'}),
-            capabilities=[Peers(network=network)],
+            capabilities=[Peers(network=network)],  # pyright: ignore[reportDeprecated]
         ).run('send')
         assert tool_results(result.all_messages()) == snapshot(
             ['Delivered to api: its model reads it at its next request. id m2']
@@ -659,7 +658,8 @@ class TestPeers:
     async def test_bad_message_arguments_retry_without_sending(self, args: dict[str, str], expected: str) -> None:
         network = ScriptedNetwork([])
         result = await Agent(
-            tool_model('send_message', args), capabilities=[Peers(network=network, max_message_bytes=3)]
+            tool_model('send_message', args),
+            capabilities=[Peers(network=network, max_message_bytes=3)],  # pyright: ignore[reportDeprecated]
         ).run('send')
         assert tool_results(result.all_messages())[0] == expected
         assert network.sent == []
@@ -668,13 +668,13 @@ class TestPeers:
         started = anyio.Event()
         release = anyio.Event()
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='api')
+        sender = network.join(handle='api')  # pyright: ignore[reportDeprecated]
         inbox = LocalPeerInbox()
-        receiving = network.join(handle='client', inbox=inbox)
+        receiving = network.join(handle='client', inbox=inbox)  # pyright: ignore[reportDeprecated]
         recipient = (await sender.peers())[0]
         agent = Agent(
             TestModel(call_tools=['wait_tool'], custom_output_text='done'),
-            capabilities=[Peers(network=receiving, inbox=inbox)],
+            capabilities=[Peers(network=receiving, inbox=inbox)],  # pyright: ignore[reportDeprecated]
         )
 
         @agent.tool_plain
@@ -774,9 +774,9 @@ class TestPeers:
 
     async def test_history_peer_messages_are_not_selected_as_a_user_prompt(self) -> None:
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='api')
+        sender = network.join(handle='api')  # pyright: ignore[reportDeprecated]
         inbox = LocalPeerInbox()
-        network.join(handle='client', inbox=inbox)
+        network.join(handle='client', inbox=inbox)  # pyright: ignore[reportDeprecated]
         await sender.send((await sender.peers())[0].id, 'foreign message', key='foreign message')
         parts = await delivered_parts(inbox)
         history: list[ModelMessage] = [
@@ -803,7 +803,7 @@ class TestPeers:
     @pytest.mark.parametrize('receiving', [False, True])
     async def test_unrelated_enqueued_message_is_ignored(self, receiving: bool) -> None:
         inbox = LocalPeerInbox() if receiving else None
-        network = InMemoryPeerNetwork().join(handle='sender', inbox=inbox)
+        network = InMemoryPeerNetwork().join(handle='sender', inbox=inbox)  # pyright: ignore[reportDeprecated]
         agent = Agent(
             TestModel(call_tools=['queue_note'], custom_output_text='done'),
             deps_type=type(None),
@@ -851,7 +851,7 @@ class TestPeers:
                     assert (await inbox.receive(message(id=enqueue_ids[0]))).status == 'delivered'
                 return request_context
 
-        view = InMemoryPeerNetwork().join(handle='receiver', inbox=inbox)
+        view = InMemoryPeerNetwork().join(handle='receiver', inbox=inbox)  # pyright: ignore[reportDeprecated]
         result = await Agent(
             text_model(), deps_type=object, capabilities=[Peers[object](network=view, inbox=inbox), ReceiveCollision()]
         ).run('work')
@@ -872,7 +872,8 @@ class TestPeers:
 
         network = AmbiguousNetwork([PeerDelivery(message_id='m', status='queued')])
         result = await Agent(
-            tool_model('send_message', {'to': 'target', 'text': 'hello'}), capabilities=[Peers(network=network)]
+            tool_model('send_message', {'to': 'target', 'text': 'hello'}),
+            capabilities=[Peers(network=network)],  # pyright: ignore[reportDeprecated]
         ).run('send')
         assert result.output == 'done'
         assert network.sent == [('target', 'hello', None)]
@@ -907,7 +908,7 @@ class TestPeers:
         requests: list[list[ModelMessage]] = []
         agent = Agent(
             tool_model('read_fixture', {}, requests=requests),
-            capabilities=[Peers(network=InMemoryPeerNetwork().join(handle='sender'))],
+            capabilities=[Peers(network=InMemoryPeerNetwork().join(handle='sender'))],  # pyright: ignore[reportDeprecated]
         )
 
         @agent.tool_plain
@@ -944,10 +945,10 @@ class TestPeers:
             yield 'done'
 
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='sender')
+        sender = network.join(handle='sender')  # pyright: ignore[reportDeprecated]
         inbox = LocalPeerInbox()
-        view = network.join(handle='receiver', inbox=inbox)
-        owner = Agent(FunctionModel(respond, stream_function=stream), capabilities=[Peers(network=view, inbox=inbox)])
+        view = network.join(handle='receiver', inbox=inbox)  # pyright: ignore[reportDeprecated]
+        owner = Agent(FunctionModel(respond, stream_function=stream), capabilities=[Peers(network=view, inbox=inbox)])  # pyright: ignore[reportDeprecated]
         async with anyio.create_task_group() as group:
 
             async def run_owner() -> None:
@@ -956,7 +957,7 @@ class TestPeers:
 
             group.start_soon(run_owner)
             await started.wait()
-            result = await Agent(text_model(), capabilities=[Peers(network=view, inbox=inbox)]).run('another run')
+            result = await Agent(text_model(), capabilities=[Peers(network=view, inbox=inbox)]).run('another run')  # pyright: ignore[reportDeprecated]
             assert result.output == 'done'
             assert inbox.running
             assert (
@@ -976,13 +977,13 @@ class TestPeers:
     async def test_message_queued_while_paused_for_approval_arrives_once_on_resume(self, tmp_path: Path) -> None:
         inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='api')
-        receiving = network.join(handle='client', inbox=inbox)
+        sender = network.join(handle='api')  # pyright: ignore[reportDeprecated]
+        receiving = network.join(handle='client', inbox=inbox)  # pyright: ignore[reportDeprecated]
         requests: list[list[ModelMessage]] = []
         agent = Agent(
             tool_model('deploy', {}, requests=requests),
             output_type=[str, DeferredToolRequests],
-            capabilities=[Peers(network=receiving, inbox=inbox)],
+            capabilities=[Peers(network=receiving, inbox=inbox)],  # pyright: ignore[reportDeprecated]
         )
 
         @agent.tool_plain(requires_approval=True)
@@ -1012,7 +1013,7 @@ class TestPeers:
         inbox = LocalPeerInbox(path=path)
         original = message()
         assert (await inbox.receive(original)).status == 'queued'
-        view = InMemoryPeerNetwork().join(handle='receiver', inbox=inbox)
+        view = InMemoryPeerNetwork().join(handle='receiver', inbox=inbox)  # pyright: ignore[reportDeprecated]
 
         class FailBeforeDelivery(AbstractCapability[object]):
             async def before_model_request(
@@ -1067,8 +1068,8 @@ class TestPeers:
 
     async def test_network_join_takes_a_handle_and_inbox(self) -> None:
         network = InMemoryPeerNetwork()
-        Agent(text_model(), capabilities=[Peers(network, handle='api', inbox=LocalPeerInbox(accepting=False))])
-        sender = network.join(handle='client')
+        Agent(text_model(), capabilities=[Peers(network, handle='api', inbox=LocalPeerInbox(accepting=False))])  # pyright: ignore[reportDeprecated]
+        sender = network.join(handle='client')  # pyright: ignore[reportDeprecated]
         (api,) = await sender.peers()
         assert (api.handle, api.accepts_messages) == ('api', False)
 
@@ -1085,7 +1086,7 @@ class TestPeers:
             await bob.run(prompt, capabilities=[peers])
             await bob.run(prompt, capabilities=[Peers(network)])
             await carol.run(prompt)
-        probe = network.join(handle='probe')
+        probe = network.join(handle='probe')  # pyright: ignore[reportDeprecated]
         peers_by_handle = {peer.handle: peer for peer in await probe.peers()}
         assert sorted(peers_by_handle) == ['bob', 'carol']
         await probe.send(peers_by_handle['carol'].id, 'hello', key='hello')
@@ -1097,7 +1098,7 @@ class TestPeers:
         agent = weakref.ref(Agent(text_model(), name='transient', capabilities=[Peers(network)]))
         gc.collect()
         assert agent() is None
-        assert [peer.handle for peer in await network.join(handle='probe').peers()] == ['transient']
+        assert [peer.handle for peer in await network.join(handle='probe').peers()] == ['transient']  # pyright: ignore[reportDeprecated]
 
     def test_network_join_needs_a_unique_handle(self) -> None:
         network = InMemoryPeerNetwork()
@@ -1118,7 +1119,7 @@ class TestPeers:
             async def release(self, run_id: str) -> None:
                 raise NotImplementedError
 
-        connection = InMemoryPeerNetwork().join(handle='a')
+        connection = InMemoryPeerNetwork().join(handle='a')  # pyright: ignore[reportDeprecated]
         with pytest.raises(UserError, match=re.escape('a host `PeerConnection` has its own')):
             Agent(text_model(), capabilities=[Peers(connection, handle='b')])  # pyright: ignore[reportArgumentType]
         with pytest.raises(UserError, match=re.escape('delivers to a `LocalPeerInbox`')):
@@ -1127,14 +1128,14 @@ class TestPeers:
     async def test_rejoining_with_another_inbox_is_rejected(self) -> None:
         network = InMemoryPeerNetwork()
         agent = Agent(text_model(), name='bob')
-        await agent.run('first', capabilities=[Peers(network, inbox=LocalPeerInbox())])
+        await agent.run('first', capabilities=[Peers(network, inbox=LocalPeerInbox())])  # pyright: ignore[reportDeprecated]
         with pytest.raises(UserError, match="The agent already joined as 'bob' with another inbox"):
-            await agent.run('second', capabilities=[Peers(network, inbox=LocalPeerInbox())])
+            await agent.run('second', capabilities=[Peers(network, inbox=LocalPeerInbox())])  # pyright: ignore[reportDeprecated]
 
     async def test_join_without_an_inbox_is_send_only(self) -> None:
         network = InMemoryPeerNetwork()
-        network.join(handle='without-inbox')
-        sender = network.join(handle='sender')
+        network.join(handle='without-inbox')  # pyright: ignore[reportDeprecated]
+        sender = network.join(handle='sender')  # pyright: ignore[reportDeprecated]
         target = (await sender.peers())[0]
         assert not target.accepts_messages
         delivery = await sender.send(target.id, 'hello', key='hello')
@@ -1145,9 +1146,9 @@ class TestPeers:
     async def test_retried_send_with_the_same_key_delivers_once(self) -> None:
         network = InMemoryPeerNetwork()
         inbox = LocalPeerInbox()
-        network.join(handle='target', inbox=inbox)
-        sender = network.join(handle='sender')
-        other = network.join(handle='other')
+        network.join(handle='target', inbox=inbox)  # pyright: ignore[reportDeprecated]
+        sender = network.join(handle='sender')  # pyright: ignore[reportDeprecated]
+        other = network.join(handle='other')  # pyright: ignore[reportDeprecated]
         target = next(peer for peer in await sender.peers() if peer.handle == 'target')
         first = await sender.send(target.id, 'hello', key='run:1:call')
         retried = await sender.send(target.id, 'hello', key='run:1:call')
@@ -1160,8 +1161,8 @@ class TestPeers:
         path = tmp_path / 'inbox.json'
         inbox = LocalPeerInbox(path=path, max_pending=1)
         network = InMemoryPeerNetwork()
-        network.join(handle='target', inbox=inbox)
-        sender = network.join(handle='sender')
+        network.join(handle='target', inbox=inbox)  # pyright: ignore[reportDeprecated]
+        sender = network.join(handle='sender')  # pyright: ignore[reportDeprecated]
         target = (await sender.peers())[0]
         first = await sender.send(target.id, 'one', key='k1')
         await delivered_parts(inbox)
@@ -1201,7 +1202,7 @@ class TestPeers:
         inbox = HostInbox()
         result = await Agent(
             text_model(),
-            capabilities=[Peers(network=InMemoryPeerNetwork().join(handle='receiver'), inbox=inbox)],
+            capabilities=[Peers(network=InMemoryPeerNetwork().join(handle='receiver'), inbox=inbox)],  # pyright: ignore[reportDeprecated]
         ).run('work')
         assert [
             read_peer_message(part)
@@ -1214,10 +1215,10 @@ class TestPeers:
 
     async def test_network_address_and_handle_errors(self) -> None:
         network = InMemoryPeerNetwork()
-        sender = network.join(handle='a')
+        sender = network.join(handle='a')  # pyright: ignore[reportDeprecated]
         assert await sender.peers() == []
         with pytest.raises(UserError, match='already in use'):
-            network.join(handle='a')
+            network.join(handle='a')  # pyright: ignore[reportDeprecated]
         with pytest.raises(LookupError, match='No peer'):
             await sender.send('missing', 'hello', key='hello')
 
@@ -1282,10 +1283,10 @@ class TestPeers:
             LocalPeerInbox(max_pending=limit)
         with pytest.raises(UserError, match='positive'):
             LocalPeerInbox(max_message_bytes=limit)
-        network = InMemoryPeerNetwork().join(handle='a')
+        network = InMemoryPeerNetwork().join(handle='a')  # pyright: ignore[reportDeprecated]
         with pytest.raises(UserError, match='positive'):
-            Peers(network=network, max_messages_per_run=limit)
+            Peers(network=network, max_messages_per_run=limit)  # pyright: ignore[reportDeprecated]
         with pytest.raises(UserError, match='positive'):
-            Peers(network=network, max_listed=limit)
+            Peers(network=network, max_listed=limit)  # pyright: ignore[reportDeprecated]
         with pytest.raises(UserError, match='positive'):
-            Peers(network=network, max_message_bytes=limit)
+            Peers(network=network, max_message_bytes=limit)  # pyright: ignore[reportDeprecated]

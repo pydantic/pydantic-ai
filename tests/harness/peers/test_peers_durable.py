@@ -132,11 +132,14 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
     with pytest.raises(_FakeSuspendError):
         await agent.run('go', run_id='run-suspended')
 
-    # Claim must still be held while suspended
-    token = net._members['bob'].expected_token()  # pyright: ignore[reportPrivateUsage]
-    assert net._members['bob'].owner_run_id == 'run-suspended'  # pyright: ignore[reportPrivateUsage]
-    await net.endpoint('bob').release('run-suspended', claim_token=token)
-    assert net._members['bob'].owner_run_id is None  # pyright: ignore[reportPrivateUsage]
+    # Claim must still be held while suspended: another run cannot take the mailbox, and the message stays pending.
+    blocked = await net.endpoint('bob').take('other-run', read_key='1')
+    assert list(blocked.messages) == [] and blocked.claim_token is None
+    assert [m.text for m in await net.list_pending('bob')] == ['held']
+
+    # By contrast, a terminal error releases the claim so the next run takes the message immediately.
+    err_net = InMemoryPeerNetwork()
+    await err_net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
 
     def terminal_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise ValueError('bad request 400')
@@ -144,12 +147,15 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
     err_agent = Agent(
         FunctionModel(terminal_model, stream_function=_stream_fn(terminal_model)),
         name='bob2',
-        capabilities=[Peers(net, address=lambda ctx: 'bob', tools=()), _SuspendingDurability()],
+        capabilities=[Peers(err_net, address=lambda ctx: 'bob', tools=()), _SuspendingDurability()],
     )
     with pytest.raises(ValueError, match='bad request 400'):
         await err_agent.run('go', run_id='run-terminal')
 
-    assert net._members['bob'].owner_run_id is None  # pyright: ignore[reportPrivateUsage]
+    next_batch = await err_net.endpoint('bob').take('next-run', read_key='1')
+    assert next_batch.claim_token is not None
+    assert [m.text for m in next_batch.messages] == ['held']
+    await err_net.endpoint('bob').release('next-run', claim_token=next_batch.claim_token)
 
 
 async def test_hatchet_eviction_cancelled_error_preserves_claim() -> None:
@@ -167,7 +173,9 @@ async def test_hatchet_eviction_cancelled_error_preserves_claim() -> None:
     with pytest.raises(asyncio.CancelledError):
         await agent.run('go', run_id='run-evicted')
 
-    assert net._members['bob'].owner_run_id == 'run-evicted'  # pyright: ignore[reportPrivateUsage]
+    blocked = await net.endpoint('bob').take('other-run', read_key='1')
+    assert list(blocked.messages) == [] and blocked.claim_token is None
+    assert [m.text for m in await net.list_pending('bob')] == ['held']
 
 
 async def test_abandoned_orchestration_cleanup_error_does_not_mask_cancellation_but_nondeterminism_surfaces(

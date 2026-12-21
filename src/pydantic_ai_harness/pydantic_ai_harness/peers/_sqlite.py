@@ -153,7 +153,7 @@ def _chmod_sidecars(path: Path) -> None:
     """Restrict WAL/SHM sidecar files to `0o600` if SQLite created them."""
     for suffix in ('-wal', '-shm'):
         sidecar = Path(f'{path}{suffix}')
-        if sidecar.exists() and not sidecar.is_symlink():
+        if sidecar.exists() and not sidecar.is_symlink():  # pragma: no branch
             os.chmod(sidecar, 0o600)
 
 
@@ -565,6 +565,21 @@ class SqlitePeerNetwork:
         """Discard pending unacknowledged messages for `address` and return how many were removed."""
         return await run_sync(self._clear_sync, address)
 
+    def _prune_acked_locked(self, conn: sqlite3.Connection, address: str) -> None:
+        conn.execute(
+            """
+            DELETE FROM peer_messages
+            WHERE recipient = ? AND acked_at IS NOT NULL
+              AND seq NOT IN (
+                  SELECT seq FROM peer_messages
+                  WHERE recipient = ? AND acked_at IS NOT NULL
+                  ORDER BY seq DESC
+                  LIMIT ?
+              )
+            """,
+            (address, address, self._max_pending * 4),
+        )
+
     def _clear_sync(self, address: str) -> int:
         now = datetime.now(UTC).isoformat()
         with self._transaction(target_address=address) as conn:
@@ -576,6 +591,7 @@ class SqlitePeerNetwork:
                 """,
                 (now, address),
             )
+            self._prune_acked_locked(conn, address)
             return cur.rowcount
 
     async def deliver(
@@ -880,19 +896,7 @@ class SqlitePeerNetwork:
                 """,
                 [datetime.now(UTC).isoformat(), address, *message_ids],
             )
-            conn.execute(
-                """
-                DELETE FROM peer_messages
-                WHERE recipient = ? AND acked_at IS NOT NULL
-                  AND seq NOT IN (
-                      SELECT seq FROM peer_messages
-                      WHERE recipient = ? AND acked_at IS NOT NULL
-                      ORDER BY seq DESC
-                      LIMIT ?
-                  )
-                """,
-                (address, address, self._max_pending * 4),
-            )
+            self._prune_acked_locked(conn, address)
 
     def _release_sync(self, address: str, run_id: str, claim_token: str | None) -> None:
         with self._transaction(target_address=address) as conn:

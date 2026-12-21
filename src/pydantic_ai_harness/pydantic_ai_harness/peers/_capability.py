@@ -1,7 +1,5 @@
 """Tools for peer discovery and messaging, with run-scoped limits, durable operations, and inbox delivery."""
 
-# pyright: reportDeprecated=false
-
 from __future__ import annotations
 
 import asyncio
@@ -31,10 +29,10 @@ from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
 from pydantic_ai_harness.peers._sqlite import SqlitePeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
-    PeerConnection,
+    PeerConnection,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
     PeerEndpoint,
-    PeerInbox,
+    PeerInbox,  # pyright: ignore[reportDeprecated]
     PeerInfo,
     PeerMessageBatch,
     PeerNetwork,
@@ -96,7 +94,7 @@ class _ReadState:
 class _LegacyAdapterEndpoint:
     """Compatibility wrapper adapting a deprecated `(PeerConnection, PeerInbox | None)` pair to `PeerEndpoint`."""
 
-    def __init__(self, connection: PeerConnection, inbox: PeerInbox | None) -> None:
+    def __init__(self, connection: PeerConnection, inbox: PeerInbox | None) -> None:  # pyright: ignore[reportDeprecated]
         self._connection = connection
         self._inbox = inbox
 
@@ -123,7 +121,7 @@ class _LegacyAdapterEndpoint:
 
 
 class _LegacyAdapterNetwork:
-    def __init__(self, connection: PeerConnection, inbox: PeerInbox | None) -> None:
+    def __init__(self, connection: PeerConnection, inbox: PeerInbox | None) -> None:  # pyright: ignore[reportDeprecated]
         self._endpoint = _LegacyAdapterEndpoint(connection, inbox)
 
     def endpoint(self, address: str) -> PeerEndpoint:
@@ -156,7 +154,7 @@ class Peers(AbstractCapability[AgentDepsT]):
     starts an idle recipient's run is the host's policy, not this capability's.
     """
 
-    network: PeerNetwork | PeerEndpoint | Callable[[RunContext[AgentDepsT]], PeerEndpoint] | PeerConnection
+    network: PeerNetwork | PeerEndpoint | Callable[[RunContext[AgentDepsT]], PeerEndpoint] | PeerConnection  # pyright: ignore[reportDeprecated]
     """Shared `PeerNetwork`, bound `PeerEndpoint`, per-run endpoint factory, or deprecated `PeerConnection`."""
     _: KW_ONLY
     address: str | Callable[[RunContext[AgentDepsT]], str] | None = None
@@ -165,7 +163,7 @@ class Peers(AbstractCapability[AgentDepsT]):
     """Optional allowlist of peer tools (`'list_peers'`, `'send_message'`). `None` exposes all; `()` is receive-only."""
     max_received_per_request: int | None = None
     """Optional maximum number of incoming peer messages delivered into a single model request."""
-    inbox: PeerInbox | None = None
+    inbox: PeerInbox | None = None  # pyright: ignore[reportDeprecated]
     """Deprecated: pass a `PeerNetwork` instead. Only accepted with a deprecated `PeerConnection` or `InMemoryPeerNetwork`."""
     handle: str | None = None
     """Deprecated alias for `address`."""
@@ -265,9 +263,9 @@ class Peers(AbstractCapability[AgentDepsT]):
         )
         def __init__(
             self,
-            network: PeerConnection,
+            network: PeerConnection,  # pyright: ignore[reportDeprecated]
             *,
-            inbox: PeerInbox | None = None,
+            inbox: PeerInbox | None = None,  # pyright: ignore[reportDeprecated]
             tools: Sequence[str] | None = None,
             max_messages_per_run: int = 10,
             max_message_bytes: int = MAX_MESSAGE_BYTES,
@@ -279,12 +277,12 @@ class Peers(AbstractCapability[AgentDepsT]):
 
         def __init__(
             self,
-            network: PeerNetwork | PeerEndpoint | Callable[[RunContext[AgentDepsT]], PeerEndpoint] | PeerConnection,
+            network: PeerNetwork | PeerEndpoint | Callable[[RunContext[AgentDepsT]], PeerEndpoint] | PeerConnection,  # pyright: ignore[reportDeprecated]
             *,
             address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
             tools: Sequence[str] | None = None,
             max_received_per_request: int | None = None,
-            inbox: PeerInbox | None = None,
+            inbox: PeerInbox | None = None,  # pyright: ignore[reportDeprecated]
             handle: str | None = None,
             max_messages_per_run: int = 10,
             max_message_bytes: int = MAX_MESSAGE_BYTES,

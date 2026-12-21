@@ -435,7 +435,7 @@ _FILE_EDITS = (
 
 def _peers(directory: Path) -> list[AbstractCapability[None]]:
     network = SqlitePeerNetwork(directory / 'peers.sqlite')
-    network._queue_static_registration('bob')  # pyright: ignore[reportPrivateUsage]
+    Agent(TestModel(), name='bob', capabilities=[Peers(network=network)])
     return [Peers[None](network=network, address='alice')]
 
 

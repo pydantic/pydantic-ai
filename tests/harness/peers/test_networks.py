@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import stat
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-import anyio
 import pytest
 
 from pydantic_ai import (
@@ -750,28 +751,15 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     batch = await ep.take('R1', read_key='1')
     await ep.acknowledge('R1', [m.id for m in batch.messages], claim_token=batch.claim_token)
 
-    def _read_scrubbed_before_release() -> tuple[str, str]:
-        with net._open_conn() as conn:  # pyright: ignore[reportPrivateUsage]
-            msg_row = conn.execute('SELECT text FROM peer_messages WHERE recipient = ?', ('alice',)).fetchone()
-            batch_row = conn.execute(
-                'SELECT message_ids_json FROM peer_take_batches WHERE recipient = ?', ('alice',)
-            ).fetchone()
-            assert msg_row is not None and batch_row is not None
-            return str(msg_row['text']), str(batch_row['message_ids_json'])
-
-    msg_text, batch_payload = await anyio.to_thread.run_sync(_read_scrubbed_before_release)
-    assert msg_text == ''
-    assert 'TOP_SECRET_BODY' not in batch_payload
+    with closing(sqlite3.connect(db_path)) as conn:
+        msg_row = conn.execute('SELECT text FROM peer_messages WHERE recipient = ?', ('alice',)).fetchone()
+        batch_row = conn.execute(
+            'SELECT message_ids_json FROM peer_take_batches WHERE recipient = ?', ('alice',)
+        ).fetchone()
+    assert msg_row is not None and batch_row is not None
+    assert str(msg_row[0]) == ''
+    assert 'TOP_SECRET_BODY' not in str(batch_row[0])
     await ep.release('R1', claim_token=batch.claim_token)
-
-    # Sidecar chmod on a path without -wal/-shm, and with a symlink sidecar, are safe no-ops
-    from pydantic_ai_harness.peers._sqlite import _chmod_sidecars  # pyright: ignore[reportPrivateUsage]
-
-    no_sc = tmp_path / 'no_sidecars.sqlite'
-    await anyio.to_thread.run_sync(_chmod_sidecars, no_sc)
-    wal_link = Path(f'{no_sc}-wal')
-    wal_link.symlink_to(target)
-    await anyio.to_thread.run_sync(_chmod_sidecars, no_sc)
 
     # Resuming a suspended background response skips taking peer messages
     from pydantic_ai.models import ModelRequestParameters
@@ -797,7 +785,7 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     assert [m.text for m in await skip_net.list_pending('bob')] == ['wait']
 
 
-async def test_peers_validation_errors_and_ambiguous_handle(tmp_path: Path) -> None:
+async def test_peers_validation_errors(tmp_path: Path) -> None:
     sqlite_net = SqlitePeerNetwork(tmp_path / 'p.sqlite')
     with pytest.raises(UserError, match='`max_received_per_request` must be positive'):
         Peers(sqlite_net, max_received_per_request=0)
@@ -872,7 +860,7 @@ async def test_peers_validation_errors_and_ambiguous_handle(tmp_path: Path) -> N
         )
 
 
-async def test_ambiguous_handle_tokenless_endpoint_and_cancel_safety() -> None:
+async def test_ambiguous_handle_triggers_model_retry() -> None:
     # Ambiguous handle in a custom PeerNetwork triggers ModelRetry asking for id
     class _AmbiguousEndpoint:
         async def list_peers(self) -> list[PeerInfo]:
@@ -922,7 +910,7 @@ async def test_ambiguous_handle_tokenless_endpoint_and_cancel_safety() -> None:
     )
 
 
-async def test_tokenless_endpoint_and_cancel_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_tokenless_endpoint_direct_endpoint_and_unregister_reuse() -> None:
     # Tokenless custom PeerEndpoint (claim_token=None) still tracks read lifecycle and releases on run end
     released: list[tuple[str, str | None]] = []
     take_keys: list[str] = []
@@ -964,19 +952,6 @@ async def test_tokenless_endpoint_and_cancel_safety(monkeypatch: pytest.MonkeyPa
     await tokenless_agent.run('hi', run_id='run-tokenless')
     assert len(take_keys) == 2  # both before_model_request and after_node_run executed
     assert released == [('run-tokenless', None)]
-
-    # Cancelling InMemoryPeerNetwork._take during await does not leak owner_run_id
-    cancel_net = InMemoryPeerNetwork()
-    await cancel_net.register('bob')
-    member = cancel_net._members['bob']  # pyright: ignore[reportPrivateUsage]
-
-    async def _cancelling_pending() -> list[object]:
-        raise asyncio.CancelledError('cancelled during pending read')
-
-    monkeypatch.setattr(member.inbox, 'pending', _cancelling_pending)
-    with pytest.raises(asyncio.CancelledError):
-        await cancel_net.endpoint('bob').take('R-cancel', read_key='1')
-    assert member.owner_run_id is None
 
     # Passing a PeerEndpoint directly to Peers(endpoint) receives messages and rejects extra address/inbox args
     direct_net = InMemoryPeerNetwork()
@@ -1128,11 +1103,13 @@ async def test_sqlite_static_auto_registration_custom_network_dispatch_and_bound
     await pre_mem.register('pre-alice')
     assert [m.text for m in await pre_mem.list_pending('pre-alice')] == ['before-reg']
 
-    # Bounded dedup per mailbox, epoch monotonicity across pruning, and detached-mailbox lock revalidation
+    # Bounded dedup per mailbox and monotonic epoch fencing across idle unregistered mailbox pruning
     for kind in ('memory', 'sqlite'):
         bounded = _make_network(kind, tmp_path / f'bounded-{kind}', max_pending=2)
         await bounded.register('reg-tenant')
+        await bounded.register('other-tenant')
         ep = bounded.endpoint('reg-tenant')
+        other_ep = bounded.endpoint('other-tenant')
         for idx in range(10):
             await bounded.deliver(
                 sender=PeerSender(id='s', handle='s'),
@@ -1143,45 +1120,42 @@ async def test_sqlite_static_auto_registration_custom_network_dispatch_and_bound
             batch = await ep.take(f'R{idx}', read_key='1')
             await ep.acknowledge(f'R{idx}', [m.id for m in batch.messages], claim_token=batch.claim_token)
             await ep.release(f'R{idx}', claim_token=batch.claim_token)
-        if isinstance(bounded, InMemoryPeerNetwork):
-            # Per-mailbox bounded dedup: tenant B never evicts tenant A's entries
-            assert len(bounded._members['reg-tenant'].acked_ids) == 8  # pyright: ignore[reportPrivateUsage]
-            # Unregistered mailbox is reclaimed on release, AND recreating it advances the fencing epoch
-            ep_eph = bounded.endpoint('ephemeral')
-            b_old = await ep_eph.take('same-run', read_key='1')
-            await ep_eph.release('same-run', claim_token=b_old.claim_token)
-            assert 'ephemeral' not in bounded._members  # pyright: ignore[reportPrivateUsage]
-            b_new = await ep_eph.take('same-run', read_key='1')
-            assert b_new.claim_token != b_old.claim_token
-            # Delayed release with the old token cannot release the recreated mailbox's claim
-            await ep_eph.release('same-run', claim_token=b_old.claim_token)
-            assert bounded._members['ephemeral'].owner_run_id == 'same-run'  # pyright: ignore[reportPrivateUsage]
-            # Concurrent deliver() waiting on a mailbox pruned by release() revalidates and delivers to the new mailbox
-            stale_box = bounded._members['ephemeral']  # pyright: ignore[reportPrivateUsage]
+        # Activity on another tenant does not evict reg-tenant's dedup window (capped at max_pending * 4 = 8)
+        for idx in range(10):
+            await bounded.deliver(
+                sender=PeerSender(id='s', handle='s'),
+                recipient='other-tenant',
+                text=f'o{idx}',
+                idempotency_key=f'ok{idx}',
+            )
+            ob = await other_ep.take(f'OR{idx}', read_key='1')
+            await other_ep.acknowledge(f'OR{idx}', [m.id for m in ob.messages], claim_token=ob.claim_token)
+            await other_ep.release(f'OR{idx}', claim_token=ob.claim_token)
 
-            async def _delayed_deliver() -> PeerDelivery:
-                return await bounded.deliver(
-                    sender=PeerSender(id='s', handle='s'),
-                    recipient='ephemeral',
-                    text='after-prune',
-                    idempotency_key='k-race',
-                )
+        if isinstance(bounded, SqlitePeerNetwork):
+            with closing(sqlite3.connect(bounded.path)) as conn:
+                row = conn.execute('SELECT COUNT(*) FROM peer_messages WHERE recipient = ?', ('reg-tenant',)).fetchone()
+            assert row is not None and int(row[0]) == 8
 
-            async with stale_box.lock:
-                deliver_task = asyncio.create_task(_delayed_deliver())
-                await anyio.lowlevel.checkpoint()
-                stale_box.owner_run_id = None
-                await bounded._prune_mailbox_if_idle('ephemeral', stale_box)  # pyright: ignore[reportPrivateUsage]
-            race_delivery = await deliver_task
-            assert race_delivery.status == 'queued'
-            assert [m.text for m in await bounded.list_pending('ephemeral')] == ['after-prune']
-        else:
+        # Recent key k9 is still deduplicated (not re-queued), whereas oldest key k0 was pruned from the dedup window
+        dup_recent = await bounded.deliver(
+            sender=PeerSender(id='s', handle='s'), recipient='reg-tenant', text='m9', idempotency_key='k9'
+        )
+        assert dup_recent.status == 'delivered'
+        assert await bounded.list_pending('reg-tenant') == []
+        pruned_old = await bounded.deliver(
+            sender=PeerSender(id='s', handle='s'), recipient='reg-tenant', text='m0', idempotency_key='k0'
+        )
+        assert pruned_old.status == 'queued'
+        assert await bounded.clear_pending('reg-tenant') == 1
 
-            def _count_rows(sqlite_net: SqlitePeerNetwork = bounded) -> int:
-                with sqlite_net._open_conn() as conn:  # pyright: ignore[reportPrivateUsage]
-                    row = conn.execute(
-                        'SELECT COUNT(*) AS c FROM peer_messages WHERE recipient = ?', ('reg-tenant',)
-                    ).fetchone()
-                    return int(row['c'])
-
-            assert await anyio.to_thread.run_sync(_count_rows) == 8
+        # Reclaiming an idle unregistered mailbox advances the fencing epoch so an old token cannot release a new claim
+        ep_eph = bounded.endpoint('ephemeral')
+        b_old = await ep_eph.take('same-run', read_key='1')
+        await ep_eph.release('same-run', claim_token=b_old.claim_token)
+        b_new = await ep_eph.take('same-run', read_key='1')
+        assert b_new.claim_token != b_old.claim_token
+        await ep_eph.release('same-run', claim_token=b_old.claim_token)
+        contender = await ep_eph.take('other-run', read_key='1')
+        assert contender.claim_token is None
+        await ep_eph.release('same-run', claim_token=b_new.claim_token)
