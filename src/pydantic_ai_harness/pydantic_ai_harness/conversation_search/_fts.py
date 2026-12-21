@@ -1035,7 +1035,7 @@ class _SqliteSearchIndex:
         self._every_run = anyio.Lock()
         """Held by a refresh of every run, so two of them on one source do not index the whole store twice at once."""
 
-    async def _in_worker(self, func: Callable[[Unpack[_Args]], T], *args: Unpack[_Args]) -> T:
+    async def _in_worker(self, func: Callable[[Unpack[_Args]], T], *args: *_Args) -> T:
         return await anyio.to_thread.run_sync(func, *args, limiter=self._workers)
 
     @contextmanager
