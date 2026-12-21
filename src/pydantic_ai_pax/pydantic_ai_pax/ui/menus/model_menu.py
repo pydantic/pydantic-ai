@@ -38,7 +38,7 @@ from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs, run_settings_menu
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.key_menu import ADD, create_key, key_action
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
-from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_id_problem, model_label
+from pydantic_ai_pax.ui.menus.model_identity import display_label_problem, model_label
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 
@@ -69,8 +69,6 @@ class ModelSettingsSource:
         *,
         settings_as: str | None = None,
         offer_keys: bool = False,
-        rename_model: Callable[[str, str], None] | None = None,
-        validate_model: Callable[[str], object] = lambda model: None,
     ) -> None:
         """Edits are saved under `model`, offering and validating the controls of `settings_as` (default `model`).
 
@@ -80,8 +78,6 @@ class ModelSettingsSource:
         self.model = model
         self._settings_as = settings_as or model
         self._offer_keys = offer_keys
-        self._rename_model = rename_model
-        self._validate_model = validate_model
 
     @property
     def title(self) -> str:
@@ -100,15 +96,6 @@ class ModelSettingsSource:
                     default='',
                 )
             )
-            if self._rename_model is not None:
-                rows.append(
-                    FieldRow(
-                        key='model_id',
-                        label='Provider model ID',
-                        description='The model ID sent to this provider, without the provider prefix. Saved settings follow the new ID. Unavailable during active turns, forks or tasks; labels and request settings remain editable.',
-                        default=parse_model(self.model).name,
-                    )
-                )
         options = self._options()
         saved = self._store.model_settings(self.model)
         for key, info in ModelSettingsForm.model_fields.items():
@@ -161,8 +148,6 @@ class ModelSettingsSource:
         saved = self._store.model_settings(self.model)
         if row.key == 'display_name':
             return str(saved.get('display_name', ''))
-        if row.key == 'model_id':
-            return parse_model(self.model).name
         values = {**model_defaults(model=self._settings_as, saved=saved), **chosen_codex_speed(saved)}
         return shown(values.get(row.key))
 
@@ -170,8 +155,6 @@ class ModelSettingsSource:
         """Why `text` is not valid for the row, or `None` if it is."""
         if row.key == 'display_name':
             return display_label_problem(text)
-        if row.key == 'model_id':
-            return self._model_id_problem(text)
         try:
             self._validated(row, text)
         except (ValidationError, ValueError) as exc:
@@ -180,7 +163,7 @@ class ModelSettingsSource:
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Validate the whole form with this change, then save it."""
-        if row.key in ('display_name', 'model_id'):
+        if row.key == 'display_name':
             return self._apply_identity(row, raw)
         try:
             form = self._validated(row, raw)
@@ -200,23 +183,9 @@ class ModelSettingsSource:
         return f'Saved {row.key} for {self.model}. Applies when this model is selected.'
 
     def _apply_identity(self, row: FieldRow, raw: str) -> str:
-        """Save the cosmetic label or move the provider ID with the model's settings."""
+        """Save the cosmetic label."""
         if problem := self.problem(row, raw):
             return problem
-        if row.key == 'model_id':
-            old = self.model
-            new = self._model_id(raw)
-            if new == old:
-                return 'No changes.'
-            assert self._rename_model is not None
-            try:
-                self._rename_model(old, new)
-            except ValueError as exc:
-                return str(exc)
-            if self._settings_as == old:
-                self._settings_as = new
-            self.model = new
-            return f'Saved provider model ID: {new}. Applies to the next prompt.'
         saved = self._store.model_settings(self.model)
         if raw.strip():
             saved['display_name'] = raw.strip()
@@ -227,8 +196,6 @@ class ModelSettingsSource:
 
     def reset(self, row: FieldRow) -> str:
         """Drop one override."""
-        if row.key == 'model_id':
-            return 'The provider model ID has no default. Edit it to change the model.'
         saved = self._store.model_settings(self.model)
         saved.pop(row.key, None)
         if row.key == 'anthropic_thinking_mode':
@@ -239,15 +206,6 @@ class ModelSettingsSource:
             saved = with_codex_speed(saved, None)
         self._store.save_model_settings(self.model, saved)
         return f'Reset {row.key} for {self.model}.'
-
-    def _model_id(self, text: str) -> str:
-        ref = parse_model(self.model)
-        return f'{ref.account}:{text.strip()}' if ref.provider else text.strip()
-
-    def _model_id_problem(self, text: str) -> str | None:
-        return model_id_problem(
-            self._store, self._model_id(text), text, previous=self.model, validate=self._validate_model
-        )
 
     def _validated(self, row: FieldRow, text: str) -> ModelSettingsForm:
         try:
@@ -434,13 +392,7 @@ class ModelMenu:
 
     def settings_menu(self, name: str) -> SettingsMenu:
         """`name`'s settings, as `/model settings NAME` shows them."""
-        return model_settings_menu(
-            self.context.store,
-            name,
-            settings_as=self.context.settings_model(name),
-            rename_model=self.context.rename_model,
-            validate_model=partial(self.context.validate, 'model'),
-        )
+        return model_settings_menu(self.context.store, name, settings_as=self.context.settings_model(name))
 
 
 def _tokens(count: int | None) -> str:
@@ -699,8 +651,6 @@ async def model_settings_command(context: CommandContext, args: list[str], *, ru
             context.store,
             name,
             settings_as=context.settings_model(name),
-            rename_model=context.rename_model,
-            validate_model=partial(context.validate, 'model'),
         ),
         runners,
     )
@@ -712,16 +662,12 @@ def model_settings_menu(
     model: str,
     *,
     settings_as: str | None = None,
-    rename_model: Callable[[str, str], None] | None = None,
-    validate_model: Callable[[str], object] = lambda model: None,
 ) -> SettingsMenu:
     """One model's settings, as `/model settings NAME`, the `/model add` list's `Tab`, and the web UI show them.
 
     Edits save under `model`, offering and validating the controls of `settings_as` (default `model`).
     """
-    source = ModelSettingsSource(
-        store, model, settings_as=settings_as, offer_keys=True, rename_model=rename_model, validate_model=validate_model
-    )
+    source = ModelSettingsSource(store, model, settings_as=settings_as, offer_keys=True)
     return SettingsMenu(
         source=source,
         actions={
@@ -733,14 +679,8 @@ def model_settings_menu(
 
 
 async def edit_model_settings(context: CommandContext, name: str, runners: Runners = TERMINAL) -> tuple[str, list[str]]:
-    """Configure a model and return its possibly changed provider ID, keeping the next picker on that entry."""
-    menu = model_settings_menu(
-        context.store,
-        name,
-        settings_as=context.settings_model(name),
-        rename_model=context.rename_model,
-        validate_model=partial(context.validate, 'model'),
-    )
+    """Configure a model and return its ID, keeping the next picker on that entry."""
+    menu = model_settings_menu(context.store, name, settings_as=context.settings_model(name))
     messages = await run_settings_menu(menu, runners)
     assert isinstance(menu.source, ModelSettingsSource)
     return menu.source.model, messages

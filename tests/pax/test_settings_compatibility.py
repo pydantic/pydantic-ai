@@ -3002,23 +3002,21 @@ def test_legacy_model_identity_edits_preserve_saved_overrides(tmp_path: Path) ->
         )
         connection.execute('PRAGMA user_version = 1')
     store = SettingsStore(path)
-    context = CommandContext(settings=store.load(), store=store, apply_setting=lambda key, settings: None)
-    source = ModelSettingsSource(store, 'openai:deployment', rename_model=context.rename_model)
+    source = ModelSettingsSource(store, 'openai:deployment')
     rows = {row.key: row for row in source.rows()}
     assert source.current(rows['display_name']) == ''
     source.apply(rows['display_name'], 'Work')
-    source.apply(rows['model_id'], 'replacement')
     source.apply(rows['max_tokens'], '128')
     source.reset(rows['display_name'])
     reopened = SettingsStore(path)
-    assert 'openai:replacement' in reopened.models() and 'openai:deployment' not in reopened.models()
-    assert reopened.model_settings('openai:replacement') == {
+    assert 'openai:deployment' in reopened.models()
+    assert reopened.model_settings('openai:deployment') == {
         'max_tokens': 128,
         'api_key': 'WORK',
         'custom_params': {'extra_body.flag': True},
         'future_native': 'keep',
     }
-    assert SettingsStore(path).model_settings('openai:replacement') == reopened.model_settings('openai:replacement')
+    assert SettingsStore(path).model_settings('openai:deployment') == reopened.model_settings('openai:deployment')
 
 
 def test_settings_store_creates_owner_only_directory_and_database(

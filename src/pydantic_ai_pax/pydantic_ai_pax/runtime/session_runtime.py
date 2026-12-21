@@ -673,7 +673,6 @@ def create_shell(
         spinners=spinners,
         updates=updates,
     )
-    context.identity_busy = shell.identity_busy
 
     async def on_conversation_switch() -> None:
         shell.plan_mode.reset()
@@ -2172,10 +2171,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 await action()
         finally:
             self._picker_pending = False
-
-    def identity_busy(self) -> bool:
-        """Whether foreground or background work can still use saved model identities."""
-        return self.turning or self.background_running()
 
     def background_running(self) -> bool:
         """Whether a background fork, delegated task, tool call, or watched shell job runs or awaits delivery."""

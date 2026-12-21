@@ -3603,23 +3603,7 @@ or **Cancel**. Creating it saves it and opens its settings without changing the
 active model; **Cancel** or Esc leaves it unsaved. A missing provider SDK or unknown
 fallback chain is reported before the prompt opens.
 Tab completes added models. **Display label** changes menu text while requests keep
-using the provider-qualified ID. The terminal's **Provider model ID** moves the saved
-model and all overrides without overwriting an existing entry. Saved defaults, decision
-and naming models, fallback chains, and live sessions in the same process follow the new
-ID. Provider-ID edits wait for every live turn, fork and delegated task in this Pax to
-finish; labels and request settings remain editable. Project files and historical
-messages keep their IDs. A project file pinning `model` to the old ID refuses the change
-before saving anything. Explicit plugin pins in `coder.delegate_models[*].model`,
-`coder.sub_agent_models[*].model`, `advisor.model`, or `compaction.summarization_model`
-refuse an ID change before saving anything. Update those plugin settings with
-`/plugins configure NAME`. If the plugin has no settings menu, remove its saved
-declaration with `/plugins remove NAME`, then add the revised declaration with
-`/plugins add NAME MODULE JSON`. For project pins, edit the named fields under
-`plugins[].settings` in the named project file, then run `/reload`. The refusal lists
-all saved and loaded project plugin pins; Pax does not rewrite plugin declarations.
-Retired workspace model fields remain historical and are unchanged. Pax checks these
-reference fields under every plugin ID, including custom IDs. The web settings menu
-edits display labels and request settings; ID changes use the terminal.
+using the provider-qualified ID.
 
 `Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with

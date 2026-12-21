@@ -22,12 +22,7 @@ from pydantic_ai_pax.config import (
     resolve_settings,
 )
 from pydantic_ai_pax.config.managed import LoadedManaged, layer_settings, load_managed_settings
-from pydantic_ai_pax.config.model_references import (
-    MODEL_REFERENCES,
-    model_references,
-    plugin_model_pins,
-    renamed_references,
-)
+from pydantic_ai_pax.config.model_references import MODEL_REFERENCES, model_references
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.ui import telemetry
@@ -64,9 +59,7 @@ class CommandContext:
     its overrides apply to every model, and each model gets its own family's defaults.
     """
     model_contexts: Callable[[], Sequence['CommandContext']] = lambda: ()
-    """Other live contexts sharing this model store, read when a provider ID changes."""
-    identity_busy: Callable[[], bool] = lambda: False
-    """Whether a turn, fork or delegated task can still use saved model identities."""
+    """Other live contexts sharing this model store, read when duplicate checks live references."""
     edits: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """Held by each save, so the terminal's `/set` menu, typed commands, and the web UI, each on its own thread, never lose one."""
     settings_for: Callable[[ProjectSettings], Settings] | None = None
@@ -257,59 +250,6 @@ class CommandContext:
             )
         return referenced
 
-    def rename_model(self, old: str, new: str) -> None:
-        """Move a provider ID with its settings, following saved and live references; refuse project pins."""
-        if old == new:
-            return
-        self.validate('model', new)
-        projects: set[str] = set()
-
-        def check_activity() -> None:
-            if any(context.identity_busy() for context in (self, *self.model_contexts())):
-                raise ValueError(
-                    'Wait until all active turns, forks and tasks finish before changing the provider model ID.'
-                )
-
-        with self.edits:
-            check_activity()
-            contexts = [self, *self.model_contexts()]
-            project_plugin_pins: list[tuple[str, str]] = []
-            for context in contexts:
-                changed, pins = _renamed_model_settings(context, old=old, new=new)
-                for key in changed:
-                    context._refuse_managed(key)
-                project_plugin_pins.extend(pins)
-                if renamed_references(context.project.overrides, old=old, new=new):
-                    projects.add(terminal_text(str(context.project.path or 'project settings'), keep=''))
-            if projects:
-                raise ValueError(
-                    f'Cannot change {old}: {", ".join(sorted(projects))} still pins {old}. '
-                    'Update the project file first, then /reload. Nothing was changed.'
-                )
-            self.store.rename_model(
-                old=old,
-                new=new,
-                live_models=self.live_model_references(),
-                project_plugin_pins=project_plugin_pins,
-                before_commit=check_activity,
-            )
-            self._apply_renamed(old=old, new=new)
-        # Other sessions are updated after releasing `self.edits`, one lock at a time, so two
-        # concurrent renames cannot deadlock AB-BA; each recomputes under its own lock, keeping
-        # unrelated changes it saved meanwhile.
-        for context in self.model_contexts():
-            with context.edits:
-                context._apply_renamed(old=old, new=new)
-
-    def _apply_renamed(self, *, old: str, new: str) -> None:
-        """Apply a completed rename to this context's current settings, renamed keys only."""
-        changed, _pins = _renamed_model_settings(self, old=old, new=new)
-        updated = self.settings.model_dump(exclude_unset=True)
-        updated.update({SETTING_FIELDS[key]: value for key, value in changed.items()})
-        settings = Settings.model_validate(updated)
-        for key in changed:
-            self._apply(key, settings)
-
     def models(self) -> list[str]:
         """The saved `/model` list, then the `chains` setting's chains it does not hold."""
         names = self.store.models()
@@ -426,19 +366,6 @@ class CommandContext:
 
 
 PROJECT_USAGE = 'Usage: /project [approve NAME...|all | revoke NAME...|all]'
-
-
-def _renamed_model_settings(
-    context: CommandContext, *, old: str, new: str
-) -> tuple[dict[str, JsonValue], list[tuple[str, str]]]:
-    """Prepare validated live preferences and blocking project pins before the stored model is moved."""
-    pins: list[tuple[str, str]] = [
-        (str(context.project.path or 'project settings'), pin)
-        for plugin in context.project.plugins
-        for pin in plugin_model_pins(plugin.id, plugin.settings, model=old)
-    ]
-    changed = renamed_references({key: context.setting(key) for key in MODEL_REFERENCES}, old=old, new=new)
-    return changed, pins
 
 
 def _one_line(path: Path) -> str:

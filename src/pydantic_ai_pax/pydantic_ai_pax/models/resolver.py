@@ -206,8 +206,6 @@ class ModelResolver:
             if await self._saved(name, 'api_key') is not None:
                 raise no_api_key(name)
             return [member for model in self._chain(chain) for member in await self._expand(model, probed)]
-        if (renamed := await self._renamed(name)) is not None:
-            raise UserError(f'`{name}` was renamed to `{renamed}`; select it with /model.')
         ref = _parse(name)
         if ref.profile == ALL and await self._saved(name, 'api_key') is not None:
             raise no_api_key(name)  # Each pooled account keeps its own key.
@@ -240,8 +238,6 @@ class ModelResolver:
 
     async def _one_account(self, name: str) -> Model | str:
         """Build a model on the one account it names, the default one when it names none or `@default`."""
-        if (renamed := await self._renamed(name)) is not None:
-            raise UserError(f'`{name}` was renamed to `{renamed}`; select it with /model.')
         ref = _parse(name)
         built = await self._built(name)
         endpoint = {'base_url': built['base_url']} if 'base_url' in built else {}
@@ -279,35 +275,14 @@ class ModelResolver:
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
         return name
 
-    async def _renamed(self, name: str) -> str | None:
-        """The ID `name` was renamed to, when it has a rename record and no saved entry or settings."""
-        store = self.store
-        if store is None:
-            return None
-
-        def check() -> str | None:
-            if (new := store.renamed_to(name)) is None or name in store.models() or store.model_settings(name):
-                return None
-            return new
-
-        return await to_thread.run_sync(check, abandon_on_cancel=True)
-
     async def _built(self, name: str) -> dict[str, str]:
-        """The `base_url` and `api_key` saved for building `name`, when set.
-
-        A candidate the model was renamed away from fails closed: every spelling that inherits
-        connection settings through it would otherwise build against the provider's default endpoint.
-        """
+        """The `base_url` and `api_key` saved for building `name`, when set."""
         built: dict[str, str] = {}
         for setting, candidates in connection_candidates(name).items():
             for candidate in candidates:
                 if (value := await self._saved(candidate, setting)) is not None:
                     built[setting] = value
                     break
-            else:
-                for candidate in candidates:
-                    if (renamed := await self._renamed(candidate)) is not None:
-                        raise UserError(f'`{candidate}` was renamed to `{renamed}`; select it with /model.')
         return built
 
     async def _saved(self, name: str, setting: str) -> str | None:
@@ -339,8 +314,6 @@ class ModelResolver:
                 try:
                     probed[name] = await self._one_account(name)
                 except UserError as exc:
-                    if await self._renamed(name) is not None:
-                        raise
                     error = error or exc
                     continue
             usable.append(item)

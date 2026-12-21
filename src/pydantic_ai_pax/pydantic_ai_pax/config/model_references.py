@@ -8,30 +8,6 @@ MODEL_REFERENCES = ('model', 'run.decision_model', 'sessions.naming_model', 'mod
 """Preferences that refer to saved model IDs."""
 
 
-def renamed_references(values: dict[str, JsonValue], *, old: str, new: str) -> dict[str, JsonValue]:
-    """Changed model preferences only, preserving unrelated and unknown values."""
-    changed: dict[str, JsonValue] = {}
-    for key in MODEL_REFERENCES[:-1]:
-        if values.get(key) == old:
-            changed[key] = new
-    chains = values.get('models.chains')
-    if not isinstance(chains, dict):
-        return changed
-    updated: dict[str, JsonValue] = {
-        name: renamed_members(members, old=old, new=new) for name, members in chains.items()
-    }
-    if updated != chains:
-        changed['models.chains'] = updated
-    return changed
-
-
-def renamed_members(members: JsonValue, *, old: str, new: str) -> JsonValue:
-    """Replace model references in a chain's list, preserving unknown shapes unchanged."""
-    if not isinstance(members, list):
-        return members
-    return [new if member == old else member for member in members]
-
-
 def plugin_model_references(settings: JsonValue) -> dict[str, str]:
     """Known plugin model selections by field path."""
     if not isinstance(settings, dict):
@@ -51,11 +27,6 @@ def plugin_model_references(settings: JsonValue) -> dict[str, str]:
                 }
             )
     return models
-
-
-def plugin_model_pins(plugin_id: str, settings: JsonValue, *, model: str) -> list[str]:
-    """Explicit summary and delegate model selections to repair before an ID moves."""
-    return [f'{plugin_id}.{path}' for path, target in plugin_model_references(settings).items() if target == model]
 
 
 def model_references(values: Mapping[str, JsonValue], *, plugins: Iterable[JsonValue] = ()) -> set[str]:
