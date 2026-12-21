@@ -43,6 +43,7 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.agent.abstract import AgentMetadata
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ReinjectSystemPrompt
+from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationStore
 from pydantic_ai.exceptions import UserError
@@ -676,6 +677,7 @@ def _take_new_turn(
     *,
     regenerate: bool = False,
     waiting_on: DeferredToolRequests | None = None,
+    plainly_deferred_ids: frozenset[str] = frozenset(),
 ) -> _ServerHeldTurn:
     """Take the client's new turn under `manage_message_history='server'`, and the stored history it continues.
 
@@ -741,7 +743,7 @@ def _take_new_turn(
     calls = {call.tool_call_id: call for call in pending_tool_calls(history)}
     pending = set(calls)
     answerable = _waiting_for_results(pending, waiting_on) - {
-        tool_call_id for tool_call_id, call in calls.items() if call.tool_name == LOAD_CAPABILITY_TOOL_NAME
+        tool_call_id for tool_call_id, call in calls.items() if _only_the_loader_completes(call, plainly_deferred_ids)
     }
     quiet_call_ids = resubmitted_results | answered_tool_call_ids(history)
     kept: list[ModelMessage] = []
@@ -834,11 +836,21 @@ def _waiting_for_results(pending: set[str], waiting_on: DeferredToolRequests | N
     return pending if waiting_on is None else pending & {call.tool_call_id for call in waiting_on.calls}
 
 
+def _only_the_loader_completes(call: ToolCallPart, plainly_deferred_ids: frozenset[str]) -> bool:
+    """Whether a client's result for `call` is refused, as only the server's loader may complete it.
+
+    That's a `load_capability` call, unless it loads a capability in `plainly_deferred_ids`: one with
+    `defer_loading=True`, which the model loads without an approval, so a client's result for it skips nothing.
+    """
+    return call.tool_name == LOAD_CAPABILITY_TOOL_NAME and call.args_as_dict().get('id') not in plainly_deferred_ids
+
+
 def _reject_answers_for_calls_not_pending(
     turn: _ServerHeldTurn,
     deferred_tool_results: DeferredToolResults,
     *,
     waiting_on: DeferredToolRequests | None = None,
+    plainly_deferred_ids: frozenset[str] = frozenset(),
 ) -> None:
     """Raise a `UserError` when `deferred_tool_results` answers a tool call `turn` isn't waiting on.
 
@@ -849,7 +861,8 @@ def _reject_answers_for_calls_not_pending(
 
     `waiting_on` is the stored conversation's deferred tool requests, when a conversation store says what
     each pending call is waiting for: an approval or denial then has to answer a call waiting on one, and
-    a result a call waiting on a result. A result never answers a pending `load_capability` call.
+    a result a call waiting on a result. A result never answers a pending `load_capability` call, unless it loads
+    a capability in `plainly_deferred_ids`.
     """
     approvable = answerable = turn.pending
     if waiting_on is not None:
@@ -857,7 +870,9 @@ def _reject_answers_for_calls_not_pending(
         answerable = turn.pending & {call.tool_call_id for call in waiting_on.calls}
     # Only the server's loader completes a load, as in `_take_new_turn`.
     answerable = answerable - {
-        call.tool_call_id for call in pending_tool_calls(turn.history) if call.tool_name == LOAD_CAPABILITY_TOOL_NAME
+        call.tool_call_id
+        for call in pending_tool_calls(turn.history)
+        if _only_the_loader_completes(call, plainly_deferred_ids)
     }
     if not_pending := [
         *(tool_call_id for tool_call_id in deferred_tool_results.approvals if tool_call_id not in approvable),
@@ -1599,7 +1614,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         return self.messages
 
     def _run_message_history(
-        self, message_history: Sequence[ModelMessage] | None, deferred_tool_results: DeferredToolResults | None
+        self,
+        message_history: Sequence[ModelMessage] | None,
+        deferred_tool_results: DeferredToolResults | None,
+        capabilities: Sequence[AbstractCapability[AgentDepsT]] | None,
     ) -> list[ModelMessage] | None:
         """The history to run on: `message_history` and the client's messages, per `manage_message_history`.
 
@@ -1610,9 +1628,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         if self.manage_message_history == 'server':
             stored = message_history or []
             client_messages = self._server_held_client_messages(stored)
-            turn = _take_new_turn(stored, client_messages, regenerate=self._regenerates())
+            plain = self._plainly_deferred_ids(capabilities)
+            turn = _take_new_turn(stored, client_messages, regenerate=self._regenerates(), plainly_deferred_ids=plain)
             if deferred_tool_results is not None:
-                _reject_answers_for_calls_not_pending(turn, deferred_tool_results)
+                _reject_answers_for_calls_not_pending(turn, deferred_tool_results, plainly_deferred_ids=plain)
             message_history, frontend_messages = turn.history, turn.new_turn
         else:
             frontend_messages = self.messages
@@ -1661,7 +1680,10 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             yield event
 
     async def _load_conversation(
-        self, conversation_id: str | None, deferred_tool_results: DeferredToolResults | None
+        self,
+        conversation_id: str | None,
+        deferred_tool_results: DeferredToolResults | None,
+        capabilities: Sequence[AbstractCapability[AgentDepsT]] | None,
     ) -> Conversation | None:
         """Load the stored conversation and add the client's new turn to it, as `manage_message_history='server'` takes it.
 
@@ -1674,14 +1696,18 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         stored = loaded.messages if loaded is not None else []
         # A conversation the store doesn't have is waiting on nothing.
         waiting_on = (loaded.deferred_tool_requests if loaded is not None else None) or DeferredToolRequests()
+        plain = self._plainly_deferred_ids(capabilities)
         turn = _take_new_turn(
             stored,
             self._server_held_client_messages(stored),
             regenerate=self._regenerates(),
             waiting_on=waiting_on,
+            plainly_deferred_ids=plain,
         )
         if deferred_tool_results is not None:
-            _reject_answers_for_calls_not_pending(turn, deferred_tool_results, waiting_on=waiting_on)
+            _reject_answers_for_calls_not_pending(
+                turn, deferred_tool_results, waiting_on=waiting_on, plainly_deferred_ids=plain
+            )
         new_turn = self.sanitize_messages(turn.new_turn, deferred_tool_results=deferred_tool_results)
         # A copy of the kept history, since a capability can change the run's messages in place, and the save
         # compares it with the stored one.
@@ -1951,7 +1977,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         try:
             if deferred_tool_results is None:
                 deferred_tool_results = self.deferred_tool_results
-            message_history = self._run_message_history(message_history, deferred_tool_results)
+            message_history = self._run_message_history(message_history, deferred_tool_results, capabilities)
         except UserError as e:
             # Rebound because Python clears the `except ... as` name when the block exits, leaving
             # the generator below with an unresolvable free variable.
@@ -2000,7 +2026,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             run_capabilities.extend(capabilities)
 
         async def stream_events() -> AsyncIterator[NativeEvent]:
-            conversation = await self._load_conversation(conversation_id, deferred_tool_results)
+            conversation = await self._load_conversation(conversation_id, deferred_tool_results, capabilities)
             self._seed_tool_ui_visibilities(conversation, message_history)
             async with self.agent.run_stream_events(
                 output_type=output_type,
@@ -2028,6 +2054,24 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
                     yield event
 
         return stream_events()
+
+    def _plainly_deferred_ids(self, capabilities: Sequence[AbstractCapability[AgentDepsT]] | None) -> frozenset[str]:
+        """The ids of the agent's and the run's capabilities with `defer_loading=True` and none that needs approval.
+
+        A client's result for a pending load of one of them is taken as before `'require_approval'` existed. Any
+        other load, including of a capability the run only gets once it starts, is completed by the server's loader.
+        """
+        plain: set[str] = set()
+        gated: set[str] = set()
+        for root in (self.agent.effective_root_capability, *(capabilities or ())):
+            for capability in leaf_capabilities(root):
+                if capability.id is None:
+                    continue
+                if requires_load_approval(capability):
+                    gated.add(capability.id)
+                elif capability.defer_loading is True:
+                    plain.add(capability.id)
+        return frozenset(plain - gated)
 
     def _load_approval_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """The run capability that refuses a capability whose load needs approval, when the client holds the history."""

@@ -14739,7 +14739,7 @@ async def test_server_held_history_drops_a_client_return_for_a_load_of_a_capabil
 async def test_server_held_history_loads_a_capability_the_same_with_or_without_a_client_return_for_its_call() -> None:
     """Under `manage_message_history='server'`, a client's return for a stored `load_capability` call loads nothing extra.
 
-    The return is dropped with a warning, since only the server's loader completes a load, and the server runs the call.
+    The capability needs no approval, so the return is taken without a warning, as before `'require_approval'`.
     """
     guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[], defer_loading=True)
     agent = Agent(FunctionModel(stream_function=_ok_stream), deps_type=type(None), capabilities=[guardrail])
@@ -14757,11 +14757,35 @@ async def test_server_held_history_loads_a_capability_the_same_with_or_without_a
         [result] = results
         return parse_loaded_capabilities(result.all_messages())
 
-    with pytest.warns(UserWarning, match='1 client-submitted tool result'):
-        with_client_return = await loaded(
-            [*stored, ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='pending')])]
-        )
+    with_client_return = await loaded(
+        [*stored, ModelRequest(parts=[LoadCapabilityReturnPart(content={}, tool_call_id='pending')])]
+    )
     assert with_client_return == await loaded(stored) == {'guardrail'}
+
+
+async def test_server_held_history_takes_a_deferred_result_for_a_load_that_needs_no_approval() -> None:
+    """A `DeferredToolResults.calls` entry for a pending load of a `defer_loading=True` capability is accepted.
+
+    Only a load that needs approval is left to the server's loader. Not a VCR test: what's checked is how the adapter
+    takes the client's request, before any model response matters.
+    """
+    guardrail = Capability[None](id='guardrail', description='Guardrail.', tools=[], defer_loading=True)
+    agent = Agent(FunctionModel(stream_function=_ok_stream), deps_type=type(None), capabilities=[guardrail])
+    stored: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('server context')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'guardrail'}, tool_call_id='pending')]),
+    ]
+    request = SubmitMessage(id='chat-1', messages=VercelAIAdapter.dump_messages(stored))
+    results: list[AgentRunResult[Any]] = []
+    adapter = VercelAIAdapter(agent, request, manage_message_history='server')
+    async for _ in adapter.run_stream(
+        message_history=stored,
+        deferred_tool_results=DeferredToolResults(calls={'pending': {}}),
+        on_complete=results.append,
+    ):
+        pass
+    [result] = results
+    assert parse_loaded_capabilities(result.all_messages()) == {'guardrail'}
 
 
 async def test_compaction_stream_matches_dumped_data_part() -> None:
