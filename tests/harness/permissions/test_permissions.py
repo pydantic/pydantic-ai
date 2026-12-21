@@ -1886,7 +1886,8 @@ class TestProtectedPaths:
             ('C:\\project', '\\\\?\\UNC\\attacker.example\\share\\x', False),
             ('C:\\project', 'C:\\project\\notes.md', True),
             ('C:\\project', '\\\\?\\C:\\project\\notes.md', True),
-            ('C:\\project', '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\project\\x', True),
+            ('C:\\project', '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\project\\x', False),
+            ('C:\\project', '\\\\?\\GLOBALROOT\\Device\\Mup\\attacker.example\\share\\x', False),
             ('\\\\fileserver\\share\\project', '\\\\attacker.example\\share\\x', False),
             ('\\\\fileserver\\share\\project', '\\\\FileServer\\Share\\project\\alias\\x', True),
             ('\\\\fileserver\\share\\project', '\\\\?\\UNC\\fileserver\\share\\project\\alias\\x', True),
@@ -1898,8 +1899,10 @@ class TestProtectedPaths:
     ) -> None:
         """Looking up a share connects to it, which can send the user's credentials to its host.
 
-        The share the working directory is on is already connected, so a write there is still looked up, and a link
-        into a protected path on it is still held.
+        Only a local drive or the drive the working directory is on, already in use, is looked up: a path anywhere
+        else, a device path that may reach a share included, isn't, and the write is held for a person instead, as
+        one that may change a protected path. A link into a protected path on the working directory's share is
+        still held.
         """
 
         def save(path: str, content: str) -> str:
@@ -1916,8 +1919,12 @@ class TestProtectedPaths:
 
         result = await agent.run('go', workspace=Workspace(backend))
 
-        assert result.output == 'saved'
         assert bool(backend.looked_up) is looked_up
+        if looked_up:
+            assert result.output == 'saved'
+        else:
+            assert isinstance(result.output, DeferredToolRequests)
+            assert [request.person_only for request in permission_requests(result.output)] == [True]
 
     @pytest.mark.parametrize('share', ['\\\\fileserver\\share', '\\\\?\\UNC\\fileserver\\share'])
     async def test_a_link_into_a_protected_path_on_the_working_directorys_share_is_held(self, share: str) -> None:

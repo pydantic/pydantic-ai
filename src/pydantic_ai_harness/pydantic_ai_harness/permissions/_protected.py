@@ -451,27 +451,28 @@ def _steps(a: Sequence[_Char], b: Sequence[_Char], i: int, j: int, leading: bool
     return steps
 
 
-_NETWORK_SHARE = re.compile(r'[\\/]{2}([?.][\\/]unc[\\/])?(?![?.][\\/])', re.IGNORECASE)
-r"""A Windows network share's drive: `\\host\share`, or `\\?\UNC\host\share` with the extended-length prefix.
+_LOCAL_DRIVE = re.compile(r'([\\/]{2}[?.][\\/])?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
+"""A Windows drive on the machine itself: a letter or volume, maybe with the extended-length prefix, or none.
 
-Any other drive, such as `C:` or a device path like `\\?\GLOBALROOT\Device\HarddiskVolume3` that can name a local
-volume, is looked up as before.
+The same allow-list as `_LOCAL_DRIVE` in `pydantic_ai.workspaces._host`, which `host_realpath` uses: any other drive,
+such as a network share or a device path that may reach one, is not looked up.
 """
 
 
-async def write_locations(workspace: Workspace, path: str) -> list[str]:
+async def write_locations(workspace: Workspace, path: str) -> list[str] | None:
     """Where a file write to `path` lands: as written, resolved against the working directory, and where it leads.
 
-    A path on a Windows network share other than the one the working directory is on is not followed: looking it up
-    connects to the share, which can send the user's credentials to its host, before the write is refused or
-    approved.
+    `None` when that can't be known without looking up a Windows path that isn't on a local drive or on the drive the
+    working directory is on: looking up a network share, or a device path that may reach one, connects to it, which
+    can send the user's credentials to its host, before the write is refused or approved. Such a write counts as
+    protected.
     """
     try:
         written = await workspace.resolve(path)
     except WorkspaceError:
         return [workspace.paths.normpath(path)]
-    if workspace.platform == 'windows' and await _on_another_share(workspace, written):
-        return [written]
+    if workspace.platform == 'windows' and await _elsewhere(workspace, written):
+        return None
     try:
         return [written, await workspace.realpath(written)]
     # `ValueError`: the host can't look up a path holding a NUL, which the model's arguments can.
@@ -479,11 +480,11 @@ async def write_locations(workspace: Workspace, path: str) -> list[str]:
         return [written]
 
 
-async def _on_another_share(workspace: Workspace, path: str) -> bool:
-    """Whether the Windows `path` is on a network share the working directory isn't on, which is already connected."""
+async def _elsewhere(workspace: Workspace, path: str) -> bool:
+    """Whether the Windows `path` is on neither a local drive nor the drive of the working directory, already in use."""
     paths = workspace.paths
     share = paths.splitdrive(path)[0]
-    if not _NETWORK_SHARE.match(share):
+    if _LOCAL_DRIVE.fullmatch(share):
         return False
     root = await working_dir(workspace)
     return root is None or _share_name(paths, paths.splitdrive(root)[0]) != _share_name(paths, share)

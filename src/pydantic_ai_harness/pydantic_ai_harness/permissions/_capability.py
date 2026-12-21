@@ -695,7 +695,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return None
         durable = ctx.durability.active
         if action == 'write':
-            found = protected_matches(await write_locations(ctx.workspace, text), self.protected_paths, posix=posix)
+            locations = await write_locations(ctx.workspace, text)
+            found = None if locations is None else protected_matches(locations, self.protected_paths, posix=posix)
         else:
             cwd = await working_dir(ctx.workspace)
             # Inside a durable run, expanding `~` or a variable from this process's environment could decide
