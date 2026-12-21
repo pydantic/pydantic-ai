@@ -842,6 +842,13 @@ def _waiting_for_results(pending: set[str], waiting_on: DeferredToolRequests | N
     return pending if waiting_on is None else pending & {call.tool_call_id for call in waiting_on.calls}
 
 
+def _unwrap_capability(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    """Unwrap `WrapperCapability` layers to inspect the underlying capability."""
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return capability
+
+
 def _only_the_loader_completes(call: ToolCallPart, plainly_deferred_ids: frozenset[str] | None) -> bool:
     """Whether a client's result for `call` is refused, as only the server's loader may complete it.
 
@@ -2069,30 +2076,25 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     ) -> frozenset[str] | None:
         """The ids of the agent's and the run's capabilities with `defer_loading=True` and none that needs approval.
 
-        Returns `None` (nothing excluded) when no capability in the agent's or the run's tree requires load approval
-        and none is a per-run `DynamicCapability`, so runs without `'require_approval'` keep main's behavior even for
-        `per_run_step=True` dynamic capabilities. Otherwise, a client's result for a pending load of a plainly deferred
-        capability is taken as before, and any other load is completed only by the server's loader.
+        Returns `frozenset()` (refuse all client `load_capability` results) when any capability is a per-run
+        `DynamicCapability`, since it could resolve to a `'require_approval'` capability or override a plain static id
+        with one. Returns `None` (nothing excluded) when no capability requires load approval and none is a per-run
+        `DynamicCapability`, so runs without `'require_approval'` keep main's behavior even for `per_run_step=True`
+        dynamic capabilities. Otherwise, returns the ids of plainly deferred capabilities not also requiring approval.
         """
-        may_have_load_approval = False
-        plain: set[str] = set()
-        gated: set[str] = set()
-        for root in (self.agent.effective_root_capability, *(capabilities or ())):
-            for capability in leaf_capabilities(root):
-                inner: AbstractCapability[Any] = capability
-                while isinstance(inner, WrapperCapability):
-                    inner = inner.wrapped
-                if requires_load_approval(capability):
-                    may_have_load_approval = True
-                    if capability.id is not None:  # pragma: no branch
-                        gated.add(capability.id)
-                elif isinstance(inner, DynamicCapability) and not inner.per_run_step:
-                    may_have_load_approval = True
-                elif capability.defer_loading is True and capability.id is not None:
-                    plain.add(capability.id)
-        if not may_have_load_approval:
+        leaves = [
+            leaf
+            for root in (self.agent.effective_root_capability, *(capabilities or ()))
+            for leaf in leaf_capabilities(root)
+        ]
+        if any(
+            isinstance(inner := _unwrap_capability(cap), DynamicCapability) and not inner.per_run_step for cap in leaves
+        ):
+            return frozenset()
+        gated = {cap.id for cap in leaves if requires_load_approval(cap)}
+        if not gated:
             return None
-        return frozenset(plain - gated)
+        return frozenset(cap.id for cap in leaves if cap.defer_loading is True and cap.id is not None) - gated
 
     def _load_approval_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """The run capability that refuses a capability whose load needs approval, when the client holds the history."""
