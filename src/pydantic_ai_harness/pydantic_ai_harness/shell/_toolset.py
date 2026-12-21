@@ -393,7 +393,7 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         return capped
 
     def _call_secrets(self) -> _Secrets:
-        """The secrets of the tool call running now; a tool method called outside `call_tool` gets a mapping's."""
+        """The secrets of the tool call running now; outside `call_tool`, only a `secret_env` mapping has any."""
         secrets = _CALL_SECRETS.get()
         if secrets is None:
             # Without the call's secrets, a command would run without its token and its output would go unmasked.
