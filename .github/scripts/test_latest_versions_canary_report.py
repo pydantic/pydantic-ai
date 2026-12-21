@@ -196,6 +196,7 @@ def write_leg(
     reports: Path,
     python: str,
     *,
+    suffix: str = '',
     test: str = 'failure',
     install: str = 'success',
     resolve: str = 'success',
@@ -204,7 +205,7 @@ def write_leg(
     cases: list[Case] | None = None,
     moved: str | None = None,
 ) -> None:
-    leg = reports / f'latest-versions-canary-{python}'
+    leg = reports / f'latest-versions-canary-{python}{suffix}'
     leg.mkdir(parents=True)
     status = pytest_exit if pytest_exit is not None else {'failure': 1, 'success': 0}.get(test)
     outcome = {'resolve': resolve, 'install': install, 'test': test, 'legs': legs, 'pytest_exit': status}
@@ -486,12 +487,17 @@ class _Step(BaseModel):
     settings: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
 
 
+class _Strategy(BaseModel):
+    matrix: dict[str, object] = Field(default_factory=dict[str, object])
+
+
 class _Job(BaseModel):
     needs: str | list[str] | None = None
     condition: str | None = Field(default=None, alias='if')
     permissions: dict[str, str] | None = None
     concurrency: dict[str, str] | None = None
     uses: str | None = None
+    strategy: _Strategy | None = None
     env: dict[str, str] = Field(default_factory=dict[str, str])
     steps: list[_Step] = Field(default_factory=list[_Step])
 
@@ -510,6 +516,28 @@ def _step(path: Path, job: str, action: str) -> tuple[_Job, _Step]:
     return workflow.jobs[job], step
 
 
+def _canary_matrix_legs(job: _Job) -> list[tuple[str, str]]:
+    """Each `(python, suffix)` leg declared by `latest-versions-canary.yml`'s strategy matrix."""
+    assert job.strategy is not None
+    matrix = job.strategy.matrix
+    pythons = matrix['python-version']
+    suites = matrix['suite']
+    shards = matrix['shard']
+    excludes = matrix.get('exclude', [])
+    assert isinstance(pythons, list) and isinstance(suites, list) and isinstance(shards, list)
+    assert isinstance(excludes, list)
+    excluded = {(entry.get('suite'), entry.get('shard')) for entry in excludes if isinstance(entry, dict)}
+    legs: list[tuple[str, str]] = []
+    for python in pythons:
+        for suite in suites:
+            for shard in shards:
+                if (suite, shard) in excluded:
+                    continue
+                suffix = f'-{suite}-{shard}' if suite == 'all-extras' else f'-{suite}'
+                legs.append((str(python), suffix))
+    return legs
+
+
 def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: Path, root: Path):
     leg, upload = _step(CANARY, 'latest-versions', 'upload-artifact')
     _, download = _step(NIGHTLY, 'report', 'download-artifact')
@@ -520,25 +548,61 @@ def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: 
     outside = re.compile(r'canary-report/(?!\$\{REPORT_NAME\}|\$\{\{ env\.REPORT_NAME \}\}|$)', re.MULTILINE)
     assert outside.findall(CANARY.read_text(encoding='utf-8')) == []
 
-    # A runner lost mid-run leaves one artifact, as in https://github.com/pydantic/pydantic-ai/actions/runs/45775560566.
-    for pythons in (['3.11', '3.15'], ['3.15']):
-        reports = tmp_path / '-'.join(pythons) / 'reports'
-        for python in pythons:
-            name = leg.env['REPORT_NAME'].replace('${{ matrix.python-version }}', python)
-            assert name == f'latest-versions-canary-{python}'
+    all_legs = _canary_matrix_legs(leg)
+    assert len(all_legs) == 12
+    # A runner lost mid-run leaves a subset of artifacts, as in https://github.com/pydantic/pydantic-ai/actions/runs/45775560566.
+    for subset in (all_legs, [all_legs[-1]]):
+        label = f'{len(subset)}-legs'
+        reports = tmp_path / label / 'reports'
+        for python, suffix in subset:
+            name = f'latest-versions-canary-{python}{suffix}'
+            assert report._LEG.fullmatch(name) is not None
             # The leg's `canary-report/`.
-            uploaded = tmp_path / '-'.join(pythons) / python
-            write_leg(uploaded, python, cases=[case('tests/models/test_anthropic.py', 'test_request', UNION_311)])
+            uploaded = tmp_path / label / f'{python}{suffix}'
+            write_leg(
+                uploaded,
+                python,
+                suffix=suffix,
+                legs=len(all_legs),
+                cases=[case('tests/models/test_anthropic.py', 'test_request', UNION_311)],
+                moved='anthropic  0.60.0 -> 0.70.0\n',
+            )
             # `actions/download-artifact` v8.0.2 extracts into `path` itself when `merge-multiple` is set or
             # one artifact matched, and each artifact into `path/<name>/` otherwise.
-            merged = download.settings.get('merge-multiple') == 'true' or len(pythons) == 1
+            merged = download.settings.get('merge-multiple') == 'true' or len(subset) == 1
             shutil.copytree(uploaded, reports if merged else reports / name, dirs_exist_ok=True)
 
         observation = report.collect(reports, root)
+        expected_pythons = sorted({python for python, _ in subset})
         assert {signature: sorted(failure.pythons) for signature, failure in observation.failures.items()} == {
-            UNION: pythons
+            UNION: expected_pythons
         }
-        assert observation.complete == (len(pythons) == 2)
+        assert observation.complete == (len(subset) == len(all_legs))
+        assert report.read_moved(reports) == {python: ['anthropic  0.60.0 -> 0.70.0'] for python in expected_pythons}
+
+
+def test_canary_splits_suites_and_shards_without_dropping_tests():
+    workflow = _Workflow.model_validate(yaml.load(CANARY.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
+    job = workflow.jobs['latest-versions']
+    assert workflow.permissions == {'contents': 'read'}
+    legs = _canary_matrix_legs(job)
+    assert legs == [
+        (python, suffix)
+        for python in ('3.11', '3.15')
+        for suffix in (
+            '-all-extras-1',
+            '-all-extras-2',
+            '-all-extras-3',
+            '-all-extras-4',
+            '-durable-exec',
+            '-harness-temporal',
+        )
+    ]
+    test_step = next(step for step in job.steps if 'junit-xml' in step.run)
+    assert '--ignore=tests/durable_exec -m "not temporal"' in test_step.run
+    assert 'tests/durable_exec' in test_step.run
+    assert '-m temporal' in test_step.run
+    assert 'shard_durations.py select' in test_step.run
 
 
 def test_new_signature_files_one_labeled_issue_with_fenced_evidence(tmp_path: Path, root: Path):

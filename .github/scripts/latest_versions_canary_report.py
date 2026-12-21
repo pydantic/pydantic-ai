@@ -66,7 +66,7 @@ _OPEN_PAGE_LIMIT = 10
 _CLOSED_SEARCH_LIMIT = 30
 # A maintainer decided these closes; the canary neither refiles them nor reports their passes.
 _SETTLED_CLOSES = frozenset({'not_planned', 'duplicate'})
-_LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})')
+_LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})(?:-[a-z0-9-]+)?')
 # pytest's traceback location lines: `path:line: ` closing a long entry's source, `path:line: in function`
 # opening a short one, and `path:line: ExceptionName` closing the last entry of each chained traceback.
 _LOCATION = re.compile(r'^(\S+\.py):\d+: (.*)$', re.MULTILINE)
@@ -158,7 +158,8 @@ class Observation:
     failures: dict[str, Failure]
     # Every leg finished its test session, so a signature missing from `failures` passed.
     complete: bool
-    # The Python version of each leg that uploaded a report, and how many legs those reports say the run had.
+    # Each leg that uploaded a report (its suffix after `latest-versions-canary-`), and how many legs those reports say
+    # the run had.
     reported: list[str] = field(default_factory=list[str])
     expected: int = 0
 
@@ -244,7 +245,7 @@ def collect(reports: Path, root: Path) -> Observation:
     return Observation(
         failures={signature: failures[signature] for signature in ranked},
         complete=complete and totals == {len(legs)},
-        reported=[python for python, _ in legs],
+        reported=[leg.name.removeprefix('latest-versions-canary-') for _, leg in legs],
         expected=max(totals, default=0),
     )
 
@@ -402,10 +403,13 @@ def _fenced(lines: list[str]) -> str:
 
 
 def read_moved(reports: Path) -> dict[str, list[str]]:
-    """Each leg's report of the dependencies that moved past `uv.lock`."""
+    """Each Python version's report of the dependencies that moved past `uv.lock`."""
     moved: dict[str, list[str]] = {}
     for leg in _children(reports):
         if not (match := _LEG.fullmatch(leg.name)):
+            continue
+        python = match.group(1)
+        if python in moved:
             continue
         try:
             lines = _read(leg / 'moved.txt').decode(errors='replace').splitlines()
@@ -414,7 +418,7 @@ def read_moved(reports: Path) -> dict[str, list[str]]:
         kept = [_first_line(line) for line in lines[:_MOVED_LINE_LIMIT]]
         if len(lines) > _MOVED_LINE_LIMIT:
             kept.append(f'... and {len(lines) - _MOVED_LINE_LIMIT} more')
-        moved[match.group(1)] = kept
+        moved[python] = kept
     return moved
 
 

@@ -73,16 +73,37 @@ env:
 
 jobs:
   latest-versions:
-    name: resolve and test at latest versions (${{ matrix.python-version }})
+    name: >-
+      resolve and test at latest versions (${{ matrix.python-version }}, ${{ matrix.suite }}${{
+        matrix.suite == 'all-extras' && format(', shard {0}/4', matrix.shard) || ''
+      }})
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     strategy:
-      # Both ends are wanted whichever one breaks, so neither cancels the other.
+      # Every leg is wanted whichever one breaks, so none cancels the others.
       fail-fast: false
       matrix:
         # The endpoints of `ci.yml`'s own `test` matrix. Keep these in step with it: an
         # endpoint left behind here silently stops asking the question on that interpreter.
         python-version: ['3.11', '3.15']
+        # Split like `ci.yml`: `durable-exec` runs `tests/durable_exec`, `harness-temporal` runs
+        # the harness `temporal` tests, and `all-extras` shards the rest with `shard_durations.py`
+        # so no single leg collects or runs the entire suite (#17628).
+        suite: ['all-extras', 'durable-exec', 'harness-temporal']
+        shard: [1, 2, 3, 4]
+        exclude:
+          - suite: 'durable-exec'
+            shard: 2
+          - suite: 'durable-exec'
+            shard: 3
+          - suite: 'durable-exec'
+            shard: 4
+          - suite: 'harness-temporal'
+            shard: 2
+          - suite: 'harness-temporal'
+            shard: 3
+          - suite: 'harness-temporal'
+            shard: 4
     env:
       CI: true
       # `BLOCKBUSTER_ENABLED` as on `ci.yml`'s all-extras shards, whose time budget can't absorb its
@@ -91,7 +112,10 @@ jobs:
       BLOCKBUSTER_ENABLED: false
       TEMPORAL_DEBUG: '1'
       # The leg's artifact name, and the directory its report is written under: see "Upload the report".
-      REPORT_NAME: latest-versions-canary-${{ matrix.python-version }}
+      REPORT_NAME: >-
+        latest-versions-canary-${{ matrix.python-version }}-${{ matrix.suite }}${{
+          matrix.suite == 'all-extras' && format('-{0}', matrix.shard) || ''
+        }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -286,9 +310,19 @@ jobs:
               )
           PY
 
-      # `ci.yml`'s test invocation minus coverage. The suite runs whole: the only tests that
-      # reach the HuggingFace Hub (`tests/test_embeddings.py::TestSentenceTransformers`) already
-      # skip themselves on a rate limit or an outage and fail loudly on anything else, so
+      # Without a database URL, the embedded Hatchet engine in `tests/durable_exec/test_hatchet.py`
+      # downloads a bundled PostgreSQL from Maven Central (see `ci.yml`'s `test-durable-exec`).
+      - name: Start PostgreSQL for the embedded Hatchet engine
+        if: matrix.suite == 'durable-exec'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
+
+      # `ci.yml`'s test invocation minus coverage, split into the same suites so every test still
+      # runs at latest versions without putting the whole suite in one unsharded pool (#17628).
+      # The only tests that reach the HuggingFace Hub (`tests/test_embeddings.py::TestSentenceTransformers`)
+      # already skip themselves on a rate limit or an outage and fail loudly on anything else, so
       # deselecting them would drop real signal about the `sentence-transformers` extra rather
       # than drop flake. That self-skip is also why this job needs none of `ci.yml`'s
       # out-of-band HF cache warming.
@@ -296,13 +330,33 @@ jobs:
       # `xunit1` because only that JUnit family records each test's file, which the report needs.
       # Its exit status tells the report whether a failed session finished or stopped short.
       - id: test
+        shell: bash
         run: |
           status=0
-          uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
-            --junit-xml="${RUNNER_TEMP}/canary-report/${REPORT_NAME}/junit.xml" -o junit_family=xunit1 || status=$?
+          junit="${RUNNER_TEMP}/canary-report/${REPORT_NAME}/junit.xml"
+          if [[ "$SUITE" == "durable-exec" ]]; then
+            export HATCHET_CLIENT_EMBEDDED_DATABASE_URL='postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable'
+            uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
+              --junit-xml="$junit" -o junit_family=xunit1 tests/durable_exec || status=$?
+          elif [[ "$SUITE" == "harness-temporal" ]]; then
+            mapfile -t temporal_modules < <(git grep -liE 'temporal' -- 'tests/harness/**/test_*.py' 'tests/harness/test_*.py')
+            (( ${#temporal_modules[@]} )) || { echo '::error::No harness module mentions Temporal.'; exit 1; }
+            uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
+              --junit-xml="$junit" -o junit_family=xunit1 -m temporal "${temporal_modules[@]}" || status=$?
+          else
+            python3 .github/scripts/shard_durations.py select --durations "${RUNNER_TEMP}/no-durations.json" \
+              --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "${RUNNER_TEMP}/shard-args.txt"
+            mapfile -t shard_args < "${RUNNER_TEMP}/shard-args.txt"
+            uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
+              --junit-xml="$junit" -o junit_family=xunit1 \
+              --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" || status=$?
+          fi
           echo "exit=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
         env:
+          SUITE: ${{ matrix.suite }}
+          SHARD: ${{ matrix.shard }}
+          SPLITS: "4"
           # The docs examples are type-checked against the locked dependencies, in `ci.yml`.
           TYPECHECK_EXAMPLES: false
 
