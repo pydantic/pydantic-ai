@@ -153,7 +153,9 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationSnapshot,
     DelegationTask,
     DelegationTasks,
+    dispatched_from,
     preview,
+    reject_acceptance_receipt,
     run_owned,
 )
 
@@ -1126,6 +1128,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         self._check_child_workflow(ctx)
         owner = DelegationTasks.current()
+        reject_acceptance_receipt(task, has_task_control=self._task_control is not None, owner=owner)
         if owner is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         elif background or resume is not None:
@@ -1175,20 +1178,21 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
-            return await owner.delegate(
-                agent_name=agent_name,
-                prompt=task,
-                conversation_id=ctx.conversation_id or ctx.run_id or '',
-                model=key,
-                background=background,
-                resume=resume,
-                run=run,
-                backgroundable=_backgroundable(workspace),
-                resumable=sub_agent.resumable,
-                working_directory=directory,
-                in_flight=in_flight,
-                task_authority=sub_agent.task_authority,
-            )
+            with dispatched_from(ctx):
+                return await owner.delegate(
+                    agent_name=agent_name,
+                    prompt=task,
+                    conversation_id=ctx.conversation_id or ctx.run_id or '',
+                    model=key,
+                    background=background,
+                    resume=resume,
+                    run=run,
+                    backgroundable=_backgroundable(workspace),
+                    resumable=sub_agent.resumable,
+                    working_directory=directory,
+                    in_flight=in_flight,
+                    task_authority=sub_agent.task_authority,
+                )
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
@@ -1453,21 +1457,22 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if after is not None and not background and backgroundable:
                 group.start_soon(self._background_after, ctx, owner, task_id, after)
             try:
-                output = await owner.delegate(
-                    agent_name=agent_name,
-                    prompt=start.prompt,
-                    conversation_id=conversation_id,
-                    model=key,
-                    background=background,
-                    resume=resume,
-                    run=run,
-                    backgroundable=backgroundable,
-                    task_id=task_id,
-                    resumable=resumable,
-                    working_directory=directory,
-                    in_flight=in_flight,
-                    task_authority=start.steering_authority,
-                )
+                with dispatched_from(ctx):
+                    output = await owner.delegate(
+                        agent_name=agent_name,
+                        prompt=start.prompt,
+                        conversation_id=conversation_id,
+                        model=key,
+                        background=background,
+                        resume=resume,
+                        run=run,
+                        backgroundable=backgroundable,
+                        task_id=task_id,
+                        resumable=resumable,
+                        working_directory=directory,
+                        in_flight=in_flight,
+                        task_authority=start.steering_authority,
+                    )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
                 backgrounded = background and owner.records[task_id].status == 'running'
