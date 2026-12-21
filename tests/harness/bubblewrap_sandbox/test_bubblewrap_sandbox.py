@@ -94,7 +94,8 @@ async def test_commands_run_in_bwrap_on_the_wrapped_host(tools: FakeRemoteTools,
     # The value reaches the sandbox through `bwrap`'s environment, not its command line, which `ps` shows every user.
     renames = (
         'sh -c __pydantic_ai_value_0=$__PYDANTIC_AI_BWRAP_ENV_0; unset __PYDANTIC_AI_BWRAP_ENV_0; '
-        'exec env "GREETING=$__pydantic_ai_value_0" "$@" sh'
+        '__pydantic_ai_env=/usr/bin/env; [ -x "$__pydantic_ai_env" ] || __pydantic_ai_env=env; '
+        'exec "$__pydantic_ai_env" "GREETING=$__pydantic_ai_value_0" "$@" sh'
     )
     assert tools.bwrap_calls == [
         f'{_sandbox_args(working_dir)} --tmpfs /secrets --chdir {working_dir} -- '

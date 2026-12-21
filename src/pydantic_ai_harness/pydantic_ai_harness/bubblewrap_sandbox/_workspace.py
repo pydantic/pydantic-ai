@@ -226,19 +226,24 @@ def _carrying_env(argv: list[str], env: Mapping[str, str]) -> tuple[list[str], d
     return ['sh', '-c', _setting_env(list(env), list(carried)), 'sh', *argv], carried
 
 
+_FIND_ENV = '__pydantic_ai_env=/usr/bin/env; [ -x "$__pydantic_ai_env" ] || __pydantic_ai_env=env; '
+"""Picks the absolute `env`, falling back to the one on `PATH`."""
+
+
 def _setting_env(names: Sequence[str], carried: Sequence[str]) -> str:
     """A `sh -c` script that runs `"$@"` with each of `names` set to what the matching `carried` variable holds.
 
     The values reach the command through `env`, not shell assignments: a shell refuses to assign a name it keeps
     read-only, such as `UID` in bash, and a non-interactive POSIX shell exits on that. The carried variables are unset
-    first, so the command doesn't see them.
+    first, so the command doesn't see them. `env` is the absolute one when there is one, so a `PATH` that leaves it
+    out, as a minimal image's can, still finds it.
     """
     copies = ''.join(
         f'__pydantic_ai_value_{index}=${carried_name}; unset {carried_name}; '
         for index, carried_name in enumerate(carried)
     )
     settings = ' '.join(f'"{name}=$__pydantic_ai_value_{index}"' for index, name in enumerate(names))
-    return f'{copies}exec env {settings} "$@"'
+    return f'{copies}{_FIND_ENV}exec "$__pydantic_ai_env" {settings} "$@"'
 
 
 def _contains(root: str, path: str) -> bool:

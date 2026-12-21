@@ -93,6 +93,10 @@ async def test_a_name_the_shell_keeps_read_only_reaches_the_command(docker: Fake
     result = await backend.run(['sh', '-c', 'env | grep -E "^(UID|__PYDANTIC)" | sort'], env={'UID': '1000'})
 
     assert (result.exit_code, result.stdout) == (0, 'UID=1000\n')
+    # CI's `/bin/sh` is dash, which would take an assignment to `UID` too: check the name is never assigned.
+    [call] = [call for call in docker.calls if call.startswith('exec ') and '--env' in call]
+    assert 'UID=$__pydantic_ai_value_0' in call
+    assert 'UID=$__PYDANTIC' not in call
 
 
 async def test_new_containers_keep_dockers_default_network(docker: FakeDocker, container_dir: Path) -> None:
