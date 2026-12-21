@@ -2674,7 +2674,11 @@ class TestShellSecretEnv:
         assert output.startswith('[... output truncated, 112 earlier bytes omitted]\n\nwww')
         assert 'BBBB' not in output
 
-    async def test_secret_env_function_gives_each_concurrent_run_its_own_secrets(self, tmp_path: Path) -> None:
+    # `persist_cwd=True` gives each run its own toolset copy, which must carry the function along.
+    @pytest.mark.parametrize('persist_cwd', [False, True])
+    async def test_secret_env_function_gives_each_concurrent_run_its_own_secrets(
+        self, tmp_path: Path, persist_cwd: bool
+    ) -> None:
         """One agent serving two users at once injects and masks each run's own token, never the other's."""
         resolved: list[str] = []
         both_resolved = anyio.Event()
@@ -2692,7 +2696,7 @@ class TestShellSecretEnv:
         agent = Agent(
             scripted_model([('run_command', {'command': command})]),
             deps_type=str,
-            capabilities=[Shell(secret_env=secret_env), LocalWorkspace(tmp_path)],
+            capabilities=[Shell(secret_env=secret_env, persist_cwd=persist_cwd), LocalWorkspace(tmp_path)],
         )
         outputs: dict[str, str] = {}
 
