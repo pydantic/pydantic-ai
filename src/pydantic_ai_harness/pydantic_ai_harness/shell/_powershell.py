@@ -200,8 +200,8 @@ if ($wait) {
 
 Like the `sh` launcher, an exclusive launch exits 125 when it cannot create the directory, after printing
 `claimed` when it exists already, exits 125 when it cannot publish `handle`, and it returns once the wrapper has
-published its status. The `-` says there
-is no process group to signal: `Job.kill` ends the wrapper's process tree instead.
+published its status. The `-` says there is no process group to signal: `Job.kill` ends the wrapper's process tree
+instead.
 """
 
 

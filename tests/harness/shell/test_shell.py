@@ -3003,15 +3003,15 @@ class TestShellOnWindowsWorkspace:
         )
         [launcher] = backend.launchers
         supervisor, rest = _read_powershell_literal(launcher.split('\n$supervisor = ', 1)[1])
-        _, body = _read_powershell_literal(rest.split('\n$stop = ', 1)[1])
+        _, launch_body = _read_powershell_literal(rest.split('\n$stop = ', 1)[1])
         assert 'launch.ready' not in launcher
         assert "$handle = Join-Path $dir 'handle'" in supervisor
         assert 'while (-not (Test-Path -LiteralPath $handle))' in supervisor
-        publish = body.index('Move-Item -LiteralPath "$handle.tmp" -Destination $handle')
+        publish = launch_body.index('Move-Item -LiteralPath "$handle.tmp" -Destination $handle')
         # The wrapper has published its status, and every other job file is written, before the handle is renamed in.
-        assert body.index("'status.json'") < publish
-        assert body.rindex('[IO.File]::WriteAllText((Join-Path $dir') < publish
-        assert body.index('[IO.File]::WriteAllText("$handle.tmp"') < publish
+        assert launch_body.index("'status.json'") < publish
+        assert launch_body.rindex('[IO.File]::WriteAllText((Join-Path $dir') < publish
+        assert launch_body.index('[IO.File]::WriteAllText("$handle.tmp"') < publish
 
     async def test_tools_name_powershell_and_leave_out_run_command(self) -> None:
         """`run_command` wraps commands in `sh`, and the `shell` description would otherwise teach `tail` and `kill`."""
