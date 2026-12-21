@@ -29,11 +29,6 @@ def display_label_problem(text: str) -> str | None:
     return 'Use a single line without control characters.' if terminal_text(text, keep='') != text else None
 
 
-def _bare_identity(text: str) -> bool:
-    """One non-blank identity token: no spaces or control characters."""
-    return bool(text.strip()) and terminal_text(text, keep='') == text and not any(c.isspace() for c in text)
-
-
 def provider_problem(provider: str) -> str | None:
     """Validate a provider/account prefix independently of the model ID."""
     if ':' in provider or not _bare_identity(provider):
@@ -80,3 +75,8 @@ def new_model_id_problem(
     if not ref.provider or not ref.name:
         return 'Enter the full provider model ID, such as openai:my-deployment.'
     return model_id_problem(store, model_id, model_id, validate=validate)
+
+
+def _bare_identity(text: str) -> bool:
+    """One non-blank identity token: no spaces or control characters."""
+    return bool(text.strip()) and terminal_text(text, keep='') == text and not any(c.isspace() for c in text)

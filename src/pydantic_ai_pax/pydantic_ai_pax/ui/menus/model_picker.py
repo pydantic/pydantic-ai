@@ -58,11 +58,17 @@ class RenameChain:
 
 
 @dataclass(frozen=True, kw_only=True)
-class EditModel:
-    """Open an ordinary model's settings, or just its display label."""
+class EditModelSettings:
+    """`Ctrl+E` on an ordinary model: open its settings."""
 
     name: str
-    label_only: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class EditDisplayLabel:
+    """`Ctrl+R` on an ordinary model: edit only its display label."""
+
+    name: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -159,8 +165,8 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     hotkeys = {
         'ctrl-d': _delete_key,
         'delete': _delete_key,
-        'ctrl-e': partial(_chain_key, EditChain),
-        'ctrl-r': partial(_chain_key, RenameChain),
+        'ctrl-e': partial(_edit_key, EditChain),
+        'ctrl-r': partial(_edit_key, RenameChain),
         'ctrl-y': _duplicate_key,
     }
     footer = fit_hints(_HINTS, width=terminal_size()[0] - 1 - len(SEARCH_HINT), last='Esc close')
@@ -189,11 +195,16 @@ def _duplicate_key(menu: Menu, item: MenuItem) -> MenuResult | None:
     return MenuResult(item=MenuItem(item.label, value=DuplicateModel(name=item.value)))
 
 
-def _chain_key(action: type[EditChain] | type[RenameChain], menu: Menu, item: MenuItem) -> MenuResult | None:
+def _edit_key(action: type[EditChain] | type[RenameChain], menu: Menu, item: MenuItem) -> MenuResult | None:
     if item.disabled or not isinstance(item.value, str):
         return None
     chain = chain_name(item.value)
-    value = action(name=chain) if chain is not None else EditModel(name=item.value, label_only=action is RenameChain)
+    if chain is not None:
+        value: EditChain | RenameChain | EditModelSettings | EditDisplayLabel = action(name=chain)
+    elif action is RenameChain:
+        value = EditDisplayLabel(name=item.value)
+    else:
+        value = EditModelSettings(name=item.value)
     return MenuResult(item=MenuItem(item.label, value=value))
 
 
@@ -329,17 +340,19 @@ async def model_command(
 
 async def _edited_model(context: CommandContext, value: object, runners: Runners) -> tuple[str, list[str]] | None:
     """Run a picker edit or duplicate request, returning the next focus and its messages."""
-    if isinstance(value, EditModel):
+    if isinstance(value, EditModelSettings | EditDisplayLabel):
         return await _edit_model(context, value, runners)
     if isinstance(value, DuplicateModel):
         return await _duplicate_model(context, value, runners)
     return None
 
 
-async def _edit_model(context: CommandContext, request: EditModel, runners: Runners) -> tuple[str, list[str]]:
+async def _edit_model(
+    context: CommandContext, request: EditModelSettings | EditDisplayLabel, runners: Runners
+) -> tuple[str, list[str]]:
     from pydantic_ai_pax.ui.menus.model_menu import ModelSettingsSource, edit_model_settings
 
-    if not request.label_only:
+    if isinstance(request, EditModelSettings):
         return request.name, await edit_model_settings(context, request.name, runners)
     source = ModelSettingsSource(context.store, request.name)
     row = DISPLAY_LABEL_ROW

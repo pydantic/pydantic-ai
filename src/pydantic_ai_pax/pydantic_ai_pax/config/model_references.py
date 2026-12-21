@@ -19,6 +19,19 @@ def request_overrides(saved: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     return {key: value for key, value in saved.items() if key != DISPLAY_NAME}
 
 
+def model_references(values: Mapping[str, JsonValue], *, plugins: Iterable[JsonValue] = ()) -> set[str]:
+    """Live model selections in preferences and known plugin settings, excluding historical identities."""
+    models = {value for key in MODEL_PREFERENCES if isinstance(value := values.get(key), str)}
+    chains = values.get('models.chains')
+    if isinstance(chains, dict):
+        for members in chains.values():
+            if isinstance(members, list):
+                models.update(member for member in members if isinstance(member, str))
+    for settings in plugins:
+        models.update(_plugin_model_references(settings))
+    return models
+
+
 def _plugin_model_references(settings: JsonValue) -> set[str]:
     """Known plugin model selections."""
     if not isinstance(settings, dict):
@@ -35,17 +48,4 @@ def _plugin_model_references(settings: JsonValue) -> set[str]:
                 for option in delegates.values()
                 if isinstance(option, dict) and isinstance(model := option.get('model'), str)
             )
-    return models
-
-
-def model_references(values: Mapping[str, JsonValue], *, plugins: Iterable[JsonValue] = ()) -> set[str]:
-    """Live model selections in preferences and known plugin settings, excluding historical identities."""
-    models = {value for key in MODEL_PREFERENCES if isinstance(value := values.get(key), str)}
-    chains = values.get('models.chains')
-    if isinstance(chains, dict):
-        for members in chains.values():
-            if isinstance(members, list):
-                models.update(member for member in members if isinstance(member, str))
-    for settings in plugins:
-        models.update(_plugin_model_references(settings))
     return models

@@ -3547,8 +3547,8 @@ model's settings; **Ctrl+R** edits its display label; **Ctrl+Y** copies its save
 settings to a new model under a new ID and opens the copy's settings (terminal
 picker only). The copy keeps the source's display label and inherited endpoint or
 key, and Pax refuses the duplicate, changing nothing, when the new ID would inherit
-a different endpoint or key, or a dependent — a saved chain member, another
-session's model, or a plugin pin in a known model field shape — would change
+a different endpoint or key, or a dependent (a saved chain member, another
+session's model, or a plugin pin in a known model field shape) would change
 connection settings. Chain rows keep their chain editing and renaming actions.
 
 The list persists across sessions. The currently configured model is retained

@@ -49,7 +49,8 @@ from pydantic_ai_pax.ui.menus.model_menu import (
 from pydantic_ai_pax.ui.menus.model_picker import (
     DeleteModel,
     DuplicateModel,
-    EditModel,
+    EditDisplayLabel,
+    EditModelSettings,
     ModelPickerAction,
     build_model_picker,
     model_command,
@@ -691,7 +692,7 @@ async def test_picker_settings_action_opens_the_editor(tmp_path: Path) -> None:
     context.store.add_model(name='openai:source')
     context.store.save_model_settings('openai:source', {'max_tokens': 64})
     script = Script(
-        lists=[pick(EditModel(name='openai:source', label_only=False)), pick('max_tokens'), CLOSE, CLOSE],
+        lists=[pick(EditModelSettings(name='openai:source')), pick('max_tokens'), CLOSE, CLOSE],
         choices=[],
         texts=[typed('128')],
     )
@@ -860,7 +861,7 @@ async def test_ordinary_picker_actions_return_to_the_updated_model(tmp_path: Pat
     context, _ = make_context(tmp_path)
     old = 'openai:old'
     context.set_setting(['model', old])
-    lists = [pick(EditModel(name=old, label_only=True)), CLOSE]
+    lists = [pick(EditDisplayLabel(name=old)), CLOSE]
     script = Script(lists=lists, choices=[], texts=[typed('Work')])
     assert 'Saved' in await model_command(context, [], console=QUIET, runners=script.runners)
     assert context.settings.model == old
@@ -871,7 +872,7 @@ async def test_label_cancel_keeps_the_entry(tmp_path: Path) -> None:
     context, _ = make_context(tmp_path)
     context.set_setting(['model', 'openai:old'])
     script = Script(
-        lists=[pick(EditModel(name='openai:old', label_only=True)), CLOSE],
+        lists=[pick(EditDisplayLabel(name='openai:old')), CLOSE],
         choices=[],
         texts=[TextInputResult(cancelled=True)],
     )
@@ -900,7 +901,12 @@ def test_picker_keys_on_an_ordinary_model(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_picker.menu_key', lambda: next(pressed))
     result = build_model_picker(context).run()
     assert result.item is not None
-    assert result.item.value == EditModel(name='openai:deployment', label_only=shortcut == 'ctrl-r')
+    expected = (
+        EditDisplayLabel(name='openai:deployment')
+        if shortcut == 'ctrl-r'
+        else EditModelSettings(name='openai:deployment')
+    )
+    assert result.item.value == expected
 
 
 def test_duplicate_skips_unreadable_saved_chains_and_unparseable_live_models(tmp_path: Path) -> None:

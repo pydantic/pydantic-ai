@@ -1099,9 +1099,9 @@ display label. **Ctrl+Y** copies an ordinary model's saved settings to a new mod
 under a new ID, then opens the copy's settings; the terminal picker only has this
 shortcut. The copy keeps the source's display label and any inherited endpoint or
 API key. Pax refuses the duplicate, changing nothing, when the new ID would inherit
-a different endpoint or key, or when another model depending on the new ID — a
+a different endpoint or key, or when another model depending on the new ID (a
 saved chain member, a plugin pin in a `model` or `summarization_model` field or a
-delegate/sub-agent model dict, or another session's model — would change connection
+delegate/sub-agent model dict, or another session's model) would change connection
 settings; set explicit connection settings first. Plugin pins in other shapes are
 not inventoried. These keys still edit and rename fallback chains on chain rows.
 **Display label** is cosmetic: menus show it alongside the provider-qualified ID,
@@ -5916,6 +5916,6 @@ There is no separate Pax coverage check. The Pax source (`src/pydantic_ai_pax`) 
 because it runs only in `tests/pax/test_reload.py`'s subprocesses on a copy of the package, where
 coverage cannot attribute it. A Pax-only change reports `src/pydantic_ai_pax/*` alongside
 `tests/pax/*` in the coverage report, and a harness-only change does too, since both run the Pax
-suite — so the fast tier reports the same Pax source the full run gates and a Pax change that fails
+suite, so the fast tier reports the same Pax source the full run gates and a Pax change that fails
 coverage fails it on the PR itself. Passing Pax
 test jobs alone does not mean the coverage gate has passed.
