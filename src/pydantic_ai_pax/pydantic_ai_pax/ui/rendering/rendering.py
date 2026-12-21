@@ -605,18 +605,18 @@ class StreamRenderer:
             case _:
                 return False
 
-    async def _prepare_compaction_block(self) -> None:
-        """Flush open output before a standalone compaction marker without clearing an active compaction notice."""
+    async def _prepare_standalone_block(self) -> None:
+        """Flush open output before a standalone transcript block, keeping an active compaction notice."""
         await self._drain()
         self._close_group()
 
     async def _start_compaction(self, label: str) -> None:
-        await self._prepare_compaction_block()
+        await self._prepare_standalone_block()
         self.stop_loading()
         self._compaction.start(self.console, label=label, render_markdown=render_markdown)
 
     async def _finish_compaction(self, *, label: str, summary: str) -> None:
-        await self._prepare_compaction_block()
+        await self._prepare_standalone_block()
         self.stop_loading()
         self._compaction.finish(self.console, label=label, summary=summary, render_markdown=render_markdown)
 
@@ -632,10 +632,6 @@ class StreamRenderer:
                     await self.print_renderable(peer_message_row(part))
                 elif isinstance(part, TaskOutputPart):
                     await self.render_task_report(part)
-
-    async def _prepare_standalone_block(self) -> None:
-        """Flush open output before a standalone transcript block."""
-        await self.finish()
 
     async def render_task_report(self, part: TaskOutputPart) -> None:
         """Render a delivered or replayed background task report."""

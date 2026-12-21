@@ -268,14 +268,14 @@ async def test_compact_renderer_live_auto_compaction_flushes_segment() -> None:
     await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart('read_file', {'path': 'a.py'}, 'c1')))
     await renderer.on_stream_event(_start_event('context_overflow'))
     await renderer.on_stream_event(_end_event(handler='summarizing', reason='context_overflow'))
+    await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart('read_file', {'path': 'b.py'}, 'c2')))
     await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('Done.')))
     await renderer.finish()
 
     rows = _surface_rows(surface)
-    assert any('Explored 1 file' in row for row in rows)
-    assert any(
-        '● Compacted 12 messages down to 4 (summary, context overflow) · ctrl+o to expand' == row for row in rows
-    )
+    marker = rows.index('● Compacted 12 messages down to 4 (summary, context overflow) · ctrl+o to expand')
+    explored = [i for i, row in enumerate(rows) if 'Explored 1 file' in row]
+    assert len(explored) == 2 and explored[0] < marker < explored[1]
     assert rows[-1] == 'Done.'
 
 
