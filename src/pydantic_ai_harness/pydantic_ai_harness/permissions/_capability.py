@@ -1115,7 +1115,6 @@ async def _remembered_as(ctx: RunContext[Any], asked: _Asked) -> tuple[Workspace
 
     The subject stays the path as written: a tool such as an editor's `write_file` may resolve it against another
     directory than the workspace's, so the target alone mustn't let a differently written path run unasked.
-
     """
     workspace = ctx.workspace
     # A tool's approval doesn't depend on the workspace, which may not exist yet when it is given.

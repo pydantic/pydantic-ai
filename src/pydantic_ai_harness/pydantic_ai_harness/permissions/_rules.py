@@ -630,8 +630,7 @@ def decide(
     An ask or deny rule also globs each of the `resolved` locations of an argument, such as where a file tool's
     `path` leads once resolved against the working directory and with symlinks followed: an absolute glob the
     second of each pair, an absolute path, and any other the first, relative to the working directory when inside
-    it. An allow rule doesn't, so
-    they can only make a call stricter.
+    it. An allow rule doesn't, so resolving can only make a call stricter.
 
     An allow rule that globs the shell command argument (`command_arg`) is skipped: only `command` splits a command.
     With `posix=False`, for a Windows workspace, a command is never split, since PowerShell quotes differently.
