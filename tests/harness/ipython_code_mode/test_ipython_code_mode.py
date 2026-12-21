@@ -51,6 +51,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness import NATIVE_IN_CODE_MODE, WorkLog
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.guardrails import ToolBlocked, ToolCallInfo, ToolGuardrail
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -1143,6 +1144,11 @@ class TestIPythonCodeModeConfiguration:
             "workspace with no ref: the model's code would run on the host, outside that workspace. Use it "
             'with a local, writable workspace or no workspace, or use `CodeMode` to run code in a sandbox.'
         )
+
+    async def test_a_bubblewrapped_local_workspace_is_refused(self, kernel: IPythonKernel, tmp_path: Path) -> None:
+        agent = Agent(_scripted('1 + 1'), capabilities=[IPythonCodeMode(kernel=kernel)])
+        with pytest.raises(UserError, match='bubblewrapped workspace'):
+            await agent.run('Hi', workspace=BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
 
     @pytest.mark.parametrize(
         ('kind', 'detail'),

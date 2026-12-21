@@ -20,6 +20,7 @@ from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, ToolSelector, matches_tool_selector
 from pydantic_ai.toolsets.abstract import SchemaValidatorProt, ToolsetTool
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._code_tools import (
     BLOCKED_CALL_REFUSAL,
     RunEndingError,
@@ -34,6 +35,7 @@ from pydantic_ai_harness._code_tools import (
     strictest_ui_visibility,
 )
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 from pydantic_ai_harness.ipython_code_mode._kernel import CellResult, IPythonKernel
 
@@ -44,7 +46,7 @@ _HOST_PROVIDERS = frozenset({'local', 'windows'})
 
 
 def check_workspace(workspace: Workspace) -> None:
-    """Raise `UserError` when an attached `workspace` is not this machine, writable.
+    """Raise `UserError` when an attached `workspace` is not this machine and writable, or is bubblewrapped.
 
     The kernel is a host process, so under a sandbox workspace the model's code would run on the
     host, outside the sandbox, and under a read-only one it could still write here. A run with no
@@ -53,6 +55,12 @@ def check_workspace(workspace: Workspace) -> None:
     """
     if not workspace.attached:
         return
+    if any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace)):
+        raise UserError(
+            '`IPythonCodeMode` runs its kernel on this machine, so it cannot run with a bubblewrapped workspace: '
+            'the kernel would run on the host outside bubblewrap. Use it with a local, writable workspace or no '
+            'workspace, or use `CodeMode` to run code in a sandbox.'
+        )
     ref = workspace.ref
     if ref is None or ref.provider not in _HOST_PROVIDERS:
         where = f'the `{ref.provider}:{ref.id}` workspace' if ref is not None else 'an attached workspace with no ref'
