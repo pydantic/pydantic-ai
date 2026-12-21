@@ -3875,6 +3875,23 @@ class TestSamplingSystemPromptAuthority:
         assert isinstance(result, str)
         assert "a capability with 'none' authority connects to the server" in result
 
+    async def test_a_dynamic_toolsets_built_copy_keeps_the_authority_to_tell(self, run_context: RunContext[None]):
+        """`visit_and_replace` on a `DynamicToolset` that has built its toolset, as a durable engine's wrapping does,
+        makes a copy that still tells the toolsets its factory builds later."""
+        built: list[MCPToolset[None]] = []
+
+        def build(_ctx: RunContext[None]) -> MCPToolset[None]:
+            built.append(MCPToolset(make_legacy_client(system_prompt_sampling_server())))
+            return built[-1]
+
+        dynamic = DynamicToolset[None](build, per_run_step=False, id='docs')
+        dynamic._note_lowered_owner('none')  # pyright: ignore[reportPrivateUsage]
+        resolved = await dynamic.for_run(run_context)
+        copied = resolved.visit_and_replace(lambda toolset: toolset)
+        assert isinstance(copied, DynamicToolset)
+        await copied.for_run(run_context)
+        assert [toolset._lowest_owner_authority for toolset in built] == ['none', 'none']  # pyright: ignore[reportPrivateUsage]
+
     async def test_a_toolset_an_operator_capability_builds_in_the_run_is_sampled_outside_a_run(self):
         """At `'operator'`, the toolset a `DynamicToolset` builds is told nothing, so its server is sampled as before."""
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
