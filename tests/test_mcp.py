@@ -1004,12 +1004,18 @@ class TestMCPToolsetIntegration:
         shutting_down = asyncio.Event()
         finish_shutdown = asyncio.Event()
 
+        shutdown_cut_by: list[tuple[object, ...]] = []
+
         @asynccontextmanager
         async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
             started.set()
             yield {}
             shutting_down.set()
-            await finish_shutdown.wait()
+            try:
+                await finish_shutdown.wait()
+            except asyncio.CancelledError as e:
+                shutdown_cut_by.append(e.args)
+                raise
 
         toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
         with no_leaked_tasks():
@@ -1024,11 +1030,57 @@ class TestMCPToolsetIntegration:
                 with pytest.raises(asyncio.CancelledError) as exc_info:
                     await entry
                 assert exc_info.value.args == ('first',)
+                assert shutdown_cut_by == [('second',)]
                 assert holders[0].done()
                 assert holders[0].cancelled()
                 assert not toolset.is_running
                 assert not toolset.client.is_connected()
                 del entry, holders, toolset
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 has no holder task')
+    async def test_anyio_cancel_after_native_cancel_reaches_holder_exit(self):
+        started = asyncio.Event()
+        shutting_down = asyncio.Event()
+        shutdown_cut_by: list[tuple[object, ...]] = []
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            started.set()
+            yield {}
+            shutting_down.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as e:
+                shutdown_cut_by.append(e.args)
+                raise
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        scope = anyio.CancelScope()
+
+        async def enter_in_scope() -> None:
+            with scope:
+                await toolset.__aenter__()
+
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                entry = asyncio.create_task(enter_in_scope())
+                await started.wait()
+                entry.cancel('first')
+                await shutting_down.wait()
+                holders = [t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder']
+                assert len(holders) == 1
+                scope.cancel()
+                await asyncio.wait((entry,))
+                assert entry.cancelled()
+                assert len(shutdown_cut_by) == 1
+                message = shutdown_cut_by[0][0]
+                assert isinstance(message, str)
+                assert message.startswith('Cancelled via cancel scope')
+                assert holders[0].done()
+                assert holders[0].cancelled()
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                del entry, holders
 
     async def test_closed_session_releases_the_run_that_opened_it(self):
         class Deps:

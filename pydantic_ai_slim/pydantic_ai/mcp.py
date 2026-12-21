@@ -2207,11 +2207,10 @@ async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -
         cancellation = e
     if cancellation is not None:
         holder.cancel()
-        # As in `_utils.ScopedTask.wait_passing_on_cancellation`: wait the holder out, and pass each later
-        # cancellation of this task on to it, so a client exit that never finishes can still be cut. The shield
-        # stops a cancelled anyio scope from re-cancelling this task at every wait.
-        with anyio.CancelScope(shield=True):
-            while not holder.done():
+        while not holder.done():
+            # A cancelled anyio scope re-cancels this task at every wait, so wait shielded once in one. Until then a
+            # later anyio cancellation arrives here and is passed on like a native one.
+            with anyio.CancelScope(shield=_utils.in_cancelled_anyio_scope()):
                 try:
                     await asyncio.wait((holder,))
                 except asyncio.CancelledError as e:
