@@ -1890,7 +1890,8 @@ async def test_an_empty_paste_while_choosing_answer_or_follow_up_leaves_the_draf
             live.feed('enter')
             await anyio.lowlevel.checkpoint()
             # An empty paste reads the clipboard for an image: none here, so the draft is left as it was.
-            monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [])
+            no_images: list[BinaryContent] = []
+            monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: no_images)
             live.feed('paste', '')
             await anyio.wait_all_tasks_blocked()
             assert not live.questions.routing
