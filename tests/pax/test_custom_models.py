@@ -1,4 +1,7 @@
-"""Guided model creation and cosmetic labels, with request IDs kept separate."""
+"""Guided model creation and cosmetic labels, with request IDs kept separate.
+
+Unit tests, not VCR tests: they drive local menus and the settings store directly and make no model request.
+"""
 
 import sqlite3
 from contextlib import closing
@@ -258,9 +261,10 @@ def test_model_reference_inventory_ignores_unknown_shapes_and_history() -> None:
             'model': 'five',
             'summarization_model': 'three',
             'delegate_models': {'work': {'model': 'four'}, 'future': False, 'unknown': {'model': 4}},
+            'sub_agent_models': {'helper': {'model': 'six'}},
         },
     ]
-    assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four', 'five'}
+    assert model_references(values, plugins=plugins) == {'one', 'two', 'three', 'four', 'five', 'six'}
 
 
 def test_add_model_with_settings_refuses_a_taken_name(tmp_path: Path) -> None:
