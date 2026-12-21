@@ -4285,4 +4285,7 @@ async def test_a_state_value_changing_from_zero_to_negative_zero_is_sent_in_full
     await agent.run('two', message_history=first.all_messages())
 
     sent = [text for text in received.texts() if text.startswith('<pyai:data ')]
-    assert sent[-1] == f'<pyai:data kind="pydantic_ai.state" key="acct">{{"balance":-0.0,"owner":"{"ada" * 100}"}}</pyai:data>'
+    assert (
+        sent[-1]
+        == f'<pyai:data kind="pydantic_ai.state" key="acct">{{"balance":-0.0,"owner":"{"ada" * 100}"}}</pyai:data>'
+    )
