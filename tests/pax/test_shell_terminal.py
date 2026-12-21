@@ -226,18 +226,23 @@ async def test_a_line_beside_the_editor_leaves_it_the_keys(terminal: tuple[int, 
 
 
 @asynccontextmanager
-async def _unexpected_release() -> AsyncGenerator[None]:
-    raise AssertionError('the command never went full screen')  # pragma: no cover
-    yield  # pragma: no cover
+async def _unexpected_release() -> AsyncGenerator[bool]:
+    raise AssertionError('the command never asked for the terminal')  # pragma: no cover
+    yield True  # pragma: no cover
+
+
+@asynccontextmanager
+async def _not_shown() -> AsyncGenerator[bool]:
+    yield False
 
 
 async def test_a_line_going_full_screen_gets_the_terminal_once_the_editor_leaves(user: int) -> None:
     events: list[str] = []
 
     @asynccontextmanager
-    async def released() -> AsyncGenerator[None]:
+    async def released() -> AsyncGenerator[bool]:
         events.append('editor off')
-        yield
+        yield True
         events.append('editor back')
 
     command = "printf 'before\\n'; printf '\\033[?1049hFULL'; printf '\\033[?1049l'; exit 3"
@@ -258,23 +263,28 @@ async def test_a_line_going_full_screen_gets_the_terminal_once_the_editor_leaves
     assert 'before\n' in console.getvalue()
 
 
-async def test_a_password_prompt_beside_the_editor_gets_the_terminal(user: int) -> None:
-    """Keys typed at a prompt that turned echo off reach the command, not the composer."""
+async def test_a_password_prompt_beside_the_editor_gets_the_keys_and_keeps_the_output(user: int) -> None:
+    """Keys typed at a prompt that turned echo off reach the command, unechoed, while its output is still saved.
+
+    The prompt goes to stderr, so only the terminal's mode, not its output, says a password is read.
+    """
     events: list[str] = []
+    stepped_aside = anyio.Event()
 
     @asynccontextmanager
-    async def released() -> AsyncGenerator[None]:
+    async def released() -> AsyncGenerator[bool]:
         events.append('editor off')
-        yield
+        stepped_aside.set()
+        yield True
         events.append('editor back')
 
-    command = "stty -echo; printf 'Password: '; IFS= read -r pw; stty echo; printf 'got:%s\\n' \"$pw\""
-    screen = bytearray()
+    command = "stty -echo; printf 'Password: ' >&2; IFS= read -r pw; stty echo; printf 'got:%s\\n' \"$pw\"; echo after"
+    console = io.StringIO()
     with _recorded_hold(events):
         task = asyncio.create_task(
             run_shell_command(
                 command,
-                console=Console(file=io.StringIO()),
+                console=Console(file=console),
                 interrupts=Interrupts(),
                 cwd=Path.cwd(),
                 line=BangLine(command, started=0.0),
@@ -282,14 +292,13 @@ async def test_a_password_prompt_beside_the_editor_gets_the_terminal(user: int) 
             )
         )
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while 'hold leave_screen=True' not in events:
-                await anyio.wait_all_tasks_blocked()
+            await _console_shows(console, 'Password: ')
+            await stepped_aside.wait()
         os.write(user, b'hunter2\r')
-        await _screen_shows(user, b'got:hunter2', screen)
         parts = await task
-    assert events == ['editor off', 'hold leave_screen=True', 'release', 'editor back']
-    assert b'hunter2\r' not in screen.partition(b'got:')[0]  # Not echoed.
-    _assert_interactive(parts, command, 'Exit code 0')
+    assert events == ['editor off', 'editor back']  # Keys only: no full-screen handover.
+    _assert_captured(parts, command, 'Exit code 0', 'got:hunter2\nafter\n', 'Password: ')
+    assert 'hunter2' not in console.getvalue().partition('got:')[0]  # Not echoed.
 
 
 async def test_a_line_whose_session_left_the_terminal_drops_its_screen(user: int, tmp_path: Path) -> None:
@@ -301,7 +310,7 @@ async def test_a_line_whose_session_left_the_terminal_drops_its_screen(user: int
             interrupts=Interrupts(),
             cwd=tmp_path,
             line=BangLine(command, started=0.0),
-            released=lambda: None,
+            released=_not_shown,
         )
     assert _output_text(parts).startswith('Exit code 0\n')
     with suppress(BlockingIOError):

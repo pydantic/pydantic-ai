@@ -1215,6 +1215,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     bang_lines: BangLines = field(default_factory=BangLines, init=False)
     """The `!` lines running beside the live composer."""
     _shell_parts: list[ModelRequestPart] = field(default_factory=list[ModelRequestPart], init=False, repr=False)
+    _line_terminal_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     """Finished `!` lines' parts, saved once no run holds the conversation."""
     plan_mode: SessionPlanMode[DepsT] = field(init=False)
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
@@ -2098,9 +2099,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Hand the terminal to a command or shell, restoring the editor afterwards."""
         return (self.editor.suspended if self.editor is not None else bare_screen)()
 
-    def _line_terminal(self) -> AbstractAsyncContextManager[None] | None:
-        """The terminal for a `!` line that went full screen: this session's editor stepping aside, if it is shown."""
-        return self.editor.suspended() if self.editor is not None else None
+    @asynccontextmanager
+    async def _line_terminal(self) -> AsyncGenerator[bool]:
+        """Whether a `!` line may have the terminal: one at a time, with this session's editor stepping aside if shown."""
+        async with self._line_terminal_lock:
+            if (editor := self.editor) is None:
+                yield False
+                return
+            async with editor.suspended():
+                yield True
 
     def run_now(self, text: str) -> bool:
         """Run a `during_turn` command, or a `!` line, over a streaming turn instead of queueing it.
@@ -2111,8 +2118,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self._mid_turn_commands is None:
             return False
         if self._runs_beside(command := shell_command(text)):
+            # Out of `interrupts`, so Esc keeps stopping the turn: it runs as in the background.
             assert command is not None
-            self.bang_lines.spawn(partial(self._bang_line, command, during_turn=True))
+            self._start_line(command, foreground=False)
             return True
         if not self.commands.runs_during_turn(text):
             return False
@@ -2415,13 +2423,15 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Whether `command` runs beside the live composer: a `!` line, not a `!!` one that takes the terminal."""
         return command is not None and not command.startswith('!') and self.editor is not None and self.bang_lines.open
 
-    async def _bang_line(self, command: str, *, during_turn: bool = False) -> None:
-        """Run `command` beside the composer until it ends, Esc stops it, or Ctrl+B moves it to the background."""
-
+    def _start_line(self, command: str, *, foreground: bool) -> BangLine:
         async def execute(line: BangLine) -> None:
             self._shell_parts.extend(await self._shell_line(command, line=line) or ())
 
-        line = self.bang_lines.start(command, execute, echo=not during_turn)
+        return self.bang_lines.start(command, execute, echo=foreground)
+
+    async def _bang_line(self, command: str) -> None:
+        """Run `command` beside the composer until it ends, Esc stops it, or Ctrl+B moves it to the background."""
+        line = self._start_line(command, foreground=True)
         if not await self.interrupts.run(line.settled()):
             line.cancel()
             await line.done.wait()

@@ -180,13 +180,20 @@ async def test_a_line_typed_during_a_turn_runs_at_once_and_is_saved_after_it(
         release = tmp_path / 'release'
         assert runtime.run_now(f'!echo mid-turn-output; until [ -e "{release}" ]; do sleep 0.01; done')
         line = await running_line(runtime, shown, 'mid-turn-output')
-        assert runtime.interrupts.cancel(exit_on_repeat=False)  # Esc stops the newest: the line, not the turn.
+        # Off the session's interrupts: Esc still reaches the turn, and Ctrl+B leaves the line alone.
+        assert runtime.interrupts.elapsed < READINESS_WAIT_TIMEOUT and len(runtime.interrupts._runs) == 1  # pyright: ignore[reportPrivateUsage]
+        assert runtime.bang_lines.promote() == ''
+        assert not rows(runtime)[0].endswith('Ctrl+B background')
+        release.write_text('go')
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await line.done.wait()
         assert runtime.session.running
         # Held while the turn's run holds the conversation, and kept out of the streaming transcript.
         assert 'mid-turn-output' not in await saved(runtime)
-        assert 'Ran in the background; command and output saved for the next prompt' in transcript(runtime, live)
+        shown_text = transcript(runtime, live)
+        assert 'Ran during the turn; command and output saved for the next prompt' in shown_text
+        # Its last output lines show with it, as the transcript did not stream them.
+        assert 'mid-turn-output' in shown_text
         answer.set()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             while runtime.session.running:
@@ -235,17 +242,34 @@ async def test_workspace_resolution_shows_in_the_panel(tmp_path: Path) -> None:
 async def test_a_session_not_on_the_terminal_gives_a_line_no_terminal(tmp_path: Path) -> None:
     """A full-screen line of a session another one replaced on the terminal gets no terminal to take."""
     async with live_shell(tmp_path) as (runtime, live):
-        assert runtime._line_terminal() is not None  # pyright: ignore[reportPrivateUsage]
         runtime.bind(None)
-        assert runtime._line_terminal() is None  # pyright: ignore[reportPrivateUsage]
+        async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
+            assert not granted
         runtime.bind(live)
+
+
+async def test_one_line_at_a_time_has_the_terminal(tmp_path: Path) -> None:
+    entered: list[str] = []
+
+    async def second() -> None:
+        async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
+            entered.append(f'second {granted}')
+
+    async with live_shell(tmp_path) as (runtime, live), anyio.create_task_group() as group:
+        async with runtime._line_terminal() as granted:  # pyright: ignore[reportPrivateUsage]
+            assert granted and live._suspended == 1  # pyright: ignore[reportPrivateUsage]
+            group.start_soon(second)
+            await anyio.wait_all_tasks_blocked()
+            assert entered == []
+        await anyio.wait_all_tasks_blocked()
+        assert entered == ['second True']
 
 
 def test_rows_and_promote_without_a_foreground_line() -> None:
     now = [10.0]
     lines = BangLines(clock=lambda: now[0])
     assert lines.promote() == ''
-    line = BangLine('make\ntest', started=4.0, activity='', backgrounded=True)
+    line = BangLine('make\ntest', started=4.0, activity='', backgrounded=True, echo=False)
     lines.lines.append(line)
     line.output('  \n')
     assert [Text.from_ansi(row).plain for row in lines.rows('⠦')] == ['⠦ ! make test · 6s · background']

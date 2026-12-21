@@ -1,7 +1,7 @@
 """`!` lines run beside the live composer: shown in its panel, stopped with Esc, moved to the background with Ctrl+B."""
 
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -25,7 +25,7 @@ class BangLine:
     activity: str = 'resolving workspace'
     """What the row shows after the elapsed time: the workspace being resolved, then the latest output line."""
     echo: bool = True
-    """Whether its output streams to the transcript: not once backgrounded, nor when it started during a turn."""
+    """Whether it runs in the foreground, streaming to the transcript: not once backgrounded, nor one typed during a turn."""
     backgrounded: bool = False
     moved: anyio.Event = field(default_factory=anyio.Event)
     done: anyio.Event = field(default_factory=anyio.Event)
@@ -85,11 +85,6 @@ class BangLines:
     def open(self) -> bool:
         return self._group is not None
 
-    def spawn(self, work: Callable[[], Coroutine[object, object, None]]) -> None:
-        """Run `work` in the session's group, as a line typed during a turn does."""
-        assert self._group is not None
-        self._group.start_soon(work)
-
     def start(self, command: str, execute: Callable[[BangLine], Awaitable[None]], *, echo: bool = True) -> BangLine:
         """Start `execute` for `command`'s line in the session's group, listed in the panel until it ends."""
         assert self._group is not None
@@ -111,7 +106,7 @@ class BangLines:
 
     def promote(self) -> str:
         """Move the newest foreground line to the background; `''` when none runs in the foreground."""
-        line = next((line for line in reversed(self.lines) if not line.backgrounded), None)
+        line = next((line for line in reversed(self.lines) if line.echo), None)
         if line is None:
             return ''
         line.backgrounded, line.echo = True, False
@@ -124,7 +119,9 @@ class BangLines:
         rows: list[str] = []
         for line in self.lines:
             details = [format_duration(max(0.0, now - line.started)), terminal_text(line.activity, keep='')]
-            details.append('background' if line.backgrounded else f'{accent}Ctrl+B{muted} background')
+            details.append(
+                'background' if line.backgrounded else f'{accent}Ctrl+B{muted} background' if line.echo else ''
+            )
             command = one_line(line.command)
             rows.append(f'{accent}{glyph} {info}! {command} {muted}· {" · ".join(filter(None, details))}\x1b[0m')
         return tuple(rows)
