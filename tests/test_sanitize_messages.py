@@ -1768,6 +1768,10 @@ POLICY: dict[type, Fields | Dropped] = {
                     ),
                 ),
             ),
+            '_private_tools': Keep(
+                'Only hides names from what a client is sent back: a client that lists a tool here hides it from its '
+                'own view, and the model and the server see the same tools either way.'
+            ),
             'tool_call_id': _CONVERSATION,
             'part_kind': _KIND,
         }

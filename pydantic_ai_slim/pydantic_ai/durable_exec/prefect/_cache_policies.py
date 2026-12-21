@@ -326,7 +326,14 @@ def _unset_delta_fields(obj: CapabilityLoadDeltaPart | ToolAvailabilityDeltaPart
             )
             if unset
         }
-    return set() if obj.tools_removed else {'tools_removed'}
+    return {
+        name
+        for name, unset in (
+            ('tools_removed', not obj.tools_removed),
+            ('_private_tools', not obj._private_tools),  # pyright: ignore[reportPrivateUsage]
+        )
+        if unset
+    }
 
 
 def _excluded_fields(obj: object, *, message_fields: frozenset[str]) -> frozenset[str]:

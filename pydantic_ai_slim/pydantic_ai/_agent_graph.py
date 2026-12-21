@@ -8398,10 +8398,7 @@ def _record_tool_population_changes(
 
     announced = [name for name in introduced if name not in discovered or name in removed] + returned
     if (announced or departed) and requests:
-        private = [
-            tool.name for tool in parameters.function_tools if tool.name in announced and tool.ui_visibility == 'private'
-        ]
-        _record_tool_availability_delta(ctx, announced, departed, messages, requests, private=private)
+        _record_tool_availability_delta(ctx, announced, departed, messages, requests, tools=parameters.function_tools)
     return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
 
 
@@ -8499,13 +8496,14 @@ def _record_tool_availability_delta(
     messages: list[_messages.ModelMessage],
     requests: Sequence[_messages.ModelRequest],
     *,
-    private: list[str],
+    tools: Sequence[ToolDefinition],
 ) -> None:
     """Append a `ToolAvailabilityDeltaPart` adding `announced` and removing `departed` to `requests`, emit its event and reveal the added tools.
 
-    `private` names the announced tools whose definitions are `'private'`, which the part records so no client is
-    sent them, even where a UI adapter has only the history to go by.
+    The part records which announced `tools` are `'private'`, so no client is sent them, even where a UI adapter has
+    only the history to go by.
     """
+    private = [tool.name for tool in tools if tool.name in announced and tool.ui_visibility == 'private']
     delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced, tools_removed=departed, _private_tools=private)
     targets = list(requests)
     window = _messages.post_compaction_window(messages)
