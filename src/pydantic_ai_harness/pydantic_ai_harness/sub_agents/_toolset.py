@@ -154,6 +154,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationTask,
     DelegationTasks,
     preview,
+    reject_acceptance_receipt,
     run_owned,
 )
 
@@ -1125,6 +1126,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 On resume, omit it to keep the saved directory, or supply the same resolved directory.
         """
         self._check_child_workflow(ctx)
+        reject_acceptance_receipt(task)
         owner = DelegationTasks.current()
         if owner is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
