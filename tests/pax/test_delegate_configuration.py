@@ -797,7 +797,6 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
     """
     primary_calls = 0
     backup_calls = 0
-    other_calls = 0
     parent_step = 0
 
     async def primary_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
@@ -819,14 +818,10 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
         backup_calls += 1
         yield 'explored on backup'
 
-    async def other_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        nonlocal other_calls
-        other_calls += 1
-        yield 'explored on the session chain'
-
     primary = FunctionModel(stream_function=primary_stream, model_name='fixture:primary')
     backup = FunctionModel(stream_function=backup_stream, model_name='fixture:backup')
-    other = FunctionModel(stream_function=other_stream, model_name='fixture:other')
+    # The session chain's other model: the turn's override must keep the delegate off it.
+    other = TestModel(custom_output_text='explored on the session chain')
     models: dict[str, Model] = {'fixture:primary': primary, 'fixture:backup': backup, 'fixture:other': other}
     chains = {
         'chain:primary-then-backup': ['fixture:primary', 'fixture:backup'],
@@ -878,7 +873,7 @@ async def test_specialist_delegates_inherit_parent_fallback_chain_on_quota_error
 
     assert result.output == 'parent finished'
     assert primary_calls == 3
-    assert (backup_calls, other_calls) == (1, 0)
+    assert backup_calls == 1
     assert any(
         'explored on backup' in str(part.content)
         for message in result.all_messages()

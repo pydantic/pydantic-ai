@@ -198,10 +198,8 @@ def model_has_credentials(
             )
             for member in members
         )
-    try:
-        ref = parse_model(name)
-    except ValueError:
-        return False
+    # `_check_saved` above has already refused a name that doesn't parse.
+    ref = parse_model(name)
     if not ref.provider:
         return True
     if _saved_api_key(store, name) is not None:
