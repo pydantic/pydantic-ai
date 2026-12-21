@@ -77,7 +77,7 @@ from tests.harness._legacy_durable_wrappers import (
 )
 from tests.harness.conftest import IsDatetime, IsStr
 from tests.realtime_connections import InferredConnection
-from tests.workspace_fakes import InMemoryProvider
+from tests.workspace_fakes import InMemoryProvider, WorkspaceCapability
 
 from ...gated_calls import gate_tool, gated_call
 from .._recording_durability import RecordingDurability
@@ -133,16 +133,6 @@ class _NoRefBackend(LocalWorkspaceBackend):
         return None
 
 
-class _SuppliesBackend(AbstractCapability[object]):
-    """Supplies a fixed backend as the run's workspace."""
-
-    def __init__(self, backend: WorkspaceBackend) -> None:
-        self._backend = backend
-
-    def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend:
-        return self._backend
-
-
 class _LateWorkspace(AbstractCapability[object]):
     """Returns a workspace provider from `for_run`, so the workspace is selected after `for_run`."""
 
@@ -150,7 +140,7 @@ class _LateWorkspace(AbstractCapability[object]):
         self._backend = backend
 
     async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
-        return _SuppliesBackend(self._backend)
+        return WorkspaceCapability(self._backend)
 
 
 class _MisreportingWorkspace(Workspace):
@@ -1319,7 +1309,7 @@ class TestIPythonCodeModeConfiguration:
         """Realtime swaps in an explicit `UnavailableWorkspace` when a workspace capability exists; refused."""
         marker = tmp_path / 'marker.txt'
         agent = Agent(
-            capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), IPythonCodeMode(kernel=kernel)],
+            capabilities=[WorkspaceCapability(_SandboxBackend(tmp_path)), IPythonCodeMode(kernel=kernel)],
         )
         with pytest.raises(UserError) as exc_info:
             async with agent.realtime(_ScriptedRealtimeModel(_run_code_events(marker))).session() as session:
@@ -1339,7 +1329,7 @@ class TestIPythonCodeModeConfiguration:
         with pytest.raises(UserError, match='Realtime sessions do not support workspaces yet'):
             async with agent.realtime(
                 _ScriptedRealtimeModel(_run_code_events(marker)),
-                capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path))],
+                capabilities=[WorkspaceCapability(_SandboxBackend(tmp_path))],
             ).session() as session:
                 async for _ in session:
                     pass
@@ -1353,7 +1343,7 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(
             capabilities=[
                 LocalWorkspace(tmp_path),
-                _SuppliesBackend(_SandboxBackend(tmp_path)),
+                WorkspaceCapability(_SandboxBackend(tmp_path)),
                 IPythonCodeMode(kernel=kernel),
             ],
         )
@@ -1366,10 +1356,11 @@ class TestIPythonCodeModeConfiguration:
     async def test_a_realtime_session_continuing_a_sandbox_history_with_no_capability_still_runs(
         self, kernel: IPythonKernel, tmp_path: Path
     ) -> None:
-        """Known open case from the harness-review question: a history ref alone does not refuse.
+        """A history ref alone does not refuse: realtime resolution never reads it.
 
-        Realtime resolution never reads the history's `workspace_ref`, and with no workspace capability
-        the session workspace is core's placeholder, so the kernel still runs on the host.
+        With no workspace capability or override, the session workspace is core's placeholder for no
+        workspace, so the kernel still runs on the host. This pins the current constraint; it flips
+        when realtime resolution consults the history's `workspace_ref` like an ordinary run does.
         """
         marker = tmp_path / 'marker.txt'
         history = [
@@ -1390,7 +1381,9 @@ class TestIPythonCodeModeConfiguration:
         marker = tmp_path / 'marker.txt'
         code = _marker_code(marker)
         child = Agent(_scripted(code), name='worker', capabilities=[IPythonCodeMode(kernel=kernel)])
-        agent = Agent(capabilities=[_SuppliesBackend(_SandboxBackend(tmp_path)), SubAgents(agents=[SubAgent(child)])])
+        agent = Agent(
+            capabilities=[WorkspaceCapability(_SandboxBackend(tmp_path)), SubAgents(agents=[SubAgent(child)])]
+        )
         events: list[RealtimeCodecEvent] = [
             ToolCall(
                 tool_call_id='tc_1', tool_name='delegate_task', args=json.dumps({'agent_name': 'worker', 'task': 'go'})

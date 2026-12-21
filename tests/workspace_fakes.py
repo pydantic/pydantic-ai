@@ -307,7 +307,7 @@ class ConnectOnlyWorkspaceCapability(AbstractCapability[Any]):
 class WorkspaceCapability(AbstractCapability[Any]):
     id = 'workspace'
 
-    def __init__(self, backend: FakeWorkspace | None = None) -> None:
+    def __init__(self, backend: WorkspaceBackend | None = None) -> None:
         self.backend = backend or FakeWorkspace('capability')
         self.refs: list[WorkspaceRef | None] = []
 

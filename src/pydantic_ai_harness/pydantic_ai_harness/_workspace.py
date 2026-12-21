@@ -113,6 +113,9 @@ def is_unattached(workspace: Workspace) -> bool:
 _LOCAL_CAPABILITIES = {'local': 'LocalWorkspace', 'windows': 'WindowsWorkspace'}
 """The capability for a host workspace's ref provider, which takes the ref's directory."""
 
+HOST_PROVIDERS = frozenset(_LOCAL_CAPABILITIES)
+"""The workspace providers that name this machine: `LocalWorkspace`'s and `WindowsWorkspace`'s."""
+
 _PROVIDER_CAPABILITIES = {
     'agent37': 'Agent37Sandbox()',
     'modal': 'ModalSandbox()',

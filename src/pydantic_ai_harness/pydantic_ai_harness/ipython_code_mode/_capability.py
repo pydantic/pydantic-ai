@@ -45,11 +45,13 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
 
     The kernel runs on this machine. A run whose workspace is not this machine's own writable folder is
     refused with `UserError` before any code runs, until the kernel can run through the workspace. Use it
-    with a local, writable workspace or no workspace at all, and `CodeMode` where the workspace is not
-    this machine's own folder. Refused, with the reason named: another provider's workspace,
-    bubblewrap-wrapped, attached with no ref, read-only, or an explicit `UnavailableWorkspace`; and a realtime
-    session whose agent has a workspace capability or runs under `override(workspace=...)`, since
-    realtime sessions do not support workspaces yet.
+    with a local or windows, writable workspace (`LocalWorkspace`, or `WindowsWorkspace` on Windows) or no workspace at all, and `CodeMode` where the workspace is not
+    this machine's own folder. Refused, with the reason named: another provider's workspace (not local or windows), bubblewrap-wrapped,
+    attached with no ref, read-only, an explicit `UnavailableWorkspace`, or a workspace that reports no
+    environment; and a realtime session whose agent has a workspace capability or runs under
+    `override(workspace=...)`, since realtime sessions do not support workspaces yet. Not detected: a custom
+    wrapper that confines commands over a local workspace, and a realtime session continuing a history that
+    names a sandbox workspace with no workspace capability or override.
     """
 
     tools: ToolSelector[AgentDepsT] = field(default='all')

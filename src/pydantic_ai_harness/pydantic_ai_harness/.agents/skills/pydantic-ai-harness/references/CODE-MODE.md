@@ -368,6 +368,11 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[IPythonCodeMode()])
   e.g. with `async with IPythonKernel() as kernel:`.
 - Not supported: `eager`, `speculate`, `dynamic_catalog`, durable execution, `mount`/`os_access`.
 - `defer_loading=True` (with an `id`) skips its wrapper until the model loads it, as for `CodeMode`.
+- At run start, `IPythonCodeMode` and bare `IPythonCodeModeToolset` refuse with `UserError` a workspace that is
+  read-only, bubblewrap-wrapped, attached with no ref, another provider's (not `local` or `windows`), an explicit
+  `UnavailableWorkspace`, or one that reports no environment; a realtime session with a workspace capability or
+  under `override(workspace=...)` is refused too. Not detected: a custom wrapper confining commands over a local
+  workspace, and a realtime session continuing a history that names a sandbox workspace.
 
 ## See also
 

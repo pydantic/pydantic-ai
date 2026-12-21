@@ -1485,6 +1485,29 @@ async def test_an_overridden_workspace_gets_the_realtime_placeholder() -> None:
         await _drain(agent, model)
 
 
+async def test_an_overridden_none_workspace_keeps_the_realtime_placeholder() -> None:
+    """Under `override(workspace=None)`, a realtime session keeps the no-workspace placeholder.
+
+    `None` overrides to no workspace, as in an ordinary run, so the session carries core's placeholder
+    with its setup hint rather than the explicit realtime `UnavailableWorkspace`.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=None),  # pyright: ignore[reportArgumentType]
+        pytest.raises(WorkspaceUnavailableError, match='No workspace is attached to this run'),
+    ):
+        await _drain(agent, model)
+
+
 async def test_unrecovered_session_error_propagates() -> None:
     """A session error still propagates unchanged when no run hook recovers it."""
     agent = Agent(deps_type=type(None))
