@@ -574,6 +574,8 @@ class OpenAIRealtimeConnection(RealtimeConnection):
         # so if the provider refuses the request on that response's account, it isn't asked for again.
         self._in_flight_cut_off = False
         self._response_request_answers: tuple[InputId, ...] = ()
+        # The inputs of the request a caller gave up on as it went out, which a reconnect doesn't ask for again.
+        self._withdrawn_request: tuple[int, ...] | None = None
         # Which response, user turn, and input each frame is about (see `frames()`). Under server VAD (unless
         # `manual_turns` says turn detection is off), the provider commits the speech it hears on its own too.
         self._lifecycle = OpenAILifecycle(transcribes=input_transcription_enabled, server_vad=not manual_turns)
@@ -907,6 +909,13 @@ class OpenAIRealtimeConnection(RealtimeConnection):
             # the link was replaced meanwhile, the active response is the new socket's, not this one.
             if self._ws is ws:
                 self._response_active = False
+            raise
+        except BaseException:
+            # The caller gave up on the request while it was going out (a cancelled `send()`), and was told its input
+            # was withdrawn. The frame may still reach the server, so the request stays active (asking for another
+            # would race it), but a reconnect doesn't ask for it again on the caller's behalf.
+            if self._ws is ws and input_indexes:
+                self._withdrawn_request = tuple(input_indexes)
             raise
 
     async def _request_response(
@@ -1586,18 +1595,21 @@ class OpenAIRealtimeConnection(RealtimeConnection):
             # caller cancelled (`_cancel_sent`) before it started: re-asking would resurrect a response a
             # barge-in explicitly stopped. Sent inside this guard because the new socket can drop before
             # the frame reaches it, which has to consume an attempt like any other failed reconnect.
+            # A request whose caller gave up on it as it went out isn't asked for again (see `_solicit_response`).
+            withdrawn, self._withdrawn_request = self._withdrawn_request, None
             if (in_flight := self._request_in_flight) is not None:
                 # Neither refused nor started on the old socket: asked for again like one deferred, unless the user
                 # barged in on the response that overtook it (then their speech took the turn, and it is lost).
                 self._request_in_flight = None
-                if not self._in_flight_cut_off:
+                if not self._in_flight_cut_off and in_flight[0] != withdrawn:
                     self._pending_response = True
                     self._deferred_response_inputs[:0] = in_flight[0]
                     self._deferred_response_answers[:0] = in_flight[1]
                 self._in_flight_cut_off = False
-            replay_response = self._pending_response or (
-                self._response_active and not self._response_started and not self._cancel_sent
+            unstarted = (
+                self._response_active and not self._response_started and self._response_request_inputs != withdrawn
             )
+            replay_response = self._pending_response or (unstarted and not self._cancel_sent)
             replay_inputs, replay_answers = (
                 (tuple(self._deferred_response_inputs), tuple(self._deferred_response_answers))
                 if self._pending_response
@@ -1607,7 +1619,7 @@ class OpenAIRealtimeConnection(RealtimeConnection):
             # the deferred ones are, when there are any, and none the caller cancelled), and the tool calls
             # whose batches go below.
             lost_inputs: list[InputId] = []
-            if self._response_active and not self._response_started:
+            if unstarted:
                 lost_inputs += self._response_request_answers
             lost_inputs += [input_ for batch in self._tool_call_batches.values() for input_ in batch.inputs]
             replayed = set(replay_answers) if replay_response else set[InputId]()
