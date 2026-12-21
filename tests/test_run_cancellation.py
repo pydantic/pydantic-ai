@@ -3931,14 +3931,14 @@ class _PostHandlerStopper(AbstractCapability[None]):
         response = await handler(request_context)
         if self.position == 'wrap-post':
             await self._act(ctx)
-        return response  # pragma: no cover
+        return response
 
     async def after_model_request(
         self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         if self.position == 'after':
             await self._act(ctx)
-        return response  # pragma: no cover
+        return response
 
 
 async def _drive_slow_consumer(agent: Agent[None, str], surface: str, consumer_gate: anyio.Event) -> None:
