@@ -1944,8 +1944,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         self.session.delegations = owner
                     self.session.shell_jobs = self.shell_jobs
                     # Reports a task left while no Pax ran are known once the owner opened.
-                    if self.editor is not None and self.tasks.waiting(self.session.summary.id):
-                        self.editor.wake()
+                    self.tasks.wake_if_waiting()
                     # The first window lookup imports the model's provider SDK, a fifth of a second for OpenAI's.
                     # Done here on a worker thread, keys typed at the new prompt echo meanwhile.
                     if (profiled := self._window_model()) is not None:

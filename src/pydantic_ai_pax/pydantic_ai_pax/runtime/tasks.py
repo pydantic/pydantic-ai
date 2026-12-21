@@ -593,6 +593,8 @@ class Tasks:
         self.task_renderers = task_renderers
         self.delegate_tool = delegate_tool
         self.clock = clock
+        self._can_wake = can_wake
+        self._wake_session = wake_session
         self._tool_queue = _DetachedToolQueue(
             conversation_id=conversation_id,
             can_wake=can_wake,
@@ -738,9 +740,19 @@ class Tasks:
         """The run capability delivering finished detached Ctrl+B tool results."""
         return self._tool_reports
 
+    def _wake_parent(self) -> None:
+        if self.wake is not None:
+            self.wake()
+        elif self._wake_session is not None and self._can_wake():
+            self._wake_session()
+
     def wake_if_waiting(self) -> None:
-        """Wake the active conversation when finished detached tool results await delivery."""
+        """Wake the active conversation when finished task reports, questions, or detached tool results await delivery."""
         self._tool_queue.wake_if_waiting()
+        if self.owner.reports(conversation_id=self.conversation_id()) or self.owner.questions(
+            conversation_id=self.conversation_id()
+        ):
+            self._wake_parent()
 
     def tools_busy(self, conversation_id: str) -> bool:
         """Whether a backgrounded tool call of `conversation_id` still runs or awaits result delivery."""

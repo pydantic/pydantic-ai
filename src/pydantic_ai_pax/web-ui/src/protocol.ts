@@ -3,7 +3,7 @@
 /** The wire version the page names in the WebSocket URL; a page without it gets the tags from before it. */
 export const PROTOCOL = 2
 
-export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool'
+export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool' | 'task_report'
 export type ToolState = 'running' | 'done' | 'error' | 'interrupted'
 
 export interface Diff {
