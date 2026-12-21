@@ -901,7 +901,9 @@ class BedrockProvider(Provider[BaseClient]):
             # this too.
             return merge_profile(profile, ModelProfile(supports_video_input=False), _converse_tool_name_profile())
 
-        return None
+        # A family the table omits still goes through Converse, whose `ToolName` shape limits tool name
+        # characters whatever the family, so the flag applies without a family profile.
+        return _converse_tool_name_profile()
 
     @overload
     def __init__(self, *, bedrock_client: BaseClient) -> None: ...

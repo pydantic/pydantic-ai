@@ -33,6 +33,9 @@ def doubleword_model_profile(model_name: str) -> ModelProfile:
         OpenAIProvider.model_profile(model_name),
         vendor_family_model_profile(model_name),
         special_token_route_profile('openai', model_name),
+        # Doubleword's own API is not verified to reject tool names outside `[a-zA-Z0-9_-]`, so OpenAI's
+        # `restricts_tool_name_characters` does not carry over to this route.
+        ModelProfile(restricts_tool_name_characters=False),
     )
     if not profile.get('supports_thinking'):
         return profile

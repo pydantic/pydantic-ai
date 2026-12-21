@@ -6491,14 +6491,21 @@ def _check_tool_name_characters(model_name: str, profile: ModelProfile, params: 
         return
     for tool in params.declared_function_tools:
         if not _TOOL_NAME_CHARACTERS.fullmatch(tool.name):
-            toolset = f' from toolset {tool.toolset_id!r}' if tool.toolset_id else ''
+            renamed = f'`renamed({{{_utils.sanitize_tool_name(tool.name)!r}: {tool.name!r}}})` on its toolset'
+            if tool.toolset_id:
+                fix = f'Rename the tool with {renamed}, or use an `mcpServers` key made of those characters.'
+                provenance = f' from toolset {tool.toolset_id!r}'
+            else:
+                fix = (
+                    f'Rename the tool by setting its `name=`, with {renamed}, '
+                    'or with an `mcpServers` key made of those characters.'
+                )
+                provenance = ''
             raise ModelFeatureUnsupportedError(
                 model_name,
                 'function_tools',
-                f'Tool {tool.name!r}{toolset} cannot be sent to this model: tool names may only contain '
-                f'`a-z`, `A-Z`, `0-9`, `_` and `-`. Rename the tool with '
-                f'`renamed({{{_utils.sanitize_tool_name(tool.name)!r}: {tool.name!r}}})` on its toolset, '
-                'or use an `mcpServers` key made of those characters.',
+                f'Tool {tool.name!r}{provenance} cannot be sent to this model: tool names may only contain '
+                f'`a-z`, `A-Z`, `0-9`, `_` and `-`. {fix}',
             )
 
 

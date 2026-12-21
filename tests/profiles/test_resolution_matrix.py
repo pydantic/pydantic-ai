@@ -1428,7 +1428,7 @@ def test_gateway_gpt_oss_inline_defs():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
-            'restricts_tool_name_characters': True,
+            'restricts_tool_name_characters': False,
             'tool_addition_mode': 'with_definitions',
             'tool_deferral_mode': 'with_tool_search',
             'supports_cache': False,
@@ -2316,9 +2316,12 @@ def test_bedrock_xai_grok(region: str):
 
 
 @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
-def test_bedrock_unknown_provider_returns_none():
-    """Bedrock model IDs from an unknown provider prefix → `None`."""
-    assert BedrockProvider.model_profile('unknown.foo-v1:0') is None
+def test_bedrock_unknown_provider_returns_converse_tool_name_profile():
+    """Bedrock model IDs from an unknown provider prefix → the Converse tool-name profile only.
+
+    The `ToolName` character limit is a Converse API fact, so it applies without a family profile.
+    """
+    assert BedrockProvider.model_profile('unknown.foo-v1:0') == snapshot({'restricts_tool_name_characters': True})
 
 
 # =============================================================================

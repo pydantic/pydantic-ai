@@ -14,6 +14,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
+from anthropic import AsyncAnthropicBedrock
+from openai.types.chat import ChatCompletionMessage
 
 from pydantic_ai import Agent, ModelProfile, Tool
 from pydantic_ai.exceptions import ModelFeatureUnsupportedError
@@ -28,12 +30,15 @@ from pydantic_ai.models.google import (
     _function_declaration_from_tool as _google_function_declaration_from_tool,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.providers._gateway_doubleword import doubleword_model_profile
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.bedrock import BedrockProvider
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.tools import ToolDefinition
+
+from .mock_openai import MockOpenAI, completion_message as openai_completion_message
 
 DOTTED = 'admin.tools.list'
 
@@ -76,8 +81,12 @@ def test_invalid_tool_name_raises_naming_tool_and_toolset(family: str, model: Mo
 def test_invalid_tool_name_raises_without_toolset_id(family: str, model: Model) -> None:
     params = ModelRequestParameters(function_tools=[ToolDefinition(name=DOTTED)])
 
-    with pytest.raises(ModelFeatureUnsupportedError, match=r'admin\.tools\.list'):
+    with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         model.prepare_request(None, params)
+
+    message = str(exc_info.value)
+    assert DOTTED in message
+    assert '`name=`' in message
 
 
 @pytest.mark.parametrize('family,model', list(_restrictive_models()))
@@ -95,15 +104,14 @@ def test_openai_provider_profile_restricts() -> None:
 
 
 def test_bedrock_provider_profile_restricts_for_every_family() -> None:
-    for model_name in ('us.amazon.nova-lite-v1:0', 'us.anthropic.claude-haiku-4-5-20251001-v1:0'):
+    # `ai21.…` is outside the provider table: the Converse `ToolName` limit covers it anyway.
+    for model_name in ('us.amazon.nova-lite-v1:0', 'us.anthropic.claude-haiku-4-5-20251001-v1:0', 'ai21.jamba-v1:0'):
         profile = BedrockProvider.model_profile(model_name)
         assert profile is not None
         assert profile.get('restricts_tool_name_characters') is True
 
 
 def test_anthropic_profile_restricts_only_for_plain_client() -> None:
-    from anthropic import AsyncAnthropicBedrock
-
     plain = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(api_key='sk-test'))
     assert plain.profile.get('restricts_tool_name_characters') is True
 
@@ -115,8 +123,6 @@ def test_anthropic_profile_restricts_only_for_plain_client() -> None:
 
 
 def test_anthropic_profile_opt_in_raises() -> None:
-    from anthropic import AsyncAnthropicBedrock
-
     model = AnthropicModel(
         'claude-haiku-4-5',
         provider=AnthropicProvider(anthropic_client=AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1')),
@@ -133,6 +139,11 @@ def test_google_dotted_name_still_maps_unchanged() -> None:
     _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[ToolDefinition(name=DOTTED)]))
     assert [t.name for t in prepared.function_tools] == [DOTTED]
     assert _google_function_declaration_from_tool(ToolDefinition(name=DOTTED)).get('name') == DOTTED
+
+
+def test_gateway_doubleword_route_unaffected() -> None:
+    # Doubleword is a third-party upstream the live evidence does not cover, so OpenAI's flag does not carry over.
+    assert doubleword_model_profile('deepseek-ai/DeepSeek-V4.1-Flash').get('restricts_tool_name_characters') is False
 
 
 def test_openai_compatible_provider_unaffected() -> None:
@@ -152,10 +163,6 @@ async def test_fallback_model_falls_back_on_invalid_tool_name(allow_model_reques
 
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('ok')])
-
-    from openai.types.chat import ChatCompletionMessage
-
-    from .mock_openai import MockOpenAI, completion_message as openai_completion_message
 
     agent = Agent(
         FallbackModel(

@@ -1261,11 +1261,14 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 profile, AnthropicModelProfile(json_schema_transformer=_ClaudeAPIJsonSchemaTransformer)
             )
 
-        return self._restrict_characters_for_plain_client(profile)
+        # Extracted for complexity: this function was already at the limit before these two defaults
+        # (agent_docs/complexity.md, extract a method).
+        return self._restrict_characters_for_plain_client(profile, client)
 
-    def _restrict_characters_for_plain_client(self, profile: ModelProfile) -> ModelProfile:
+    def _restrict_characters_for_plain_client(
+        self, profile: ModelProfile, client: AsyncAnthropicClient
+    ) -> ModelProfile:
         """Default the `restricts_*_characters` fields for the plain `AsyncAnthropic` client, unless set already."""
-        client = self._provider.client
         if 'restricts_tool_call_id_characters' not in profile:
             profile = merge_profile(
                 profile,
