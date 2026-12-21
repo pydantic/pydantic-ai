@@ -1388,6 +1388,18 @@ class TestPricing:
         assert seen[0].priced is False
         assert seen[0].usage.input_tokens == 1000
 
+    async def test_a_refused_response_is_still_reported(self):
+        """A `SpendRecordedEvent` listener receives the refused unpriced response before the run fails."""
+        events: list[SpendRecordedEvent] = []
+        guard = SpendLimits[None](budgets=[Budget(window='total')], on_unpriced='raise')
+
+        with pytest.raises(UnpricedModelError):
+            await _agent(guard, spend_events=events).run('go')
+
+        assert len(events) == 1
+        assert events[0].priced is False
+        assert events[0].usage.input_tokens == 1000
+
     async def test_raising_on_an_unpriceable_response(self):
         guard = SpendLimits(budgets=[Budget(window='total')], on_unpriced='raise')
 
