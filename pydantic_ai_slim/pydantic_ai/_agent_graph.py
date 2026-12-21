@@ -2229,10 +2229,10 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             await _record_unloads_before_resumed_calls(ctx)
         response, run_context = await self._adopt_resumed_response(ctx, messages, index)
         if _after_model_request_skipped(response):
-            # The run stopped before the response reached `after_model_request` (`_interrupted_stream_response`), so
-            # the hooks never passed a verdict on it. `_repair_interrupted_tail` already closed out the tool calls of
-            # one that made any, so this one is text: keep it for its history and billing only, and send a request
-            # after it instead of taking it as output unchecked.
+            # The run stopped before the response reached `after_model_request` (see
+            # `_AFTER_MODEL_REQUEST_SKIPPED_KEY`), so the hooks never passed a verdict on it. `_repair_interrupted_tail`
+            # already closed out the tool calls of one that made any, so this one is text: keep it for its history and
+            # billing only, and send a request after it instead of taking it as output unchecked.
             return await self._new_request_node(ctx, messages, run_context)
         if response.tool_calls:
             # Pending tool calls must be processed before any new ModelRequest, regardless
