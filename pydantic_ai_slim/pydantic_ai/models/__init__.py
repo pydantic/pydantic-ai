@@ -1768,7 +1768,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         so the model sees what the other provider's tools did where they did it, rather than an answer with no record of
         it. The call is the assistant's own, and the result is data in the tool result channel, which the lookalike
         check reads as that tool's. A tool name that one of this request's tools or native tools already has is
-        prefixed with the provider's name (`history_tool_name`). A message without such a part is returned as it is.
+        prefixed with the provider's name (`history_tool_name`), so the same history renders the same bytes only with
+        the same tools: a tool added with that name renames the earlier calls. A message without such a part is
+        returned as it is.
 
         Unless the `framing_announcement` is `'never'`, `NATIVE_TOOL_HISTORY_ANNOUNCEMENT` goes with the first response
         with such a call, as a note in the application's voice, which a model without inline system messages gets as a

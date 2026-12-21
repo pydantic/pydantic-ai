@@ -12,8 +12,9 @@ tool kind from the fields each provider's adapter stores (`_CALL_FIELDS`, `_RESU
 these don't know, the part's `args` or `content` without the fields only the provider can read (`_OPAQUE_KEYS`).
 `provider_details` is never rendered: it holds signatures, encrypted results and raw wire items. The result is data
 from a tool, so every `<` and `>` in it is a JSON escape, and it still decodes to what the provider returned. A body
-past `NATIVE_TOOL_BODY_BUDGET` characters is cut there. Both are a function of the part alone, so a history renders to
-the same bytes on every request.
+past `NATIVE_TOOL_BODY_BUDGET` characters is cut there. Both are a function of the part alone. The name a call goes
+under also depends on the request's tools (`history_tool_name`), so a history renders to the same bytes on every
+request with the same tools, and adding a tool with that name renames the call, moving the cached prefix once.
 """
 
 from __future__ import annotations as _annotations
@@ -380,6 +381,7 @@ def history_tool_name(part: NativeToolPart, taken_names: Collection[str]) -> str
 
     Where a tool of the request already has that name, it's prefixed with the provider's name instead, like
     `anthropic_web_search`. A name made safe has only `a-z`, `A-Z`, `0-9`, `_` and `-`, at most 64 characters.
+    The name depends on the request's tools, so a tool added later with the plain name renames the earlier calls.
 
     Raises:
         UserError: If the prefixed name is taken too.

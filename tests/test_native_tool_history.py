@@ -9,6 +9,7 @@ web search to OpenAI is `test_anthropic_web_search_on_openai_responses` in
 
 from __future__ import annotations as _annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -600,6 +601,36 @@ def test_a_history_tool_takes_the_native_tool_name_unless_the_request_has_it(
         expected,
         expected,
     ]
+
+
+@needs_openai
+async def test_a_history_renders_the_same_bytes_with_the_same_tools_and_renames_its_calls_for_a_new_one():
+    """The name a history call goes under depends on the request's tools as well as the history.
+
+    With the same tools, two renders of a history are the same bytes. A `web_search` tool added later renames the
+    earlier call to `anthropic_web_search`, which moves the cached prefix once.
+    """
+    model = chat_model()
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Search.')]),
+        search_response('anthropic', 'Found it.'),
+        ModelRequest(parts=[UserPromptPart('And?')]),
+    ]
+
+    async def render(params: ModelRequestParameters) -> tuple[list[str], str]:
+        wire = await openai_chat_wire(model, model.prepare_messages(history, params), params)
+        names = [call['function']['name'] for message in wire for call in message.get('tool_calls', [])]
+        return names, json.dumps(wire)
+
+    without_tools = ModelRequestParameters()
+    with_tool = ModelRequestParameters(function_tools=[ToolDefinition(name='web_search')])
+    (names, sent), (_, sent_again) = await render(without_tools), await render(without_tools)
+    (renamed, renamed_sent), (_, renamed_sent_again) = await render(with_tool), await render(with_tool)
+
+    assert (names, renamed) == (['web_search'], ['anthropic_web_search'])
+    assert sent == sent_again
+    assert renamed_sent == renamed_sent_again
+    assert renamed_sent != sent
 
 
 @needs_openai
