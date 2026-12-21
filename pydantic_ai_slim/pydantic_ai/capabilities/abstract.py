@@ -362,6 +362,47 @@ _ModelRequestHook: TypeAlias = Literal[
     'prepare_tools',
 ]
 
+_CapabilityHook: TypeAlias = (
+    _ModelRequestHook
+    | Literal[
+        'before_run',
+        'after_run',
+        'wrap_run',
+        'on_run_error',
+        'on_activate',
+        'on_deactivate',
+        'before_node_run',
+        'after_node_run',
+        'wrap_node_run',
+        'on_node_run_error',
+        'on_event',
+        'compact_history',
+        'prepare_output_tools',
+        'before_tool_validate',
+        'after_tool_validate',
+        'wrap_tool_validate',
+        'on_tool_validate_error',
+        'before_tool_execute',
+        'after_tool_execute',
+        'wrap_tool_execute',
+        'on_tool_execute_error',
+        'before_output_validate',
+        'after_output_validate',
+        'wrap_output_validate',
+        'on_output_validate_error',
+        'before_output_process',
+        'after_output_process',
+        'wrap_output_process',
+        'on_output_process_error',
+        'handle_deferred_tool_calls',
+        'get_state',
+        'get_workspace',
+        'resolve_model_id',
+        'resolve_model_settings',
+    ]
+)
+"""The methods core calls as a capability's own code, which `running_capability_code` marks as running."""
+
 
 def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _ModelRequestHook) -> tuple[str, Authority] | None:
     """The capability running `hook` with `cap_ctx` and its authority, when that's below `'operator'`.
@@ -526,7 +567,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
-    def _runs_app_callbacks(self, hook: str) -> bool:
+    def _runs_app_callbacks(self, hook: _CapabilityHook) -> bool:
         """Whether this capability's `hook` runs only the application's own functions, as `Hooks` does.
 
         Those aren't held to the capability's authority. A wrapper's own override of `hook` is the wrapper's code.
@@ -1226,7 +1267,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         if type(self).get_state is AbstractCapability.get_state or not self._states_now(ctx):
             return []
-        state = await _utils.await_maybe(self.get_state(_state_context(ctx, self)))
+        state_ctx = _state_context(ctx, self)
+        with running_capability_code(state_ctx, 'get_state'):
+            state = await _utils.await_maybe(self.get_state(state_ctx))
         return [_StateSource(self, state or {}, self._effective_authority)]
 
     def _states_now(self, ctx: RunContext[AgentDepsT]) -> bool:

@@ -67,7 +67,7 @@ _DurableOperationDispatch = Callable[
 if TYPE_CHECKING:
     from ._cancel import RunCancellation
     from .agent import Agent
-    from .capabilities.abstract import AbstractCapability
+    from .capabilities.abstract import AbstractCapability, _CapabilityHook  # pyright: ignore[reportPrivateUsage]
     from .durable_exec._base import BaseDurabilityCapability
     from .durable_exec._toolset import RunHeldToolset
     from .in_flight import InFlightRegistry
@@ -1477,20 +1477,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
             return tool_capability_id
         return None
 
-    def _held_ceiling(self, hook: str | None = None) -> tuple[str, _messages.Authority] | None:
+    def _held_ceiling(self, hook: _CapabilityHook | None = None) -> tuple[str, _messages.Authority] | None:
         """The capability this context is attributed to and its authority, when that's below `'operator'`.
 
-        `None` for a capability at `'operator'`, and, for its hook `hook`, for an app-facing callback capability such as
-        `Hooks`, whose functions are the application's own, unless a wrapper around it overrides `hook` with code of
-        its own.
+        See `capability_ceiling`; the capability is named by its run id.
         """
         capability = self._own_capability()
-        if capability is None or (hook is not None and capability._runs_app_callbacks(hook)):  # pyright: ignore[reportPrivateUsage]
-            return None
-        ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
-        if ceiling == 'operator':
-            return None
-        return self._calling_capability_id() or type(capability).__name__, ceiling
+        return None if capability is None else capability_ceiling(capability, self._calling_capability_id(), hook)
 
     def _tool_owner_unresolved(self) -> bool:
         """Whether this context's tool may belong to a capability it can't name, so `attributed_to` must fail closed."""
@@ -2404,8 +2397,25 @@ def _restore_context_var(var: ContextVar[Any], before: Any, token: Token[Any]) -
             var.set(before)
 
 
+def capability_ceiling(
+    capability: AbstractCapability[Any], capability_id: str | None, hook: _CapabilityHook | None = None
+) -> tuple[str, _messages.Authority] | None:
+    """`capability`, named `capability_id` or else by its class, with its authority, when that's below `'operator'`.
+
+    `None` for a capability at `'operator'`, and, for its hook `hook`, for an app-facing callback capability such as
+    `Hooks`, whose functions are the application's own, unless a wrapper around it overrides `hook` with code of its
+    own.
+    """
+    if hook is not None and capability._runs_app_callbacks(hook):  # pyright: ignore[reportPrivateUsage]
+        return None
+    ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+    if ceiling == 'operator':
+        return None
+    return capability_id or type(capability).__name__, ceiling
+
+
 @contextmanager
-def running_capability_code(ctx: RunContext[Any], hook: str | None = None) -> Generator[None]:
+def running_capability_code(ctx: RunContext[Any], hook: _CapabilityHook | None = None) -> Generator[None]:
     """Run what's inside as the code of the capability `ctx` is attributed to: its hook `hook`, or other code it runs.
 
     Below `'operator'`, a `SystemPromptPart` built inside, or in a task started inside, carries the capability's id and

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, fields, replace
@@ -32,7 +32,8 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._request_settings import merge_request_settings
-from pydantic_ai._run_context import in_operator_scope, running_capability_code
+from pydantic_ai._capability_code import capability_code
+from pydantic_ai._run_context import capability_ceiling, in_operator_scope, running_capability_code
 from pydantic_ai._utils import aclose_all, await_maybe, gather, replace_no_init
 from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, SkipModelRequest, UserError
 from pydantic_ai.messages import (
@@ -70,6 +71,7 @@ from .abstract import (
     RawOutput,
     WrapOutputProcessHandler,
     WrapOutputValidateHandler,
+    _CapabilityHook,  # pyright: ignore[reportPrivateUsage]
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
@@ -503,7 +505,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             # A subclass that overrides `get_state` decides what this container says, as one that overrides
             # `get_instructions` does. What it says can be its children's state, so it's stated at no more authority
             # than any child has, as a wrapper's is.
-            state = await await_maybe(self.get_state(_state_context(ctx, self)))
+            state_ctx = _state_context(ctx, self)
+            with running_capability_code(state_ctx, 'get_state'):
+                state = await await_maybe(self.get_state(state_ctx))
             return [_StateSource(self, state or {}, self._state_authority)]
         # The composition view, which keeps a nested container that took `get_state` over.
         return [
@@ -651,7 +655,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if capability.defer_loading is True:
                 continue
-            if (model := await capability.resolve_model_id(ctx, model_id=model_id)) is not None:
+            with _resolving_code(capability, 'resolve_model_id'):
+                model = await capability.resolve_model_id(ctx, model_id=model_id)
+            if model is not None:
                 return model
         return None
 
@@ -665,7 +671,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         for capability in self._dispatch:
             if capability.defer_loading is True:
                 continue
-            settings = merge_request_settings(settings, await capability.resolve_model_settings(ctx, model=model))
+            with _resolving_code(capability, 'resolve_model_settings'):
+                resolved = await capability.resolve_model_settings(ctx, model=model)
+            settings = merge_request_settings(settings, resolved)
         return settings
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
@@ -712,7 +720,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         for capability in self._dispatch:
-            if (workspace := capability.get_workspace(ctx, ref=ref)) is not None:
+            with running_capability_code(_ctx_for_cap(capability, ctx), 'get_workspace'):
+                workspace = capability.get_workspace(ctx, ref=ref)
+            if workspace is not None:
                 return workspace
         return None
 
@@ -1946,6 +1956,14 @@ def _drop_activation_state(capability: AbstractCapability[AgentDepsT], ctx: RunC
     while isinstance(capability, WrapperCapability):
         capability = capability.wrapped
         run_state.drop(capability, 'activation')
+
+
+def _resolving_code(capability: AbstractCapability[Any], hook: _CapabilityHook) -> AbstractContextManager[None]:
+    """Run what's inside as `capability`'s `hook`, which resolves a model before the run has a context to attribute.
+
+    So the capability is named by its own `id`, or else its class, rather than by the id the run gives it.
+    """
+    return capability_code(capability_ceiling(capability, capability.id, hook))
 
 
 def _ctx_for_cap(capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
