@@ -1113,6 +1113,14 @@ class BedrockConverseModel(Model[BaseClient]):
             self.profile.get('bedrock_supports_prompt_caching', False),
         )
 
+    def _caching_not_enabled(self, model_settings: ModelSettings | None) -> bool:
+        # Instruction-only profiles (Ergo) cache implicitly on Bedrock — AWS lists implicit prompt caching as
+        # supported for Ergo (https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html) —
+        # so unconfigured isn't uncached there.
+        if self._supports_instruction_caching and not self.profile.get('bedrock_supports_prompt_caching', False):
+            return False
+        return super()._caching_not_enabled(model_settings)
+
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
         """The set of builtin tool types this model can handle."""
