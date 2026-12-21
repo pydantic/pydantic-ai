@@ -1424,7 +1424,16 @@ class TestCodeMode:
 
 
 class TestDurableSleep:
-    @pytest.mark.parametrize('version, status', [(5, StatusCode.UNSET), (2, StatusCode.UNSET)])
+    @pytest.mark.parametrize(
+        'version, status',
+        [
+            (2, StatusCode.UNSET),
+            (3, StatusCode.UNSET),
+            (4, StatusCode.UNSET),
+            (5, StatusCode.UNSET),
+            (6, StatusCode.UNSET),
+        ],
+    )
     async def test_a_suspending_attempt_is_not_an_error(
         self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire, version: int, status: StatusCode
     ) -> None:
@@ -1433,13 +1442,13 @@ class TestDurableSleep:
         Neither span reports it, at any instrumentation version.
         """
         engine = PGTaskDurability()
-        if version == 2:
+        if version < 5:
             with pytest.warns(
                 PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
             ):
-                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=2))
+                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=version))
         else:
-            instrumentation = Instrumentation()
+            instrumentation = Instrumentation(settings=InstrumentationSettings(version=version))
         agent = Agent(TestModel(), name='a', capabilities=[engine, instrumentation])
 
         @agent.tool_plain(durable=False)
