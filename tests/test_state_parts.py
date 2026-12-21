@@ -323,7 +323,11 @@ def test_default_change_output_is_pinned():
 
 
 def test_a_change_an_empty_json_patch_cant_express_is_stated_in_full():
-    """Values Python compares equal but whose texts differ get no change: an empty patch would tell the model nothing."""
+    """Values Python compares equal but whose texts differ get no change: an empty patch would tell the model nothing.
+
+    A unit test, like `test_default_change_output_is_pinned`: the claim is `default_change`'s return value, with no model
+    request involved, and the reordered-keys case has no visible effect end to end to pin.
+    """
     previous = StatePart(key='acct', content=StructuredContent(value={'balance': 0.0}), source=UserSource())
     assert default_change(previous, StructuredContent(value={'balance': -0.0})) is None
     previous = StatePart(key='acct', content=StructuredContent(value={'a': 1, 'b': 2}), source=UserSource())
