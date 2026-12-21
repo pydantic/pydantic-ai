@@ -104,7 +104,7 @@ async def list_drachme_tasks(
         and task['slotsLeft'] > 0
         and (max_price_usd is None or task['priceUsd'] <= max_price_usd)
     ]
-    return result[:limit]
+    return result[: max(limit, 0)]
 
 
 @timotheia_agent.tool
