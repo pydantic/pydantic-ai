@@ -200,8 +200,8 @@ jobs:
           RESOLVE: ${{ steps.resolve.outcome }}
         run: |
           mkdir -p "${RUNNER_TEMP}/canary-report/${REPORT_NAME}"
-          printf '{"resolve": "%s", "install": "skipped", "test": "skipped", "legs": 1, "pytest_exit": null}\n' \
-            "$RESOLVE" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
+          printf '{"resolve": "%s", "install": "skipped", "test": "skipped", "legs": 1, "pytest_exit": null, "attempt": %s}\n' \
+            "$RESOLVE" "$GITHUB_RUN_ATTEMPT" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
 
       - name: Upload resolution failure report
         if: failure() || cancelled()
@@ -441,8 +441,8 @@ jobs:
           PYTEST_EXIT: ${{ steps.test.outputs.exit }}
         run: |
           mkdir -p "${RUNNER_TEMP}/canary-report/${REPORT_NAME}"
-          printf '{"resolve": "%s", "install": "%s", "test": "%s", "legs": %s, "pytest_exit": %s}\n' \
-            "$RESOLVE" "$INSTALL" "$TEST" "$LEGS" "${PYTEST_EXIT:-null}" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
+          printf '{"resolve": "%s", "install": "%s", "test": "%s", "legs": %s, "pytest_exit": %s, "attempt": %s}\n' \
+            "$RESOLVE" "$INSTALL" "$TEST" "$LEGS" "${PYTEST_EXIT:-null}" "$GITHUB_RUN_ATTEMPT" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
 
       # The report sits under a directory named like the artifact, so the report job in
       # `latest-versions-canary-nightly.yml` reads a lone artifact the way it reads several.

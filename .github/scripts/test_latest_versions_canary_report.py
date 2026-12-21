@@ -208,11 +208,19 @@ def write_leg(
     pytest_exit: int | None = None,
     cases: list[Case] | None = None,
     moved: str | None = None,
+    attempt: int = 1,
 ) -> None:
     leg = reports / f'latest-versions-canary-{python}-{suite}'
     leg.mkdir(parents=True)
     status = pytest_exit if pytest_exit is not None else {'failure': 1, 'success': 0}.get(test)
-    outcome = {'resolve': resolve, 'install': install, 'test': test, 'legs': legs, 'pytest_exit': status}
+    outcome = {
+        'resolve': resolve,
+        'install': install,
+        'test': test,
+        'legs': legs,
+        'pytest_exit': status,
+        'attempt': attempt,
+    }
     (leg / 'outcome.json').write_text(json.dumps(outcome))
     if cases is not None:
         suite_xml = ElementTree.Element('testsuites')
@@ -238,15 +246,24 @@ def write_python_legs(
     legs: int = TOTAL_LEGS,
     pytest_exit: int | None = None,
     moved: str | None = None,
+    attempt: int = 1,
 ) -> None:
     """Write all six suite legs for one Python version, putting `cases`/`test` on `suite` and passing the rest."""
     for name in SUITES:
         if name == suite:
             write_leg(
-                reports, python, suite=name, test=test, legs=legs, pytest_exit=pytest_exit, cases=cases, moved=moved
+                reports,
+                python,
+                suite=name,
+                test=test,
+                legs=legs,
+                pytest_exit=pytest_exit,
+                cases=cases,
+                moved=moved,
+                attempt=attempt,
             )
         else:
-            write_leg(reports, python, suite=name, test='success', legs=legs, moved=moved)
+            write_leg(reports, python, suite=name, test='success', legs=legs, moved=moved, attempt=attempt)
 
 
 @pytest.fixture
@@ -415,13 +432,22 @@ def test_stage_failures_and_missing_reports(tmp_path: Path, root: Path):
     )
     assert list(report.collect(after_resolve, root).failures) == ['canary resolve job fails after its resolve step']
 
+    # A rerun keeps every attempt's reports: the newest attempt's report wins.
+    cases = [case('tests/models/test_model_settings_support.py', 'test_wire', assertion_text(1180))]
     rerun = tmp_path / 'resolve-rerun'
     shutil.copytree(reports / 'latest-versions-canary-resolve', rerun / 'latest-versions-canary-resolve')
-    write_python_legs(
-        rerun, '3.11', cases=[case('tests/models/test_model_settings_support.py', 'test_wire', assertion_text(1180))]
-    )
-    write_python_legs(rerun, '3.15', test='success')
+    write_python_legs(rerun, '3.11', cases=cases, attempt=2)
+    write_python_legs(rerun, '3.15', test='success', attempt=2)
     assert list(report.collect(rerun, root).failures) == [SETTINGS]
+
+    stale_legs = tmp_path / 'resolve-fails-on-rerun'
+    write_python_legs(stale_legs, '3.11', cases=cases)
+    write_python_legs(stale_legs, '3.15', test='success')
+    (stale_legs / 'latest-versions-canary-resolve').mkdir()
+    (stale_legs / 'latest-versions-canary-resolve' / 'outcome.json').write_text(
+        json.dumps({'resolve': 'failure', 'install': 'skipped', 'test': 'skipped', 'legs': 1, 'attempt': 2})
+    )
+    assert list(report.collect(stale_legs, root).failures) == ['dependency resolution fails']
 
     reports = tmp_path / 'more'
     write_leg(reports, '3.11', suite='all-extras-1', install='failure', test='skipped')

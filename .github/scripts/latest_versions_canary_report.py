@@ -108,6 +108,8 @@ class LegOutcome(BaseModel):
     legs: int
     # pytest's exit status, when the test step ran: 1 means tests failed and the session finished.
     pytest_exit: int | None = None
+    # `github.run_attempt`: a rerun keeps earlier attempts' reports, and the newest one speaks.
+    attempt: int = 1
 
 
 class Marker(BaseModel):
@@ -231,10 +233,15 @@ def match_leg(name: str) -> tuple[str, str] | None:
     return python, suite
 
 
-def _resolve_failures(leg: Path) -> list[tuple[str, str, str]]:
+def _outcome(leg: Path) -> LegOutcome | None:
     try:
-        outcome = LegOutcome.model_validate_json(_read(leg / 'outcome.json'))
+        return LegOutcome.model_validate_json(_read(leg / 'outcome.json'))
     except (OSError, ValidationError):
+        return None
+
+
+def _resolve_failures(outcome: LegOutcome | None) -> list[tuple[str, str, str]]:
+    if outcome is None:
         return [('canary resolve job left no readable report', '', '')]
     if outcome.resolve == 'cancelled':
         return [('resolve step times out or is cancelled', '', '')]
@@ -250,9 +257,12 @@ def collect(reports: Path, root: Path) -> Observation:
     children = _children(reports)
     failures: dict[str, Failure] = {}
     legs = [(parsed[0], parsed[1], leg) for leg in children if (parsed := match_leg(leg.name)) is not None]
-    # A rerun keeps the earlier attempt's resolve report, so it speaks only when no test leg reported.
-    if not legs and (resolve_leg := next((leg for leg in children if leg.name == _RESOLVE_LEG), None)):
-        for signature, _, message in _resolve_failures(resolve_leg):
+    outcomes = {leg.name: _outcome(leg) for _, _, leg in legs}
+    resolve_leg = next((leg for leg in children if leg.name == _RESOLVE_LEG), None)
+    resolved = _outcome(resolve_leg) if resolve_leg else None
+    newest_leg = max((outcome.attempt for outcome in outcomes.values() if outcome), default=0)
+    if resolve_leg and (resolved.attempt if resolved else 1) > newest_leg:
+        for signature, _, message in _resolve_failures(resolved):
             failure = failures.setdefault(signature, Failure())
             if message and message not in failure.details:
                 failure.details.append(message)
@@ -262,10 +272,7 @@ def collect(reports: Path, root: Path) -> Observation:
     complete = bool(legs)
     for python, suite, leg in legs:
         suites_by_python.setdefault(python, set()).add(suite)
-        try:
-            outcome = LegOutcome.model_validate_json(_read(leg / 'outcome.json'))
-        except (OSError, ValidationError):
-            outcome = None
+        outcome = outcomes[leg.name]
         label = f'{python}-{suite}'
         found = _leg_failures(leg, python, label, outcome, root)
         # A failed session counts only if it finished: an interrupted, internally failed or worker-starved
