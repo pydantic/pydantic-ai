@@ -144,6 +144,25 @@ async def test_stop_cleanup_finishes_before_stop_shielded_returns(anyio_backend:
     assert events == ['stop cleanup', 'returned']
 
 
+@pytest.mark.parametrize('anyio_backend', ['asyncio', 'trio'])
+async def test_command_deadline_stops_within_its_grace(anyio_backend: str) -> None:
+    events: list[str] = []
+
+    async def stop() -> None:
+        try:
+            await anyio.Event().wait()
+        finally:
+            events.append('stop cut off')
+
+    start = anyio.current_time()
+    with pytest.raises(WorkspaceTimeoutError):
+        async with command_deadline(0.01, stop=stop, grace=0.05):
+            await anyio.Event().wait()
+    # Cut off by the grace passed here, well before the 2 s default.
+    assert anyio.current_time() - start < 1
+    assert events == ['stop cut off']
+
+
 @pytest.mark.subprocess(reason='needs an interpreter where `sniffio` cannot be imported')
 @pytest.mark.skipif(
     any(req.startswith('sniffio') for req in importlib.metadata.requires('anyio') or []),

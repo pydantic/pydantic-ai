@@ -14,6 +14,7 @@ from termflow.tui.terminal import terminal_size
 
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering import theme
@@ -72,7 +73,7 @@ def build_theme_picker(context: CommandContext) -> Menu:
         )
         .initial_index(names.index(context.settings.theme))
         .list_width(list_width)
-        .preview(lambda item: theme_preview(str(item.value), width=max(20, terminal_size()[0] - list_width - 4)))
+        .preview(lambda item: theme_preview(str(item.value), width=pane_width(terminal_size()[0], list_width)))
     )
     return slash_search(builder, footer='Enter apply - Esc close', key_source=menu_key)
 

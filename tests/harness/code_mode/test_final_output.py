@@ -27,6 +27,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode, GuardrailResult, InputGuardrail, OutputBlocked, OutputGuardrail
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 class Invoice(BaseModel):
@@ -197,7 +198,10 @@ class TestCodeModeFinalOutput:
         await with_outputs.run('Pay the order.')
         await without_outputs.run('Pay the order.')
 
-        assert 'def final_result_Invoice(*, order_id: str, total: int) -> None:' in catalogs[0]
+        assert '\ndef final_result_Invoice(*, order_id: str, total: int) -> None:' in catalogs[0]
+        assert 'async def final_result_Invoice' not in catalogs[0]
+        assert 'async def load_order(' in catalogs[0]
+        assert 'Sync functions (`def`) are called directly' in catalogs[0]
         assert 'Calling this submits the final output of the agent run and stops the code.' in catalogs[0]
         assert 'final_result' not in catalogs[-1]
 
@@ -253,6 +257,28 @@ The output was rejected:
 ]\
 """)
         assert accepted.outcome == 'success'
+
+    async def test_output_only_catalog_is_synchronous(self):
+        """With no tools, the catalog tells the model to call the output function directly, without `await`."""
+        catalogs: list[str] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            catalogs.append(catalog(info))
+            return ModelResponse(
+                parts=[ToolCallPart('run_code', {'code': "submit_invoice(order_id='ord_1', total=1)"})]
+            )
+
+        agent = Agent(
+            FunctionModel(model),
+            output_type=ToolOutput(Invoice, name='submit_invoice'),
+            capabilities=[CodeMode(allow_final_output=True)],
+        )
+
+        await agent.run('Invoice the order.')
+
+        assert 'Call them directly (do **not** redefine or import them).' in catalogs[0]
+        assert 'asyncio.gather' not in catalogs[0]
+        assert '\ndef submit_invoice(' in catalogs[0]
 
     async def test_type_checker_rejects_a_mistyped_output_call(self):
         """On a fresh REPL, Monty checks the code against the output function's signature before running it."""
@@ -383,27 +409,30 @@ caught: This code already submitted the final output, or had a submission blocke
         with pytest.raises(OutputBlocked, match='Invoices need a review'):
             await agent.run('Invoice the order.')
 
-    async def test_eager_submission_waits_for_a_parallel_input_guardrail(self, monkeypatch: pytest.MonkeyPatch):
-        """An output function can have side effects, so an eager submission waits for the guard's verdict too.
+    async def test_eager_execution_feeds_no_submission_before_a_parallel_input_guardrail(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Eager execution waits for a parallel guard's verdict before it feeds any statement, a submission included.
 
-        Eager execution reaches the submission off the event loop, so only the wait for the verdict, which has no
-        public hook, tells the guard when to decide: like `GuardedRun` in `test_input_guardrail.py`, the test watches
-        it rather than waiting out a timer.
+        The submission's own check for the verdict is covered by
+        `test_snippet_run_during_the_stream_waits_per_call[output]` in `test_input_guardrail.py`, which reaches it
+        through the toolset. Only the wait for the verdict, which has no public hook, tells the guard when to decide:
+        like `GuardedRun` there, the test watches it rather than waiting out a timer.
         """
         submitted: list[Invoice] = []
-        submission_reached = asyncio.Event()
-        """Set once the submission either waits for the verdict or runs, so the guard decides then."""
+        feed_waiting = asyncio.Event()
+        """Set once eager execution waits for the verdict, so the guard decides then."""
 
         async def allow(ctx: RunContext[object]) -> bool:
-            submission_reached.set()
+            feed_waiting.set()
             return await input_guardrails_allow(ctx)
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.input_guardrails_allow', allow)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.input_guardrails_allow', allow)
 
-        def record_invoice(order_id: str, total: int) -> Invoice:
-            submitted.append(invoice := Invoice(order_id=order_id, total=total))  # pragma: no cover
-            submission_reached.set()  # pragma: no cover
-            return invoice  # pragma: no cover
+        # The blocked prompt must never reach it.
+        def record_invoice(order_id: str, total: int) -> Invoice:  # pragma: no cover
+            submitted.append(invoice := Invoice(order_id=order_id, total=total))
+            return invoice
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
             args = json.dumps({'code': "submit_invoice(order_id='ord_1', total=1)\nprint('done')\n'end'"})
@@ -412,7 +441,8 @@ caught: This code already submitted the final output, or had a submission blocke
             await asyncio.Event().wait()
 
         async def guard(prompt: str) -> GuardrailResult:
-            await submission_reached.wait()
+            # Bounded: without the eager wait, the submission's own check waits on this guard, which would hang.
+            await asyncio.wait_for(feed_waiting.wait(), timeout=READINESS_WAIT_TIMEOUT)
             return GuardrailResult.block('blocked')
 
         agent = Agent(

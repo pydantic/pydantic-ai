@@ -55,6 +55,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_timeout,
     command_argv,
+    lifecycle_span,
     require_asyncio,
 )
 from pydantic_ai_harness.computer_use import Display, SupportsDisplay
@@ -338,45 +339,46 @@ class SmolSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay):
         return await settled(task)
 
     async def _acquire(self, machine_id: str, *, create: bool) -> smol.Machine:
-        try:
+        with lifecycle_span(self, 'smol', attach=not create):
             try:
-                if create:
-                    config = smol.MachineConfig(
-                        name=machine_id, image=self._image, resources=self._resources, persistent=True
+                try:
+                    if create:
+                        config = smol.MachineConfig(
+                            name=machine_id, image=self._image, resources=self._resources, persistent=True
+                        )
+                        machine = await asyncio.to_thread(smol.Machine.create, config, local_target())  # noqa: TID251  (not converted to anyio yet)
+                    else:
+                        machine = await asyncio.to_thread(smol.Machine.connect, machine_id, local_target())  # noqa: TID251  (not converted to anyio yet)
+                except smol.SmolError as error:
+                    if create:
+                        # The SDK reported the boot failed, so a retry boots a VM under a new name.
+                        self._ref = None
+                    elif error.code == 'NOT_FOUND' and self._passed_in:
+                        # One deleted since, or a Smol Cloud machine, whose id the local target doesn't know: the SDK
+                        # can't tell them apart.
+                        raise WorkspaceUnavailableError(
+                            f'The smol VM {machine_id!r} passed as `sandbox` is not, or is no longer, a VM on this '
+                            'machine: SmolSandboxBackend only uses the local target.'
+                        ) from error
+                    elif error.code == 'NOT_FOUND':
+                        raise WorkspaceUnavailableError(_gone_message(machine_id)) from error
+                    if error.code in _HOST_UNAVAILABLE:
+                        raise WorkspaceUnavailableError(
+                            f'This host cannot run a local smol VM ({error.code}): {error}'
+                        ) from error
+                    raise
+                if self._working_dir is not None:
+                    result = await self._exec(
+                        machine, ['mkdir', '-p', self._working_dir], env={}, working_dir=None, timeout=_SETUP_TIMEOUT
                     )
-                    machine = await asyncio.to_thread(smol.Machine.create, config, local_target())  # noqa: TID251  (not converted to anyio yet)
-                else:
-                    machine = await asyncio.to_thread(smol.Machine.connect, machine_id, local_target())  # noqa: TID251  (not converted to anyio yet)
-            except smol.SmolError as error:
-                if create:
-                    # The SDK reported the boot failed, so a retry boots a VM under a new name.
-                    self._ref = None
-                elif error.code == 'NOT_FOUND' and self._passed_in:
-                    # One deleted since, or a Smol Cloud machine, whose id the local target doesn't know: the SDK
-                    # can't tell them apart.
-                    raise WorkspaceUnavailableError(
-                        f'The smol VM {machine_id!r} passed as `sandbox` is not, or is no longer, a VM on this '
-                        'machine: SmolSandboxBackend only uses the local target.'
-                    ) from error
-                elif error.code == 'NOT_FOUND':
-                    raise WorkspaceUnavailableError(_gone_message(machine_id)) from error
-                if error.code in _HOST_UNAVAILABLE:
-                    raise WorkspaceUnavailableError(
-                        f'This host cannot run a local smol VM ({error.code}): {error}'
-                    ) from error
-                raise
-            if self._working_dir is not None:
-                result = await self._exec(
-                    machine, ['mkdir', '-p', self._working_dir], env={}, working_dir=None, timeout=_SETUP_TIMEOUT
-                )
-                if result.exit_code != 0:
-                    raise WorkspaceError(
-                        f'Could not create working_dir {self._working_dir!r} in smol VM {machine.id}: {result.stderr}'
-                    )
-            self._machine = machine
-            return machine
-        finally:
-            self._acquisition = None
+                    if result.exit_code != 0:
+                        raise WorkspaceError(
+                            f'Could not create working_dir {self._working_dir!r} in smol VM {machine.id}: {result.stderr}'
+                        )
+                self._machine = machine
+                return machine
+            finally:
+                self._acquisition = None
 
     async def working_dir(self) -> str:
         """The canonical absolute directory commands start in."""

@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from pydantic_core import PydanticSerializationError, to_jsonable_python
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserContent, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserContent, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
@@ -42,6 +43,7 @@ with try_import() as imports_successful:
     from pydantic_evals.evaluators.llm_as_a_judge import (
         _GEvalResult,  # pyright: ignore[reportPrivateUsage]
         _GradingResult,  # pyright: ignore[reportPrivateUsage]
+        judge_output,
         judge_questions,
     )
     from pydantic_evals.otel._errors import SpanTreeRecordingError
@@ -397,6 +399,90 @@ async def test_llm_judge_omits_an_unavailable_reason(mocker: MockerFixture):
     evaluator = LLMJudge(rubric='Content contains a greeting')
 
     assert to_jsonable_python(await evaluator.evaluate(MockContext(output='Hello'))) == snapshot({'LLMJudge': True})
+
+
+def scoring_judge_model(score: float, *, as_tool_call: bool) -> FunctionModel:
+    """A judge that passes the output with `score`, as a tool call or as JSON text.
+
+    The tests that use it are not VCR tests: an out-of-range or NaN score is a malformed judge answer that a
+    recording of a real judge would not reliably reproduce, and they pin how `LLMJudge` handles exactly that answer.
+    """
+    payload = {'reason': 'r', 'pass': True, 'score': score}
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if as_tool_call:
+            assert info.output_tools
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, payload)])
+        return ModelResponse(parts=[TextPart(json.dumps(payload))])
+
+    return FunctionModel(respond)
+
+
+@pytest.mark.parametrize('as_tool_call', [True, False], ids=['tool', 'text'])
+@pytest.mark.parametrize('score', [0.0, 0.5, 1.0])
+async def test_llm_judge_records_a_score_within_range(score: float, as_tool_call: bool):
+    evaluator = LLMJudge(
+        rubric='Is it safe?',
+        model=scoring_judge_model(score, as_tool_call=as_tool_call),
+        score=OutputConfig(evaluation_name='score'),
+        assertion=OutputConfig(evaluation_name='pass'),
+    )
+
+    result = to_jsonable_python(await evaluator.evaluate(MockContext(output='ok', inputs='x')))
+
+    assert result == {'score': score, 'pass': True}
+
+
+@pytest.mark.parametrize('as_tool_call', [True, False], ids=['tool', 'text'])
+@pytest.mark.parametrize('score', [7.5, -3.0])
+async def test_llm_judge_rejects_a_score_outside_range(score: float, as_tool_call: bool):
+    evaluator = LLMJudge(
+        rubric='Is it safe?',
+        model=scoring_judge_model(score, as_tool_call=as_tool_call),
+        score=OutputConfig(evaluation_name='score'),
+    )
+
+    with pytest.raises(ValueError, match=re.escape(f'Judge returned score {score}, outside the 0.0 to 1.0 range')):
+        await evaluator.evaluate(MockContext(output='ok', inputs='x'))
+
+
+async def test_llm_judge_nan_score_stays_an_evaluator_failure_from_the_scalar_validation():
+    dataset = Dataset(
+        name='nan',
+        cases=[Case(name='c', inputs='x')],
+        evaluators=[
+            LLMJudge(
+                rubric='Is it safe?',
+                model=scoring_judge_model(float('nan'), as_tool_call=True),
+                score=OutputConfig(evaluation_name='score'),
+            )
+        ],
+    )
+
+    async def task(inputs: str) -> str:
+        return 'ok'
+
+    report = await dataset.evaluate(task, progress=False)
+
+    (failure,) = report.cases[0].evaluator_failures
+    assert failure.error_type == 'ValueError'
+    assert 'outside the 0.0 to 1.0 range' not in failure.error_message
+
+
+@pytest.mark.parametrize('as_tool_call', [True, False], ids=['tool', 'text'])
+async def test_llm_judge_assertion_only_keeps_the_verdict_when_the_unused_score_is_out_of_range(as_tool_call: bool):
+    evaluator = LLMJudge(rubric='Is it safe?', model=scoring_judge_model(7.5, as_tool_call=as_tool_call))
+
+    result = to_jsonable_python(await evaluator.evaluate(MockContext(output='ok', inputs='x')))
+
+    assert result == {'LLMJudge': {'value': True, 'reason': 'r'}}
+
+
+@pytest.mark.parametrize('as_tool_call', [True, False], ids=['tool', 'text'])
+async def test_judge_output_returns_an_out_of_range_score_unchanged(as_tool_call: bool):
+    grading = await judge_output('ok', 'Is it safe?', model=scoring_judge_model(7.5, as_tool_call=as_tool_call))
+
+    assert grading.score == 7.5
 
 
 async def test_llm_judge_evaluator_with_model_settings(mocker: MockerFixture):

@@ -13,7 +13,7 @@ import pydantic_core
 from typing_extensions import deprecated
 
 from .. import _model_errors, _utils
-from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES
+from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES, file_input_feature
 from .._http import HTTPTimeout, legacy_httpx
 from .._run_context import RunContext
 from .._utils import (
@@ -30,6 +30,7 @@ from ..exceptions import (
     ModelEmptyResponseError,
     ModelHTTPError,
     ModelNotFoundError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 from ..messages import (
     AudioUrl,
@@ -61,7 +62,7 @@ from ..messages import (
     UserPromptPart,
     VideoUrl,
 )
-from ..profiles import ModelProfileSpec
+from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.mistral import MistralModelProfile, MistralReasoningEffort
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ThinkingLevel
@@ -315,7 +316,7 @@ class MistralModel(Model[Mistral]):
     [API Documentation](https://docs.mistral.ai/)
     """
 
-    unsupported_settings = frozenset({'extra_body', 'logit_bias', 'service_tier', 'top_k'})
+    unsupported_settings = frozenset({'citations', 'extra_body', 'logit_bias', 'service_tier', 'top_k'})
 
     # Mistral's chat API reads PDFs and takes text files inlined into the prompt, and has no audio or video part.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
@@ -412,6 +413,21 @@ class MistralModel(Model[Mistral]):
     def profile(self) -> MistralModelProfile:
         """The model profile."""
         return cast(MistralModelProfile, super().profile)
+
+    def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
+        """Default `mistral_supports_user_message_after_tool_message` by host, unless the provider's profile sets it.
+
+        This is a host-based default `models/AGENTS.md` allows: Mistral's own API accepts a `user` message right after
+        a `tool` message (verified live 2026-11-26 on its current models), while a self-hosted or Mistral-compatible
+        endpoint may still reject it, so any other host keeps the separator. Leaving it in only costs an extra
+        assistant message, and the user's `profile=` can set it either way.
+        """
+        if 'mistral_supports_user_message_after_tool_message' in profile:
+            return profile
+        is_mistral_api = httpx2.URL(self.base_url).host == 'api.mistral.ai'
+        return merge_profile(
+            profile, MistralModelProfile(mistral_supports_user_message_after_tool_message=is_mistral_api)
+        )
 
     async def request(
         self,
@@ -804,6 +820,14 @@ class MistralModel(Model[Mistral]):
                 MistralSystemMessage(content=part.content) for part in instruction_parts
             ]
 
+        return self._separate_tool_and_user_messages_if_needed(mistral_messages)
+
+    def _separate_tool_and_user_messages_if_needed(
+        self, mistral_messages: list[MistralMessages]
+    ) -> list[MistralMessages]:
+        """Separate a `tool` message from a following `user` message, unless the profile says the API takes them."""
+        if self.profile.get('mistral_supports_user_message_after_tool_message', False):
+            return mistral_messages
         return _separate_tool_and_user_messages(mistral_messages)
 
     def _map_model_response(self, message: ModelResponse) -> MistralAssistantMessage | None:
@@ -861,11 +885,19 @@ class MistralModel(Model[Mistral]):
                     case DocumentUrl():
                         content.append(await self._map_document_url(item))
                     case AudioUrl():
-                        raise NotImplementedError('AudioUrl is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'audio_input', 'AudioUrl is not supported in Mistral user prompts'
+                        )
                     case VideoUrl():
-                        raise NotImplementedError('VideoUrl is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'video_input', 'VideoUrl is not supported in Mistral user prompts'
+                        )
                     case UploadedFile():
-                        raise NotImplementedError('UploadedFile is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name,
+                            'uploaded_file_input',
+                            'UploadedFile is not supported in Mistral user prompts',
+                        )
                     case CachePoint():
                         pass
                     case _:
@@ -912,8 +944,10 @@ class MistralModel(Model[Mistral]):
         elif item.media_type == 'application/pdf':
             return MistralDocumentURLChunk(document_url=item.data_uri, type='document_url')
         else:
-            raise NotImplementedError(
-                'BinaryContent other than text-like, image, or PDF is not supported in Mistral user prompts'
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                file_input_feature(item),
+                'BinaryContent other than text-like, image, or PDF is not supported in Mistral user prompts',
             )
 
     async def _map_document_url(self, item: DocumentUrl) -> MistralContentChunk:
@@ -933,14 +967,16 @@ class MistralModel(Model[Mistral]):
             else:
                 return MistralDocumentURLChunk(document_url=item.url, type='document_url')
         else:
-            raise NotImplementedError(
-                'DocumentUrl other than text-like or PDF is not supported in Mistral user prompts'
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                'document_input',
+                'DocumentUrl other than text-like or PDF is not supported in Mistral user prompts',
             )
 
 
 def _separate_tool_and_user_messages(mistral_messages: list[MistralMessages]) -> list[MistralMessages]:
-    # Post-process messages to insert fake assistant message after tool message if followed by user message
-    # to work around `Unexpected role 'user' after role 'tool'` error.
+    # Insert an assistant message between a tool message and a following user message, for endpoints that
+    # reject the sequence with `Unexpected role 'user' after role 'tool'`.
     processed_messages: list[MistralMessages] = []
     for i, current_message in enumerate(mistral_messages):
         processed_messages.append(current_message)

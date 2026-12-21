@@ -10,8 +10,8 @@ import ssl
 import warnings
 import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -27,8 +27,10 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import urlsplit
 
 import anyio
+import httpx2
 import pydantic_core
 from pydantic import AnyUrl, Field, TypeAdapter
 from typing_extensions import TypedDict
@@ -36,11 +38,12 @@ from typing_extensions import TypedDict
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefinition
 
 # Which HTTPX the HTTP kwargs below belong to is the installed fastmcp's to decide: fastmcp 3 is
-# Which HTTPX the HTTP kwargs below belong to is the installed fastmcp's to decide: fastmcp 3 is
 # built on legacy `httpx`, fastmcp 4 — like the MCP SDK v2 under it — on `httpx2`, and the `[mcp]`
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
-from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
+from ._context_size import context_input_tokens
+from ._genai_prices import fill_response_cost
+from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets.abstract import AbstractToolset, ToolsetTool
@@ -78,8 +81,10 @@ from mcp import types as mcp_types
 # (`fastmcp-slim[client]`) does NOT ship, so guard that import separately — `MCPToolsetClient` widens to `Any`
 # for it, and code that takes an in-process server is unreachable in that environment.
 if TYPE_CHECKING:
+    import httpx
     from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
+    from mcp.client.subscriptions import Subscription
 else:
     try:
         from fastmcp.server import FastMCP
@@ -88,12 +93,44 @@ else:
 
 
 # after mcp imports so any import error maps to this file, not _mcp.py
-from . import _mcp, _utils, exceptions, messages, models
-from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
+from . import _mcp, _run_user, _usage_attribution, _utils, exceptions, messages, models
+from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from ._usage_reservations import RequestReservation
 from .settings import ModelSettings
+
+# fastmcp 3 raises legacy `httpx`'s `HTTPStatusError`, fastmcp 4 `httpx2`'s; legacy `httpx` may not be installed.
+_HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusError]] = (
+    httpx2.HTTPStatusError,
+    # Without legacy `httpx` the second entry repeats the first, which an `except` clause accepts.
+    httpx2.HTTPStatusError if legacy_httpx is None else legacy_httpx.HTTPStatusError,  # pyright: ignore[reportAssignmentType]
+)
+
+
+def _status_error_at_origin(
+    error: httpx2.HTTPStatusError | httpx.HTTPStatusError,
+) -> httpx2.HTTPStatusError | httpx.HTTPStatusError:
+    """A copy of an HTTP status error that exposes only its status and the URL's origin.
+
+    The text of such an error carries the server's full URL, path and query included, and the request it
+    carries can hold credentials in its URL and headers, so the request is rebuilt with only its method and
+    the origin. The response itself is kept and its request rebound to that copy, so its headers and its
+    body, read or still streaming, pass through exactly as they arrived: only its request changes, keeping
+    its method and origin and dropping its headers.
+    `type(error)` is one of two HTTPX families' errors, and pyright can't pair it with its own `request` and
+    `response`, so it flags the arguments below as the other family's.
+    """
+    parsed = urlsplit(str(error.request.url))
+    origin = f'{parsed.scheme}://{parsed.netloc.rpartition("@")[2]}'
+    request = type(error.request)(error.request.method, origin)
+    error.response.request = request  # pyright: ignore[reportAttributeAccessIssue]
+    return type(error)(
+        f'HTTP status {error.response.status_code} from {origin}',
+        request=request,  # pyright: ignore[reportArgumentType]
+        response=error.response,  # pyright: ignore[reportArgumentType]
+    )
 
 
 async def _await_watch_task(task: asyncio.Task[None]) -> None:
@@ -936,7 +973,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     """Log level requested from the server via `logging/setLevel` after initialization.
 
     This is supported by FastMCP 3, and by FastMCP 4 on legacy protocol sessions; a modern session
-    warns and leaves it unapplied. `None` (default) leaves the server's default log level alone.
+    warns and leaves it unapplied, as does a server that doesn't handle `logging/setLevel`.
+    `None` (default) leaves the server's default log level alone.
     Combine with `log_handler` to receive log messages.
     """
 
@@ -972,6 +1010,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Bumped by each tools `list_changed` notification, so a `tools/list` response that was in flight
     # when it arrived isn't cached.
     _tools_cache_generation: int = 0
+    # Same guard for the resource and prompt listings, bumped by their matching `list_changed` notifications.
+    _resources_cache_generation: int = 0
+    _prompts_cache_generation: int = 0
     # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
@@ -1066,7 +1107,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             log_level: Log level requested via `logging/setLevel` after initialization. A modern MCP
                 session warns and skips it because the method is handshake-era only, and expects the
                 client to filter in `log_handler`; legacy sessions remain supported despite the
-                upstream deprecation.
+                upstream deprecation. A server that answers `logging/setLevel` with "method not
+                found" also warns, and the connection continues.
             progress_handler: A FastMCP-shaped progress handler.
             message_handler: A FastMCP-shaped message handler called for every server-sent message.
                 Pydantic AI installs its own message handler internally to invalidate caches on
@@ -1423,9 +1465,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._cached_tools = None
 
     def _invalidate_resources_cache(self) -> None:
+        self._resources_cache_generation += 1
         self._cached_resources = None
 
     def _invalidate_prompts_cache(self) -> None:
+        self._prompts_cache_generation += 1
         self._cached_prompts = None
 
     def _server_metadata(
@@ -1469,11 +1513,17 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             transport = transport.transport
         # A kept-alive stdio transport starts a connection task that outlives this run, and
         # `asyncio.create_task` snapshots the current context into it: the run's
-        # `RunContext` would pin the agent, toolset and transport until the server stops.
-        # Connect it without the ambient run context; every other transport keeps it.
+        # `RunContext` would pin the agent, toolset and transport until the server stops,
+        # the run's span would be credited with sampling served for later runs, and a run a
+        # handler starts would inherit the opening run's `user_id`.
+        # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them.
         keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
         session_run_context = get_current_run_context() if keeps_connection else None
-        with set_current_run_context(None) if keeps_connection else nullcontext():
+        with (
+            set_current_run_context(None) if keeps_connection else nullcontext(),
+            _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
+            _run_user.bind_user_id(None) if keeps_connection else nullcontext(),
+        ):
             await exit_stack.enter_async_context(self.client)
         return keeps_connection, session_run_context
 
@@ -1502,7 +1552,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # once initialization fully succeeds, so `_initialized` can't see stale data from a
         # session that got torn down mid-setup.
         async with AsyncExitStack() as exit_stack:
-            keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            status_error: httpx2.HTTPStatusError | httpx.HTTPStatusError | None = None
+            keeps_connection = False
+            session_run_context: RunContext[object] | None = None
+            try:
+                keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            except _HTTP_STATUS_ERRORS as e:
+                # Report only the status and the origin: the error's text and request carry only those, and
+                # its response passes through as it arrived. The copy is raised below, outside this handler,
+                # so no link in its cause chain reaches the error it was cut from.
+                status_error = _status_error_at_origin(e)
+            if status_error is not None:
+                raise status_error
             # A modern (sessionless) session has no `initialize` handshake, so server
             # metadata comes from era-neutral client properties; older clients only populate
             # `initialize_result`.
@@ -1528,69 +1589,118 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                             message='The logging capability is deprecated.*',
                             category=Warning,
                         )
-                        await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
-            # Subscribe only to list changes that this toolset caches and the server advertises.
-            self._subscription_cache_tools = True
-            self._subscription_cache_resources = True
-            self._subscription_cache_prompts = True
-            listen_tools = self.cache_tools and server_capabilities.tools_list_changed
-            listen_resources = self.cache_resources and server_capabilities.resources_list_changed
-            listen_prompts = self.cache_prompts and server_capabilities.prompts_list_changed
-            if listen_tools or listen_resources or listen_prompts:
-                try:
-                    from mcp.client.subscriptions import listen
-
-                    with anyio.fail_after(5):
-                        subscription = await exit_stack.enter_async_context(
-                            listen(
-                                self.client.session,
-                                tools_list_changed=listen_tools,
-                                resources_list_changed=listen_resources,
-                                prompts_list_changed=listen_prompts,
-                            )
-                        )
-                except Exception as e:
-                    warnings.warn(
-                        f'Could not listen for MCP list changes from {self.label}; cached lists remain enabled: {e}',
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                else:
-
-                    async def watch_subscription() -> None:
                         try:
-                            async for _event in subscription:
-                                pass  # The MCP session forwards these notifications to the existing message handler.
-                        except Exception as e:
-                            reason = f'ended unexpectedly: {e}'
-                        else:
-                            reason = 'ended'
-                        if listen_tools:
-                            self._invalidate_tools_cache()
-                            self._subscription_cache_tools = False
-                        if listen_resources:
-                            self._invalidate_resources_cache()
-                            self._subscription_cache_resources = False
-                        if listen_prompts:
-                            self._invalidate_prompts_cache()
-                            self._subscription_cache_prompts = False
-                        warnings.warn(
-                            f'MCP list-change listener for {self.label} {reason}; affected lists will not be cached.',
-                            UserWarning,
-                            stacklevel=2,
-                        )
-
-                    # The MCP SDK is asyncio-only, and an anyio task group entered here would be
-                    # closed by `__aexit__` in a different task than the one that entered it.
-                    watch_task = asyncio.create_task(watch_subscription())
-                    exit_stack.push_async_callback(_await_watch_task, watch_task)
-                    exit_stack.callback(watch_task.cancel)
+                            await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+                        except McpError as e:
+                            if e.error.code != mcp_types.METHOD_NOT_FOUND:
+                                raise
+                            warnings.warn(
+                                f'`log_level` was not applied: {self.label} does not handle `logging/setLevel`.',
+                                UserWarning,
+                                stacklevel=3,
+                            )
+            await self._listen_for_list_changes(exit_stack, server_capabilities)
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
             self._instructions = instructions
             self._session_run_context = session_run_context
             self._calling_run_contexts = [] if keeps_connection else None
+
+    async def _listen_for_list_changes(
+        self, exit_stack: AsyncExitStack, server_capabilities: ServerCapabilities
+    ) -> None:
+        """Open a `subscriptions/listen` stream for the cached lists the server advertises as changeable.
+
+        A list whose notification the server does not honor is not cached for this session, and a
+        refused or unanswered listen falls back to caching as before. When the stream ends, the
+        watcher clears the affected caches and stops caching them until the next session.
+        """
+        self._subscription_cache_tools = True
+        self._subscription_cache_resources = True
+        self._subscription_cache_prompts = True
+        listen_tools = self.cache_tools and server_capabilities.tools_list_changed
+        listen_resources = self.cache_resources and server_capabilities.resources_list_changed
+        listen_prompts = self.cache_prompts and server_capabilities.prompts_list_changed
+        if not (listen_tools or listen_resources or listen_prompts):
+            return
+        try:
+            from mcp.client.subscriptions import listen
+
+            with anyio.fail_after(5):
+                subscription = await exit_stack.enter_async_context(
+                    listen(
+                        self.client.session,
+                        tools_list_changed=listen_tools,
+                        resources_list_changed=listen_resources,
+                        prompts_list_changed=listen_prompts,
+                    )
+                )
+        except Exception as e:
+            # Name only the exception type: a server rejection's text is untrusted, and a bare
+            # `TimeoutError` stringifies to nothing.
+            warnings.warn(
+                f'Could not listen for MCP list changes from {self.label}; cached lists remain enabled '
+                f'({type(e).__name__}).',
+                UserWarning,
+                stacklevel=2,
+            )
+            return
+        listen_tools, listen_resources, listen_prompts = self._narrow_to_honored(
+            subscription.honored, listen_tools, listen_resources, listen_prompts
+        )
+        # The MCP SDK is asyncio-only, and an anyio task group entered here would be
+        # closed by `__aexit__` in a different task than the one that entered it.
+        watch_task = asyncio.create_task(
+            self._watch_subscription(subscription, listen_tools, listen_resources, listen_prompts)
+        )
+        exit_stack.push_async_callback(_await_watch_task, watch_task)
+        exit_stack.callback(watch_task.cancel)
+
+    def _narrow_to_honored(
+        self, honored: mcp_types.SubscriptionFilter, listen_tools: bool, listen_resources: bool, listen_prompts: bool
+    ) -> tuple[bool, bool, bool]:
+        """Disable caching for any requested list the server did not honor, and return the honored flags.
+
+        The server may acknowledge only a subset of the requested filter; a list it declined
+        would never be invalidated, so caching it would keep serving it stale.
+        """
+        if listen_tools and not honored.tools_list_changed:
+            self._subscription_cache_tools = False
+            listen_tools = False
+        if listen_resources and not honored.resources_list_changed:
+            self._subscription_cache_resources = False
+            listen_resources = False
+        if listen_prompts and not honored.prompts_list_changed:
+            self._subscription_cache_prompts = False
+            listen_prompts = False
+        return listen_tools, listen_resources, listen_prompts
+
+    async def _watch_subscription(
+        self, subscription: Subscription, listen_tools: bool, listen_resources: bool, listen_prompts: bool
+    ) -> None:
+        """Drain the listen stream; when it ends, clear the affected caches and stop caching them."""
+        try:
+            async for _event in subscription:
+                pass  # The MCP session forwards these notifications to the existing message handler.
+        except Exception as e:
+            reason = f'ended unexpectedly ({type(e).__name__})'
+        else:
+            reason = 'ended'
+        if listen_tools:
+            self._invalidate_tools_cache()
+            self._subscription_cache_tools = False
+        if listen_resources:
+            self._invalidate_resources_cache()
+            self._subscription_cache_resources = False
+        if listen_prompts:
+            self._invalidate_prompts_cache()
+            self._subscription_cache_prompts = False
+        warnings.warn(
+            f'MCP list-change listener for {self.label} {reason}; affected lists will not be cached.',
+            UserWarning,
+            stacklevel=2,
+        )
 
     async def __aexit__(self, *args: Any) -> bool | None:
         if self._resolves_per_run:
@@ -1875,7 +1985,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # `get_tools()` resolves the server's `execution.taskSupport` and the client's
         # `prefer_tasks` preference into the effective task path for this tool.
         use_task = bool((tool.tool_def.metadata or {}).get('task'))
-        resource_uri = _app_resource_uri(tool.tool_def)
+        resource_uri = app_resource_uri(tool.tool_def)
         if resource_uri is None:
             if self.process_tool_call is not None:
                 return await self.process_tool_call(
@@ -1899,9 +2009,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 sent = copy.deepcopy(result)
             return _map_mcp_call_tool_result(result)
 
-        # The app gets the model's arguments, which the frontend already has, not ones a hook added (such as a key).
-        # A copy, as a hook may edit them in place.
-        model_args = copy.deepcopy(tool_args)
+        model_args = _app_tool_input(ctx, tool_args)
         if self.process_tool_call is not None:
             return_value = await self.process_tool_call(ctx, call_tool_func, name, tool_args)
         else:
@@ -1937,12 +2045,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.prompts:
                 return []
+            generation = self._prompts_cache_generation
             try:
                 mcp_prompts = await self.client.list_prompts()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             prompts = [Prompt.from_mcp_sdk(p) for p in mcp_prompts]
-            if self.cache_prompts and self._subscription_cache_prompts:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if self.cache_prompts and self._subscription_cache_prompts and generation == self._prompts_cache_generation:
                 self._cached_prompts = prompts
             return prompts
 
@@ -1992,12 +2102,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         async with self._connected():
             if not self.capabilities.resources:
                 return []
+            generation = self._resources_cache_generation
             try:
                 mcp_resources = await self.client.list_resources()
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             resources = [Resource.from_mcp_sdk(r) for r in mcp_resources]
-            if self.cache_resources and self._subscription_cache_resources:
+            # A `list_changed` notification that arrived while the request was in flight makes this list stale.
+            if (
+                self.cache_resources
+                and self._subscription_cache_resources
+                and generation == self._resources_cache_generation
+            ):
                 self._cached_resources = resources
             return resources
 
@@ -2342,12 +2458,17 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         run_context = get_current_run_context()
         if run_context is None and (current_toolset := toolset_ref()) is not None:
             run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-        # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
-        with (
-            set_current_run_context(run_context),
-            suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
-        ):
-            model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+        # The server picks how many requests to make and their `max_tokens`, so each one is checked against the run's
+        # limits and counted in its usage, like the run's own model requests.
+        with _reserved_sampling_request(run_context) as reservation:
+            # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
+            with (
+                set_current_run_context(run_context),
+                suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
+            ):
+                model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+            if run_context is not None and reservation is not None:
+                _record_sampling_request(run_context, model_response, reservation)
         return mcp_types.CreateMessageResult(
             role='assistant',
             content=_mcp.map_from_model_response(model_response),
@@ -2355,6 +2476,47 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         )
 
     return handler
+
+
+@contextmanager
+def _reserved_sampling_request(run_context: RunContext[object] | None) -> Generator[RequestReservation | None]:
+    """Check a sampling request against the run's limits and reserve it until it's counted, or the block ends.
+
+    Each request is checked and counted in the usage of the run it's served in, like the run's own model requests, so
+    the requests a server asks for at once, or while the run's own request is in flight, can't all pass the check.
+    """
+    if run_context is None:
+        yield None
+        return
+    reservation = RequestReservation(run_context.usage)
+    try:
+        if (usage_limits := run_context.usage_limits) is not None:
+            reservation.reserve(usage_limits)
+            # A server that catches the error a crossed limit raises can ask again, which the run's own requests can't.
+            usage_limits.check_tokens(run_context.usage)
+        yield reservation
+    finally:
+        reservation.release()
+
+
+def _record_sampling_request(
+    run_context: RunContext[object], response: messages.ModelResponse, reservation: RequestReservation
+) -> None:
+    """Count a sampling request in the usage of the run it was served in, then check the run's token and cost limits.
+
+    A kept-alive stdio connection serves it outside any run's span (see `MCPToolset._enter_client`), so the run's
+    usage counts it and the run's span leaves it out.
+    """
+    _usage_attribution.record_request(run_context.usage)
+    # With no `await` since the count, so no other run sees the request both reserved and counted.
+    reservation.release()
+    fill_response_cost(response)
+    _usage_attribution.record_usage(run_context.usage, response.usage)
+    if (usage_limits := run_context.usage_limits) is not None:
+        usage_limits.check_tokens(run_context.usage)
+        # The run warns about a missing cost once it ends, when every response that may carry one is in.
+        usage_limits.check_cost(run_context.usage, warn_if_cost_unavailable=False)
+        usage_limits.check_per_request_input_tokens(context_input_tokens(response))
 
 
 def _raise_mcp_tool_error(
@@ -2374,13 +2536,13 @@ def _raise_mcp_tool_error(
         assert_never(behavior)
 
 
-def _app_resource_uri(tool_def: ToolDefinition) -> str | None:
-    """Return the MCP Apps UI resource a tool renders with, from `_meta.ui.resourceUri` or the deprecated flat key."""
-    match (tool_def.metadata or {}).get('meta'):
-        case {'ui': {'resourceUri': str(uri)}} | {'ui/resourceUri': str(uri)}:
-            return uri
-        case _:
-            return None
+def _app_tool_input(ctx: RunContext[Any], tool_args: dict[str, Any]) -> dict[str, Any]:
+    # Only the arguments that reach the tool as the model sent them. A copy, as the history owns the originals.
+    return {
+        key: copy.deepcopy(value)
+        for key, value in ctx._model_call_args.items()  # pyright: ignore[reportPrivateUsage]
+        if key in tool_args and tool_args[key] == value
+    }
 
 
 def _is_visible_to(tool: mcp_types.Tool, audience: Literal['model', 'app']) -> bool:

@@ -527,7 +527,7 @@ boto3 retries a failed request as its client is [configured to](models/bedrock.m
 
 #### Basic Usage
 
-```python {title="bedrock_embeddings.py" test="skip"}
+```python {title="bedrock_embeddings.py" test="skip - a Bedrock embedder loads AWS credentials with blocking calls inside main"}
 from pydantic_ai import Embedder
 
 # Using Amazon Titan

@@ -1,4 +1,7 @@
-"""Task rendering, live inspection, and stock-agent integration."""
+"""Task rendering, live inspection, and stock-agent integration.
+
+Not VCR tests: they drive local task state with `FunctionModel` and make no provider request.
+"""
 
 import asyncio
 import io
@@ -20,6 +23,7 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from pydantic import TypeAdapter
 from rich.console import Console
 from rich.text import Text
 from termflow.live import LiveApp
@@ -42,6 +46,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.sub_agents import (
@@ -65,13 +70,16 @@ from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.tasks import Status, TaskPresentation, Tasks, task_row, task_tree
+from pydantic_ai_pax.runtime.tasks import Status, TaskPresentation, TaskRouter, Tasks, task_row, task_tree
 from pydantic_ai_pax.ui.menus.task_view import open_tasks, task_rows, transcript_blocks
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering.history import turn_starts
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.live_script import press
+from tests.pax.live_tools import live_tools, tasks_with
 from tests.pax.test_forks import Model as ForkModel, shell_for
 
 
@@ -123,8 +131,7 @@ async def test_stock_managed_specialists_and_general_purpose(tmp_path: Path, nam
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
-        assert isinstance(prompt, str)
+        prompt = sent_texts([request])[0]
         if len(messages) == 1:
             prompts.append(prompt)
             names = {tool.name for tool in info.function_tools}
@@ -325,8 +332,6 @@ async def test_presentation_classifies_capability_owned_tool() -> None:
         async for event in stream:
             events.append(event)
 
-    from pydantic_ai.models.test import TestModel
-
     child = Agent(TestModel(custom_output_text='child'), deps_type=object, name='worker')
     parent = Agent(
         FunctionModel(function=respond, stream_function=stream),
@@ -505,8 +510,6 @@ def test_terminal_row_outcomes(success: bool) -> None:
 
 
 async def test_presentation_keeps_ordinary_tool_events() -> None:
-    from pydantic_ai.models.test import TestModel
-
     def ordinary() -> str:
         return 'tool result'
 
@@ -555,6 +558,47 @@ async def test_task_commands_and_plugin_lifetime(tmp_path: Path) -> None:
     await shell.forks.close()
 
 
+async def test_resume_names_the_configured_delegate_tool(tmp_path: Path) -> None:
+    """`/tasks resume` names a renamed delegate tool; no model is called, so there is nothing to record."""
+    child = Agent(TestModel(), name='worker')
+    agent = Agent(
+        FunctionModel(stream_function=ForkModel().respond),
+        capabilities=[SubAgents(agents=[SubAgent(child)], tool_name='hand_off', agent_folders=None)],
+    )
+    shell = create_shell(
+        agent,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), width=200),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    record = task()
+    record.conversation_id, record.status = shell.session.summary.id, 'finished'
+    shell.tasks.owner.records[record.id] = record
+    entered: list[str] = []
+    shell.tasks.send_input = entered.append
+    async with shell.tasks.owner.opened():
+        assert 'hand_off(resume=' in await shell.tasks_command(['resume', 'aaaa'])
+        await shell.tasks.resume(record.id)
+        shell.editor = LivePrompt(
+            history=InMemoryHistory(),
+            console=shell.console,
+            commands=shell.commands,
+            images=shell.images,
+            interrupts=shell.interrupts,
+            toolbar=lambda: [],
+        )
+        assert 'Resume requested' in await shell.tasks_command(['resume', 'aaaa'])
+    assert entered and 'using hand_off with' in entered[0]
+    assert 'using hand_off with' in shell.editor.queued_messages[0]
+    await shell.forks.close()
+
+
 async def test_tasks_without_arguments_opens_the_live_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     screens: list[str] = []
     monkeypatch.setattr(session_runtime, 'open_tasks', partial(open_tasks, run=drive('escape', screens=screens)))
@@ -581,6 +625,18 @@ async def test_live_partial_tail_is_bounded_without_changing_history() -> None:
     assert not ui.partial_truncated
 
 
+async def test_snapshots_share_history_instead_of_copying_it() -> None:
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=None)
+    record = task()
+    record.messages = [ModelResponse(parts=[TextPart('settled')])]
+    ui.owner.records[record.id] = record
+    await ui.observe(DelegationTaskEvent(task=record, event=PartStartEvent(index=0, part=TextPart('live'))))
+    (snapshot,) = ui.snapshots()
+    assert snapshot.messages[0] is record.messages[0]
+    assert isinstance(live := snapshot.messages[1], ModelResponse) and live.parts == [TextPart('live')]
+    assert len(record.messages) == 1
+
+
 async def test_main_user_interrupt_marks_foreground_child_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -596,7 +652,7 @@ async def test_main_user_interrupt_marks_foreground_child_stopped(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'child':
             signal.raise_signal(signal.SIGINT)
             await asyncio.Event().wait()
@@ -631,7 +687,7 @@ async def test_managed_code_mode_delegation_has_one_typed_row(tmp_path: Path) ->
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'parent' and len(messages) == 1:
             return ModelResponse(
                 parts=[ToolCallPart('run_code', {'code': 'await delegate_task(agent_name="self", task="child")'})]
@@ -702,7 +758,7 @@ async def test_background_completion_continues_parent_without_user_input(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        first = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        first = sent_texts([request])[0]
         if first == 'child':
             child_started.set()
             await release.wait()
@@ -827,7 +883,7 @@ async def test_cancelling_a_turn_leaves_its_background_child_running(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        first = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        first = sent_texts([request])[0]
         if first == 'child':
             child_started.set()
             await release.wait()
@@ -911,7 +967,11 @@ def task_texts(request: ModelMessage) -> list[str]:
         for part in request.parts
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
     ]
-    return [text for text in texts if text.startswith(('<task_output ', '<task_question '))]
+    return [
+        text
+        for text in texts
+        if text.startswith(('<pyai:data kind="subagents.task_output" ', '<pyai:data kind="subagents.task_question" '))
+    ]
 
 
 @pytest.mark.parametrize('timing', ['idle', 'active'])
@@ -952,7 +1012,7 @@ async def test_a_background_task_question_reaches_the_parent_which_answers_it(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         first, last = messages[0], messages[-1]
         assert isinstance(first, ModelRequest) and isinstance(last, ModelRequest)
-        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([first])[0]
         if prompt == 'child':
             if len(messages) == 1:
                 await release.wait()
@@ -960,10 +1020,12 @@ async def test_a_background_task_question_reaches_the_parent_which_answers_it(
             else:
                 answer = next(part.content for part in last.parts if isinstance(part, ToolReturnPart))
                 yield f'Chose {answer}'
-        elif any(text.startswith('<task_output ') for text in task_texts(last)):
+        elif any(text.startswith('<pyai:data kind="subagents.task_output" ') for text in task_texts(last)):
             yield 'Report read.'
             continued.set()
-        elif question := next((text for text in task_texts(last) if text.startswith('<task_question ')), None):
+        elif question := next(
+            (text for text in task_texts(last) if text.startswith('<pyai:data kind="subagents.task_question" ')), None
+        ):
             match = re.search(r'task_id="([0-9a-f]{32})"', question)
             assert match is not None
             arguments = f'{{"task_id":"{match[1]}","answer":"cheddar"}}'
@@ -1112,18 +1174,20 @@ async def test_a_question_asked_after_a_turns_last_read_starts_the_next_turn(
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         first, last = messages[0], messages[-1]
         assert isinstance(first, ModelRequest) and isinstance(last, ModelRequest)
-        prompt = next(part.content for part in first.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([first])[0]
         if prompt == 'child':
             if len(messages) == 1:
                 await ending.wait()
                 yield {0: DeltaToolCall(name='ask_parent', json_args='{"question":"Which flavour?"}')}
             else:
                 yield f'Chose {next(part.content for part in last.parts if isinstance(part, ToolReturnPart))}'
-        elif question := next((text for text in task_texts(last) if text.startswith('<task_question ')), None):
+        elif question := next(
+            (text for text in task_texts(last) if text.startswith('<pyai:data kind="subagents.task_question" ')), None
+        ):
             match = re.search(r'task_id="([0-9a-f]{32})"', question)
             assert match is not None
             yield {0: DeltaToolCall(name='answer_task', json_args=f'{{"task_id":"{match[1]}","answer":"cheddar"}}')}
-        elif any(text.startswith('<task_output ') for text in task_texts(last)):
+        elif any(text.startswith('<pyai:data kind="subagents.task_output" ') for text in task_texts(last)):
             yield 'Report read.'
             continued.set()
         elif len(messages) == 1:
@@ -1257,3 +1321,281 @@ async def test_a_task_saved_without_usage_has_its_history_parsed_once_off_the_lo
             assert 'top-secret-value' not in caplog.text
             assert 'secret_key' not in caplog.text
             assert 'messages:' in caplog.text
+
+
+async def test_stopping_a_sessions_prompts_cancels_its_usage_reads(tmp_path: Path) -> None:
+    """Not a VCR test: it checks that local usage-read tasks are cancelled on close, which a cassette cannot show."""
+    task_id = await saved_task(tmp_path)
+    path = tmp_path / f'{task_id}.json'
+    data = json.loads(path.read_text())
+    del data['usage']
+    path.write_text(json.dumps(data))
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
+    async with ui.owner.opened():
+        ui.info(ui.owner.records[task_id])
+        (read,) = ui._usage_reads.values()  # pyright: ignore[reportPrivateUsage]
+        await ui.stop_prompts()
+        assert read.cancelled()
+        assert not ui._usage_reads  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_session_leaving_cancels_every_task_of_its_own_before_the_last_closes_the_owner(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One task failing to drain leaves the others cancelled, and the last session waits for the cancelling (#17925).
+
+    Not a VCR test: it checks the lock and cancellation order of local task teardown, with no model request.
+    """
+    router = TaskRouter(directory=None)
+    first, last = (
+        Tasks(console=Console(file=io.StringIO()), conversation_id=lambda name=name: name, router=router)
+        for name in ('first', 'last')
+    )
+    stuck, other = task(conversation_id='first'), task(task_id='b' * 32, conversation_id='first')
+    router.owner.records = {stuck.id: stuck, other.id: other}
+    cancelled: list[str] = []
+    left: list[str] = []
+    release = anyio.Event()
+
+    async def cancel(task_id: str, *, user: bool = True) -> None:
+        cancelled.append(task_id)
+        await release.wait()
+        if task_id == stuck.id:
+            raise RuntimeError('did not finish')
+
+    monkeypatch.setattr(router.owner, 'cancel', cancel)
+    sessions = {view.conversation_id(): router.opened(view=view) for view in (first, last)}
+    for session in sessions.values():
+        await session.__aenter__()
+
+    async def leave(name: str) -> None:
+        await sessions[name].__aexit__(None, None, None)
+        left.append(name)
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(leave, 'first')
+            await anyio.wait_all_tasks_blocked()
+            group.start_soon(leave, 'last')
+            await anyio.wait_all_tasks_blocked()
+            try:
+                assert left == []
+            finally:
+                release.set()
+    assert cancelled == [stuck.id, other.id]
+    assert left == ['first', 'last']
+    assert f'Delegated task {stuck.id} did not cancel cleanly' in caplog.text
+
+
+async def test_promote_single_tool_and_delegate_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with live_tools(('c1', 'run_command'), ('d1', 'delegate_task')) as (calls, _):
+        ui, picker_calls = tasks_with(calls, request_picker=True)
+
+        # `delegate_task` is ignored by `_foreground_tools`, so only `run_command` counts -> direct background, no picker.
+        assert ui.promote() == 'Moved `run_command` to background.'
+        assert [c.call_id for c in calls.live() if c.backgrounded] == ['c1']
+        assert picker_calls == []
+
+        # Pressing Ctrl+B again once already backgrounded finds nothing left in foreground.
+        assert ui.promote() == 'No foreground tasks. /tasks opens the task inspector.'
+
+    # A single foreground tool that raced with completion reports that tool already finished (with control bytes escaped).
+    def _reject_background(_call: object) -> bool:
+        return False
+
+    async with live_tools(('c2', 'run_\x1b[31mcommand')) as (raced_calls, _):
+        monkeypatch.setattr(raced_calls, 'background', _reject_background)
+        ui_raced, _ = tasks_with(raced_calls)
+        assert ui_raced.promote() == r'`run_\x1b[31mcommand` already finished.'
+
+    # Non-backgroundable foreground task + single foreground tool -> backgrounds that single tool directly.
+    async with live_tools(('c3', 'run_command')) as (calls3, _):
+        ui3, picker_calls3 = tasks_with(calls3, request_picker=True)
+        record = task()
+        record.backgroundable = False
+        ui3.owner.records[record.id] = record
+        assert ui3.promote() == 'Moved `run_command` to background.'
+        assert picker_calls3 == []
+
+
+async def test_promote_multiple_items_requests_picker_or_backgrounds_all() -> None:
+    # Two foreground tools with `request_picker` -> opens picker (returns empty notice synchronously).
+    async with live_tools(('c1', 'run_command'), ('c2', 'run_code')) as (calls, _):
+        ui, picker_calls = tasks_with(calls, request_picker=True)
+        assert ui.promote() == ''
+        assert picker_calls == [True]
+        assert all(not c.backgrounded for c in calls.live())
+
+        # Without `request_picker`, falls back to backgrounding all eligible tools.
+        ui_no_picker, _ = tasks_with(calls, request_picker=None)
+        assert ui_no_picker.promote() == 'Moved `run_command`, `run_code` to background.'
+        assert {c.call_id for c in calls.live() if c.backgrounded} == {'c1', 'c2'}
+
+    # Mixed foreground task + foreground tool without picker backgrounds both.
+    async with live_tools(('c1', 'run_command')) as (mixed_calls, _):
+        ui_mixed, _ = tasks_with(mixed_calls, request_picker=False)
+        started = asyncio.Event()
+
+        async def child(record: DelegationTask) -> str:
+            started.set()
+            await asyncio.Event().wait()
+            return 'unreachable'  # pragma: no cover
+
+        async with ui_mixed.owner.opened():
+            pending = asyncio.create_task(
+                ui_mixed.owner.delegate(
+                    agent_name='worker',
+                    prompt='inspect logs',
+                    conversation_id='root',
+                    model=None,
+                    background=False,
+                    resume=None,
+                    run=child,
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            assert ui_mixed.promote() == 'Moved 1 task(s) and 1 tool(s) to background. /tasks to inspect.'
+            assert 'not a result' in await pending
+
+
+async def test_wake_if_waiting_wakes_for_exit_cancelled_reports_and_pending_questions(tmp_path: Path) -> None:
+    """Restart settles orphaned background tasks, and `wake_if_waiting` wakes for both pending reports and questions."""
+    owner_dir = tmp_path / 'tasks'
+    owner_dir.mkdir(parents=True)
+    dead_record = DelegationTask(
+        id='dead1234' + '0' * 24,
+        agent_name='self',
+        prompt='background work',
+        conversation_id='conv-restart',
+        status='running',
+        background=True,
+        owner_pid=999_999_999,
+    )
+    (owner_dir / f'{dead_record.id}.json').write_bytes(TypeAdapter(DelegationTask).dump_json(dead_record))
+
+    editor_wokes = 0
+    session_wokes = 0
+
+    def wake_editor() -> None:
+        nonlocal editor_wokes
+        editor_wokes += 1
+
+    def wake_session() -> None:
+        nonlocal session_wokes
+        session_wokes += 1
+
+    active_id = 'other-conv'
+    tasks = Tasks(
+        console=Console(file=io.StringIO()),
+        conversation_id=lambda: active_id,
+        directory=owner_dir,
+        can_wake=lambda: True,
+        wake_session=wake_session,
+    )
+    async with tasks.router.opened(view=tasks):
+        settled = tasks.owner.records[dead_record.id]
+        assert settled.status == 'finished' and settled.outcome == 'cancelled'
+        assert 'Execution interrupted by process exit' in settled.output
+        assert editor_wokes == 0 and session_wokes == 0
+
+        # Switching to the resumed conversation without an editor wakes via `wake_session` (served/web mode).
+        active_id = 'conv-restart'
+        tasks.wake_if_waiting()
+        assert session_wokes == 1 and editor_wokes == 0
+
+        # With an attached terminal editor, `wake_if_waiting` wakes the editor directly.
+        tasks.wake = wake_editor
+        tasks.wake_if_waiting()
+        assert editor_wokes == 1
+
+        # A pending unqueued task question in another conversation also triggers `wake_if_waiting` when switched to.
+        asking = task(task_id='a5123456' + '0' * 24, conversation_id='conv-question')
+        tasks.owner.records[asking.id] = asking
+        question_task = asyncio.create_task(tasks.owner.ask(task_id=asking.id, question_id='q1', question='Which env?'))
+        await anyio.lowlevel.checkpoint()
+        assert tasks.owner.questions(conversation_id='conv-question') == [asking]
+        tasks.wake = None
+        active_id = 'conv-question'
+        tasks.wake_if_waiting()
+        assert session_wokes == 2 and editor_wokes == 1
+        tasks.wake = wake_editor
+        tasks.wake_if_waiting()
+        assert editor_wokes == 2
+        tasks.owner.answer(asking.id, question_id='q1', answer='staging')
+        assert await question_task == 'staging'
+
+
+async def test_resume_switch_and_loop_startup_wake_for_pending_delegation_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both `/resume` (`on_conversation_switch`) and `SessionRuntime.loop()` wake served sessions for pending reports."""
+    woke_on_loop = asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Noted the report.'
+
+    shell = create_shell(
+        create_stock_agent(FunctionModel(stream_function=stream)),
+        deps=None,
+        plugins=[Coder(repo_context=False)],
+        usage_limits=None,
+        console=Console(file=io.StringIO(), force_terminal=True, width=100, height=24),
+        settings=None,
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+    )
+    conv_id = shell.session.summary.id
+    owner_dir = shell.process.tasks.owner.directory
+    assert owner_dir is not None
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    dead_record = DelegationTask(
+        id='10091234' + '0' * 24,
+        agent_name='self',
+        prompt='interrupted task',
+        conversation_id=conv_id,
+        status='running',
+        background=True,
+        owner_pid=999_999_999,
+    )
+    (owner_dir / f'{dead_record.id}.json').write_bytes(TypeAdapter(DelegationTask).dump_json(dead_record))
+
+    # 1. `on_conversation_switch` (`/resume` hook) wakes even with no attached editor when `can_wake` allows it.
+    switch_wokes = 0
+    monkeypatch.setattr(shell.tasks, '_can_wake', lambda: True)
+    monkeypatch.setattr(shell.tasks, '_wake_session', lambda: woke_on_loop.set())
+
+    async def fake_read_loop() -> Literal['exit']:
+        assert shell.tasks.wake is None
+        assert woke_on_loop.is_set()
+        nonlocal switch_wokes
+
+        def count_wake() -> None:
+            nonlocal switch_wokes
+            switch_wokes += 1
+
+        monkeypatch.setattr(shell.tasks, '_wake_session', count_wake)
+        # Save a turn on `conv_id` (which delivers `dead_record`), switch away, then register a fresh undelivered
+        # report on `conv_id` and `/resume` back into it so `on_conversation_switch` wakes the served session.
+        await shell.session.prompt('seed')
+        assert switch_wokes == 0
+        await shell.session.clear()
+        assert switch_wokes == 0
+        resumed_report = DelegationTask(
+            id='20091234' + '0' * 24,
+            agent_name='self',
+            prompt='later task',
+            conversation_id=conv_id,
+            status='finished',
+            outcome='cancelled',
+            output='Execution interrupted by process exit.',
+            background=True,
+        )
+        shell.tasks.owner.records[resumed_report.id] = resumed_report
+        await shell.session.resume(conv_id)
+        assert switch_wokes == 1
+        return 'exit'
+
+    monkeypatch.setattr(shell, '_read_loop', fake_read_loop)
+    assert await shell.loop() == 'exit'
