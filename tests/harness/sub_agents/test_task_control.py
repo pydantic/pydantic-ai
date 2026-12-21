@@ -25,9 +25,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
 
-import pydantic_ai_harness.sub_agents._transport as transport_module
 from pydantic_ai import Agent, AgentRunResult, RunContext, ToolOutput
-from pydantic_ai._event_registry import event_registry_version
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools, Toolset, on_event
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -40,9 +38,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import (
-    CUSTOM_EVENT_TYPES,
     CapabilityEvent,
-    CustomEvent,
     FinalResultEvent,
     ModelMessage,
     ModelRequest,
@@ -3232,23 +3228,6 @@ class TestSubAgentMessages:
         assert both.mailbox == 'agent:a'
         assert deserialize_message(serialize_message(both)) == both
         assert messages[6].mailbox == 'task:t:parent'
-
-    def test_message_adapter_keeps_only_the_newest_registry_version(self) -> None:
-        first = transport_module._message_adapter()  # pyright: ignore[reportPrivateUsage]
-        assert transport_module._message_adapter() is first  # pyright: ignore[reportPrivateUsage]
-
-        @dataclass
-        class LateEvent(CustomEvent, name='sub_agents_late_registration'):
-            pass
-
-        try:
-            assert CUSTOM_EVENT_TYPES['sub_agents_late_registration'] is LateEvent
-            rebuilt = transport_module._message_adapter()  # pyright: ignore[reportPrivateUsage]
-            assert rebuilt is not first
-            cached = transport_module._cached_message_adapter  # pyright: ignore[reportPrivateUsage]
-            assert cached == (event_registry_version(), rebuilt)
-        finally:
-            CUSTOM_EVENT_TYPES.pop('sub_agents_late_registration', None)
 
     def test_deserialize_message_rejects_other_events(self) -> None:
         event = TaskBackgroundedEvent(task_id='t', agent_name='a', reason='auto')

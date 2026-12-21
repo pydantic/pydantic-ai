@@ -13,7 +13,6 @@ from temporalio.converter import CompositePayloadConverter, DefaultPayloadConver
 
 from pydantic_ai._event_registry import event_registry_version
 
-
 _type_adapters: dict[Any, tuple[int, TypeAdapter[Any]]] = {}
 """The adapter built for each type hint, with the event-registry version it was built at.
 
