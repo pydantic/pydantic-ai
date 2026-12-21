@@ -1307,7 +1307,14 @@ with a finite request limit reduced by one so it can't spend the slot approved f
 parent request. On an automatic compaction (any reason but `'manual'` or `'context_overflow'`), a summary that would leave no request after the one
 it precedes under `request_limit` isn't written: running out of requests means wrapping up, not
 summarizing. The strategy then leaves the request to the next capability and records
-`compaction.skipped='request_limit'` on a `compact_messages` span. It is filed
+`compaction.skipped='request_limit'` on a `compact_messages` span. Because the nested run inherits
+the limits, `count_tokens_before_request` counts each summary request's input tokens ahead of it and
+checks them against `per_request_input_tokens_limit` and the run's token and cost limits, as for the
+run's own requests. A summary over one raises `UsageLimitExceeded` before it's sent, which
+propagates even on an automatic compaction. That differs from `InContextCompaction`, whose record
+request over a counted limit is left to the next handler on an automatic compaction. To fall back on
+a summary over a limit too, wrap it in a `FallbackCompaction` with `UsageLimitExceeded` in
+`fallback_on`. It is filed
 under the parent run's `conversation_id`, so its requests, spans, and cost group with that
 conversation.
 
