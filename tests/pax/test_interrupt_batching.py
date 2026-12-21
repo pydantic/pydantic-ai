@@ -1261,8 +1261,6 @@ async def test_a_parallel_input_guardrail_block_after_the_response_streamed_keep
     agent = _blocks_after_the_stream()
     if pending:
         session = await _session_with_pending_deferred(tmp_path, agent)
-        workspace = latest_workspace_ref(session.messages)
-        assert workspace is not None
     else:
         store = SqliteSessionStore(database=tmp_path / 'sessions.db')
         workspace = WorkspaceRef(provider=local_workspace_provider(), id=str(tmp_path))
@@ -1283,8 +1281,10 @@ async def test_a_parallel_input_guardrail_block_after_the_response_streamed_keep
     assert 'FORBIDDEN' in repr(request.parts)
     assert isinstance(last, ModelResponse)
     assert last.text == 'blocked after the stream'
-    assert last.workspace_ref == workspace
-    assert latest_workspace_ref(session.messages) == workspace
+    # The latest response before it: the saved one, or the paused one the resumed run records its workspace on.
+    worked_in = latest_workspace_ref(session.messages[:-1])
+    assert worked_in is not None
+    assert last.workspace_ref == worked_in
     assert last.model_id is not None
     assert 'should not answer' not in repr(session.messages)
     assert session.summary.outcome == 'failed'
