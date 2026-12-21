@@ -233,10 +233,10 @@ async def test_workspace_resolution_shows_in_the_panel(tmp_path: Path) -> None:
         group.start_soon(runtime._dispatch_input, '!echo hi')  # pyright: ignore[reportPrivateUsage]
         await anyio.wait_all_tasks_blocked()
         attach.set()
+        # Wait for the saved output itself: `busy()` can read false before the line registers.
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while runtime.bang_lines.busy():
+            while runtime.bang_lines.busy() or 'hi' not in await saved(runtime):
                 await anyio.wait_all_tasks_blocked()
-        assert 'hi' in await saved(runtime)
 
 
 async def test_a_session_not_on_the_terminal_gives_a_line_no_terminal(tmp_path: Path) -> None:
