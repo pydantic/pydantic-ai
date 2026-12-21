@@ -1131,6 +1131,11 @@ navigation:
             slug: "examples/conversational-agents/bank-support"
             aliases:
               - "examples/bank-support"
+          - page: "Escrow Settlement"
+            path: "examples/escrow-settlement.md"
+            slug: "examples/conversational-agents/escrow-settlement"
+            aliases:
+              - "examples/escrow-settlement"
       - section: "Data & Analytics"
         slug: ""
         contents:
