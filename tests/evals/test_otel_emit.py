@@ -178,8 +178,6 @@ def test_string_label_only(capfire: CaptureLogfire):
 
 
 def test_failure_emits_error_type_and_no_score(capfire: CaptureLogfire):
-    from opentelemetry._logs import SeverityNumber
-
     failure = EvaluatorFailure(
         name='X',
         error_message='boom',
@@ -200,7 +198,8 @@ def test_failure_emits_error_type_and_no_score(capfire: CaptureLogfire):
     assert 'gen_ai.evaluation.score.value' not in attrs
     assert 'gen_ai.evaluation.score.label' not in attrs
     # Failure events are emitted at WARN severity so log viewers can filter/highlight.
-    assert record.severity_number is SeverityNumber.WARN
+    assert record.severity_number is not None
+    assert record.severity_number.name == 'WARN'
 
 
 def test_evaluator_version_attribute(capfire: CaptureLogfire):
