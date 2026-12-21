@@ -1849,6 +1849,8 @@ class BedrockConverseModel(Model[BaseClient]):
         """
         settings = model_settings or BedrockModelSettings()
         profile = self.profile
+        # Already done by `Model.prepare_messages`, unless the request skipped it, as a resumed one does.
+        messages = self._without_carried_thinking(list(messages))
         ctx = _MapMessagesContext(
             # Anthropic models write their `<cite>` markup into tool and prompted output, so citations are only turned
             # on for text output, and into a forced tool call's arguments, so that combination is an error (checked

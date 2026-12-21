@@ -3058,6 +3058,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # across a second compaction in probing, so each freshly built window plants it explicitly.
         messages = self._trim_before_compaction(messages, standing_prompt_retained=standing_prompt_retained)
         messages = self._restore_response_scoped_tool_call_ids(messages, previous_response_id=previous_response_id)
+        # Already done by `Model.prepare_messages`, unless the request skipped it, as a resumed one does.
+        messages = self._without_carried_thinking(messages)
         profile = self.profile
         context = _ResponsesMapMessagesContext(
             messages=messages,

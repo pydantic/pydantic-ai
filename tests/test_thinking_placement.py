@@ -2591,6 +2591,31 @@ thinking about </assistant_thinking
 """)
 
 
+@pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
+async def test_resuming_a_suspended_claude_response_drops_openai_reasoning(allow_model_requests: None):
+    """A resumed request skips `prepare_messages`, so the adapter drops the reasoning itself."""
+    client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
+    )
+    history: list[ModelMessage] = [
+        *_SIGNED_FOREIGN_HISTORY,
+        ModelRequest(parts=[UserPromptPart(content=_FOLLOW_UP)]),
+        ModelResponse(
+            parts=[TextPart(content='The 30-year')],
+            state='suspended',
+            model_name='claude-opus-4-8',
+            provider_name='anthropic',
+        ),
+    ]
+    agent = Agent(AnthropicModel('claude-opus-4-8', provider=AnthropicProvider(anthropic_client=client)))
+
+    await agent.run(message_history=history)
+
+    sent = json.dumps(get_mock_chat_completion_kwargs(client)[0]['messages'])
+    assert _REASONING not in sent
+    assert _ANSWER in sent
+
+
 @pytest.mark.skipif(not anthropic_imports() or not openai_imports(), reason='anthropic or openai not installed')
 async def test_fallback_to_claude_drops_openai_reasoning(allow_model_requests: None):
     """A fallback chain switches to Claude mid-run, so the drop is the model's own, not a per-run capability's."""

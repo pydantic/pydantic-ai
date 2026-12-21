@@ -607,8 +607,8 @@ class ModelProfile(TypedDict, total=False):
     Claude refuses a request carrying another model's reasoning as `reasoning_extraction` (Anthropic) or
     `content_filtered` (Bedrock), and keeps refusing every later turn of that history. The check is by
     [canonical system](../message-history.md#sending-history-to-another-provider), not model: reasoning from this
-    model's own, and reasoning with no `provider_name`, is still sent. Only what is sent changes: the stored history
-    keeps its `ThinkingPart`s.
+    model's own, including another model's reasoning served by this model's provider, and reasoning with no
+    `provider_name`, is still sent. Only what is sent changes: the stored history keeps its `ThinkingPart`s.
     """
 
     supported_native_tools: frozenset[type[AbstractNativeTool]]
