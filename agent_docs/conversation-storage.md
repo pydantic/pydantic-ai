@@ -79,7 +79,9 @@ Check these rules when reviewing harness storage changes. Each README describes 
     - A `SearchableHistorySource` ranks in its own index (#16599). `SqliteIndexedHistorySource` (#10786) is the shipped one, for a `SqliteStepStore`: it writes `conversation_search_*` tables and triggers into the step store's database, one trigger on `runs`, so deleting a run then needs FTS5.
     - Over a `HistorySource`, ranking runs on the event loop, so each search is bounded: `max_scanned_messages` (warning once when it skips history, #17380), query length and term limits (#14882). `scope` is `'conversation'` or `'all'`; anything else raises `ValueError` (#16672).
 
-`Conversation` and `StepPersistence` meet only through shared code: both externalize media with the same walker and key messages by SHA-256, and `step_persistence` has the importer from sessions to a `ConversationStore` (`tests/harness/step_persistence/test_conversation_store_migration.py`). Neither reads the other's tables at run time. The harness backends and step stores use distinct table names so they can share a database. Pax keeps its session and step stores in `sessions.db`.
+`Conversation` and `StepPersistence` meet only through shared code: both externalize media with the same walker and key messages by SHA-256, and `step_persistence` has the importer from sessions to a `ConversationStore` (`tests/harness/step_persistence/test_conversation_store_migration.py`). Neither reads the other's tables at run time.
+
+## Relationship to capability state
 
 **Capability state** (#10141 `CapabilityStorage`, `StatePart` #15797) belongs to message history ([message-history-and-caching.md](message-history-and-caching.md)), not this area. The boundary:
 
@@ -92,12 +94,12 @@ Check these rules when reviewing harness storage changes. Each README describes 
 
 What this area owes them:
 
-- A `StatePart` round-trips through every backend unchanged and in position. A store must not deduplicate equal parts or messages within one history: each position gets its own entry, even when two messages share one stored JSON row (`ConversationEntry.id` docstring). `ConversationStoreContract` pins both on every backend: one entry per position for a repeated message, and `StatePart`s that load back unchanged, so continuing a loaded conversation doesn't branch it.
+- A `StatePart` round-trips through every backend unchanged and in position (see "One entry per position" above). `ConversationStoreContract` pins on every backend that `StatePart`s load back unchanged, so continuing a loaded conversation doesn't branch it.
 - Sharing one database is already the convention: the harness backends and step stores use non-clashing names, and Pax keeps both in `sessions.db`. A `CapabilityStorage` backend could join that database the same way. No API or ruling defines that yet, so a PR that adds one is a design question.
 
 ## Known failure classes
 
-1. **`save` guessing which messages are new.** The run cleans the history it was given (merging a stored output-tool result into the next prompt), and the store must work out what changed: #12822 (fixed by #13272), #13276 and #13547 (#13211, #14737), #14739 and #14740 (#14710). The guessers are `_sent_as_cleaned` in `conversation_store.py` and `_split_merged_tail` and `_HistoryMerge` in `_run_conversation.py`. #14932 proposes recording what the run did instead; until a redesign lands, the guessers stay.
+1. **`save` guessing which messages are new.** The run cleans the history it was given (merging a stored output-tool result into the next prompt), and the store must work out what changed: #12822 (fixed by #13272), #13276 and #13547 (#13211, #14737), #14739 and #14740 (#14710). The guessers are `_sent_as_cleaned` in `conversation_store.py` and `_split_merged_tail` and `_HistoryMerge` in `_run_conversation.py`. #14932 (draft PR #14942) proposes recording what the run did instead; until a redesign lands, the guessers stay. #14990 (open) pins the known bugs as strict xfails, so a fix here says which of them it resolves.
 2. **A mid-run trim losing the run's messages from the store**: #12588 (#13211).
 3. **A result path that drops `revision` or the stored mark**, so the next save conflicts or re-stores: `run_stream` and a rebuilt `stream.result` (#14710 cases 4 and 5).
 4. **Races surfacing as raw errors** (foreign-key violation, deadlock, `SerializationError`, `LookupError`): the #10473 review, #15357, #16161, #15444, #16190.
