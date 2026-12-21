@@ -9551,6 +9551,7 @@ async def test_dbos_mcp_gate_call_runs_the_server_tool_in_its_step_and_forks_fro
     assert [step['function_name'] for step in steps] == snapshot(
         [
             'dbos_mcp_gate__mcp_server__docs.get_tools',
+            'DBOS.patch-pydantic_ai:gate_catalog_tools_not_withdrawn',
             'dbos_mcp_gate__mcp_server__docs.get_instructions',
             'dbos_mcp_gate__model.request',
             'dbos_mcp_gate__mcp_server__docs.call_tool',
