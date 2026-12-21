@@ -2416,10 +2416,12 @@ def _sampling_request(
     if run_context is None and toolset is not None:
         run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
     # Outside any run, or in a durable execution activity, whose run context has no `tool_manager`, there's no
-    # capability to hold the server's system prompt to, so a server that a capability below `'operator'` connects to
-    # isn't served at all. FastMCP sends the error to the server.
+    # capability to hold the server's system prompt to, so a request with one from a server that a capability below
+    # `'operator'` connects to isn't served at all. One without a system prompt has nothing to hold: its messages go
+    # out as the server wrote them, as they do in a run. FastMCP sends the error to the server.
     if (
         toolset is not None
+        and mcp_optional_field(params, 'system_prompt', str)
         and (run_context is None or run_context.tool_manager is None)
         and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
     ):
