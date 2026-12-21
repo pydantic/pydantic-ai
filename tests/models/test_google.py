@@ -7995,7 +7995,7 @@ async def test_google_sampling_params_omitted_on_documented_models(
 ):
     """`temperature`, `top_p` and `top_k` reach the wire only when the model doesn't ignore them.
 
-    No recording was made for these models, so a mock transport answers the request and
+    No recording was made for this test, so a mock transport answers the request and
     `request_capture` records what the live code built.
     """
 
