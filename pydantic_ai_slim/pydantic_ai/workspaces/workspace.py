@@ -727,7 +727,7 @@ class Workspace(WorkspaceBackend):
 
         `configured_roots` are directories the operator named in code, such as a skills library or a folder of agent
         definitions, which may be outside the working directory. A path in one counts as in the workspace: it gets the
-        level of the `path_authority` entry covering it, if any, and otherwise `authority`. A configured root never
+        level of the `authority` mapping entry covering it, if any, and otherwise `authority`. A configured root never
         raises a level, so a lowered workspace lowers it too:
 
         ```python {test="skip - needs a workspace with these files" lint="skip"}

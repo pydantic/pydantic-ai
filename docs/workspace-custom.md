@@ -227,7 +227,7 @@ agent = Agent(
 A directory your code names, such as a skills library outside the working directory, is outside the workspace and so
 at `'none'`. Pass it as `configured_roots=[directory]` to
 [`authority_of`][pydantic_ai.workspaces.Workspace.authority_of] or `load_text` to count it in: it gets the level of
-the `path_authority` entry covering it, else the workspace's `authority`. It never raises a level, so a lowered
+the `authority` mapping entry covering it, else the workspace's `authority`. It never raises a level, so a lowered
 workspace lowers it too.
 
 [`lowest_authority_under(workspace, directory)`][pydantic_ai.workspaces.lowest_authority_under] gives the lowest
