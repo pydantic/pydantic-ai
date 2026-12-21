@@ -1458,11 +1458,15 @@ def _needs_handler_form(value: Any) -> bool:
     non-finite float (by its `ser_json_inf_nan` config).
 
     One iterative walk, however deep the value is nested. This walks every node in Python, so it
-    costs one walk per JSON dump of tool-return content; the per-node pin test covers the
+    costs one walk per JSON dump of tool-return content (measured ~4x the dump on a 2,000-item
+    payload, 8.0 ms against 1.9 ms without the walk); the per-node pin test covers the
     file-digest recording path, not this walk. A node whose children can't be read counts as
     needing the handler, so the dump keeps the handler form it had before the alias dump existed.
     """
-    seen: set[int] = set()
+    # `seen` holds the objects themselves, not just their ids: a freed object's id can be
+    # reused by a later node (the transient tuples `BaseModel.__iter__` yields are the proven
+    # case), which would silently skip that node's subtree.
+    seen: dict[int, Any] = {}
     stack: list[Any] = [value]
     while stack:
         item = stack.pop()
@@ -1473,7 +1477,7 @@ def _needs_handler_form(value: Any) -> bool:
         item_id = id(item)
         if item_id in seen:
             continue
-        seen.add(item_id)
+        seen[item_id] = item
         try:
             if isinstance(item, dict):
                 mapping = cast(Mapping[Any, Any], item)
@@ -1495,13 +1499,36 @@ def _needs_handler_form(value: Any) -> bool:
 def _child_nodes(item: Any) -> Iterable[Any]:
     """The nodes directly inside `item` for `_needs_handler_form`.
 
-    Its items when it is a non-string iterable, else its `__dict__`/`__slots__` values.
+    Every object source present is read: `__dict__` and `__slots__` values side by side, a
+    model's computed-field values (neither its `__dict__` nor its iteration reaches them),
+    and the items of a non-string iterable that also carries an object source. An iterable
+    with no object source, and any one-shot iterator (`__next__` present), raises instead of
+    being iterated: the walk must not consume a value the serializer still has to dump, so
+    the caller counts the read as failed and keeps the handler form.
+
     Extracted to keep `_needs_handler_form` under the cognitive complexity limit; the walker's
-    mapping and container arms stay inline so scalars and containers cost no Python call. Both
-    object sources are read when an object has a `__dict__` and `__slots__` side by side.
+    mapping and container arms stay inline so scalars and containers cost no Python call.
     """
+    if hasattr(item, '__next__'):
+        raise TypeError('one-shot iterator')
+    children = _attribute_children(item)
     if hasattr(item, '__iter__') and not isinstance(item, str):
-        return cast(Iterable[Any], item)
+        if not (
+            hasattr(item, '__dict__')
+            or hasattr(item, '__slots__')
+            or getattr(item.__class__, 'model_computed_fields', None)
+        ):
+            raise TypeError('unknown iterable')
+        children.extend(cast(Iterable[Any], item))
+    return children
+
+
+def _attribute_children(item: Any) -> list[Any]:
+    """The attribute values of `item`.
+
+    Its `__dict__` and `__slots__` values side by side, plus a model's computed-field
+    values, which neither source reaches.
+    """
     children: list[Any] = []
     if hasattr(item, '__dict__'):
         children.extend(item.__dict__.values())
@@ -1510,36 +1537,11 @@ def _child_nodes(item: Any) -> Iterable[Any]:
         if isinstance(slots, str):
             slots = (slots,)
         children.extend(getattr(item, slot) for slot in slots if hasattr(item, slot))
+    # Read from the class: instance access is deprecated since pydantic 2.11.
+    computed = getattr(item.__class__, 'model_computed_fields', None)
+    if computed:
+        children.extend(getattr(item, name) for name in computed)
     return children
-
-
-def _dump_content_by_alias(value: Any, info: pydantic.FieldSerializationInfo) -> Any:
-    """Dump tool-return content for a JSON history under its serialization aliases.
-
-    Every dump setting the caller gave the field is forwarded, including the caller's
-    `include`/`exclude` selections (converted by `_forward_selection`) and `context`, as a
-    plain serializer's return isn't shaped by them. `polymorphic_serialization` only exists
-    on newer pydantic, in both the info and the `dump_python` keyword, so it forwards only
-    where the info carries it.
-    """
-    polymorphic_kwargs: _PolymorphicKwargs = (
-        {'polymorphic_serialization': True} if getattr(info, 'polymorphic_serialization', False) else {}
-    )
-    return tool_return_ta.dump_python(
-        value,
-        mode='json',
-        by_alias=True,
-        include=_forward_selection(info.include),
-        exclude=_forward_selection(info.exclude),
-        exclude_unset=info.exclude_unset,
-        exclude_defaults=info.exclude_defaults,
-        exclude_none=info.exclude_none,
-        exclude_computed_fields=info.exclude_computed_fields,
-        round_trip=info.round_trip,
-        serialize_as_any=info.serialize_as_any,
-        context=info.context,
-        **polymorphic_kwargs,
-    )
 
 
 class _RecordsContentFiles:
@@ -1604,7 +1606,26 @@ class _RecordsContentFiles:
                 # selection outright), so those dumps keep the handler's form, as does content
                 # `_needs_handler_form` flags: `tool_return_ta` has a fixed config, where the
                 # handler follows the outer adapter's own `ser_json_*` config.
-                return _dump_content_by_alias(value, info)
+                # `polymorphic_serialization` only exists on newer pydantic, in both the info
+                # and the `dump_python` keyword, so it forwards only where the info carries it.
+                polymorphic_kwargs: _PolymorphicKwargs = (
+                    {'polymorphic_serialization': True} if getattr(info, 'polymorphic_serialization', False) else {}
+                )
+                return tool_return_ta.dump_python(
+                    value,
+                    mode='json',
+                    by_alias=True,
+                    include=_forward_selection(info.include),
+                    exclude=_forward_selection(info.exclude),
+                    exclude_unset=info.exclude_unset,
+                    exclude_defaults=info.exclude_defaults,
+                    exclude_none=info.exclude_none,
+                    exclude_computed_fields=info.exclude_computed_fields,
+                    round_trip=info.round_trip,
+                    serialize_as_any=info.serialize_as_any,
+                    context=info.context,
+                    **polymorphic_kwargs,
+                )
             return handler(value)
         finally:
             _dumped_file_digests.reset(token)

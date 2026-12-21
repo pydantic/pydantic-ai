@@ -5207,6 +5207,58 @@ def test_tool_return_timedelta_content_keeps_outer_adapter_spelling():
     assert dumped_dict[0]['parts'][0]['content'] == {'wait_time': 90.0}
 
 
+def test_tool_return_nested_model_keeps_handler_form():
+    """A `timedelta` nested inside a multi-field model keeps the handler form: the walk finds
+    it even though the outer model's iteration yields transient tuples along the way.
+    """
+
+    class Inner(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        wait_time: timedelta
+
+    class Outer(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        inner: Inner
+        items: list[int]
+
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='t',
+                    content=Outer(inner=Inner(wait_time=timedelta(seconds=90)), items=[]),
+                    tool_call_id='c1',
+                )
+            ]
+        )
+    ]
+    dumped = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
+    assert dumped[0]['parts'][0]['content'] == {'inner': {'wait_time': 'PT1M30S'}, 'items': []}
+
+
+def test_tool_return_iterator_content_is_not_consumed_by_the_walk():
+    """Iterator content dumps intact: the walk takes the handler form for a one-shot iterable
+    instead of emptying it before the serializer runs, including beside handler-form values.
+    """
+
+    def make_messages(content: Any) -> list[ModelMessage]:
+        return [ModelRequest(parts=[ToolReturnPart(tool_name='t', content=content, tool_call_id='c1')])]
+
+    dumped = ModelMessagesTypeAdapter.dump_python(make_messages(n for n in [1, 2]), mode='json')
+    assert dumped[0]['parts'][0]['content'] == [1, 2]
+    reloaded = ModelMessagesTypeAdapter.validate_json(
+        ModelMessagesTypeAdapter.dump_json(make_messages(n for n in [1, 2]))
+    )
+    part = reloaded[0].parts[0]
+    assert isinstance(part, ToolReturnPart)
+    assert part.content == [1, 2]
+
+    custom = TypeAdapter(list[ModelMessage], config=ConfigDict(ser_json_timedelta='float'))
+    mixed = make_messages({'wait': timedelta(seconds=90), 'g': (n for n in [1, 2])})
+    dumped_mixed = custom.dump_python(mixed, mode='json')
+    assert dumped_mixed[0]['parts'][0]['content'] == {'wait': 90.0, 'g': [1, 2]}
+
+
 def test_conversation_json_round_trip_preserves_alias_text():
     """A `Conversation` JSON dump stores aliased tool-return content under serialization
     aliases and reloads with the original alias text, dump-stable.
@@ -5326,6 +5378,43 @@ def test_needs_handler_form_edge_shapes():
         WAIT = timedelta(seconds=90)
 
     assert _needs_handler_form(TimedEnum.WAIT) is True
+
+
+def test_needs_handler_form_nested_models_and_one_shot_iterables():
+    """A handler-form value nested in a multi-field model is found directly and behind a
+    computed field, and the walk never consumes a one-shot iterable it passes over.
+    """
+
+    class Inner(BaseModel):
+        wait_time: timedelta
+
+    class Outer(BaseModel):
+        inner: Inner
+        items: list[int]
+
+    assert _needs_handler_form(Outer(inner=Inner(wait_time=timedelta(seconds=90)), items=[])) is True
+
+    class WithComputed(BaseModel):
+        x: int
+
+        @computed_field
+        @property
+        def wait(self) -> timedelta:
+            return timedelta(seconds=90)
+
+    assert _needs_handler_form(WithComputed(x=1)) is True
+
+    gen = (n for n in [1, 2])
+    assert _needs_handler_form({'g': gen}) is True
+    assert list(gen) == [1, 2]
+
+    @dataclass
+    class Holder:
+        values: Any
+
+    holder_gen = (n for n in [1, 2])
+    assert _needs_handler_form(Holder(values=holder_gen)) is True
+    assert list(holder_gen) == [1, 2]
 
 
 CREDENTIAL_URL = 'https://user:s3cret@proxy.example/v1/?key=abc'
