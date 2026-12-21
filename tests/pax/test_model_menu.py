@@ -844,7 +844,9 @@ async def test_duplicate_model_carries_inherited_connection_settings(tmp_path: P
     # base_url inherits from the plain row; api_key does not cross profiles.
     assert context.store.model_settings('openai@work:my-vllm-2') == {'base_url': 'https://vllm.internal/v1'}
     # The default profile does inherit the plain row's api_key.
-    context.store.duplicate_model(source='openai:my-vllm', name='openai@default:my-vllm-2', live_models=[])
+    context.store.duplicate_model(
+        source='openai:my-vllm', name='openai@default:my-vllm-2', live_models=[], refuses_key=refuses_saved_key
+    )
     assert context.store.model_settings('openai@default:my-vllm-2') == {
         'base_url': 'https://vllm.internal/v1',
         'api_key': 'WORK_KEY',
@@ -968,8 +970,8 @@ def test_duplicate_model_store_refuses_a_taken_name_and_copies_settingless_model
     store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
     store.add_model(name='openai:taken')
     with pytest.raises(ValueError, match='already has a saved entry or settings'):
-        store.duplicate_model(source='openai:src', name='openai:taken', live_models=[])
-    store.duplicate_model(source='openai:taken', name='openai:copy', live_models=[])
+        store.duplicate_model(source='openai:src', name='openai:taken', live_models=[], refuses_key=refuses_saved_key)
+    store.duplicate_model(source='openai:taken', name='openai:copy', live_models=[], refuses_key=refuses_saved_key)
     assert 'openai:copy' in store.models()
     assert store.model_settings('openai:copy') == {}
 
@@ -995,7 +997,9 @@ def test_duplicate_skips_unreadable_saved_chains_and_unparseable_live_models(tmp
     store.add_model(name='openai:src', settings={'base_url': 'https://example.com/v1'})
     with closing(sqlite3.connect(store.path)) as connection, connection:
         connection.execute("INSERT INTO model_chains VALUES ('broken', 'not json')")
-    store.duplicate_model(source='openai:src', name='openai:copy', live_models=['openai@Invalid:copy'])
+    store.duplicate_model(
+        source='openai:src', name='openai:copy', live_models=['openai@Invalid:copy'], refuses_key=refuses_saved_key
+    )
     assert 'openai:copy' in store.models()
 
 
