@@ -159,6 +159,14 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
         if response.background:
             self.provider_details = {**(self.provider_details or {}), 'background': True}
 
+    def _track_background_completion(self, response: responses.Response) -> None:
+        """Record when a background job completed, as the non-streamed path does, for replay age."""
+        if response.background and response.completed_at:
+            self.provider_details = {
+                **(self.provider_details or {}),
+                'completed_at': number_to_datetime(response.completed_at),
+            }
+
     def _handle_terminal_response(self, response: responses.Response) -> None:
         """Take what the complete response that ends the stream reports as `_process_response` does."""
         self._status = response.status
@@ -170,6 +178,7 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 **(self.provider_details or {}),
                 'timestamp': number_to_datetime(response.created_at),
             }
+        self._track_background_completion(response)
         # Only terminal events report the tier that served the request; earlier ones echo the requested tier.
         if service_tier := response.service_tier:
             self.provider_details = {**(self.provider_details or {}), 'service_tier': service_tier}
