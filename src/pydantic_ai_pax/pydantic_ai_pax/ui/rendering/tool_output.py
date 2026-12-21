@@ -25,7 +25,7 @@ from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, 
 from pydantic_ai_harness.shell._persistent import command_output
 from pydantic_ai_pax.config import ToolCallDisplay
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
-from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
+from pydantic_ai_pax.ui.prompt.prompt_transcript import JOINERS_AND_MARKS, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.command_syntax import highlight_command
 from pydantic_ai_pax.ui.rendering.duration import format_duration
@@ -92,6 +92,9 @@ def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     """Make untrusted control characters inert before terminal rendering, except those in `keep`."""
     return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
 
+
+PROSE = '\n\t' + JOINERS_AND_MARKS
+"""What `terminal_text` keeps in prose: answers and prompts show emoji sequences and joined or mixed-direction text."""
 
 PREVIEW_CHARS = 200
 

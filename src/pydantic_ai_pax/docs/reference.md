@@ -99,6 +99,7 @@ Plugins add their own commands, such as `/notion login` or `/google-workspace`. 
 | `pax config show\|get\|set\|reset` | Read or write saved settings from your shell. A change that could let the agent do more, such as a wider `run.permissions`, is refused: make it with `/config` in a session, since the agent can run `pax` too |
 | `pax plugins list` | List saved plugin declarations from your shell; add, enable, disable, and remove them with `/plugins` in a session |
 | `pax sessions` | On Unix, list live sessions by unique ID prefix, folder name, status, title, and workspace |
+| `pax sessions --json` | On Unix, print every live session's status as one versioned JSON record; see [Sessions](#sessions) |
 | `pax sessions send TARGET TEXT` | On Unix, message a live session as a peer; see [Sessions](#sessions) |
 | `pax sessions prune --older-than DAYS` | Delete the step data of runs that finished more than DAYS ago, in the sessions beside the settings database (`--database`, before or after `prune`, picks another); see [Sessions](#sessions) |
 | `pax sessions compact` | Shrink the step checkpoints saved in `sessions.db` before Pax 0.81, in the sessions beside the settings database (`--database`, before or after `compact`, picks another); see [Storage and recovery limits](#storage-and-recovery-limits) |
@@ -139,6 +140,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `run.speculative_code_mode` | `false` | Also start read-only calls in run_code before the model reaches them. Turns on code mode for its runs. Ctrl+X Ctrl+S toggles it. |
 | `run.permissions` | `"auto"` | What runs without asking: full runs everything; auto has a reviewer model check commands and asks only about those it flags as destructive or that delete, push, install, or reach the network, always asks before changes to Pax's own settings or the web orchestrator's state, and gives run_code the workspace read-only; read-only asks before every file write and command. /permissions sets it. |
 | `run.instructions` | `""` | Your own instructions, sent after Pax's built-in, AGENTS.md, and plugin instructions. /system-prompt edits them. |
+| `run.interrupt_note` | `""` | User-only: what Pax tells the model after you interrupt a turn; empty uses Pax's own note. |
 | `accounts.pool` | `false` | A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone. |
 | `accounts.list` | `[]` | JSON list of accounts, each `{"account": "PROVIDER[@PROFILE]"}` with an optional `label` and `settings`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
 | `models.chains` | `{}` | JSON object of fallback chains, each `NAME` to its models in order, run as `chain:NAME`. See [Accounts and chains in settings](#accounts-and-chains-in-settings). |
@@ -159,7 +161,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 
 | Variable | What it does |
 |---|---|
-| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Shell commands the agent runs do not see them. |
+| Provider API keys, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | Used by models without an account profile. Commands the model starts, such as the agent's shell commands, do not inherit them when they come from a `.env`, or are for a provider whose key Pax withholds; see [Environment variables](#environment-variables). |
 | `PAX_MODEL` | The model for every turn, above saved and project settings, below `-m` (falls back to `CLAI_MODEL`) |
 | `PAX_NO_SPLASH` | Any non-empty value, even `0`, skips the animated startup splash (falls back to `CLAI_NO_SPLASH`); set it in your environment, as the splash starts before a `.env` loads |
 | `NO_COLOR` | Also skips the splash |
@@ -247,7 +249,8 @@ commands start there; an agent you pass with `--agent` uses only the workspace
 it brings (see [Your own agent](#your-own-agent)). A plugin or agent capability
 that supplies its own workspace, such as a sandbox, takes the launch directory's
 place; a capability function that supplies none leaves the launch directory in
-use. Commands get Pax's environment minus LLM provider API keys. To keep the
+use. Commands get Pax's environment minus LLM provider API keys and the variables
+Pax loaded from a `.env` (see [Environment variables](#environment-variables)). To keep the
 file tools inside the launch directory, set **Unrestricted filesystem** to
 `false` in `/plugins configure coder`. Shell commands are not restricted either
 way. `R` on a row of that menu restores the launch's built-in value (here `true`), not the
@@ -448,9 +451,9 @@ In a trusted folder, Pax gives these paths no authority (`'none'`), so instructi
 skills in them reach the model as the repository's data, as in an untrusted folder:
 
 - `node_modules`, `vendor`, `third_party`, `.venv`, `venv`, and `site-packages`, at the top of the folder.
-- Every git submodule path listed in the folder's own `.gitmodules`. If git isn't installed or can't read
-  that file within 10 seconds, or the file or its submodule list is too large (over 1 MiB or 1,000
-  submodules), the whole folder gets no authority.
+- Every git submodule path listed in the folder's own `.gitmodules`. If `.gitmodules` is a symlink (Pax never
+  follows it), git isn't installed or can't read that file within 10 seconds, or the file or its submodule
+  list is too large (over 1 MiB or 1,000 submodules), the whole folder gets no authority.
 - Your own entries in `workspace.untrusted_paths`, a JSON list that adds to those and never
   replaces them, so removing every entry never raises a default path's authority:
 
@@ -656,6 +659,8 @@ and `OTEL_EXPORTER_OTLP_ENDPOINT`) are ignored, with a notice on stderr. Set the
 Existing environment variables take precedence, including empty values, and
 `PYTHON_DOTENV_DISABLED=1` skips `.env` files entirely. Keep `.env` files containing credentials out
 of version control.
+
+Pax uses the values from a `.env` itself and does not pass them on to the commands the model starts (the agent's shell commands and IPython), to `!` lines that run in a conversation's sandbox or other workspace, or to the Git and `gh` commands behind `/diffs`, `/commit`, `/push`, and `/pr`, with the repository hooks they run: they don't inherit variables Pax loaded from a `.env`. A tool that wants a `.env` loads it itself. Variables you exported before starting Pax are inherited as usual, except the API keys of OpenAI, Anthropic, Google, OpenRouter, Pydantic AI Gateway, OrcaRouter, Refuseless, Synthetic and DeepInfra; other keys, such as `MISTRAL_API_KEY`, pass through. Commands you type yourself run as you and see the full environment, `.env` values included: a local `!` or `!!` line, and your `$EDITOR`.
 
 For `pax acp`, which an editor starts in whatever folder is open, the variables below come only from the launcher, even when the launch directory is trusted. Names match in any case. When a trusted `.env` adds one the launcher did not set, Pax drops it and names it in a one-line notice on stderr:
 
@@ -2165,14 +2170,18 @@ the rule above the draft to `Interrupting` right away (naming the cleanup stage 
 cleanup passes a second) and updates the footer's `activity` field to `interrupting`
 (or `interrupting: <stage>`). Pressing Esc again while cleanup is still running shows
 `Still interrupting...` (or `Still interrupting (<stage>)...`) in the footer notice
-rather than being ignored silently. When nothing is queued, automated wake-ups
-(timers, background task reports, background shell job completions, and peer
-messages) pause instead of immediately restarting the agent; Pax lists any
-still-running background tasks or shell jobs and shows waiting items in the footer
-(`Waiting while paused: ... Enter continues.`). Press Enter on an empty draft to run
-waiting wake-ups, or type a prompt to resume normally. When Pax reads lines (its
-console is not a terminal), for a session the terminal is not showing, or while
-wake-ups are paused after an error, only a prompt resumes, and the line says
+rather than being ignored silently. The saved turn ends with a note in Pax's own
+words, so whatever runs next, even after a restart or a `!` line, tells the model
+that you interrupted the previous turn, that it should not continue that work unless
+you ask, and that it should check the effects of tool calls that were running before
+it retries any. `run.interrupt_note` replaces the wording. When nothing is queued,
+automated wake-ups (timers, background task reports, background shell job
+completions, and peer messages) pause instead of immediately restarting the agent;
+Pax lists any still-running background tasks or shell jobs and shows waiting items
+in the footer (`Waiting while paused: ... Enter continues.`). Press Enter on an empty
+draft to run waiting wake-ups, or type a prompt to resume normally. When Pax reads
+lines (its console is not a terminal), for a session the terminal is not showing, or
+while wake-ups are paused after an error, only a prompt resumes, and the line says
 `Send a prompt to continue.` instead. Esc does not request exit, even when pressed
 repeatedly. Arrow keys and Alt+key shortcuts keep their
 editing behavior. The active full-screen interface retains control of Esc rather
@@ -3141,6 +3150,12 @@ can be asked in denies them. Commands are matched by their words, so one that bu
 `cd .pax && ...` or a script the agent wrote, or a relative path after an approved `cd` into such a folder, is not caught: like the command patterns, this is a convenience, not
 a sandbox. `full` lets these run too.
 
+The question says what held the call: Pax's own settings or session records, a repository's Git config, hooks or
+remotes, the web orchestrator's state, or the folders `pax sessions` finds running sessions through, which a
+command naming the folder that holds them, as `cd` into it does, matches too. A command held without a known
+file, such as one too long to check or one naming a variable, says that it may change a protected file Pax can't
+show.
+
 The commands `auto` runs without asking reach the whole machine unless something wraps them, so the status row
 says `auto mode (no sandbox)` until a [`/workspace`](#sandboxes-workspace) conversation or, on Linux,
 [`/workspace bubblewrap`](#bubblewrap-workspace-bubblewrap) does. To add your own pre-action check alongside
@@ -3929,6 +3944,25 @@ The listing is a convenience for one user, not a monitor. Outside `/permissions 
 to the files it reads asks first, like a change to Pax's own settings, but an agent running as
 you can still remove its own process from the listing with a command that builds their path
 when it runs.
+
+For a script or supervisor, `pax sessions --json` prints one JSON object, read from each session's
+state rather than its terminal:
+
+```json
+{"version": 1, "sessions": [{"id": "...", "name": "app", "conversation_id": "...", "title": "...",
+  "workspace": "/src/app", "model": "anthropic:claude-sonnet-4-5", "status": "waiting",
+  "waiting_for": "a tool approval", "status_since": "2026-12-17T10:02:11Z", "queued": 1}]}
+```
+
+- `status`: `idle`, `running`, or `waiting` for you, and `status_since` when it last changed.
+- `waiting_for`: a sentence for people saying what it waits on, such as `a tool approval`; plugins
+  write their own, so test whether it is `null` (no open wait) rather than match its text.
+- `queued`: inputs waiting for the running turn or command to end, including a queued prompt you
+  are editing.
+
+`version` changes only when a field is removed or changes meaning; new fields keep it, so read the
+ones you know and ignore the rest. A session in an older Pax does not report `queued`, and this
+command shows it as `null`: unknown, not empty. An older `pax` does not know `--json` and refuses it.
 
 Saved conversations that are not open remain available through `/resume`.
 
@@ -5686,7 +5720,8 @@ and the instruction files (`AGENTS.override.md`, else `AGENTS.md`, else `CLAUDE.
 ancestors are read, plus a subdirectory's as the agent works there. A capability you pass that
 supplies a workspace, such as a sandbox, takes its place, and a run's own
 `workspace=` replaces it for that run. Commands get this process's environment
-minus LLM provider API keys. Model names resolve as in `pax`, the agent's own
+minus LLM provider API keys and any variables a `PAX_DOTENV_VARS` it inherits names
+(see [Environment variables](#environment-variables)). Model names resolve as in `pax`, the agent's own
 and any a run passes, so `openai-codex:` and `github-copilot:` use the sign-ins
 saved with `/login`. Pax's per-model defaults apply too, such as prompt
 caching. Without `model`, every run must pass one.
@@ -5758,7 +5793,8 @@ What it serves:
 - **Saved settings**: `model`, `run.request_limit`, `run.instructions`, `accounts.pool`,
   `acp.sub_agents`, `repo_context.*`, `run.decision_model`, saved `/model settings`, and `chain:`
   fallback chains apply. `run.permissions` (always `read-only`), `run.code_mode`,
-  `run.speculative_code_mode`, `run.tool_retries`, `display.*`, `input.*`, and `sessions.*` do not.
+  `run.speculative_code_mode`, `run.tool_retries`, `run.interrupt_note`, `display.*`, `input.*`, and
+  `sessions.*` do not.
 - **Plugins follow `pax plugins` for capabilities and model providers**: saved declarations, drop-in
   plugins, and `-x` / `--plugin` launches load per ACP session with `host.directory` set to the
   folder the client opened (`session.cwd`). Their `get_capabilities()` and `get_model_providers()`

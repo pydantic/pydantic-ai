@@ -3750,8 +3750,9 @@ async def test_cancelling_the_first_turn_after_lowering_trust_keeps_it_on_restar
         tasks.cancel_scope.cancel()
 
     assert seen == ['none']
-    partial = session.messages[-1]
-    assert isinstance(partial, ModelResponse)
+    partial = next(
+        message for message in reversed(session.messages) if isinstance(message, ModelResponse)
+    )  # Pax's interrupt note follows it.
     assert (partial.text, partial.workspace_ref) == ('partial reply', ref)
     # The partial reply records no trust, so only the level saved before the run keeps it at none.
     assert SANDBOX_AUTHORITY not in (partial.metadata or {})

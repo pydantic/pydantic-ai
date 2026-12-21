@@ -122,6 +122,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, raised_here, setup_errors
 from pydantic_ai_pax.runtime.git_command import without_api_keys
 from pydantic_ai_pax.runtime.imported_history import with_imported_parts
+from pydantic_ai_pax.runtime.interrupt_note import with_interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
 from pydantic_ai_pax.runtime.peer_input import PeerInput
@@ -1117,10 +1118,10 @@ def agent_capabilities(agent: AbstractAgent[DepsT, OutputT]) -> list[AgentCapabi
 
 
 def command_env() -> dict[str, str]:
-    """The environment Pax's commands get: this process's, minus LLM API keys.
+    """The environment Pax's commands get: this process's, minus LLM API keys and variables a `.env` set.
 
     Pax is a local coding CLI, so the model's commands see the user's shell environment the way
-    the user's own commands would; only provider credentials are held back.
+    the user's own commands would; only provider credentials and Pax's own `.env` configuration are held back.
     """
     return without_api_keys(os.environ)
 
@@ -1177,9 +1178,14 @@ def _submodule_paths(working_dir: Path) -> list[str]:
     """The paths `working_dir/.gitmodules` gives to git submodules, relative to `working_dir`, as git reads them.
 
     Empty when there is no `.gitmodules`. `['.']`, the whole folder, when git can't read it, isn't installed, or it
-    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it.
+    or git's output is too large: a submodule Pax can't place gets no authority, nor does anything beside it. Also
+    `['.']` when `.gitmodules` is a symlink, which is never followed: its target may be anywhere, even a network share.
     """
-    if not (gitmodules := working_dir / '.gitmodules').is_file():
+    gitmodules = working_dir / '.gitmodules'
+    # Checked before `is_file`, `stat` and git, which would all follow the link.
+    if gitmodules.is_symlink():
+        return ['.']
+    if not gitmodules.is_file():
         return []
     try:
         if gitmodules.stat().st_size > _MAX_GITMODULES_BYTES:
@@ -1845,6 +1851,8 @@ class Session(Generic[DepsT, OutputT]):
 
         A stock agent rebuilt for its plugins binds them too, so delegated tasks get them; otherwise each run
         gets them. Either way they are read on each request, so changing them does not rebuild the agent."""
+        self.interrupt_note = ''
+        """What a cancelled turn tells the model, the `run.interrupt_note` setting; empty is Pax's own note."""
         self.trust: WorkspaceTrust | None = None
         """Whether you trust `workspace`, which sets the `authority` of the `LocalWorkspace` Pax adds to each run.
 
@@ -3434,9 +3442,10 @@ class Session(Generic[DepsT, OutputT]):
             )
 
     async def save_cancelled_prompts(self, prompts: Sequence[tuple[str, Sequence[BinaryContent]]]) -> None:
-        """Record prompts popped for a turn cancelled before `prompt()` ran its own save."""
+        """Record prompts popped for a turn cancelled before `prompt()` ran its own save, with the interrupt note."""
         parts: list[ModelRequestPart] = [UserPromptPart(_prompt_content(text, images)) for text, images in prompts]
-        self._messages = [*self._messages, ModelRequest(parts=parts, state='interrupted')]
+        request = ModelRequest(parts=parts, state='interrupted')
+        self._messages = with_interrupt_note([*self._messages, request], self.interrupt_note)
         try:
             with move_on_after(5, shield=True):
                 await self._save_turn(outcome='cancelled')
@@ -3457,6 +3466,10 @@ class Session(Generic[DepsT, OutputT]):
                 self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
                     self._messages, run_id=run_id, response_ran=False
                 )
+                # In the history, so every later commit, run and restart carries it. Every cancel comes from the
+                # user or a supervisor today (Esc, Ctrl+C, `host.interrupt`, closing Pax): a new source that
+                # isn't, such as a timeout, should skip the note.
+                self._messages = with_interrupt_note(self._messages, self.interrupt_note)
                 await self._save_turn(outcome='cancelled')
         except Exception as exc:  # noqa: BLE001 -- persistence failure must not swallow cancellation.
             cancelled.add_note(f'Could not save cancelled turn: {exc}')
