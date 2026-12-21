@@ -2835,7 +2835,7 @@ async def test_compaction_row_folds_its_summary(page: Page, web_ui: WebUI) -> No
             session=session_id,
         )
     )
-    shimmer = page.locator('.compaction-row.shimmer')
+    shimmer = page.locator('.compaction-row .shimmer')
     await expect(shimmer).to_have_count(1)
     await expect(shimmer).to_contain_text('Compacting history (threshold)...')
     await expect(page.locator('.compaction button.row-toggle')).to_have_count(1)

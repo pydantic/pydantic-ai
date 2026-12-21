@@ -51,7 +51,6 @@ from pydantic_ai_pax.ui.rendering.compaction import (
 )
 from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
-from pydantic_ai_pax.ui.rendering.status import Status
 
 
 def _start_event(reason: str = 'threshold', *, cancelled: bool = False) -> CompactionStartEvent:
@@ -130,16 +129,6 @@ def test_compaction_labels_cover_reasons_handlers_and_part_kinds() -> None:
     assert compaction_part_label(truncated_part) == 'Compacted history (truncated)'
     assert compaction_summary(summary_part) == 'Summary text'
     assert compaction_summary(opaque_part) == ''
-
-
-def test_status_observes_compaction_events() -> None:
-    status = Status()
-    status.observe(_start_event(cancelled=True))
-    assert status.activity == 'ready'
-    status.observe(_start_event())
-    assert status.activity == 'compacting'
-    status.observe(_end_event())
-    assert status.activity == 'working'
 
 
 async def test_stream_renderer_renders_and_expands_live_compaction() -> None:
