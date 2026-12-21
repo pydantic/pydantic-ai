@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import posixpath
-import re
 from collections.abc import Mapping, Sequence
 from functools import cached_property
 
@@ -21,7 +20,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
-from pydantic_ai_harness._workspace_provider import check_timeout
+from pydantic_ai_harness._workspace_provider import check_env_names, check_timeout, env_setting_script
 from pydantic_ai_harness.bubblewrap_sandbox._seccomp import NETWORK_FILTER_BASE64
 
 __all__ = ('BubblewrapWorkspace',)
@@ -198,18 +197,8 @@ same way `_CANONICAL_HOME` resolves `$HOME`, so `_login_path_mounts` can protect
 _PROBE_TIMEOUT = 30.0
 """Seconds to wait for the check that `bwrap` can start a sandbox at all."""
 
-_ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-
 _CARRIED_ENV_PREFIX = '__PYDANTIC_AI_BWRAP_ENV_'
 """Names a command's variables have in the launcher's environment, before the sandbox renames them."""
-
-
-def _check_env_names(env: Mapping[str, str]) -> None:
-    for name in env:
-        if not _ENV_NAME.fullmatch(name):
-            raise ValueError(f'invalid environment variable name: {name!r}')
-        if name.startswith(_CARRIED_ENV_PREFIX):
-            raise ValueError(f'environment variable names starting with {_CARRIED_ENV_PREFIX!r} are reserved: {name!r}')
 
 
 def _carrying_env(argv: list[str], env: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
@@ -223,27 +212,7 @@ def _carrying_env(argv: list[str], env: Mapping[str, str]) -> tuple[list[str], d
     carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate(env.values())}
     if not carried:
         return argv, carried
-    return ['sh', '-c', _setting_env(list(env), list(carried)), 'sh', *argv], carried
-
-
-_FIND_ENV = '__pydantic_ai_env=/usr/bin/env; [ -x "$__pydantic_ai_env" ] || __pydantic_ai_env=env; '
-"""Picks the absolute `env`, falling back to the one on `PATH`."""
-
-
-def _setting_env(names: Sequence[str], carried: Sequence[str]) -> str:
-    """A `sh -c` script that runs `"$@"` with each of `names` set to what the matching `carried` variable holds.
-
-    The values reach the command through `env`, not shell assignments: a shell refuses to assign a name it keeps
-    read-only, such as `UID` in bash, and a non-interactive POSIX shell exits on that. The carried variables are unset
-    first, so the command doesn't see them. `env` is the absolute one when there is one, so a `PATH` that leaves it
-    out, as a minimal image's can, still finds it.
-    """
-    copies = ''.join(
-        f'__pydantic_ai_value_{index}=${carried_name}; unset {carried_name}; '
-        for index, carried_name in enumerate(carried)
-    )
-    settings = ' '.join(f'"{name}=$__pydantic_ai_value_{index}"' for index, name in enumerate(names))
-    return f'{copies}{_FIND_ENV}exec "$__pydantic_ai_env" {settings} "$@"'
+    return ['sh', '-c', env_setting_script(list(env), list(carried)), 'sh', *argv], carried
 
 
 def _contains(root: str, path: str) -> bool:
@@ -425,7 +394,7 @@ class BubblewrapWorkspace(WrapperWorkspace):
         return result
 
     def _check_env(self, env: Mapping[str, str]) -> None:
-        _check_env_names(env)
+        check_env_names(env, reserved_prefix=_CARRIED_ENV_PREFIX)
         if env and '--clearenv' in self._bwrap_args:
             # `--clearenv` would clear the variables `bwrap` passes on to the sandbox, which carry `env`.
             raise UserError(

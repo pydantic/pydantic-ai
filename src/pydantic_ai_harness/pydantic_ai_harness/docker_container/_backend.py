@@ -52,9 +52,11 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._workspace_provider import (
+    check_env_names,
     check_provider,
     check_timeout,
     command_argv,
+    env_setting_script,
     lifecycle_span,
     stop_shielded,
 )
@@ -178,10 +180,9 @@ _LABEL = 'ai.pydantic.workspace'
 _KEEPALIVE = 'while :; do sleep 86400; done'
 """The container's main process: it only has to outlive every command, and `--init` reaps their orphans."""
 
-_ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-
 _CARRIED_ENV_PREFIX = '__PYDANTIC_AI_DOCKER_ENV_'
 """Names a command's variables have in the `docker` client's environment, before the container renames them."""
+
 _CLIENT_ENV = (
     'DOCKER_HOST',
     'DOCKER_CONTEXT',
@@ -201,32 +202,8 @@ def _after_ready(stderr: str) -> str:
 
 
 def _checked_env(env: Mapping[str, str]) -> dict[str, str]:
-    for name in env:
-        if not _ENV_NAME.fullmatch(name):
-            raise ValueError(f'invalid environment variable name: {name!r}')
-        if name.startswith(_CARRIED_ENV_PREFIX):
-            raise ValueError(f'environment variable names starting with {_CARRIED_ENV_PREFIX!r} are reserved: {name!r}')
+    check_env_names(env, reserved_prefix=_CARRIED_ENV_PREFIX)
     return dict(env)
-
-
-_FIND_ENV = '__pydantic_ai_env=/usr/bin/env; [ -x "$__pydantic_ai_env" ] || __pydantic_ai_env=env; '
-"""Picks the absolute `env`, falling back to the one on `PATH`."""
-
-
-def _setting_env(names: Sequence[str], carried: Sequence[str]) -> str:
-    """A `sh -c` script that runs `"$@"` with each of `names` set to what the matching `carried` variable holds.
-
-    The values reach the command through `env`, not shell assignments: a shell refuses to assign a name it keeps
-    read-only, such as `UID` in bash, and a non-interactive POSIX shell exits on that. The carried variables are unset
-    first, so the command doesn't see them. `env` is the absolute one when there is one, so a `PATH` that leaves it
-    out, as a minimal image's can, still finds it.
-    """
-    copies = ''.join(
-        f'__pydantic_ai_value_{index}=${carried_name}; unset {carried_name}; '
-        for index, carried_name in enumerate(carried)
-    )
-    settings = ' '.join(f'"{name}=$__pydantic_ai_value_{index}"' for index, name in enumerate(names))
-    return f'{copies}{_FIND_ENV}exec "$__pydantic_ai_env" {settings} "$@"'
 
 
 def _runner() -> LocalWorkspaceBackend:
@@ -517,7 +494,7 @@ class DockerContainerBackend(WorkspaceBackend, SupportsCommands, SupportsDisplay
         # and get their real names inside the container.
         carried = {f'{_CARRIED_ENV_PREFIX}{index}': value for index, value in enumerate(env.values())}
         env_args = [arg for name in carried for arg in ('--env', name)]
-        setting = ['sh', '-c', _setting_env(list(env), list(carried)), 'sh'] if carried else []
+        setting = ['sh', '-c', env_setting_script(list(env), list(carried)), 'sh'] if carried else []
         workdir_args = [] if workdir is None else ['--workdir', workdir]
         docker = [self._executable, 'exec', *workdir_args, *env_args, self._name]
         try:
