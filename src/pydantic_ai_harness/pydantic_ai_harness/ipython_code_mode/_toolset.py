@@ -248,11 +248,12 @@ class IPythonCodeModeToolset(WrapperToolset[AgentDepsT]):
         run on the host outside bubblewrap, including one wrapped around no workspace at all), an explicit
         `UnavailableWorkspace` or one reporting no environment (a deliberate refusal of workspace access,
         refused with its reason), one attached with no ref yet, and one whose ref names a provider other than
-        this machine (under a sandbox workspace the model's code would run on the host, outside the sandbox). A run with no workspace at all, whose workspace is core's
-        placeholder, is left alone. The workspace is selected before toolset `for_run`, including one only a
-        capability `for_run` returns, and a deferred instance's wrapper `for_run` runs at run start. A realtime
-        session whose agent has a workspace capability or runs under `override(workspace=...)` carries an
-        explicit `UnavailableWorkspace` and is refused here too.
+        this machine (under a sandbox workspace the model's code would run on the host, outside the sandbox).
+        A run with no workspace at all, whose workspace is core's placeholder, is left alone. The workspace is
+        selected before toolset `for_run`, including one only a capability `for_run` returns, and a deferred
+        instance's wrapper `for_run` runs at run start. A realtime session whose agent has a workspace
+        capability or runs under `override(workspace=...)` carries an explicit `UnavailableWorkspace` and is
+        refused here too.
         """
         if (durability := ctx.durability).active:
             raise UserError(
