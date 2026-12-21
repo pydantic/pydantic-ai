@@ -483,7 +483,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         statuses: list[BudgetStatus],
         failed_attempt: bool,
     ) -> Exception | None:
-        """Emit `SpendRecordedEvent` for an accrued response and call `on_spend`, returning what `on_spend` raised."""
+        """Emit `SpendRecordedEvent` for an accrued response and call `on_spend`, returning the first exception raised."""
         error: Exception | None = None
         snapshot = SpendSnapshot(
             model=response.model_name,
