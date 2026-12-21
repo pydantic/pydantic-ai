@@ -151,7 +151,9 @@ def set_reasoning_context(
             reasoning['context'] = reasoning_context
 
 
-def map_reasoning_item(item: responses.ResponseReasoningItem, provider_name: str) -> list[ThinkingPart]:
+def map_reasoning_item(
+    item: responses.ResponseReasoningItem, provider_name: str, *, keep_empty: bool = False
+) -> list[ThinkingPart]:
     """Map a Responses reasoning item to the `ThinkingPart`s that replay it."""
     signature = item.encrypted_content
     # Handle raw CoT content from gpt-oss models
@@ -176,7 +178,10 @@ def map_reasoning_item(item: responses.ResponseReasoningItem, provider_name: str
             # We only need to store the signature and raw_content once.
             signature = None
             provider_details = {}
-    elif signature or provider_details:
+    elif signature or provider_details or (keep_empty and item.id):
+        # A background response retrieved by polling carries no summary or encrypted content, but
+        # OpenAI still requires its reasoning item to be sent back by ID before the items that
+        # followed it, so keep the empty item for those responses (issue #15815).
         parts.append(
             ThinkingPart(
                 content='',

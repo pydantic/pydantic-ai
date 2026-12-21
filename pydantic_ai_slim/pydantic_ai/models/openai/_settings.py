@@ -469,6 +469,13 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     When enabled, this setting passes `background=True` to the Responses API and opts into
     automatic polling for completion. If the response is still pending (`'queued'` or
     `'in_progress'`), the agent automatically polls for completion using `retrieve()`.
+
+    A retrieved background response carries no reasoning summary or encrypted content. Its
+    reasoning item is kept in the message history with its ID and sent back by ID on the next
+    request, which OpenAI accepts only while it still holds the stored response (30 days by
+    default). Resuming the history after OpenAI has dropped the response fails with a 404;
+    set [`openai_send_reasoning_ids=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_send_reasoning_ids] to replay such a
+    history without item IDs instead.
     """
 
     openai_transport: Literal['http', 'websocket']

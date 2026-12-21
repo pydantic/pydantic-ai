@@ -1367,7 +1367,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 case _ if timing := timing_part(item, self.system):
                     items.append(timing)
                 case responses.ResponseReasoningItem():
-                    items.extend(map_reasoning_item(item, self.system))
+                    items.extend(map_reasoning_item(item, self.system, keep_empty=bool(response.background)))
                 case responses.ResponseOutputMessage():
                     items.extend(self._map_output_message(item, model_settings))
                 case responses.ResponseFunctionToolCall():
@@ -2334,8 +2334,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if profile.get('openai_supports_encrypted_reasoning_content', False) and not is_retrieve:
             # OpenAI rejects `reasoning.encrypted_content` on any retrieve of a background
             # response ('Encrypted content cannot be requested for persisted responses'),
-            # so only request it on create. Nothing is lost: a retrieved background response
-            # never carries encrypted content, and continuation works via `previous_response_id`.
+            # so only request it on create: a retrieved background response never carries
+            # encrypted content. Its reasoning item is instead kept with its ID and sent back
+            # by ID (see `map_reasoning_item`), which works until OpenAI drops the stored
+            # response; after that a resumed history gets a 404.
             include.append('reasoning.encrypted_content')
         if model_settings.get('openai_include_code_execution_outputs'):
             include.append('code_interpreter_call.outputs')
@@ -3800,7 +3802,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     ) -> None:
         reasoning_item = response_context.reasoning_item
         if (reasoning_item is None or response_context.reasoning_item_id != item_id) and (
-            signature or item.content or raw_content
+            signature
+            or item.content
+            or raw_content
+            # An empty reasoning item from a background response has no summary or encrypted
+            # content to send, but OpenAI requires it by ID before the items that followed it
+            # while the stored response exists (issue #15815). The caller only reaches here for
+            # such a part when item IDs are being sent.
+            or (response_context.message.provider_details or {}).get('background')
         ):  # pragma: no branch
             # The SDK types `id` as required, but the API accepts a reasoning item without one: it's left out below
             # for a part from another provider or endpoint.
