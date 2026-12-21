@@ -6741,21 +6741,11 @@ async def test_run_stream_captured_history_keeps_queued_request_ahead_of_respons
     calls = {'note': 0, 'gated': 0}
 
     async def stream_function(messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-        if any(isinstance(part, ToolReturnPart) and part.tool_name == 'gated' for m in messages for part in m.parts):
-            yield 'all done'
-            return
         yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='call-note')}
         yield {1: DeltaToolCall(name='gated', json_args='{}', tool_call_id='call-gated')}
 
     def function(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if any(isinstance(part, ToolReturnPart) and part.tool_name == 'gated' for m in messages for part in m.parts):
-            return ModelResponse(parts=[TextPart(content='all done')])
-        return ModelResponse(
-            parts=[
-                ToolCallPart(tool_name='note', args={}, tool_call_id='call-note'),
-                ToolCallPart(tool_name='gated', args={}, tool_call_id='call-gated'),
-            ]
-        )
+        return ModelResponse(parts=[TextPart(content='all done')])
 
     agent = Agent(
         FunctionModel(function=function, stream_function=stream_function), output_type=[str, DeferredToolRequests]
