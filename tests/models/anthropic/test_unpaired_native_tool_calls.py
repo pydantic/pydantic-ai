@@ -38,13 +38,16 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
+    SystemPromptPart,
     ThinkingPart,
+    ToolAvailabilityDeltaPart,
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.native_tools import MCPServerTool, WebSearchTool
+from pydantic_ai.tools import ToolDefinition
 
 from ..._inline_snapshot import snapshot
-from ...conftest import RequestCapture, try_import
+from ...conftest import RequestCapture, try_import, with_native_system_role
 from ..conftest import AnthropicModelFactory, message_shape
 from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
@@ -467,6 +470,92 @@ async def test_drop_unpaired_native_tool_calls(case: Case):
                 if isinstance(block, dict) and isinstance(block_id := block.get('id'), str):
                     call_ids.append(block_id)
         assert call_ids == case.expected_call_ids
+
+
+async def test_unpaired_native_tool_call_is_kept_behind_a_tool_addition_system_entry():
+    """A waiting native call survives a text-less `system` entry behind the tool results.
+
+    Anthropic delivers the in-flight result at the start of the next response even when a
+    `tool_addition` entry follows the tool-result turn, so dropping the call here would make the
+    model repeat the search. Asserted on the mapper's own output: Anthropic cassettes match on
+    method and URI only, so a recorded request plays back green whether the call was dropped or not.
+    """
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(api_key='x'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content=_QUESTION)]),
+        ModelResponse(parts=[_SEARCH_CALL, ToolCallPart(tool_name='add', args={}, tool_call_id=_TOOL_CALL_ID)]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='add', content='4', tool_call_id=_TOOL_CALL_ID),
+                ToolAvailabilityDeltaPart(tools_added=['pay_rent']),
+            ]
+        ),
+    ]
+    _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
+        history,
+        ModelRequestParameters(
+            function_tools=[ToolDefinition(name='add'), ToolDefinition(name='pay_rent', defer_loading=True)],
+            tool_visibility={'pay_rent': 'deferred'},
+        ),
+        AnthropicModelSettings(),
+    )
+    shape: list[tuple[str, list[str]]] = []
+    for message in messages:
+        content = message['content']
+        assert isinstance(content, list)
+        block_types: list[str] = []
+        for block in content:
+            assert isinstance(block, dict)
+            block_types.append(block['type'])
+        shape.append((message['role'], block_types))
+    assert shape == snapshot(
+        [
+            ('user', ['text']),
+            ('assistant', ['server_tool_use', 'tool_use']),
+            ('user', ['tool_result']),
+            ('system', ['tool_addition']),
+        ]
+    )
+
+
+async def test_unpaired_native_tool_call_is_dropped_behind_a_text_system_entry():
+    """A waiting native call is dropped when the following `system` entry carries text.
+
+    On Haiku 5.5 the text entry puts an end-of-tool-results text block in the tool-result turn,
+    and Anthropic rejects a waiting call whose following user turn holds anything but tool
+    results, so the call has to go. Asserted on the mapper's own output, like the kept case above.
+    """
+    model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key='x'), profile=with_native_system_role)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content=_QUESTION)]),
+        ModelResponse(parts=[_SEARCH_CALL, ToolCallPart(tool_name='add', args={}, tool_call_id=_TOOL_CALL_ID)]),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(tool_name='add', content='4', tool_call_id=_TOOL_CALL_ID),
+                SystemPromptPart(content='Always answer in French.'),
+            ]
+        ),
+    ]
+    _, messages = await model._map_message(  # pyright: ignore[reportPrivateUsage]
+        history, ModelRequestParameters(), AnthropicModelSettings()
+    )
+    shape: list[tuple[str, list[str]]] = []
+    for message in messages:
+        content = message['content']
+        assert isinstance(content, list)
+        block_types: list[str] = []
+        for block in content:
+            assert isinstance(block, dict)
+            block_types.append(block['type'])
+        shape.append((message['role'], block_types))
+    assert shape == snapshot(
+        [
+            ('user', ['text']),
+            ('assistant', ['tool_use']),
+            ('user', ['tool_result', 'text']),
+            ('system', ['text']),
+        ]
+    )
 
 
 async def test_mcp_call_answered_by_its_replayed_result_is_kept():
