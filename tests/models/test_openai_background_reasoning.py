@@ -188,7 +188,7 @@ async def test_background_empty_reasoning_replayed_for_function_calls(allow_mode
 
 
 async def test_background_empty_reasoning_replayed_for_plain_message(allow_model_requests: None):
-    """Mike's case from #15815: reasoning and a plain message, then another turn."""
+    """A background turn whose output is a reasoning item followed by a plain message, then another turn."""
     mock_client = MockOpenAIResponses(
         response=[
             _text_response('', status='queued', background=True),
