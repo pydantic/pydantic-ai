@@ -2923,8 +2923,8 @@ async def test_a_compaction_keeps_an_unloaded_capability_s_tool_withdrawn(close:
 def test_a_compaction_leaves_a_removal_a_later_reveal_ended() -> None:
     """A removal ahead of a compaction isn't recorded again when a reveal after the compaction has ended it.
 
-    Not a VCR test: it pins the records over a hand-built history with a compaction inside a model request, which a
-    recorded provider run can't be made to produce.
+    Not a VCR test: it pins the records over a hand-built history, a removal ahead of a provider's compaction response
+    and a reveal of the same tool after it, which a recorded provider run can't be made to produce.
     """
     original: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Was I refunded?')]),
