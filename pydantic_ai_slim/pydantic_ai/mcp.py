@@ -9,8 +9,8 @@ import ssl
 import warnings
 import weakref
 from abc import ABC
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -26,8 +26,10 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import urlsplit
 
 import anyio
+import httpx2
 import pydantic_core
 from pydantic import AnyUrl, Field, TypeAdapter
 from typing_extensions import TypedDict
@@ -38,7 +40,9 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefin
 # built on legacy `httpx`, fastmcp 4 — like the MCP SDK v2 under it — on `httpx2`, and the `[mcp]`
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
-from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
+from ._context_size import context_input_tokens
+from ._genai_prices import fill_response_cost
+from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout, legacy_httpx
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets.abstract import AbstractToolset, ToolsetTool
@@ -76,6 +80,7 @@ from mcp import types as mcp_types
 # (`fastmcp-slim[client]`) does NOT ship, so guard that import separately — `MCPToolsetClient` widens to `Any`
 # for it, and code that takes an in-process server is unreachable in that environment.
 if TYPE_CHECKING:
+    import httpx
     from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
 else:
@@ -86,12 +91,44 @@ else:
 
 
 # after mcp imports so any import error maps to this file, not _mcp.py
-from . import _mcp, _utils, exceptions, messages, models
-from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult
+from . import _mcp, _run_user, _usage_attribution, _utils, exceptions, messages, models
+from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
+from ._usage_reservations import RequestReservation
 from .settings import ModelSettings
+
+# fastmcp 3 raises legacy `httpx`'s `HTTPStatusError`, fastmcp 4 `httpx2`'s; legacy `httpx` may not be installed.
+_HTTP_STATUS_ERRORS: tuple[type[httpx2.HTTPStatusError], type[httpx.HTTPStatusError]] = (
+    httpx2.HTTPStatusError,
+    # Without legacy `httpx` the second entry repeats the first, which an `except` clause accepts.
+    httpx2.HTTPStatusError if legacy_httpx is None else legacy_httpx.HTTPStatusError,  # pyright: ignore[reportAssignmentType]
+)
+
+
+def _status_error_at_origin(
+    error: httpx2.HTTPStatusError | httpx.HTTPStatusError,
+) -> httpx2.HTTPStatusError | httpx.HTTPStatusError:
+    """A copy of an HTTP status error that exposes only its status and the URL's origin.
+
+    The text of such an error carries the server's full URL, path and query included, and the request it
+    carries can hold credentials in its URL and headers, so the request is rebuilt with only its method and
+    the origin. The response itself is kept and its request rebound to that copy, so its headers and its
+    body, read or still streaming, pass through exactly as they arrived: only its request changes, keeping
+    its method and origin and dropping its headers.
+    `type(error)` is one of two HTTPX families' errors, and pyright can't pair it with its own `request` and
+    `response`, so it flags the arguments below as the other family's.
+    """
+    parsed = urlsplit(str(error.request.url))
+    origin = f'{parsed.scheme}://{parsed.netloc.rpartition("@")[2]}'
+    request = type(error.request)(error.request.method, origin)
+    error.response.request = request  # pyright: ignore[reportAttributeAccessIssue]
+    return type(error)(
+        f'HTTP status {error.response.status_code} from {origin}',
+        request=request,  # pyright: ignore[reportArgumentType]
+        response=error.response,  # pyright: ignore[reportArgumentType]
+    )
 
 
 class _MCPSDKServer(Protocol):
@@ -1463,11 +1500,17 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             transport = transport.transport
         # A kept-alive stdio transport starts a connection task that outlives this run, and
         # `asyncio.create_task` snapshots the current context into it: the run's
-        # `RunContext` would pin the agent, toolset and transport until the server stops.
-        # Connect it without the ambient run context; every other transport keeps it.
+        # `RunContext` would pin the agent, toolset and transport until the server stops,
+        # the run's span would be credited with sampling served for later runs, and a run a
+        # handler starts would inherit the opening run's `user_id`.
+        # Connect it without the ambient run context, usage accumulator or user; every other transport keeps them.
         keeps_connection = isinstance(transport, StdioTransport) and transport.keep_alive
         session_run_context = get_current_run_context() if keeps_connection else None
-        with set_current_run_context(None) if keeps_connection else nullcontext():
+        with (
+            set_current_run_context(None) if keeps_connection else nullcontext(),
+            _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
+            _run_user.bind_user_id(None) if keeps_connection else nullcontext(),
+        ):
             await exit_stack.enter_async_context(self.client)
         return keeps_connection, session_run_context
 
@@ -1496,7 +1539,18 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # once initialization fully succeeds, so `_initialized` can't see stale data from a
         # session that got torn down mid-setup.
         async with AsyncExitStack() as exit_stack:
-            keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            status_error: httpx2.HTTPStatusError | httpx.HTTPStatusError | None = None
+            keeps_connection = False
+            session_run_context: RunContext[object] | None = None
+            try:
+                keeps_connection, session_run_context = await self._enter_client(exit_stack)
+            except _HTTP_STATUS_ERRORS as e:
+                # Report only the status and the origin: the error's text and request carry only those, and
+                # its response passes through as it arrived. The copy is raised below, outside this handler,
+                # so no link in its cause chain reaches the error it was cut from.
+                status_error = _status_error_at_origin(e)
+            if status_error is not None:
+                raise status_error
             # A modern (sessionless) session has no `initialize` handshake, so server
             # metadata comes from era-neutral client properties; older clients only populate
             # `initialize_result`.
@@ -1822,7 +1876,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # `get_tools()` resolves the server's `execution.taskSupport` and the client's
         # `prefer_tasks` preference into the effective task path for this tool.
         use_task = bool((tool.tool_def.metadata or {}).get('task'))
-        resource_uri = _app_resource_uri(tool.tool_def)
+        resource_uri = app_resource_uri(tool.tool_def)
         if resource_uri is None:
             if self.process_tool_call is not None:
                 return await self.process_tool_call(
@@ -2291,12 +2345,17 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         run_context = get_current_run_context()
         if run_context is None and (current_toolset := toolset_ref()) is not None:
             run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-        # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
-        with (
-            set_current_run_context(run_context),
-            suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
-        ):
-            model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+        # The server picks how many requests to make and their `max_tokens`, so each one is checked against the run's
+        # limits and counted in its usage, like the run's own model requests.
+        with _reserved_sampling_request(run_context) as reservation:
+            # The server chose these `stop_sequences`, not the user, so a sampling model that ignores them doesn't warn.
+            with (
+                set_current_run_context(run_context),
+                suppress_unsupported_setting_warnings(['stop_sequences'] if stop_sequences is not None else []),
+            ):
+                model_response = await model_request(sampling_model, pai_messages, model_settings=model_settings)
+            if run_context is not None and reservation is not None:
+                _record_sampling_request(run_context, model_response, reservation)
         return mcp_types.CreateMessageResult(
             role='assistant',
             content=_mcp.map_from_model_response(model_response),
@@ -2304,6 +2363,47 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         )
 
     return handler
+
+
+@contextmanager
+def _reserved_sampling_request(run_context: RunContext[object] | None) -> Generator[RequestReservation | None]:
+    """Check a sampling request against the run's limits and reserve it until it's counted, or the block ends.
+
+    Each request is checked and counted in the usage of the run it's served in, like the run's own model requests, so
+    the requests a server asks for at once, or while the run's own request is in flight, can't all pass the check.
+    """
+    if run_context is None:
+        yield None
+        return
+    reservation = RequestReservation(run_context.usage)
+    try:
+        if (usage_limits := run_context.usage_limits) is not None:
+            reservation.reserve(usage_limits)
+            # A server that catches the error a crossed limit raises can ask again, which the run's own requests can't.
+            usage_limits.check_tokens(run_context.usage)
+        yield reservation
+    finally:
+        reservation.release()
+
+
+def _record_sampling_request(
+    run_context: RunContext[object], response: messages.ModelResponse, reservation: RequestReservation
+) -> None:
+    """Count a sampling request in the usage of the run it was served in, then check the run's token and cost limits.
+
+    A kept-alive stdio connection serves it outside any run's span (see `MCPToolset._enter_client`), so the run's
+    usage counts it and the run's span leaves it out.
+    """
+    _usage_attribution.record_request(run_context.usage)
+    # With no `await` since the count, so no other run sees the request both reserved and counted.
+    reservation.release()
+    fill_response_cost(response)
+    _usage_attribution.record_usage(run_context.usage, response.usage)
+    if (usage_limits := run_context.usage_limits) is not None:
+        usage_limits.check_tokens(run_context.usage)
+        # The run warns about a missing cost once it ends, when every response that may carry one is in.
+        usage_limits.check_cost(run_context.usage, warn_if_cost_unavailable=False)
+        usage_limits.check_per_request_input_tokens(context_input_tokens(response))
 
 
 def _raise_mcp_tool_error(
@@ -2324,36 +2424,12 @@ def _raise_mcp_tool_error(
 
 
 def _app_tool_input(ctx: RunContext[Any], tool_args: dict[str, Any]) -> dict[str, Any]:
-    # The app gets the arguments of the model's call, from the latest response with its ID, as an ID may repeat
-    # across responses. If that response repeats it too, the call can't be told apart.
-    try:
-        history = ctx.messages
-    except exceptions.UserError:  # A durable unit's context may carry no history.
-        history = []
-    calls = next(
-        (
-            matches
-            for message in reversed(history)
-            if isinstance(message, messages.ModelResponse)
-            and (matches := [part for part in message.tool_calls if part.tool_call_id == ctx.tool_call_id])
-        ),
-        list[messages.ToolCallPart](),
-    )
     # Only the arguments that reach the tool as the model sent them. A copy, as the history owns the originals.
     return {
         key: copy.deepcopy(value)
-        for key, value in (calls[0].args_as_dict() if len(calls) == 1 else {}).items()
+        for key, value in ctx._model_call_args.items()  # pyright: ignore[reportPrivateUsage]
         if key in tool_args and tool_args[key] == value
     }
-
-
-def _app_resource_uri(tool_def: ToolDefinition) -> str | None:
-    """Return the MCP Apps UI resource a tool renders with, from `_meta.ui.resourceUri` or the deprecated flat key."""
-    match (tool_def.metadata or {}).get('meta'):
-        case {'ui': {'resourceUri': str(uri)}} | {'ui/resourceUri': str(uri)}:
-            return uri
-        case _:
-            return None
 
 
 def _is_visible_to(tool: mcp_types.Tool, audience: Literal['model', 'app']) -> bool:

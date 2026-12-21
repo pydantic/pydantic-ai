@@ -1,17 +1,20 @@
 """Model names to models: provider integrations loaded on demand, accounts, profiles, and `chain:` fallbacks."""
 
-from collections.abc import Callable, Mapping
+import os
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Self
 
-from anyio import to_thread
+from anyio import CancelScope, Lock, to_thread
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import AccountSettings, Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models import CONNECTIONS, COPILOT_ENV_TOKENS, LOGINS, hosted
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, ModelRef, base_model, parse_model, with_profile
 from pydantic_ai_pax.plugins import (
     ModelProvider,
@@ -33,27 +36,230 @@ def _parse(name: str) -> ModelRef:
         raise UserError(f'{name}: {exc}') from None
 
 
-def _no_endpoint(name: str) -> UserError:
-    from pydantic_ai_pax.models.key_profiles import no_endpoint
+def no_endpoint(provider: str) -> UserError:
+    """The error for a `base_url` saved for a provider, or a chain, that cannot take one."""
+    return UserError(f'{provider} has no endpoint to override. Reset base_url in /model settings.')
 
-    return no_endpoint(name)
 
-
-def _no_api_key(name: str) -> UserError:
-    from pydantic_ai_pax.models.key_profiles import no_api_key
-
-    return no_api_key(name)
+def no_api_key(provider: str) -> UserError:
+    """The error for an `api_key` saved for a provider that takes its key some other way."""
+    return UserError(f'{provider} takes no API key from /model settings. Reset api_key in /model settings.')
 
 
 def _check_built(provider: str, built: Mapping[str, str], *, plugin: bool) -> None:
     """Fail when `/model settings` saved a `base_url` or `api_key` that `provider`'s models are not built with."""
     if plugin and 'base_url' in built:
-        raise _no_endpoint(provider)
+        raise no_endpoint(provider)
     if 'api_key' in built:
         from pydantic_ai_pax.models.key_profiles import takes_key
 
         if plugin or not takes_key(provider):
-            raise _no_api_key(provider)
+            raise no_api_key(provider)
+
+
+def _check_saved(store: SettingsStore, name: str) -> None:
+    """Fail as resolving `name` does when `/model settings` saved a `base_url` or `api_key` it can't run with."""
+    from pydantic_ai_pax.models.chains import chain_name
+
+    saved = store.model_settings(name)
+    if chain_name(name) is not None:
+        if isinstance(saved.get('base_url'), str):
+            raise no_endpoint(name)
+        if isinstance(saved.get('api_key'), str):
+            raise no_api_key(name)
+    elif _parse(name).profile == ALL and isinstance(saved.get('api_key'), str):
+        raise no_api_key(name)  # Each pooled account keeps its own key.
+
+
+def _saved_api_key(store: SettingsStore, name: str) -> str | None:
+    """The `/keys` entry saved for `name`, or for its plain `PROVIDER:NAME` on the default account it replaces."""
+    value = store.model_settings(name).get('api_key')
+    if isinstance(value, str):
+        return value
+    if parse_model(name).profile == DEFAULT:
+        plain = store.model_settings(base_model(name)).get('api_key')
+        return plain if isinstance(plain, str) else None
+    return None
+
+
+def _saved_base_url(store: SettingsStore, name: str) -> str | None:
+    """The endpoint saved for `name`, or else for its pooled `PROVIDER@*:NAME` or plain `PROVIDER:NAME`."""
+    plain = base_model(name)
+    for candidate in dict.fromkeys((name, with_profile(plain, ALL), plain)):
+        if isinstance(value := store.model_settings(candidate).get('base_url'), str):
+            return value
+    return None
+
+
+def saved_key_names() -> frozenset[str]:
+    """The names of the `/keys` entries, read once; none when the key store can't be read."""
+    from pydantic_ai_pax.config.api_keys import load_keys
+
+    try:
+        return frozenset(load_keys())
+    except UserError:
+        return frozenset()
+
+
+def _saved_key_runs(store: SettingsStore, ref: ModelRef, *, name: str, key: str, keys: Collection[str]) -> bool | None:
+    """Whether the `/keys` entry `key` saved for `name` runs it, or `None` when it still needs its connection."""
+    if key not in keys:
+        return False
+    # A compatible connection's model still needs the connection's endpoint unless it saves its own.
+    if ref.provider == 'openrouter' or ref.provider not in CONNECTIONS or _saved_base_url(store, name) is not None:
+        return True
+    return None
+
+
+def _account_has_credentials(store: SettingsStore, ref: ModelRef, *, name: str, keys: Collection[str]) -> bool:
+    """Whether the single account named by `ref` has stored, env, or model-level credentials."""
+    from pydantic_ai_pax.config.credential_store import has_credentials
+    from pydantic_ai_pax.models.profiles import account
+
+    if (key := _saved_api_key(store, name)) is not None and ref.provider not in LOGINS:
+        keyed = _saved_key_runs(store, ref, name=name, key=key, keys=keys)
+        if keyed is not None:
+            return keyed
+    if ref.profile in (None, DEFAULT):
+        if ref.provider == 'github-copilot':
+            return has_credentials(account=ref.provider) or any(os.getenv(var) for var in COPILOT_ENV_TOKENS)
+        if ref.provider in (*LOGINS, *CONNECTIONS):
+            return has_credentials(account=ref.provider)
+        return True
+    return has_credentials(account=account(ref.provider, ref.profile)) or any(
+        row.provider == ref.provider and row.profile == ref.profile and row.plugin_login is not None
+        for row in store.accounts()
+    )
+
+
+def _pooling(
+    ref: ModelRef, *, pool_accounts: bool, listed_accounts: Sequence[AccountSettings]
+) -> Literal['all', 'several'] | None:
+    """How `ref` runs across accounts, as `ModelResolver._accounts` and the delegate filter both decide it.
+
+    `'all'` runs on every pooled account, `'several'` on them once two or more are signed in, and `None` on
+    the one account `ref` names. A pooled name whose provider `accounts.list` lists runs on those accounts alone, as `@*` does.
+    """
+    listed = any(item.provider == ref.provider for item in listed_accounts)
+    if ref.profile == ALL or (ref.profile is None and listed and pool_accounts):
+        return 'all'
+    if ref.profile is None and ref.provider and pool_accounts:
+        return 'several'
+    return None
+
+
+def _pool_has_credentials(
+    store: SettingsStore, ref: ModelRef, *, pool_accounts: bool, listed_accounts: Sequence[AccountSettings]
+) -> bool | None:
+    """`bool` when `ref` resolves through account pooling, else `None` to check a single account."""
+    from pydantic_ai_pax.models.accounts import pool
+
+    mode = _pooling(ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
+    if mode == 'all':
+        return bool(pool(store, ref.provider, listed_accounts))
+    if mode == 'several' and len(pool(store, ref.provider, listed_accounts)) > 1:
+        return True
+    return None
+
+
+def model_has_credentials(
+    store: SettingsStore,
+    name: str,
+    *,
+    pool_accounts: bool = False,
+    listed_accounts: Sequence[AccountSettings] = (),
+    chains: Mapping[str, Sequence[str]] | None = None,
+    keys: Collection[str] | None = None,
+) -> bool:
+    """Whether `name` can run with the signed-in accounts, env tokens, and saved keys under `store`.
+
+    Shares `ModelResolver`'s account pooling, saved-setting lookups and refusals, without building a model.
+    `keys` are the `/keys` entry names, as `saved_key_names` reads them once for a pass over many models.
+    """
+    from pydantic_ai_pax.models.chains import chain_name
+
+    all_chains = store.chains() if chains is None else chains
+    keys = saved_key_names() if keys is None else keys
+    try:
+        _check_saved(store, name)
+    except (UserError, ValueError):
+        return False
+    if (chain := chain_name(name)) is not None:
+        # Resolving a chain builds every member, so one unusable member fails it.
+        members = all_chains.get(chain)
+        return bool(members) and all(
+            model_has_credentials(
+                store,
+                member,
+                pool_accounts=pool_accounts,
+                listed_accounts=listed_accounts,
+                chains=all_chains,
+                keys=keys,
+            )
+            for member in members
+        )
+    # `_check_saved` above has already refused a name that doesn't parse.
+    ref = parse_model(name)
+    if not ref.provider:
+        return True
+    if _saved_api_key(store, name) is not None:
+        try:
+            _check_built(ref.provider, {'api_key': ''}, plugin=False)
+        except UserError:
+            return False
+    if (
+        pooled := _pool_has_credentials(store, ref, pool_accounts=pool_accounts, listed_accounts=listed_accounts)
+    ) is not None:
+        return pooled
+    return _account_has_credentials(store, ref, name=name, keys=keys)
+
+
+class CodexProviderHold:
+    """Hold one entry on each cached Codex provider until closed, so turns exiting a model leave it open."""
+
+    def __init__(self, providers: 'dict[str, OpenAICodexProvider]') -> None:
+        self.providers = providers
+        self._held: dict[OpenAICodexProvider, AsyncExitStack] = {}
+        self._lock = Lock()
+
+    async def hold(self, provider: 'OpenAICodexProvider') -> 'OpenAICodexProvider':
+        """Enter `provider` once while it is cached, leaving it open until `release` or `aclose`."""
+        async with self._lock:
+            if provider in self.providers.values():
+                await self._enter(provider)
+        return provider
+
+    async def release(self, provider: 'OpenAICodexProvider') -> None:
+        """Drop the hold on `provider`, closing it once nothing else has it entered, even if it was never held."""
+        with CancelScope(shield=True):
+            async with self._lock:
+                await self._enter(provider)
+                await self._held.pop(provider).aclose()
+
+    async def aclose(self) -> None:
+        """Close every held provider and any cached provider created synchronously without being entered."""
+        with CancelScope(shield=True):
+            async with self._lock, AsyncExitStack() as stack:
+                try:
+                    for provider in self.providers.values():
+                        await self._enter(provider)
+                finally:
+                    self.providers.clear()
+                    for held in self._held.values():
+                        stack.push_async_callback(held.aclose)
+                    self._held.clear()
+
+    async def _enter(self, provider: 'OpenAICodexProvider') -> None:
+        if provider not in self._held:
+            stack = AsyncExitStack()
+            await stack.enter_async_context(provider)
+            self._held[provider] = stack
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
 
 
 @dataclass(kw_only=True)
@@ -73,13 +279,22 @@ class ModelResolver:
     """Select a model a sign-in prefers when the session has none chosen; whether it did."""
     codex_providers: 'dict[str, OpenAICodexProvider]' = field(default_factory=dict[str, 'OpenAICodexProvider'])
     """The native Codex provider per account, which the process's sessions share; sign-ins prompt on `console`."""
+    hold_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[OpenAICodexProvider]] | None' = None
+    """Hold one entry on a cached Codex provider until it is released or the process closes."""
+    release_codex_provider: 'Callable[[OpenAICodexProvider], Awaitable[None]] | None' = None
+    """Release a dropped Codex provider's hold, closing it."""
     _auth: 'CodexAuth | None' = None
 
     def codex_auth(self) -> 'CodexAuth':
         if self._auth is None:
             from pydantic_ai_pax.auth import CodexAuth
 
-            self._auth = CodexAuth(self.console, providers=self.codex_providers)
+            self._auth = CodexAuth(
+                self.console,
+                providers=self.codex_providers,
+                hold=self.hold_codex_provider,
+                release=self.release_codex_provider,
+            )
         return self._auth
 
     async def login(self, args: list[str], dialogs: Dialogs | None = None) -> str:
@@ -119,7 +334,9 @@ class ModelResolver:
         from pydantic_ai.exceptions import ContentFilterError, ModelAPIError
         from pydantic_ai.models.fallback import FallbackModel
 
-        first, *rest = [await self._one_account(model) for model in await self.expand(name)]
+        probed: dict[str, Model | str] = {}
+        names = await self._expand(name, probed)
+        first, *rest = [probed.pop(model, None) or await self._one_account(model) for model in names]
         return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError)) if rest else first
 
     async def expand(self, name: str) -> list[str]:
@@ -128,18 +345,20 @@ class ModelResolver:
         While `accounts.pool` is on, a name without a profile runs on every signed-in account, as `@*`
         does, once its provider has two or more; `@default` runs the default account alone.
         """
+        return await self._expand(name, {})
+
+    async def _expand(self, name: str, probed: dict[str, Model | str]) -> list[str]:
+        """`expand`, keeping in `probed` the plugin account models built to check they can run."""
         from pydantic_ai_pax.models.chains import chain_name
 
-        if (chain := chain_name(name)) is not None:
-            if await self._saved(name, 'base_url') is not None:
-                raise _no_endpoint(name)
-            if await self._saved(name, 'api_key') is not None:
-                raise _no_api_key(name)
-            return [member for model in self._chain(chain) for member in await self.expand(model)]
+        chain = chain_name(name)
+        # Only a chain or an `@*` name can be refused for what `/model settings` saved for it.
+        if (store := self.store) is not None and (chain is not None or _parse(name).profile == ALL):
+            await to_thread.run_sync(partial(_check_saved, store, name), abandon_on_cancel=True)
+        if chain is not None:
+            return [member for model in self._chain(chain) for member in await self._expand(model, probed)]
         ref = _parse(name)
-        if ref.profile == ALL and await self._saved(name, 'api_key') is not None:
-            raise _no_api_key(name)  # Each pooled account keeps its own key.
-        members = await self._accounts(ref)
+        members = await self._accounts(ref, probed)
         return [member.pinned(ref.name) for member in members] if members else [name]
 
     def _chain(self, chain: str) -> list[str]:
@@ -150,20 +369,20 @@ class ModelResolver:
             raise UserError(f'No chain named {chain}. Create one with /model chains.')
         return models
 
-    async def _accounts(self, ref: ModelRef) -> 'list[Account]':
+    async def _accounts(self, ref: ModelRef, probed: dict[str, Model | str]) -> 'list[Account]':
         """The accounts `@*`, or a pooled name without a profile, runs on; none for a name on one account.
 
         A pooled name whose provider `accounts.list` lists runs on those accounts alone, as `@*` does.
         """
         settings = self.settings()
-        listed = any(item.provider == ref.provider for item in settings.accounts)
-        if ref.profile == ALL or (ref.profile is None and listed and settings.pool_accounts):
+        mode = _pooling(ref, pool_accounts=settings.pool_accounts, listed_accounts=settings.accounts)
+        if mode == 'all':
             if not (members := await self._pool(ref.provider)):
                 raise UserError(f'No {ref.provider} account is signed in. Add one with /accounts.')
-            return members
-        if ref.profile is None and ref.provider and settings.pool_accounts:
+            return await self._usable(ref, members, probed)
+        if mode == 'several':
             members = await self._pool(ref.provider)
-            return members if len(members) > 1 else []
+            return await self._usable(ref, members, probed) if len(members) > 1 else []
         return []
 
     async def _one_account(self, name: str) -> Model | str:
@@ -176,13 +395,16 @@ class ModelResolver:
             ref = _parse(name)
         provider = self.plugins().get(ref.provider)
         _check_built(ref.provider, built, plugin=provider is not None)
-        if ref.provider in ('openrouter', 'vllm', 'github-copilot'):
-            from pydantic_ai_pax.models import github_copilot, openrouter, vllm
+        if ref.provider in (*CONNECTIONS, 'github-copilot'):
+            from pydantic_ai_pax.models import compatible, github_copilot, openrouter
 
-            build = {'openrouter': openrouter.model, 'vllm': vllm.model, 'github-copilot': github_copilot.model}
-            return await to_thread.run_sync(partial(build[ref.provider], name, **endpoint), abandon_on_cancel=True)
+            build = {'openrouter': openrouter.model, 'github-copilot': github_copilot.model}.get(
+                ref.provider, compatible.model
+            )
+            return await to_thread.run_sync(partial(build, name, **built), abandon_on_cancel=True)
         if ref.provider == 'openai-codex':
-            return self.codex_auth().model(name, **endpoint)
+            auth = self.codex_auth()
+            return await auth.model(name, **endpoint)
         if provider is not None:
             if ref.profile is None:
                 resolve = partial(provider.resolve, ref.name)
@@ -196,7 +418,7 @@ class ModelResolver:
 
                 limit_retry_after(model=model)
             return model
-        if ref.profile is not None or built:
+        if ref.profile is not None or built or ref.provider in hosted.ENDPOINTS:
             from pydantic_ai_pax.models import key_profiles
 
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
@@ -209,24 +431,17 @@ class ModelResolver:
 
     async def _base_url(self, name: str) -> str | None:
         """The endpoint saved for `name`, or else for its pooled `PROVIDER@*:NAME` or plain `PROVIDER:NAME`."""
-        plain = base_model(name)
-        for candidate in dict.fromkeys((name, with_profile(plain, ALL), plain)):
-            if (base_url := await self._saved(candidate, 'base_url')) is not None:
-                return base_url
-        return None
+        return await self._read(_saved_base_url, name)
 
     async def _api_key(self, name: str) -> str | None:
         """The `/keys` entry saved for `name`, or for its plain `PROVIDER:NAME` on the default account it replaces."""
-        if (api_key := await self._saved(name, 'api_key')) is not None or _parse(name).profile != DEFAULT:
-            return api_key
-        return await self._saved(base_model(name), 'api_key')
+        return await self._read(_saved_api_key, name)
 
-    async def _saved(self, name: str, setting: str) -> str | None:
-        """A setting `/model settings` saved for `name` itself."""
+    async def _read(self, read: Callable[[SettingsStore, str], str | None], name: str) -> str | None:
+        """`read(store, name)` off the loop; `None` without a settings store."""
         if (store := self.store) is None:
             return None
-        value = await to_thread.run_sync(lambda: store.model_settings(name).get(setting), abandon_on_cancel=True)
-        return value if isinstance(value, str) else None
+        return await to_thread.run_sync(partial(read, store, name), abandon_on_cancel=True)
 
     async def _pool(self, provider: str) -> 'list[Account]':
         """The provider's signed-in accounts, in `/accounts` order; none without a settings store."""
@@ -234,6 +449,28 @@ class ModelResolver:
 
         store, listed = self.store, self.settings().accounts
         return await to_thread.run_sync(lambda: pool(store, provider, listed), abandon_on_cancel=True) if store else []
+
+    async def _usable(self, ref: ModelRef, members: 'list[Account]', probed: dict[str, Model | str]) -> 'list[Account]':
+        """The `members` that can run `ref`, keeping each plugin account's model in `probed`.
+
+        A plugin keeps its own tokens, so `/accounts` still lists a plugin account once they are gone. Building
+        the model on it is what tells: the plugin raises `UserError` asking to sign in, and the pool skips it.
+        When none is left, the first such error is raised, as it says what to do.
+        """
+        usable: list[Account] = []
+        error: UserError | None = None
+        for item in members:
+            if item.plugin_login is not None:
+                name = item.pinned(ref.name)
+                try:
+                    probed[name] = await self._one_account(name)
+                except UserError as exc:
+                    error = error or exc
+                    continue
+            usable.append(item)
+        if not usable and error is not None:
+            raise error
+        return usable
 
     async def accounts(self, args: list[str]) -> str:
         """`/accounts`: list, add, rename, reorder, and sign out of accounts."""
@@ -251,5 +488,7 @@ class ModelResolver:
             plugins=self.logins,
             forget=auth.forget,
             listed=self.settings().accounts,
-            usage=lambda item: usage_fetcher(item, codex=auth.account_provider, plugins=self.logins()),
+            usage=lambda item: usage_fetcher(
+                item, codex=lambda login: auth.hold_provider(auth.account_provider(login)), plugins=self.logins()
+            ),
         )

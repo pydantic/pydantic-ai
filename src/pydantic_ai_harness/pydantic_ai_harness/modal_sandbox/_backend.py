@@ -52,6 +52,8 @@ from pydantic_ai_harness._workspace_provider import (
     check_timeout,
     command_argv,
     command_deadline,
+    lifecycle_span,
+    new_create_name,
     require_asyncio,
     safe_credential_reason,
     stop_shielded,
@@ -348,27 +350,28 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
             if (sandbox := self._sandbox) is not None:
                 # `get_sandbox` returns a stored handle itself and starts this only when no acquisition is pending.
                 return sandbox  # pragma: no cover
-            await _import_modal()
             ref = self._ref
-            if ref is not None:
-                sandbox = await self._attach(ref.id)
-            else:
-                sandbox = await self._create()
-                # Logged at creation, so the ID survives whatever later ends the run.
-                logger.info('Created Modal sandbox %s', sandbox.object_id)
-                if not self._waiters:
-                    # Every caller was cancelled while Modal created it, so no `finally` or error hook
-                    # saw a ref to terminate; this log is the only record of a sandbox that bills. A
-                    # caller still counted here resumes only after the ref below is recorded, as nothing
-                    # in between awaits, so its own cleanup finds it.
-                    logger.warning(
-                        'Created Modal sandbox %s after every caller waiting for it was cancelled; it keeps '
-                        'running until its `sandbox_timeout` ends it unless you terminate it with '
-                        "`ModalSandbox().destroy(WorkspaceRef(provider='modal', id=...))`",
-                        sandbox.object_id,
-                    )
-            self._sandbox = sandbox
-            self._ref = WorkspaceRef(provider='modal', id=sandbox.object_id)
+            with lifecycle_span(self, 'modal', attach=ref is not None):
+                await _import_modal()
+                if ref is not None:
+                    sandbox = await self._attach(ref.id)
+                else:
+                    sandbox = await self._create()
+                    # Logged at creation, so the ID survives whatever later ends the run.
+                    logger.info('Created Modal sandbox %s', sandbox.object_id)
+                    if not self._waiters:
+                        # Every caller was cancelled while Modal created it, so no `finally` or error hook
+                        # saw a ref to terminate; this log is the only record of a sandbox that bills. A
+                        # caller still counted here resumes only after the ref below is recorded, as nothing
+                        # in between awaits, so its own cleanup finds it.
+                        logger.warning(
+                            'Created Modal sandbox %s after every caller waiting for it was cancelled; it keeps '
+                            'running until its `sandbox_timeout` ends it unless you terminate it with '
+                            "`ModalSandbox().destroy(WorkspaceRef(provider='modal', id=...))`",
+                            sandbox.object_id,
+                        )
+                self._sandbox = sandbox
+                self._ref = WorkspaceRef(provider='modal', id=sandbox.object_id)
             return sandbox
 
     @property
@@ -508,7 +511,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         sandbox: modal.Sandbox | None = None
         create_attempted = False
         if self._create_name is None:
-            self._create_name = f'pydantic-ai-{uuid4().hex}'
+            self._create_name = new_create_name()
         name = self._create_name
         try:
             # Shielded so that a caller cancelled mid-create still gets the sandbox Modal made:
@@ -997,6 +1000,13 @@ async def _failure(sandbox: modal.Sandbox, error: Exception, context: str, path:
 
 def _create_failure(error: Exception) -> WorkspaceUnavailableError | None:
     """Translate a failed sandbox create, or `None` to let it propagate."""
+    import modal
+
+    if isinstance(error, modal.exception.AlreadyExistsError):
+        # A durable `ensure` names its sandbox from its create token, which every attempt shares, so an
+        # earlier attempt holds the name, and the lookup that would reattach to it failed or timed out.
+        # Left unmapped, so a durable engine retries instead of ending the run.
+        return None
     message = f'Could not start Modal sandbox: {error}'
     mapped = _translate(error, context=message, unavailable=message)
     # SDK releases disagree on whether image build errors live in modal.exception.

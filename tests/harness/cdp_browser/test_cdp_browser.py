@@ -45,6 +45,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import CDPBrowser, _browser_egress as egress_module, _browser_proxy as proxy_module
 from pydantic_ai_harness.cdp_browser import (
     DEFAULT_ALLOWED_CDP_METHODS,
+    FILE_UPLOAD_CDP_METHODS,
     CDPBrowserToolset,
     EgressPolicy,
     EgressRequest,
@@ -120,6 +121,24 @@ async def launched(capability: CDPBrowser[object]) -> AsyncGenerator[None]:
     async with capability:
         await Agent(calls_then_reply(), capabilities=[capability]).run('first')
         yield
+
+
+class WaitedCondition(anyio.Condition):
+    """A profile lock that tells when a run blocks on it: a launching run on its peers, or a run on a closing launch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited = anyio.Event()
+
+    async def wait(self) -> None:
+        self.waited.set()  # the waiter of this event resumes only once the wait below blocks
+        await super().wait()
+
+
+def watched_profile_lock(monkeypatch: pytest.MonkeyPatch, profile: Path) -> WaitedCondition:
+    lock = WaitedCondition()
+    monkeypatch.setitem(client_module.PROFILE_LOCKS, profile.resolve(), lock)
+    return lock
 
 
 class TestCDPBrowser:
@@ -275,7 +294,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_instructions_name_a_non_default_reach(self, chrome: FakeChrome):
@@ -291,7 +311,9 @@ class TestCDPBrowser:
         assert seen[0] is not None
         assert seen[0].splitlines()[-1] == snapshot(
             'Hosts the browser may reach: example.com (and their subdomains) (allowlist bounds subresource) '
-            '(private/internal addresses blocked). A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            '(private/internal addresses blocked). '
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_every_target_is_guarded(self, chrome: FakeChrome):
@@ -417,7 +439,8 @@ class TestCDPBrowser:
         assert seen[0].splitlines()[-1] == snapshot(
             "Hosts that top-level navigation and page scripts' data requests (`fetch`, XHR, EventSource, `sendBeacon`, "
             'WebSocket) may reach: example.com, other.org (and their subdomains) (private/internal addresses blocked). '
-            'A refused request fails with `net::ERR_BLOCKED_BY_CLIENT`.'
+            "A refused URL or request returns the policy's refusal or fails with `net::ERR_BLOCKED_BY_CLIENT` or "
+            '`net::ERR_SOCKS_CONNECTION_FAILED`; a refused WebSocket fails to connect.'
         )
 
     async def test_malformed_messages_are_ignored(self, chrome: FakeChrome):
@@ -1097,6 +1120,42 @@ class TestWebSocketGuard:
         assert reply[:2] == b'\x05\x02'
         assert echo_server.connections == []
 
+    async def test_a_kind_resolved_kinds_leaves_out_is_still_resolved_for_a_websocket(
+        self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The socket proxy resolves the name it dials, whether or not `resolved_kinds` holds `data`."""
+        private_address(monkeypatch)
+        real_open_connection = asyncio.open_connection
+
+        async def resolve_on_dial(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            return await real_open_connection('127.0.0.1' if host == 'private.example' else host, port)
+
+        monkeypatch.setattr(asyncio, 'open_connection', resolve_on_dial)
+        policy = EgressPolicy(resolved_kinds=frozenset({'navigation', 'subframe', 'subresource'}))
+        async with CDPBrowserToolset[None](policy=policy):
+            reply = await socks_reply(proxy_port(chrome), name('private.example', echo_server.port))
+        assert reply == b'\x05\x02'
+        assert echo_server.connections == []
+
+    @pytest.mark.parametrize(
+        'kinds', [egress_module.DEFAULT_RESOLVED_KINDS, frozenset({'navigation'})], ids=['default', 'no-data']
+    )
+    async def test_a_name_the_domain_lists_refuse_is_not_looked_up(
+        self,
+        chrome: FakeChrome,
+        echo_server: EchoServer,
+        monkeypatch: pytest.MonkeyPatch,
+        kinds: frozenset[egress_module.RequestKind],
+    ):
+        async def no_lookup(host: str) -> tuple[str, ...]:  # pragma: no cover
+            raise AssertionError(host)
+
+        monkeypatch.setattr(egress_module, 'getaddrinfo', no_lookup)
+        policy = EgressPolicy(blocked_domains=['evil.example'], resolved_kinds=kinds)
+        async with CDPBrowserToolset[None](policy=policy):
+            reply = await socks_reply(proxy_port(chrome), name('evil.example', echo_server.port))
+        assert (reply, echo_server.connections) == (b'\x05\x02', [])
+
     async def test_a_name_connects_to_the_addresses_the_policy_checked(
         self, chrome: FakeChrome, echo_server: EchoServer, monkeypatch: pytest.MonkeyPatch
     ):
@@ -1682,10 +1741,14 @@ class TestCDPBrowserProfile:
         assert 'Runtime.evaluate' not in commands(chrome, 'session-TAB-1')
         assert 'Runtime.evaluate' in commands(chrome, 'session-TAB-2')
 
-    async def test_a_cancelled_launching_run_closes_chrome_without_waiting(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_cancelled_launching_run_closes_chrome_without_waiting(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         """Its peer then leaves the launch it counted in, so a Chrome launched since closes without waiting for it."""
         profile = tmp_path / 'shared'
-        peer_attached, release = anyio.Event(), anyio.Event()
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
+        cancelled = anyio.Event()
 
         async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             peer_attached.set()
@@ -1695,29 +1758,32 @@ class TestCDPBrowserProfile:
         async def launch(scope: anyio.CancelScope) -> None:
             with scope:
                 async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                    started.set()
                     await peer_attached.wait()
+            cancelled.set()
 
         scope = anyio.CancelScope()
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(launch, scope)
-                await anyio.wait_all_tasks_blocked()
+                await started.wait()
                 tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
-                await anyio.wait_all_tasks_blocked()
+                await lock.waited.wait()
                 assert 'Browser.close' not in commands(chrome, None)
                 scope.cancel()
-                await anyio.wait_all_tasks_blocked()
+                await cancelled.wait()
                 assert 'Browser.close' in commands(chrome, None)
                 async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
                     release.set()
         assert len(chrome.launches) == 2
 
     async def test_a_run_starting_while_its_launch_closes_launches_its_own_chrome(
-        self, chrome: FakeChrome, tmp_path: Path
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """A closing launch takes no new peers, so the launching run waits only for the ones it had."""
         profile = tmp_path / 'shared'
-        peer_attached, release = anyio.Event(), anyio.Event()
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
 
         async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             peer_attached.set()
@@ -1726,24 +1792,30 @@ class TestCDPBrowserProfile:
 
         async def launch() -> None:
             async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                started.set()
                 await peer_attached.wait()
 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(launch)
-                await anyio.wait_all_tasks_blocked()
+                await started.wait()
                 tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
-                await anyio.wait_all_tasks_blocked()
+                await lock.waited.wait()
+                lock.waited = anyio.Event()  # the launching run is blocked already, so the late run sets the next one
                 tg.start_soon(Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'c')
-                await anyio.wait_all_tasks_blocked()
+                await lock.waited.wait()
                 assert len(chrome.launches) == 1 and 'Browser.close' not in commands(chrome, None)
                 release.set()
         assert len(chrome.launches) == 2
 
-    async def test_a_launching_run_stops_waiting_once_its_chrome_is_gone(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_launching_run_stops_waiting_once_its_chrome_is_gone(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         """Its peers cannot use a Chrome that has exited, so its close returns without them."""
         profile = tmp_path / 'shared'
-        peer_attached, release, closed = anyio.Event(), anyio.Event(), anyio.Event()
+        lock = watched_profile_lock(monkeypatch, profile)
+        started, peer_attached, release = anyio.Event(), anyio.Event(), anyio.Event()
+        closed = anyio.Event()
 
         async def held(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             peer_attached.set()
@@ -1752,15 +1824,16 @@ class TestCDPBrowserProfile:
 
         async def launch() -> None:
             async with launched(CDPBrowser(user_data_dir=profile, session_scope='agent')):
+                started.set()
                 await peer_attached.wait()
             closed.set()
 
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(launch)
-                await anyio.wait_all_tasks_blocked()
+                await started.wait()
                 tg.start_soon(Agent(FunctionModel(held), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
-                await anyio.wait_all_tasks_blocked()
+                await lock.waited.wait()
                 assert not closed.is_set()
                 await chrome.connections[0].close()
                 try:
@@ -2179,6 +2252,10 @@ async def test_uploads_outside(tmp_path: Path):
         OutsideUpload(str(root / 'link'), secret.resolve()),
         OutsideUpload(str(secret), secret.resolve()),
     ]
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': files[:2]}, root=None) == [
+        OutsideUpload(str(root / 'cover.png'), (root / 'cover.png').resolve()),
+        OutsideUpload(str(root / 'link'), secret.resolve()),
+    ]
     # Code Mode passes a tuple, which Chrome receives as a JSON array.
     assert await uploads_outside('DOM.setFileInputFiles', {'files': (str(secret),)}, root=root) == [
         OutsideUpload(str(secret), secret.resolve())
@@ -2190,3 +2267,39 @@ async def test_uploads_outside(tmp_path: Path):
         await uploads_outside('DOM.setFileInputFiles', {'files': ['a.png']}, root=root)
     with pytest.raises(ModelRetry, match='NUL'):
         await uploads_outside('DOM.setFileInputFiles', {'files': [f'{secret}\x00/../{root}/cover.png']}, root=root)
+
+
+def test_default_allowed_methods_are_pinned():
+    """Changing the default authority boundary needs a deliberate snapshot change; documented exclusions stay out."""
+    assert DEFAULT_ALLOWED_CDP_METHODS == snapshot(
+        (
+            'Page.navigate',
+            'Page.reload',
+            'Page.getNavigationHistory',
+            'Page.navigateToHistoryEntry',
+            'Page.getFrameTree',
+            'Page.getLayoutMetrics',
+            'Page.captureScreenshot',
+            'Runtime.evaluate',
+            'Runtime.callFunctionOn',
+            'Runtime.getProperties',
+            'Runtime.releaseObject',
+            'DOM.getDocument',
+            'DOM.querySelector',
+            'DOM.querySelectorAll',
+            'DOM.describeNode',
+            'DOM.resolveNode',
+            'DOM.getOuterHTML',
+            'DOM.getBoxModel',
+            'DOM.getContentQuads',
+            'DOM.scrollIntoViewIfNeeded',
+            'DOM.focus',
+            'Input.dispatchMouseEvent',
+            'Input.dispatchKeyEvent',
+            'Input.insertText',
+        )
+    )
+    excluded_domains = {'Browser', 'Target', 'Fetch', 'Network'}
+    assert [
+        m for m in DEFAULT_ALLOWED_CDP_METHODS if m.split('.')[0] in excluded_domains or m in FILE_UPLOAD_CDP_METHODS
+    ] == []

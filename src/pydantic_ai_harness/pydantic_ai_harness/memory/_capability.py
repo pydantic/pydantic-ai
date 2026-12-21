@@ -15,6 +15,7 @@ from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityPartSource,
+    CompactionSurvival,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -69,7 +70,7 @@ _DEFAULT_GUIDANCE = (
     'file when it looks relevant, or use `search_memory` to find relevant '
     'files. Keep memory curated -- update instead of duplicating, delete what turns out wrong. '
     'Never claim something was remembered or saved unless you actually called `write_memory` '
-    'in this turn. A later `<memory>` block for this memory supersedes its earlier ones.'
+    'in this turn. A later memory snapshot for this memory supersedes its earlier ones.'
 )
 
 
@@ -87,14 +88,24 @@ authority. Stores don't record which entries a user edited."""
 
 # The slash is inside the optional group so the two `\s*` never compete for one run of spaces.
 @dataclass(kw_only=True)
-class MemorySnapshotPart(DataCapabilityPart[str], namespace='memory', name='snapshot', tag='memory'):
+class MemorySnapshotPart(
+    DataCapabilityPart[str],
+    namespace='memory',
+    name='snapshot',
+    tag='memory',
+    compaction_survival=CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id')),
+):
     """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
 
-    Memory is data the agent wrote in earlier runs, so it goes on the user channel in a `<memory>` frame, never in the
-    application's voice, with a note saying who wrote it: the agent, or, for a `FileMemoryStore` whose `MEMORY.md` is below
-    `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored:
-    text in it that looks like a framework frame, or opens or closes `<memory>`, gets a note naming that author, not
-    the application. Find snapshots in history by this type.
+    Memory is data the agent wrote in earlier runs, so it goes on the user channel in a
+    `<pyai:data kind="memory.snapshot">` frame, never in the application's voice, with a note saying who wrote it: the
+    agent, or, for a `FileMemoryStore` whose `MEMORY.md` is below `'operator'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored: text in it
+    that looks like a framework frame, or opens or closes `<pyai:data>`, gets a note naming that author, not the
+    application. Find snapshots in history by this type.
+
+    The latest snapshot of each scope and capability survives any compaction, a provider's included: Pydantic AI adds
+    it again after a compaction that dropped it.
     """
 
     scope_hash: str
@@ -136,6 +147,8 @@ class Memory(AbstractCapability[AgentDepsT]):
     operations.
     """
 
+    telemetry_namespace = 'memory'
+
     store: MemoryStore = field(default_factory=InMemoryMemoryStore)
     """Storage backend. The default persists only for the process lifetime.
 
@@ -152,7 +165,7 @@ class Memory(AbstractCapability[AgentDepsT]):
     heading: str = field(default='', kw_only=True)
     """Markdown heading for rendered guidance and the injected memory block,
     rendered as `## {heading}` when set. The default is empty: the block already
-    sits inside `<memory>` markers, so none is added. Set a distinct value per
+    sits inside its `<pyai:data>` frame, so none is added. Set a distinct value per
     instance when several `Memory` capabilities share one agent (for example
     `heading='Team notes'`) so the model can tell the blocks apart."""
 
@@ -392,16 +405,13 @@ class Memory(AbstractCapability[AgentDepsT]):
                 ctx.enqueue(_snapshot_part(self._run_snapshot, metadata, self._run_source))
             return request_context
         self._run_snapshot = latest
-        with ctx.tracer.start_as_current_span(
-            'memory.inject', record_exception=False, set_status_on_exception=False
+        with ctx.instrumentation.open_span(
+            'memory.inject',
+            attributes={
+                'pydantic_ai.memory.backend': type(store).__name__,
+                'pydantic_ai.memory.scope_hash': scope_hash,
+            },
         ) as span:
-            if span.is_recording():
-                span.set_attributes(
-                    {
-                        'memory.backend': type(store).__name__,
-                        'memory.scope_hash': scope_hash,
-                    }
-                )
             try:
                 loaded = await self._load_snapshot(ctx)
             except Exception as exc:
@@ -456,14 +466,14 @@ class Memory(AbstractCapability[AgentDepsT]):
         span.set_attributes(
             {
                 # The guidance can fill the whole budget, leaving no room to inject what is stored.
-                'memory.outcome': 'ok' if snapshot is not None or not has_memory else 'budget_exhausted',
-                'memory.main_chars': 0 if main is None else len(main.content),
-                'memory.files': len(subfiles),
-                'memory.files_truncated': files_truncated,
-                'memory.main_truncated': main is not None and main.truncated,
-                'memory.appended': appended is not None,
-                'memory.injected_chars': len(appended or ''),
-                **({} if self.scanner is None else {'memory.main_withheld': withheld}),
+                'pydantic_ai.memory.outcome': 'ok' if snapshot is not None or not has_memory else 'budget_exhausted',
+                'pydantic_ai.memory.main_chars': 0 if main is None else len(main.content),
+                'pydantic_ai.memory.files': len(subfiles),
+                'pydantic_ai.memory.files_truncated': files_truncated,
+                'pydantic_ai.memory.main_truncated': main is not None and main.truncated,
+                'pydantic_ai.memory.appended': appended is not None,
+                'pydantic_ai.memory.injected_chars': len(appended or ''),
+                **({} if self.scanner is None else {'pydantic_ai.memory.main_withheld': withheld}),
             }
         )
 
@@ -559,7 +569,11 @@ class Memory(AbstractCapability[AgentDepsT]):
         description: str | None = None,
         defer_loading: bool = False,
     ) -> Memory[AgentDepsT]:
-        """Construct a memory capability from serializable options."""
+        """Construct a memory capability from serializable options.
+
+        `backend='file'` keeps `directory` in the run's workspace. `backend='sqlite'` keeps `database`
+        on the machine running the agent, not in the workspace.
+        """
         if backend != 'file' and directory != '.agent-memory':
             raise ValueError('directory is only valid with backend="file"')
         if backend != 'sqlite' and database != '.agent-memory.db':
@@ -665,7 +679,9 @@ def _snapshot_to_append(
 
 def _record_load_error(span: Span, exception_type: str) -> None:
     if span.is_recording():
-        span.set_attributes({'memory.outcome': 'error', 'memory.exception_type': exception_type})
+        span.set_attributes(
+            {'pydantic_ai.memory.outcome': 'error', 'pydantic_ai.memory.exception_type': exception_type}
+        )
 
 
 def _part_snapshot(

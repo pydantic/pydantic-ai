@@ -50,6 +50,7 @@ class _Commands(AbstractCapability[None]):
             Command(name='same', description='', handler=lambda args: 'GitHub settings unchanged.'),
             Command(name='saved', description='', handler=lambda args: 'Token saved.'),
             Command(name='broken', description='', handler=broken),
+            Command(name='link', description='', handler=lambda args: 'Open https://example.com/x.'),
         )
 
 
@@ -69,3 +70,18 @@ async def test_no_op_commands_print_nothing(tmp_path: Path, monkeypatch: pytest.
     assert text[text.index('MARK one') :] == (
         'MARK one\n\n\n\n\nMARK two\n\n\nToken saved.\n\n\nToken rejected.\n\n\nGoodbye.\n\n'
     )
+
+
+async def test_command_output_links_urls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Terminals that don't auto-link bare URLs, like Ghostty, get an OSC 8 hyperlink for one in command output."""
+    inputs(monkeypatch, ['/link', '/exit'])
+    output = io.StringIO()
+    await chat(
+        Agent(TestModel()),
+        deps=None,
+        plugins=[_Commands()],
+        settings=Settings(model='test'),
+        console=Console(file=output, width=80, color_system='truecolor'),
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    assert ';https://example.com/x\x1b\\https://example.com/x\x1b]8;;\x1b\\.' in output.getvalue()

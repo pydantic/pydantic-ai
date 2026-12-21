@@ -39,7 +39,7 @@ def windows_program(name: str, *, pathext: bool = False) -> str | None:
 
 
 def _program_files(name: str, *, pathext: bool) -> list[str]:
-    """The file names `windows_program` looks for in each directory, in order."""
+    """The file names to look for in one directory for the program `name`, in order."""
     if not pathext:
         return [name if ntpath.splitext(name)[1] else f'{name}.exe']
     # What `shutil.which` assumes when `PATHEXT` is unset.
@@ -48,19 +48,39 @@ def _program_files(name: str, *, pathext: bool) -> list[str]:
     return [name] if name.lower().endswith(extensions) else [name + ext for ext in extensions]
 
 
+def bare_program_name(program: str) -> str | None:
+    """`program` without its drive when that names no folder, else `None`.
+
+    A drive alone, as in `C:firefox`, is no folder: Windows reads such a name from that drive's working directory.
+    """
+    name = ntpath.splitdrive(program)[1]
+    return None if ntpath.dirname(name) else name
+
+
 def program_executable(program: str, *, pathext: bool = False, windows: bool = os.name == 'nt') -> str:
     """How to start `program`: on Windows, a bare name from `windows_program`; otherwise `program` as written.
 
-    A program written with a folder, and any program on POSIX, is returned unchanged. Raises `FileNotFoundError`,
-    as starting a missing program does, when Windows has none.
+    A program written with a folder, and any program on POSIX, is returned unchanged. The name after a drive alone, as
+    in `C:firefox`, is looked up. Raises `FileNotFoundError`, as starting a missing program does, when Windows has none.
     """
-    if not windows or ntpath.dirname(program):
+    name = bare_program_name(program)
+    if not windows or name is None:
         return program
-    if (executable := windows_program(program, pathext=pathext)) is None:
+    if (executable := windows_program(name, pathext=pathext)) is None:
         raise FileNotFoundError(
             f'`{program}` was not found in an absolute PATH directory outside the working directory.'
         )
     return executable
+
+
+def working_directory_program(name: str) -> str | None:
+    """The file Windows would start from the process's working directory for the bare program `name`, if it is there.
+
+    For a program an SDK starts by name, taking no path to it, so Pax can refuse instead. As Windows does, a name
+    without an extension gets `.exe`.
+    """
+    filename = _program_files(name, pathext=False)[0]
+    return filename if Path(filename).is_file() else None
 
 
 def git_executable(*, windows: bool = os.name == 'nt') -> str:

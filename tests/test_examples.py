@@ -35,12 +35,14 @@ from pytest_mock import MockerFixture
 
 from pydantic_ai import (
     AbstractToolset,
+    Agent,
     BinaryImage,
     Citation,
     ContentCitationAnchor,
     DocumentCitationSource,
     DocumentUrl,
     FilePart,
+    FunctionToolset,
     ImageUrl,
     MarkerCitationAnchor,
     ModelHTTPError,
@@ -56,6 +58,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     ToolsetTool,
+    UserContent,
     UserPromptPart,
     WebCitationSource,
 )
@@ -64,7 +67,7 @@ from pydantic_ai._utils import group_by_temporal
 from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.embeddings import EmbeddingModel, infer_embedding_model
 from pydantic_ai.embeddings.test import TestEmbeddingModel
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.images import ImageGenerationModel, infer_image_generation_model
 from pydantic_ai.images.test import TestImageGenerationModel
 from pydantic_ai.models import KnownModelName, Model, ModelRequestParameters, infer_model
@@ -86,6 +89,8 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
     ToolResult,
 )
+from pydantic_ai.transcription import TranscriptionModel, infer_transcription_model
+from pydantic_ai.transcription.test import TestTranscriptionModel
 
 from .conftest import TestEnv, legacy_retry_prompt_part, try_import
 from .docs_model_aliases import resolve_model_aliases, restore_model_aliases
@@ -165,6 +170,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'cdp-browser.md',
         'compaction.md',
         'computer-use.md',
+        'dbos.md',
         'deny-unanswered.md',
         'detect-loops.md',
         'firecrawl-search.md',
@@ -174,10 +180,12 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'peers.md',
         'permissions.md',
         'plan-mode.md',
+        'prefect.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
         'skills.md',
         'smart-search.md',
+        'temporal.md',
         'timers.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
@@ -626,6 +634,7 @@ def test_docs_examples(
     mocker.patch('pydantic_ai.agent.models.infer_model', side_effect=mock_infer_model)
     mocker.patch('pydantic_ai.embeddings.infer_embedding_model', side_effect=mock_infer_embedding_model)
     mocker.patch('pydantic_ai.images.infer_image_generation_model', side_effect=mock_infer_image_generation_model)
+    mocker.patch('pydantic_ai.transcription.infer_transcription_model', side_effect=mock_infer_transcription_model)
     mocker.patch('pydantic_ai._utils.group_by_temporal', side_effect=mock_group_by_temporal)
     mocker.patch.object(BatchModelRequests, '__post_init__', fast_batching)
     mocker.patch.object(MockPrintFunction, '__call__', mock_print)
@@ -707,6 +716,7 @@ def test_docs_examples(
     env.set('VOYAGE_API_KEY', 'testing')
     env.set('XAI_API_KEY', 'testing')
     env.set('ELEVENLABS_API_KEY', 'testing')
+    env.set('DEEPGRAM_API_KEY', 'testing')
     env.set('TAVILY_API_KEY', 'testing')
     env.set('EXA_API_KEY', 'testing')
     env.set('ZAI_API_KEY', 'testing')
@@ -808,11 +818,62 @@ def test_docs_examples(
         example.source = resolved = resolve_model_aliases(source)
         try:
             if eval_example.update_examples:  # pragma: lax no cover
-                eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
+                module_dict = eval_example.run_print_update(example, call=call_name, module_globals=test_globals)
             else:
-                eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+                module_dict = eval_example.run_print_check(example, call=call_name, module_globals=test_globals)
+            _run_agent_setting(prefix_settings, module_dict)
         finally:
             example.source = restore_model_aliases(source, resolved, example.source)
+
+
+def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, Any]) -> list[ModelMessage] | None:
+    """Run the agent named by the fence's `run_agent` setting through `TestModel`.
+
+    This exercises what constructing the agent skips: capability and toolset assembly, tool-name
+    conflicts and model settings. `TestModel` calls no tools, since the arguments it would make up are
+    not ones the example's tools expect. The output is not compared with anything. `run_agent="skip - <reason>"`
+    opts out, and `run_prompt` overrides the default `'Hello'` prompt. Returns the run's messages, or `None`
+    when no agent was run.
+    """
+    name = prefix_settings.get('run_agent', '')
+    if not name or name.startswith('skip'):
+        return None
+    agent: Agent[Any, Any] | None = module_dict.get(name)
+    assert isinstance(agent, Agent), f'`run_agent="{name}"` must name a module-level `Agent`, got {agent!r}'
+    with agent.override(model=TestModel(call_tools=[])):
+        return agent.run_sync(prefix_settings.get('run_prompt', 'Hello')).all_messages()
+
+
+def test_run_agent_setting():
+    """Unit-test the `run_agent` fence helper directly.
+
+    No cassette is needed: the helper always runs the agent with `TestModel`, and its error branches (a missing or
+    non-`Agent` name, a tool-name conflict) are configuration errors that no provider request can reach.
+    """
+
+    def user_prompts(messages: list[ModelMessage] | None) -> list[str | Sequence[UserContent]]:
+        assert messages is not None
+        return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+
+    agent = Agent()
+    assert _run_agent_setting({}, {}) is None
+    assert _run_agent_setting({'run_agent': 'skip - builds an agent to show configuration'}, {}) is None
+    assert user_prompts(_run_agent_setting({'run_agent': 'agent'}, {'agent': agent})) == ['Hello']
+    assert user_prompts(
+        _run_agent_setting({'run_agent': 'agent', 'run_prompt': 'Something else'}, {'agent': agent})
+    ) == ['Something else']
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {})
+    with pytest.raises(AssertionError, match='must name a module-level `Agent`'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': 'not an agent'})
+
+    def lookup(city: str) -> str:
+        return city  # pragma: no cover
+
+    # Constructing this agent succeeds; only running it assembles the toolsets and finds the conflict.
+    conflicting = Agent(tools=[lookup], toolsets=[FunctionToolset([lookup])])
+    with pytest.raises(UserError, match='lookup'):
+        _run_agent_setting({'run_agent': 'agent'}, {'agent': conflicting})
 
 
 def print_callback(s: str) -> str:
@@ -913,6 +974,8 @@ class MockMCPServer(AbstractToolset[Any]):
 
 
 text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
+    # docs/agent.md
+    'Find and fix the failing tests.': 'Fixed the two failing tests in `test_parser.py`.',
     'Write to me at [email].': 'I will.',
     # docs/models/openai.md
     'Where is order 1234?': 'Order 1234 shipped yesterday and arrives on Friday.',
@@ -931,6 +994,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'Check fizzbuzz.py for bugs.': ToolCallPart(
         tool_name='read_file', args={'path': 'fizzbuzz.py'}, tool_call_id='pyd_ai_tool_call_id'
+    ),
+    # docs/agent.md (run user ID)
+    'How many open tickets do I have?': ToolCallPart(
+        tool_name='open_ticket_count', args={}, tool_call_id='pyd_ai_tool_call_id'
     ),
     # docs/capabilities/caching.md
     'Can I expense a home office chair?': 'Yes, up to $300 with manager approval.',
@@ -1175,6 +1242,19 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
             'steps': ['Mix the ingredients', 'Bake at 350°F for 30 minutes'],
         },
     ),
+    # docs/multi-agent-applications.md: extract, decide, write
+    'Order A-1001 arrived with a cracked screen.': ToolCallPart(tool_name='get_order', args={'order_id': 'A-1001'}),
+    # docs/multi-agent-applications.md: shared typed state
+    'Acme Coffee charged me twice for the same order.': ToolCallPart(tool_name='find_disputed_charges', args={}),
+    (
+        'Complaint: Acme Coffee charged me twice for the same order.\n\nCharges:\n'
+        '{"charge_id":"ch_1","amount":"4.50","merchant":"Acme Coffee"}\n'
+        '{"charge_id":"ch_2","amount":"4.50","merchant":"Acme Coffee"}\n'
+        '{"charge_id":"ch_3","amount":"12.00","merchant":"Corner Books"}'
+    ): ToolCallPart(tool_name='final_result', args={'charge_ids': ['ch_2']}),
+    '{"charge_id":"ch_2","amount":"4.50","merchant":"Acme Coffee"}': ToolCallPart(
+        tool_name='final_result', args={'eligible': True, 'reason': 'A duplicate of ch_1.'}
+    ),
     'What is 123 / 456?': ToolCallPart(
         tool_name='divide',
         args={'numerator': '123', 'denominator': '456'},
@@ -1228,6 +1308,9 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     ),
     'The blender arrived smashed. Just send me another one.': ToolCallPart(
         tool_name='final_result', args={'response': 'replace'}
+    ),
+    'Our payment run fails in an hour and finance is waiting on a fix.': ToolCallPart(
+        tool_name='final_result', args={'response': 3}
     ),
     '4111 1111 1111 1111': ToolCallPart(tool_name='final_result', args={'response': 'visa'}),
     'Which one covers cookies?': ToolCallPart(tool_name='final_result', args={'response': 'rfc-6265'}),
@@ -1345,6 +1428,8 @@ model_routes: dict[str, str] = {
 }
 
 tool_responses: dict[tuple[str, str], str] = {
+    # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran, in a streamed run
+    ('issue_refund', 'Refunded $50 for order 1234'): "I've refunded $50 for order 1234.",
     (
         'weather_forecast',
         'The forecast in Paris on 2030-01-01 is 24°C and sunny.',
@@ -2072,6 +2157,15 @@ async def model_logic(  # noqa: C901
         )
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'joke_factory':
         return ModelResponse(parts=[TextPart('Did you hear about the toothpaste scandal? They called it Colgate.')])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_order':
+        # docs/multi-agent-applications.md: the extraction agent classifies the email once it has read the order
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='final_result', args={'order_id': 'A-1001', 'problem': 'damaged'})]
+        )
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'find_disputed_charges':
+        return ModelResponse(parts=[ToolCallPart(tool_name='check_eligibility', args={})])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'check_eligibility':
+        return ModelResponse(parts=[TextPart('We have opened a dispute for the duplicate Acme Coffee charge.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'get_jokes':
         args = {'response': []}
         return ModelResponse(
@@ -2211,6 +2305,9 @@ async def model_logic(  # noqa: C901
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'issue_refund':
         # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran
         return ModelResponse(parts=[TextPart("I've refunded $50 for order 1234.")])
+    elif isinstance(m, ToolReturnPart) and m.tool_name == 'open_ticket_count':
+        # docs/agent.md: the run user ID
+        return ModelResponse(parts=[TextPart('You have 3 open tickets.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'calculate_answer':
         return ModelResponse(
             parts=[TextPart('The answer to the ultimate question of life, the universe, and everything is 42.')]
@@ -2299,6 +2396,19 @@ def mock_infer_embedding_model(model: EmbeddingModel | str) -> EmbeddingModel:
     }
     dimensions = dimensions_map.get(model_name, 8)
     return TestEmbeddingModel(model_name, provider_name=provider_name, dimensions=dimensions)
+
+
+def mock_infer_transcription_model(model: TranscriptionModel | str) -> TranscriptionModel:
+    """Mock transcription model inference while validating the provider and model name."""
+    if isinstance(model, TranscriptionModel):
+        return model
+
+    actual_model = infer_transcription_model(model)
+    return TestTranscriptionModel(
+        actual_model.model_name,
+        provider_name=actual_model.system,
+        text="Hi, I'd like to book a table for two tonight at seven.",
+    )
 
 
 def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> ImageGenerationModel:

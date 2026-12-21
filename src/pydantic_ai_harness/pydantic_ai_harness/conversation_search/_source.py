@@ -9,14 +9,14 @@ The adapter exists because today's step-persistence substrate stores per-boundar
 full-history snapshots, and compaction strategies that persist their edits (e.g.
 `SummarizingCompaction`) carry those edits into later snapshots: the latest snapshot
 is then post-compaction, but earlier snapshots of the same run still hold the
-originals, so reconciling each snapshot's carried-forward prefix against the
+originals, so reconciling what each snapshot carries forward against the
 accumulated history and excluding compaction artifacts recovers the durable record.
-The overlap is the longest suffix/prefix match, so byte-identical messages at
-distinct positions remain in the record, except where a snapshot that dropped a prefix
-also repeats the exchange that ends the accumulated history. A substrate that keeps an append-only
-entry log (the session-tree direction of pydantic/pydantic-ai#9001) can implement
-`HistorySource` directly via replay and replace the adapter without touching the
-search layer.
+Each snapshot is lined up with the messages that end the accumulated history, so
+byte-identical messages at distinct positions remain in the record, except where a
+snapshot that dropped messages also repeats an earlier reply that has no response ID.
+A substrate that keeps an append-only entry log (the session-tree direction of
+pydantic/pydantic-ai#9001) can implement `HistorySource` directly via replay and
+replace the adapter without touching the search layer.
 
 A `SearchableHistorySource` is the alternative: it searches its own index and returns
 `HistoryMatch`es, so the search layer loads and ranks nothing.
@@ -25,11 +25,17 @@ A `SearchableHistorySource` is the alternative: it searches its own index and re
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+import json
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
-from typing import Protocol, runtime_checkable
+from datetime import UTC, datetime
+from itertools import chain, takewhile
+from typing import Any, Protocol, runtime_checkable
 
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.messages import (
+    CompactionPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
@@ -38,27 +44,10 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     SystemPromptPart,
 )
-from pydantic_ai_harness._provenance import harness_origin
-from pydantic_ai_harness.compaction._summary import without_summaries
+from pydantic_ai_harness.compaction._receipts import is_receipt_part
+from pydantic_ai_harness.compaction._reset_compaction import is_reset_part
+from pydantic_ai_harness.compaction._summary import is_legacy_summary, is_summary_part
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord
-
-SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
-"""The exact prefix an earlier `SummarizingCompaction` wrote into the summary system prompt it inserted.
-
-Summaries are now a `CompactionPart`; this only recognizes ones in histories saved before that.
-
-Byte-for-byte mirror of `pydantic_ai_harness.compaction._summary.SUMMARY_PREFIX`,
-including the blank line: that is the marker compaction itself matches on to recognize its own
-prior summaries (`extract_previous_summary`), and the releases that wrote them set no metadata
-to mark them with instead. Matching the full literal keeps a user-authored system prompt that
-merely opens with the same sentence inside the corpus, and a system prompt with a harness `origin`
-(such as a lasting `SystemReminders` reminder) is never taken for one.
-
-Kept as a local literal rather than an import so this capability does not couple to compaction
-internals: the corpus holds the originals a summary replaced, never the derived summary, so
-snapshots taken after compaction must contribute only what the earlier snapshots did not
-already carry.
-"""
 
 
 @runtime_checkable
@@ -79,7 +68,7 @@ class HistorySource(Protocol):
 
         The record contains the original messages, including any that compaction
         later dropped from the live context, and excludes derived compaction
-        artifacts (e.g. summary messages). An unknown `run_id` yields `[]`.
+        artifacts (e.g. summary messages and reset notices). An unknown `run_id` yields `[]`.
         """
         ...  # pragma: no cover
 
@@ -103,6 +92,21 @@ class HistoryMatch:
 
     first_index: int | None = None
     """The position of `messages[0]` in its history, to number the excerpt. `None` leaves it unnumbered."""
+
+
+class HistoryMatches(list[HistoryMatch]):
+    """The matches of a search that may have left messages out, such as one bounded to the newest messages.
+
+    `SearchableHistorySource.search` can return one in place of a plain list. When `searched_messages` is below
+    `total_messages`, the tool result says that older messages were not searched.
+    """
+
+    def __init__(self, matches: Iterable[HistoryMatch] = (), *, searched_messages: int, total_messages: int) -> None:
+        super().__init__(matches)
+        self.searched_messages = searched_messages
+        """How many of the newest in-scope messages the search covered."""
+        self.total_messages = total_messages
+        """How many messages are in scope."""
 
 
 @runtime_checkable
@@ -171,16 +175,59 @@ def _canonical_message(message: ModelMessage) -> ModelMessage:
     bookkeeping to a request that an earlier snapshot already holds: an
     `InstructionDeltaPart` when an `on_change='append'` block changes, an
     `InstructionBaselinePart` when an instruction window opens or closes.
-    Clearing exactly those makes the dedup key stable across
-    the boundary; every other field keeps participating in the key, so two
-    genuinely distinct messages sharing parts stay distinct.
+    A run given `message_history` also generates each dynamic system prompt in it again, in a part with a new
+    `timestamp`, so that timestamp is overwritten too. An `InputGuardrail` records the lowered system prompts it
+    screened on a request an earlier snapshot may already hold, in the reserved `__pydantic_ai__.input_guardrail`
+    metadata, so that record is dropped too, leaving the request's other metadata. Changing exactly those makes the
+    dedup key stable; every other field keeps participating in the key, so two genuinely distinct messages sharing
+    parts stay distinct.
     """
     if isinstance(message, ModelRequest):
-        parts = [part for part in message.parts if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)]
-        return replace(message, parts=parts, timestamp=None, run_id=None, conversation_id=None, instructions=None)
+        parts = [
+            replace(part, timestamp=datetime.min.replace(tzinfo=UTC))
+            if isinstance(part, SystemPromptPart) and part.dynamic_ref
+            else part
+            for part in message.parts
+            if not is_bookkeeping(part)
+        ]
+        return replace(
+            message,
+            parts=parts,
+            timestamp=None,
+            run_id=None,
+            conversation_id=None,
+            instructions=None,
+            metadata=_canonical_metadata(message.metadata),
+        )
     # `ModelMessage` is exactly the `ModelRequest | ModelResponse` union, so any
     # other message is a `ModelResponse`.
     return replace(message, timestamp=None, run_id=None, conversation_id=None)
+
+
+_FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
+_SCREENING_RECORD_KEY = 'input_guardrail'
+"""Where `InputGuardrail` records the lowered system prompts it screened, under the reserved framework key."""
+
+
+def _canonical_metadata(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A request's `metadata` for its dedup key: without `InputGuardrail`'s screening record.
+
+    `InputGuardrail` writes its record in place, keeping the order of the other keys and adding the reserved namespace
+    last when it wasn't there, so taking the record out gives back the metadata as it was before the guard wrote it.
+    Metadata without a record is left exactly as it is, so the key of every other request, which
+    `SqliteIndexedHistorySource` stores, doesn't change.
+    """
+    framework = (metadata or {}).get(_FRAMEWORK_METADATA_KEY)
+    if not is_str_dict(framework) or _SCREENING_RECORD_KEY not in framework:
+        return metadata
+    assert metadata is not None
+    rest = {key: value for key, value in framework.items() if key != _SCREENING_RECORD_KEY}
+    kept = {
+        key: rest if key == _FRAMEWORK_METADATA_KEY else value
+        for key, value in metadata.items()
+        if key != _FRAMEWORK_METADATA_KEY or rest
+    }
+    return kept or None
 
 
 def message_hash(message: ModelMessage) -> str:
@@ -197,27 +244,134 @@ def message_hash(message: ModelMessage) -> str:
     return hashlib.sha256(ModelMessagesTypeAdapter.dump_json([_canonical_message(message)])).hexdigest()
 
 
-def _overlap_length(history: list[str], snapshot: list[str]) -> int:
-    """Return the longest suffix of `history` matching a prefix of `snapshot`."""
-    for length in range(min(len(history), len(snapshot)), 0, -1):
-        if history[-length:] == snapshot[:length]:
-            return length
-    return 0
+def kept_tail(record: Sequence[str], snapshot: Sequence[str]) -> tuple[int, int, int]:
+    """Return where the newest messages of `record` still in `snapshot` end in each, and how many there are.
+
+    They are the messages a compaction left alone: it edits, drops and adds messages ahead of the newest ones. Where
+    it edited the newest ones too, those are skipped. Where `snapshot` holds them more than once, the first place
+    counts, so a repeat that follows is new.
+    """
+    held = set(snapshot)
+    record_end = len(record)
+    while record_end and record[record_end - 1] not in held:
+        record_end -= 1
+    # How far the record matches backwards from each end in `snapshot`, from the Z-algorithm over both reversed, in
+    # linear time: comparing from every end afresh is quadratic in a history of repeated messages.
+    reversed_keys: list[str | None] = [*reversed(record[:record_end]), None, *reversed(snapshot)]
+    matched = [0] * len(reversed_keys)
+    left = right = 0
+    for i in range(1, len(reversed_keys)):
+        if i < right:
+            matched[i] = min(right - i, matched[i - left])
+        while i + matched[i] < len(reversed_keys) and reversed_keys[matched[i]] == reversed_keys[i + matched[i]]:
+            matched[i] += 1
+        if i + matched[i] > right:
+            left, right = i, i + matched[i]
+    snapshot_end = length = 0
+    for end in range(1, len(snapshot) + 1):
+        if (run := matched[len(reversed_keys) - end]) > length:
+            snapshot_end, length = end, run
+    return record_end, snapshot_end, length
 
 
-def without_summary_artifacts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """*messages* without compaction summary artifacts, which are never indexed.
+def part_hashes(message: ModelMessage) -> list[str]:
+    """Hash each part of `message`, to recognize its content in another message.
 
-    A summary is the part `SummarizingCompaction` marks as its own; a `CompactionPart` an
-    application wrote itself stays searchable. In a history saved before `SummarizingCompaction` wrote
-    one, the summary is a system prompt opening with `SUMMARY_PREFIX`. Only the summary part is removed,
-    since continuing a history merges the summary's request with the real turns next to it; a request
-    left with nothing else is dropped.
+    A response's part is hashed with the rest of its response, such as the response ID, which tells two replies with
+    the same text apart. A request's part is hashed alone, since compaction can move it to another request. The parts
+    `message_hash` leaves out have no hash here either, and a message with no others has its own `message_hash`.
+    """
+    hashes = [hash_ for index in range(len(message.parts)) if (hash_ := part_hash(message, index)) is not None]
+    return hashes or [message_hash(message)]
+
+
+def part_hash(message: ModelMessage, index: int) -> str | None:
+    """The `part_hashes` entry of `message`'s part `index`, or `None` for instruction bookkeeping.
+
+    `SqliteIndexedHistorySource` hashes the parts of stored messages one at a time through this, so its keys match
+    the ones `part_hashes` gives the same message.
+    """
+    if isinstance(message, ModelRequest):
+        part = message.parts[index]
+        return None if is_bookkeeping(part) else message_hash(ModelRequest(parts=[part]))
+    return message_hash(replace(message, parts=[message.parts[index]]))
+
+
+def is_bookkeeping(part: object) -> bool:
+    """Whether `part` is instruction bookkeeping, which message and part hashes leave out."""
+    return isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+
+
+def delta_keys(message: ModelMessage) -> list[str]:
+    """Keys of the instruction changes `message` carries, which `part_hashes` leaves out.
+
+    Built from the fields that define a change, not its `repr`: `SqliteIndexedHistorySource` stores these keys, so
+    they must match the ones a later pydantic-ai release computes for the same change.
+    """
+    if not isinstance(message, ModelRequest):
+        return []
+    return [
+        hashlib.sha256(json.dumps([str(part.id), part.content, part.base_hash, part.authority]).encode()).hexdigest()
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+
+
+def inherited_count(message_keys: Sequence[Sequence[str]], seen: set[str]) -> int:
+    """How many of a run's leading messages hold nothing that earlier runs don't, adding the run's keys to `seen`.
+
+    A run started with `message_history` persists that history again as the head of its own record. `message_keys` are
+    the `part_hashes` and `delta_keys` of each message of the run, and `seen` those of the runs before it: compared by
+    part, since continuing a compacted history merges the requests it kept. Everything from the first message holding
+    something new is the run's own, repeats included.
+    """
+    inherited = sum(1 for _ in takewhile(seen.issuperset, message_keys))
+    seen.update(chain.from_iterable(message_keys))
+    return inherited
+
+
+def _without_held_parts(messages: Sequence[ModelMessage], held: Counter[str]) -> list[ModelMessage]:
+    """*messages* without the parts `held` counts, and without the messages that leaves empty.
+
+    Compared by part, since compaction regroups the parts of requests and edits one part next to others. A part that
+    `messages` repeats more often than `held` counts stays.
+    """
+    unmatched = Counter(held)
+
+    def is_new(key: str) -> bool:
+        unmatched[key] -= 1
+        return unmatched[key] < 0
+
+    out: list[ModelMessage] = []
+    for message in messages:
+        # `part_hashes` skips the instruction bookkeeping, so its hashes line up with the other parts.
+        keys = iter(part_hashes(message))
+        if isinstance(message, ModelRequest):
+            kept = [part for part in message.parts if is_bookkeeping(part) or is_new(next(keys))]
+            if not all(is_bookkeeping(part) for part in kept):
+                out.append(replace(message, parts=kept))
+        elif kept := [part for part in message.parts if is_new(next(keys))]:
+            out.append(replace(message, parts=kept))
+    return out
+
+
+def without_compaction_artifacts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """*messages* without what compaction wrote into them, which is never indexed.
+
+    That is the summary `SummarizingCompaction` marks as its own, the notice and current state `ResetCompaction`
+    leaves, and any strategy's receipt or truncation note, an application's included: each compaction writes a new one
+    in place of the last. A summary an application wrote itself stays searchable. In a history saved before
+    `SummarizingCompaction` wrote one, the summary is a system prompt opening with `SUMMARY_PREFIX`. Only these parts
+    are removed, since continuing a history merges their requests with the real turns next to them; a request left with
+    nothing else is dropped.
+
+    `SqliteIndexedHistorySource` keeps what this finds per stored message. Its format fingerprint covers a probe of
+    each part named here; a new kind of artifact needs a probe there, in `_fts._keys_fingerprint`.
     """
     out: list[ModelMessage] = []
-    for message in without_summaries(messages):
-        if isinstance(message, ModelRequest) and any(_is_legacy_summary(part) for part in message.parts):
-            parts = [part for part in message.parts if not _is_legacy_summary(part)]
+    for message in messages:
+        if isinstance(message, ModelRequest) and any(_is_compaction_artifact(part) for part in message.parts):
+            parts = [part for part in message.parts if not _is_compaction_artifact(part)]
             if not parts:
                 continue
             message = replace(message, parts=parts)
@@ -225,17 +379,15 @@ def without_summary_artifacts(messages: Sequence[ModelMessage]) -> list[ModelMes
     return out
 
 
-def _is_legacy_summary(part: ModelRequestPart) -> bool:
-    """Whether *part* is the summary system prompt an earlier `SummarizingCompaction` wrote.
+def _is_compaction_artifact(part: ModelRequestPart) -> bool:
+    """Whether *part* is one of the parts `without_compaction_artifacts` removes.
 
-    Those summaries carry no metadata, so a system prompt a harness capability marked with its `origin` is
-    that capability's, whatever its text.
+    A `CompactionPart` of kind `'summary'` counts only when `SummarizingCompaction` marked it, since an application
+    writes summaries too.
     """
-    return (
-        isinstance(part, SystemPromptPart)
-        and part.content.startswith(SUMMARY_PREFIX)
-        and harness_origin(part.metadata) is None
-    )
+    if isinstance(part, CompactionPart):
+        return part.kind == 'truncation' or is_summary_part(part)
+    return is_legacy_summary(part) or is_reset_part(part) or is_receipt_part(part)
 
 
 class SnapshotHistorySource:
@@ -243,13 +395,14 @@ class SnapshotHistorySource:
 
     Reads the same store instance a `StepPersistence` capability writes to. Each
     snapshot holds the full live history at one step boundary; compaction edits
-    persist forward, so later snapshots may have replaced early originals with a
-    summary. Iterating snapshots in write order, skipping summary artifacts, and
-    removing only the overlap between accumulated history's suffix and each
-    snapshot's prefix yields the originals plus everything compaction never touched.
+    persist forward, so later snapshots may have dropped early originals or replaced
+    them with a summary. Iterating snapshots in write order, skipping compaction
+    artifacts, and adding only what each snapshot holds beyond the accumulated history
+    yields the originals plus everything compaction never touched. A message that
+    compaction keeps, such as the conversation's first request, is in the record once.
     Repeated byte-identical messages at distinct sequence positions are preserved, unless
-    a snapshot that dropped a prefix also repeats the exchange that ends the accumulated
-    history: the longest overlap then absorbs the repeat.
+    a snapshot that dropped messages also repeats an earlier reply that has no response
+    ID: the repeat can then be taken for the reply it repeats.
 
     The shipped stores' `list_snapshots` defaults to `complete` snapshots only
     (mirroring `latest_snapshot`), so `interrupted` captures -- which can carry
@@ -276,16 +429,32 @@ class SnapshotHistorySource:
         return await self._store.list_runs()
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-        """Union one run's snapshots into its durable message record."""
-        history: list[ModelMessage] = []
-        history_hashes: list[str] = []
+        """Union one run's snapshots into its durable message record.
+
+        `_fts._Record` repeats these steps for `SqliteIndexedHistorySource`: a change here needs the same change there,
+        and `_fts._RECORD_VERSION` bumped so existing indexes rebuild their runs.
+        """
+        record: list[ModelMessage] = []
+        record_hashes: list[str] = []
+        recorded_parts: Counter[str] = Counter()
         for snapshot in await self._store.list_snapshots(run_id=run_id):
-            messages = without_summary_artifacts(snapshot.messages)
-            snapshot_hashes = [message_hash(message) for message in messages]
-            overlap = _overlap_length(history_hashes, snapshot_hashes)
-            # Keep the later copies of the overlap: they carry what core added after the
+            messages = without_compaction_artifacts(snapshot.messages)
+            hashes = [message_hash(message) for message in messages]
+            record_end, snapshot_end, length = kept_tail(record_hashes, hashes)
+            record_start, snapshot_start = record_end - length, snapshot_end - length
+            # Ahead of the tail, a snapshot only holds what a compaction kept or wrote, so a part
+            # the record already has is the same one, not a repeat.
+            added = _without_held_parts(messages[:snapshot_start], recorded_parts)
+            new, new_hashes = messages[snapshot_end:], hashes[snapshot_end:]
+            # A compaction edited or dropped these, so `new` can open with edited copies of them.
+            if replaced := record[record_end:]:
+                new = _without_held_parts(new, Counter(chain.from_iterable(map(part_hashes, replaced))))
+                new_hashes = [message_hash(message) for message in new]
+            # Keep the later copies of the tail: they carry what core added after the
             # earlier snapshot, such as an instruction change, which the hash leaves out.
-            history[len(history) - overlap :] = messages[:overlap]
-            history.extend(messages[overlap:])
-            history_hashes.extend(snapshot_hashes[overlap:])
-        return history
+            record[record_start:record_end] = [*added, *messages[snapshot_start:snapshot_end]]
+            record_hashes[record_start:record_start] = [message_hash(message) for message in added]
+            record.extend(new)
+            record_hashes.extend(new_hashes)
+            recorded_parts.update(chain.from_iterable(map(part_hashes, [*added, *new])))
+        return record

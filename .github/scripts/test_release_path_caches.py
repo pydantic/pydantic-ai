@@ -192,7 +192,7 @@ def test_a_download_in_a_called_workflow_is_reported():
             ),
             id='unknown expression',
         ),
-        pytest.param(Step(uses='./.github/actions/build-pax-web-ui'), id='local action default'),
+        pytest.param(Step(uses='$/.github/actions/build-pax-web-ui'), id='local action default'),
     ],
 )
 def test_a_step_that_may_restore_a_cache_on_tags_is_reported(step: Step):

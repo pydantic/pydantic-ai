@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import importlib.util
 import inspect
 import json
@@ -20,7 +21,7 @@ from typing import Annotated, Any, Literal, cast
 import anyio
 import pydantic_core
 import pytest
-from griffe import Docstring
+from griffe import Docstring, load
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -33,19 +34,22 @@ from pydantic import (
     WithJsonSchema,
 )
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
-from pydantic_core import PydanticSerializationError, core_schema
+from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
+    AbstractToolset,
     Agent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CombinedToolset,
     ConcurrencyLimit,
     ConcurrencyLimiter,
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
     InstructionBaselinePart,
     ModelMessage,
     ModelRequest,
@@ -60,6 +64,7 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturn,
     ToolReturnPart,
+    ToolsetTool,
     UseEnumMemberDocstrings,
     UserError,
     UserPromptPart,
@@ -73,13 +78,18 @@ from pydantic_ai.exceptions import (
     ModelRetry,
     PydanticAIDeprecationWarning,
     ToolFailed,
+    ToolFailedError,
+    ToolRetriesExceeded,
     UnexpectedModelBehavior,
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
     DeferredToolResultsEvent,
+    ForceDownloadMode,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelMessagesTypeAdapter,
+    ModelRequestPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -459,6 +469,7 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -506,6 +517,7 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -561,6 +573,7 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -664,6 +677,7 @@ def test_google_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -717,6 +731,7 @@ def test_sphinx_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -776,6 +791,7 @@ def test_numpy_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -822,6 +838,7 @@ def test_only_returns_type():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -860,6 +877,7 @@ def test_docstring_unknown():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -916,6 +934,7 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -996,6 +1015,7 @@ def test_takes_just_model():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1054,6 +1074,7 @@ def test_takes_model_and_int():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1399,7 +1420,7 @@ def test_dynamic_tool_use_messages():
             ('response', ['tool-call']),
             ('request', ['tool-return']),
             ('response', ['tool-call']),
-            ('request', ['tool-return']),
+            ('request', ['tool-return', 'tool-availability-delta']),
             ('response', ['text']),
         ]
     )
@@ -1457,6 +1478,7 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1553,6 +1575,17 @@ def test_parsing_a_tool_docstring_leaves_logging_alone(caplog: LogCaptureFixture
     assert logging.root.level == root_level
 
 
+@pytest.mark.parametrize(
+    ('alias', 'usage'),
+    [('ToolFuncContext', 'ToolFuncContext[AgentDepsT, ToolParams]'), ('ToolFuncPlain', 'ToolFuncPlain[ToolParams]')],
+)
+def test_tool_func_alias_docstring_usage_names_real_alias(alias: str, usage: str) -> None:
+    # Not a VCR test: these alias docstrings live in the module source, not on runtime objects, so griffe reads them.
+    docstring = load('pydantic_ai.tools').members[alias].docstring
+    assert docstring is not None
+    assert f'Usage `{usage}`.' in docstring.value
+
+
 async def missing_parameter_descriptions_docstring(foo: int, bar: str) -> str:  # pragma: no cover
     """Describes function ops, but missing parameter descriptions."""
     return f'{foo} {bar}'
@@ -1630,6 +1663,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1658,6 +1692,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1710,6 +1745,95 @@ def test_call_tool_without_unrequired_parameters():
     assert tool_returns == snapshot([15, 17, 51, 68, None])
 
 
+class _ImageAlbum(BaseModel):
+    images: list[ImageUrl]
+
+
+@pytest.mark.parametrize('force_download', [True, 'allow-local'])
+@pytest.mark.parametrize('args_as_json', [False, True], ids=['dict-args', 'json-args'])
+def test_tool_args_file_url_force_download_is_reset(force_download: ForceDownloadMode, args_as_json: bool):
+    """The model chooses a tool's arguments, so a `FileUrl` in them gets `force_download=False`, at any depth.
+
+    `sanitize_messages` resets it the same way on client-submitted files. A file the tool itself builds keeps its own.
+    Not a VCR test: it needs model-chosen `force_download` values, as dict and JSON arguments, that a recorded
+    provider response wouldn't reliably produce.
+    """
+    file = {'url': 'https://example.com/image.png', 'force_download': force_download}
+    calls = {
+        'show': {'image': file, 'album': {'images': [file]}},
+        'show_album': {'images': [file]},
+    }
+
+    def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(name, json.dumps(args) if args_as_json else args, tool_call_id=name)
+                    for name, args in calls.items()
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_tools))
+    received: dict[str, list[ImageUrl]] = {}
+
+    @agent.tool_plain
+    def show(image: ImageUrl, album: _ImageAlbum) -> str:
+        own = ImageUrl('https://example.com/own.png', force_download=force_download)
+        received['show'] = [image, *album.images, own]
+        return 'shown'
+
+    @agent.tool_plain
+    def show_album(album: _ImageAlbum) -> str:
+        received['show_album'] = album.images
+        return 'shown'
+
+    agent.run_sync('Hello')
+    assert received == {
+        'show': [
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/image.png'),
+            ImageUrl('https://example.com/own.png', force_download=force_download),
+        ],
+        'show_album': [ImageUrl('https://example.com/image.png')],
+    }
+
+
+def test_tool_args_file_url_force_download_is_reset_on_revalidation():
+    """Durable engines revalidate a tool's arguments after they cross a boundary, by alias or by name.
+
+    A unit test, as no engine sends arguments the first validation didn't produce.
+    """
+
+    def show(image: Annotated[ImageUrl, Field(alias='picture')], caption: str) -> str:
+        return 'shown'  # pragma: no cover
+
+    function_schema = Tool(show).function_schema
+    file = {'url': 'https://example.com/image.png', 'force_download': 'allow-local'}
+    assert function_schema.revalidator is not None
+    assert function_schema.revalidate({'image': file, 'caption': 'A'}) == {
+        'image': ImageUrl('https://example.com/image.png'),
+        'caption': 'A',
+    }
+
+
+def test_tool_json_args_keep_json_validation_rules():
+    """JSON arguments are validated as JSON, so a strict field takes the string JSON spells its value as.
+
+    A unit test, pinning that resetting `force_download` doesn't validate them as Python objects.
+    """
+
+    def schedule(when: Annotated[datetime.datetime, Field(strict=True)], image: ImageUrl) -> str:
+        return 'scheduled'  # pragma: no cover
+
+    validator = Tool(schedule).function_schema.validator
+    args = '{"when": "2024-01-01T00:00:00", "image": {"url": "https://example.com/image.png", "force_download": true}}'
+    assert validator.validate_json(args) == {
+        'when': datetime.datetime(2024, 1, 1),
+        'image': ImageUrl('https://example.com/image.png'),
+    }
+
+
 def test_schema_generator():
     class MyGenerateJsonSchema(GenerateJsonSchema):
         def typed_dict_schema(self, schema: core_schema.TypedDictSchema) -> JsonSchemaValue:
@@ -1757,6 +1881,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1784,6 +1909,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1834,6 +1960,7 @@ def test_tool_parameters_with_attribute_docstrings():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -6142,6 +6269,29 @@ def test_tool_annotations_serialization_round_trip():
     assert ta.validate_python(dumped_unannotated) == unannotated
 
 
+def test_tool_definition_description_authority_is_dumped_only_below_operator():
+    """A `ToolDefinition` at the default `'operator'` authority dumps without `description_authority`, so stored runs and
+    durable payloads keep their shape; a lowered one keeps it.
+
+    Not a VCR test: no request is made; this pins the serialized shape. `pydantic_core.to_json` on the dataclass skips
+    the field's `exclude_if`, which is why the docstring snapshots above, built with it, show `'operator'`.
+    """
+    ta = TypeAdapter(ToolDefinition)
+
+    operator = ToolDefinition(name='t')
+    assert 'description_authority' not in ta.dump_python(operator)
+    assert 'description_authority' not in ta.dump_python(operator, mode='json')
+    assert 'description_authority' not in json.loads(ta.dump_json(operator))
+    assert ta.validate_json(ta.dump_json(operator)) == operator
+
+    lowered = ToolDefinition(name='t', description_authority='none')
+    assert ta.dump_python(lowered)['description_authority'] == 'none'
+    assert json.loads(ta.dump_json(lowered))['description_authority'] == 'none'
+    assert ta.validate_json(ta.dump_json(lowered)) == lowered
+
+    assert json.loads(pydantic_core.to_json(operator))['description_authority'] == 'operator'
+
+
 def test_tool_annotations_do_not_leak_to_wire():
     """Annotations are framework-only metadata and must not change the provider-bound tool payload.
 
@@ -7245,6 +7395,186 @@ async def test_answered_calls_leave_the_kinds_and_answerers_reach_the_results_ev
     assert results_event.results.answered_by == {'question': 'alice'}
 
 
+async def test_an_approved_call_that_then_asks_is_attributed_only_by_its_answer() -> None:
+    """An approval's answerer doesn't carry over to a later inline answer of the same call that names nobody."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id='call-1')])
+
+    def answer_inline(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults | None:
+        # Declines the first run's approval request, so the run pauses; answers the question the approved call asks.
+        if not any(call.tool_call_id == 'call-1' for call in requests.calls):
+            return None
+        return requests.build_results(calls={'call-1': 'deleted after asking'})
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[HandleDeferredToolCalls(answer_inline)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        raise CallDeferred(kind='question')
+
+    paused = await agent.run('go')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-1': True}, answered_by={'call-1': 'alice'}),
+    )
+
+    [part] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'call-1'
+    ]
+    assert part.content == 'deleted after asking'
+    assert part.answered_by is None
+
+
+def answered_by_agent(**kwargs: Any) -> Agent[None, str | DeferredToolRequests]:
+    """An agent whose first response calls an approval tool and an external tool; it answers once they return."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('delete', {}, tool_call_id='approval'),
+                ToolCallPart('look_up', {}, tool_call_id='external'),
+            ]
+        )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        response = model(messages, info)
+        for index, part in enumerate(response.parts):
+            if isinstance(part, ToolCallPart):
+                yield {index: DeltaToolCall(name=part.tool_name, json_args='{}', tool_call_id=part.tool_call_id)}
+            else:
+                yield 'done'
+
+    agent = Agent(FunctionModel(model, stream_function=stream), output_type=[str, DeferredToolRequests], **kwargs)
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        return 'deleted'
+
+    @agent.tool_plain
+    def look_up() -> str:
+        raise CallDeferred
+
+    return agent
+
+
+def answered_by_of(messages: list[ModelMessage]) -> dict[str, tuple[str, str | None]]:
+    """Each tool return's `(outcome, answered_by)`, keyed by `tool_call_id`."""
+    return {
+        part.tool_call_id: (part.outcome, part.answered_by)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+
+
+async def test_a_resumed_run_records_who_answered_each_call() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+    assert isinstance(first.output, DeferredToolRequests)
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True},
+            calls={'external': 'rows'},
+            answered_by={'approval': 'alice', 'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('success', 'alice'), 'external': ('success', 'bob')}
+    )
+
+    streamed: list[ModelRequestPart] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        streamed.extend([event.part async for event in stream if isinstance(event, FunctionToolResultEvent)])
+
+    await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        ),
+        event_stream_handler=record,
+    )
+    assert answered_by_of([ModelRequest(parts=streamed)]).get('approval') == ('success', 'alice')
+    restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+    assert answered_by_of(restored) == answered_by_of(result.all_messages())
+
+
+async def test_a_resumed_run_records_who_denied_or_failed_a_call() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': ToolDenied('No.')},
+            calls={'external': ToolFailed('Gone.')},
+            answered_by={'approval': 'alice', 'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('denied', 'alice'), 'external': ('failed', 'bob')}
+    )
+
+
+async def test_a_resumed_run_records_who_asked_for_a_retry() -> None:
+    agent = answered_by_agent()
+    first = await agent.run('go')
+
+    result = await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            approvals={'approval': True},
+            calls={'external': ModelRetry('Again.')},
+            answered_by={'external': 'bob'},
+        ),
+    )
+
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('success', None), 'external': ('retried', 'bob')}
+    )
+
+
+async def test_an_in_run_handler_records_who_answered_each_call() -> None:
+    def answer(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(
+            approvals={'approval': False}, calls={'external': 'rows'}, answered_by={'approval': 'alice'}
+        )
+
+    agent = answered_by_agent(capabilities=[HandleDeferredToolCalls(answer)])
+    events: list[AgentStreamEvent] = []
+
+    async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    result = await agent.run('go', event_stream_handler=record)
+
+    assert result.output == 'done'
+    assert answered_by_of(result.all_messages()) == snapshot(
+        {'approval': ('denied', 'alice'), 'external': ('success', None)}
+    )
+    assert answered_by_of([ModelRequest(parts=[e.part for e in events if isinstance(e, FunctionToolResultEvent)])]) == (
+        answered_by_of(result.all_messages())
+    )
+
+
 def test_answerers_for_calls_that_are_not_pending_are_dropped() -> None:
     requests = DeferredToolRequests(calls=[ToolCallPart('look_up', {}, tool_call_id='a')])
     results = DeferredToolResults(calls={'a': 1}, answered_by={'a': 'alice', 'b': 'bob'})
@@ -7381,3 +7711,179 @@ async def test_validation_works_on_own_copy_without_capabilities():
     assert await tool_manager.handle_call(call) == 'ok'
     assert seen == [['a', 'validated']]
     assert call.args == {'items': ['a']}
+
+
+async def _run_validated_call(toolset: AbstractToolset[None], name: str, args: dict[str, Any]) -> Any:
+    ctx = build_run_context(None)
+    tool_manager = await ToolManager(toolset).for_run_step(ctx)
+    return await tool_manager.handle_call(ToolCallPart(name, args))
+
+
+@pytest.mark.parametrize('use_async', [False, True])
+async def test_args_validator_var_positional_tool(use_async: bool):
+    """A validator that mirrors a `*args` tool receives the values positionally (#16225). Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    received: list[tuple[int, ...]] = []
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)
+
+    def validate(ctx: RunContext[None], *nums: int) -> None:
+        received.append(nums)
+
+    async def validate_async(ctx: RunContext[None], *nums: int) -> None:
+        received.append(nums)
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=validate_async if use_async else validate)])
+    assert await _run_validated_call(toolset, 'sum_all', {'nums': [1, 2, 3]}) == 6
+    assert await _run_validated_call(toolset, 'sum_all', {'nums': []}) == 0
+    assert received == [(1, 2, 3), ()]
+
+
+async def test_args_validator_positional_only_tool():
+    """A validator that mirrors a positional-only tool receives the values positionally (#16225). Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    received: list[tuple[Any, ...]] = []
+
+    def mixed(a: int, b: int = 2, /, *rest: int, c: int = 0) -> int:
+        return a + b + sum(rest) + c
+
+    def validate(ctx: RunContext[None], a: int, b: int = 2, /, *rest: int, c: int = 0) -> None:
+        received.append((a, b, rest, c))
+
+    toolset = FunctionToolset([Tool(mixed, takes_ctx=False, args_validator=validate)])
+    assert await _run_validated_call(toolset, 'mixed', {'a': 1, 'b': 5, 'rest': [3, 4], 'c': 10}) == 23
+    assert received == [(1, 5, (3, 4), 10)]
+
+
+async def test_args_validator_generic_signature_keeps_keyword_arguments():
+    """A generic `(ctx, *args, **kwargs)` validator still gets every argument by keyword. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def validate(ctx: RunContext[None], *args: Any, **kwargs: Any) -> None:
+        received.append((args, kwargs))
+
+    def named(ctx: RunContext[None], args: list[str]) -> int:
+        return len(args)
+
+    def var_positional(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)
+
+    toolset = FunctionToolset([Tool(named, args_validator=validate), Tool(var_positional, args_validator=validate)])
+    assert await _run_validated_call(toolset, 'named', {'args': ['--delete']}) == 1
+    assert await _run_validated_call(toolset, 'var_positional', {'nums': [1, 2]}) == 3
+    assert received == [((), {'args': ['--delete']}), ((), {'nums': [1, 2]})]
+
+
+async def test_args_validator_custom_toolset_tool_keeps_keyword_arguments():
+    """A tool that isn't a function tool has no Python signature to mirror, so its validator gets keyword arguments. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def validate(ctx: RunContext[None], *args: Any, **kwargs: Any) -> None:
+        received.append((args, kwargs))
+
+    class CustomToolset(AbstractToolset[None]):
+        @property
+        def id(self) -> str | None:
+            return None
+
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            tool_def = ToolDefinition(
+                name='custom',
+                parameters_json_schema={'type': 'object', 'properties': {'args': {'type': 'array'}}},
+            )
+            return {
+                'custom': ToolsetTool(
+                    toolset=self,
+                    tool_def=tool_def,
+                    max_retries=1,
+                    args_validator=SchemaValidator(core_schema.dict_schema()),
+                    args_validator_func=validate,
+                )
+            }
+
+        async def call_tool(
+            self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
+        ) -> Any:
+            return len(tool_args['args'])
+
+    toolset = CombinedToolset([CustomToolset()])
+    assert await _run_validated_call(toolset, 'custom', {'args': ['--delete']}) == 1
+    assert received == [((), {'args': ['--delete']})]
+
+
+async def test_args_validator_leaves_arguments_intact_for_call_tool():
+    """The validator's positional split doesn't pop the arguments that `call_tool` receives afterwards. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+    seen: list[dict[str, Any]] = []
+
+    def sum_all(ctx: RunContext[None], first: int, /, *rest: int) -> int:
+        return first + sum(rest)
+
+    def validate(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        pass
+
+    class Recording(FunctionToolset[None]):
+        async def call_tool(
+            self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
+        ) -> Any:
+            seen.append(dict(tool_args))
+            return await super().call_tool(name, tool_args, ctx, tool)
+
+    toolset = Recording([Tool(sum_all, args_validator=validate)])
+    assert await _run_validated_call(toolset, 'sum_all', {'first': 1, 'rest': [2, 3]}) == 6
+    assert seen == [{'first': 1, 'rest': [2, 3]}]
+
+
+@pytest.mark.parametrize(
+    ('exc', 'raised', 'message'),
+    [
+        (ModelRetry('try again'), ToolRetriesExceeded, 'exceeded max retries'),
+        (ToolFailed('nope'), ToolFailedError, 'nope'),
+    ],
+)
+async def test_args_validator_var_positional_tool_exceptions(exc: Exception, raised: type[Exception], message: str):
+    """`ModelRetry` and `ToolFailed` raised by a mirror validator keep their meaning. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)  # pragma: no cover
+
+    def validate(ctx: RunContext[None], *nums: int) -> None:
+        raise exc
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=validate)])
+    with pytest.raises(raised, match=message):
+        await _run_validated_call(toolset, 'sum_all', {'nums': [1]})
+
+
+async def test_args_validator_positional_call_does_not_chain_bind_error():
+    """A validator's own exception isn't chained onto the internal `bind` error. Not a VCR test: it checks internal validator dispatch, which no provider request exercises."""
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)  # pragma: no cover
+
+    def validate(ctx: RunContext[None], *nums: int) -> None:
+        raise ValueError('boom')
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=validate)])
+    with pytest.raises(ValueError, match='boom') as exc_info:
+        await _run_validated_call(toolset, 'sum_all', {'nums': [1]})
+    assert exc_info.value.__context__ is None
+
+
+async def test_args_validator_with_unreadable_signature_is_called_as_before():
+    """A validator whose signature can't be read is called with keyword arguments, as before.
+
+    Not a VCR test: it checks internal validator dispatch, which no provider request exercises.
+    """
+    received: list[dict[str, Any]] = []
+
+    class Unreadable:
+        __signature__ = 'not a signature'
+
+        def __call__(self, ctx: RunContext[None], *nums: int, **kwargs: Any) -> None:
+            received.append(kwargs)
+
+    def sum_all(ctx: RunContext[None], *nums: int) -> int:
+        return sum(nums)
+
+    toolset = FunctionToolset([Tool(sum_all, args_validator=Unreadable())])
+    assert await _run_validated_call(toolset, 'sum_all', {'nums': [1, 2]}) == 3
+    assert received == [{'nums': [1, 2]}]
