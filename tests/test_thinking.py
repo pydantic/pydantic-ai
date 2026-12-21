@@ -2078,6 +2078,20 @@ _CROSS_SCOPE_SUMMARY_CASES = [
         overrides=True,
         marks=_SKIP_WITHOUT_GOOGLE,
     ),
+    _CrossScopeCase(
+        # A generation config without `thinking_summaries` leaves `thinking_summary` alone, so nothing warns.
+        'google-interactions-generation-config-without-summaries',
+        lambda s: http_probe(
+            lambda c: GoogleInteractionsModel(
+                'gemini-3.8-flash', provider=GoogleProvider(api_key=PROBE_KEY, http_client=c), settings=s
+            )
+        ),
+        lambda: GoogleInteractionsModelSettings(google_interactions_generation_config={'temperature': 0.4}),
+        True,
+        lambda p: p['body'].get('generation_config', {}).get('thinking_summaries'),
+        overrides=False,
+        marks=_SKIP_WITHOUT_GOOGLE,
+    ),
 ]
 
 

@@ -2747,19 +2747,3 @@ async def test_native_thinking_summaries_setting_takes_precedence(
     }
     await model_request(mock_model, [ModelRequest.user_text_prompt('hello')], model_settings=settings)
     assert mock_google.requests[-1]['generation_config'] == {'thinking_summaries': 'none', 'thinking_level': 'medium'}
-
-
-def test_generation_config_without_thinking_summaries_overrides_nothing(
-    mock_model: GoogleInteractionsModel,
-) -> None:
-    """A generation config that says nothing about summaries leaves the unified setting alone.
-
-    Not a wire test: the override list is the behaviour, and the cross-scope cases in `tests/test_thinking.py`
-    pin what the overriding settings send.
-    """
-    assert (
-        mock_model._settings_overriding_thinking_summary(  # pyright: ignore[reportPrivateUsage]
-            {'thinking_summary': True, 'google_interactions_generation_config': {'temperature': 0.4}}
-        )
-        == ()
-    )
